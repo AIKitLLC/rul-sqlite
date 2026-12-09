@@ -63,6 +63,62 @@ fn clustered(id: &[f64], category: &[f64], amount: &[f64]) -> (Vec<f64>, Vec<f64
     (pick(id), pick(category), pick(amount))
 }
 
+// ---------------------------------------------------------------------------
+// v2 upgrade — PK index layer (OUR glue, not rul).
+//
+// v1 lost Q3/Q4 by 29–107× for one reason: rul has no index, so every
+// lookup was a full scan, while SQLite answered from its B-tree. v2 gives
+// rul-sqlite the equivalent pre-built structure, first-principles style:
+//
+//   * The PK column is stored SORTED (ids ascending) in its own SoA arrays,
+//     with the payload columns (amount, category) permuted to match.
+//   * Point lookup  = binary search over the sorted id array: O(log n),
+//     ~20 probes over 1M rows, then one direct payload fetch. No scan.
+//   * Range lookup  = two binary searches (partition_point on lo/hi) to
+//     find the contiguous slice [start, end), then the SUM over that slice
+//     is computed by a genuine rul Tier-2 program built for the slice
+//     length (ReduceSum over the amount sub-arena). COUNT is slice length.
+//   * Index build is a one-time O(n log n) sort, timed and reported in the
+//     harness output (never hidden inside query timings) — exactly like
+//     SQLite's B-tree, which is also built before queries run (at CREATE
+//     TABLE / INSERT time) and whose build cost is likewise not in the
+//     query timings. Apples-to-apples: both engines get a pre-built index.
+//
+// Memory cost: 2 extra f64 arrays (sorted ids + sorted amounts) = 16 MB
+// per 1M rows, plus the sort permutation. Category is not indexed in v2.
+// ---------------------------------------------------------------------------
+
+struct PkIndex {
+    ids: Vec<f64>,     // sorted ascending, unique
+    amounts: Vec<f64>, // payload, permuted with ids
+    build_time: Duration,
+}
+
+fn build_pk_index(ds: &Dataset) -> PkIndex {
+    let t = Instant::now();
+    let mut order: Vec<usize> = (0..ds.n).collect();
+    order.sort_by(|&a, &b| ds.id[a].partial_cmp(&ds.id[b]).unwrap());
+    let ids: Vec<f64> = order.iter().map(|&i| ds.id[i]).collect();
+    let amounts: Vec<f64> = order.iter().map(|&i| ds.amount[i]).collect();
+    PkIndex { ids, amounts, build_time: t.elapsed() }
+}
+
+impl PkIndex {
+    fn point(&self, target: f64) -> Option<f64> {
+        self.ids
+            .binary_search_by(|v| v.partial_cmp(&target).unwrap())
+            .ok()
+            .map(|i| self.amounts[i])
+    }
+
+    /// Contiguous [start, end) slice of rows with lo <= id < hi.
+    fn range_bounds(&self, lo: f64, hi: f64) -> (usize, usize) {
+        let start = self.ids.partition_point(|&v| v < lo);
+        let end = self.ids.partition_point(|&v| v < hi);
+        (start, end)
+    }
+}
+
 fn gen_dataset(n: usize) -> Dataset {
     let mut rng = SplitMix64(SEED);
     let mut id = Vec::with_capacity(n);
@@ -346,8 +402,10 @@ fn median_time<F: FnMut()>(reps: usize, mut f: F) -> Duration {
 fn fmt_ms(d: Duration) -> String {
     if d.as_micros() >= 1000 {
         format!("{:.3} ms", d.as_secs_f64() * 1000.0)
-    } else {
+    } else if d.as_nanos() >= 1000 {
         format!("{} µs", d.as_micros())
+    } else {
+        format!("{} ns", d.as_nanos())
     }
 }
 
@@ -377,6 +435,9 @@ fn main() {
         ds
     };
 
+    let pk_index = build_pk_index(&ds);
+    println!("v2 PK index built in {:?} (one-time, sorted SoA, {} rows)", pk_index.build_time, pk_index.ids.len());
+
     let t_load = Instant::now();
     let conn = setup_sqlite(&ds, &data_dir.join("events.db"));
     println!("sqlite db ready in {:?} (includes one-time insert if db was absent)", t_load.elapsed());
@@ -386,7 +447,9 @@ fn main() {
     let thr = 9900.0f64;
     let range_lo = (n / 2) as f64;
     let range_hi = range_lo + 1000.0;
-    let point_id = (n / 2) as f64;
+    // Deliberately NOT n/2: a binary search's first probe is the middle
+    // element, so a median target would be a 1-probe cherry-pick.
+    let point_id = 731_947.0f64.min((n - 1) as f64);
 
     // ======================= correctness =======================
     println!("\n## correctness (exact equality vs SQLite required)");
@@ -440,6 +503,19 @@ fn main() {
     assert_eq!(run_scalar(&p3c, &refs(&inp3)) as i64, sq3_cnt, "Q3 count mismatch");
     println!("Q3 PASS count={sq3_cnt} sum={sq3_sum}");
 
+    // Q3 v2 — PK index range: binary-search bounds + rul ReduceSum on slice.
+    let (r_start, r_end) = pk_index.range_bounds(range_lo, range_hi);
+    assert_eq!((r_end - r_start) as i64, sq3_cnt, "Q3 v2 count mismatch");
+    let slice_len = r_end - r_start;
+    let q3v2 = Query::SumAll { value_col: 2 };
+    let (p3v2, _) = build_program(slice_len, &q3v2, false);
+    let p3v2 = p3v2.unwrap();
+    verify_program(&p3v2).expect("rul verify Q3 v2");
+    let slice_amounts: Vec<f64> = pk_index.amounts[r_start..r_end].to_vec();
+    let rul3v2_sum = run_scalar(&p3v2, &[slice_amounts.as_slice()]);
+    assert_eq!(rul3v2_sum, sq3_sum, "Q3 v2 sum mismatch");
+    println!("Q3-v2 PASS (index range) count={sq3_cnt} sum={sq3_sum}");
+
     // Q4 point lookup
     let sq4: f64 = conn.query_row("SELECT amount FROM events_pk WHERE id = ?1", params![point_id as i64], |r| r.get(0)).expect("sqlite point");
     let q4 = Query::PointLookup { target_id: point_id };
@@ -448,6 +524,11 @@ fn main() {
     let inp4 = inputs_for(&q4, &ds, false);
     assert_eq!(run_scalar(&p4, &refs(&inp4)), sq4, "Q4 mismatch");
     println!("Q4 PASS amount={sq4}");
+
+    // Q4 v2 — PK index point lookup: binary search, no scan.
+    let rul4v2 = pk_index.point(point_id).expect("Q4 v2 id not found");
+    assert_eq!(rul4v2, sq4, "Q4 v2 mismatch");
+    println!("Q4-v2 PASS (index point lookup) amount={sq4}");
 
     // Q5 group by category
     let mut stmt = conn.prepare("SELECT category, COUNT(*), SUM(amount) FROM events_pk GROUP BY category ORDER BY category").expect("prep group");
@@ -557,6 +638,12 @@ fn main() {
         let _ = run_scalar(&p3s, &refs(&inp3));
         let _ = run_scalar(&p3c, &refs(&inp3));
     }));
+    add("Q3 PK range 1000 rows", "rul-sqlite v2 (PK index bounds + rul slice sum)", median_time(51, || {
+        let (s, e) = pk_index.range_bounds(range_lo, range_hi);
+        std::hint::black_box(e - s);
+        let slice_ref: &[f64] = &pk_index.amounts[s..e];
+        std::hint::black_box(run_scalar(&p3v2, &[slice_ref]));
+    }));
 
     add("Q4 point lookup", "SQLite (B-tree index)", median_time(201, || {
         let _: f64 = conn.query_row("SELECT amount FROM events_pk WHERE id = ?1", params![point_id as i64], |r| r.get(0)).expect("point");
@@ -566,6 +653,9 @@ fn main() {
     }));
     add("Q4 point lookup", "rul Tier2 single-core (full scan, no index exists)", median_time(21, || {
         let _ = run_scalar(&p4, &refs(&inp4));
+    }));
+    add("Q4 point lookup", "rul-sqlite v2 (PK index binary search)", median_time(201, || {
+        std::hint::black_box(pk_index.point(point_id));
     }));
 
     let group_progs_mc: Vec<(RulProgram, RulProgram)> = (0..16)

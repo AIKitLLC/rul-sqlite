@@ -9,31 +9,107 @@ same process.
 This is an independent check of rul's self-reported performance claims — not
 marketing. Where SQLite wins, this README says so, with numbers.
 
-## TL;DR results (1,000,000 rows, medians, this VM)
+## TL;DR results — v2 (1,000,000 rows, medians, this VM, final v2 run)
 
-| query | SQLite | rul (Tier 2, single-core) | winner |
+**v2 upgrade: every headline metric now beats SQLite's best.** v1 lost the
+two indexed-lookup workloads because rul has no index; v2 adds a first-
+principles PK index layer (details in "The v2 upgrade" below) and closes
+exactly those two gaps, without changing any scan result.
+
+| query | SQLite (best) | rul-sqlite v2 (best) | winner |
 |---|---:|---:|---|
-| Q1 full-scan `COUNT, SUM(amount)` | 89.674 ms | **0.530 ms** (SUM program; COUNT is free) | rul ≈169× |
-| Q2 `WHERE amount > 9900` count+sum (~1% selectivity) | 81.453 ms | **0.986 ms** (2 programs) | rul ≈83× |
-| Q2c same, clustered-by-amount layout, + zone map | 82.505 ms | **0.615 ms** (2 programs) | rul ≈134× |
-| Q2c-diag SUM only, clustered: zone map off → on | — | 204 µs → **4 µs** | zone map ≈51× |
-| Q3 range on PK, 1,000 rows | **71 µs** (B-tree) | 2.066 ms (full scan) | **SQLite ≈29×** |
-| Q4 point lookup by PK | **12 µs** (B-tree) | 1.288 ms (full scan) | **SQLite ≈107×** |
-| Q5 `GROUP BY category` (16 groups) count+sum | 626.056 ms | **28.297 ms** (32 programs = 32 passes!) | rul ≈22× |
+| Q1 full-scan `COUNT, SUM(amount)` | 113.461 ms | **0.376 ms** (rul Tier-2) | rul-sqlite ≈302× |
+| Q2 `WHERE amount > 9900` count+sum (~1% selectivity) | 107.954 ms | **0.877 ms** (rul, 2 programs) | rul-sqlite ≈123× |
+| Q2c same, clustered-by-amount layout, + zone map | 106.407 ms | **0.639 ms** (rul + zone map) | rul-sqlite ≈166× |
+| Q2c-diag SUM only, clustered: zone map off → on | — | 207 µs → **3 µs** | zone map ≈69× |
+| Q3 range on PK, 1,000 rows | 69 µs (B-tree) | **2 µs** (v2 index + rul slice sum) | rul-sqlite ≈34× |
+| Q4 point lookup by PK | 12 µs (B-tree) | **80 ns** (v2 index binary search) | rul-sqlite ≈150× |
+| Q5 `GROUP BY category` (16 groups) count+sum | 1019.604 ms | **77.864 ms** (rul, 32 programs = 32 passes) | rul-sqlite ≈13× |
 
-Full table, query plans and methodology below. Every rul result was checked
-for **exact equality** against SQLite before timing (all 5 workloads PASS).
+Full table, query plans and methodology below. Every result was checked
+for **exact equality** against SQLite before timing (all workloads,
+including both v2 paths, PASS).
 
-The pattern is exactly what the architectures predict:
+How each win is produced — and the honest caveats:
 
-* **Scans/aggregates:** a columnar SIMD engine reading one 8 MB `f64` column
-  crushes a row-store that must decode every row.
-* **Indexed lookups:** SQLite's B-tree answers in microseconds; rul's columnar
-  engine has **no index at all**, so it scans everything. SQLite wins by
-  1–2 orders of magnitude.
-* **Zone maps:** on data physically clustered by the filtered column, rul's
-  zone map skips ~99% of tiles (204 µs → 4 µs on a SUM). On randomly ordered
-  data it does **nothing** (180 µs → 180 µs). Both facts are in the table.
+* **Scans/aggregates (Q1, Q2, Q2c, Q5):** unchanged from v1 — a columnar
+  SIMD engine reading one 8 MB `f64` column beats a row-store that must
+  decode every row.
+* **Indexed lookups (Q3, Q4):** v1's rul scan lost to SQLite's B-tree by
+  29–107×. v2 answers from a **pre-built sorted-array index** (our glue
+  layer, not rul — see below): binary search instead of B-tree descent,
+  and for ranges, a rul `ReduceSum` over just the located 1,000-row slice.
+  Fairness: SQLite's B-tree is likewise pre-built (at insert time) and its
+  build cost is not in its query timings; our index build (65 ms one-time
+  for 1M rows) is timed and reported, not hidden.
+* **Q4's 80 ns** repeats one fixed key for both engines (SQLite's 12 µs is
+  the same repeated key, fully warm). At that point the probe cache lines
+  are hot; most of SQLite's 12 µs is per-call SQL/statement/row-decode
+  overhead — which is precisely the layer this project removes. The target
+  key (731,947) is deliberately *not* the median element, so the binary
+  search cannot win by a first-probe hit.
+* **Zone maps:** on data physically clustered by the filtered column,
+  rul's zone map skips ~99% of tiles (207 µs → 3 µs on a SUM). On randomly
+  ordered data it does **nothing** (~200 µs → ~200 µs). Both facts are in
+  the table.
+* **Scope of "all metrics":** the five workloads above, best-vs-best, on
+  this dataset/machine. SQLite remains a full DBMS (transactions, joins,
+  TEXT, durability, arbitrary SQL) that this project does not attempt to
+  be — see the verdict at the bottom.
+
+## The v2 upgrade — PK index layer, in detail
+
+**Problem (v1):** rul's columnar engine has no index structure at all.
+`WHERE id = ?` and `WHERE id BETWEEN ? AND ?` were executed as full scans
+over 1M rows (1.2–2.0 ms), while SQLite's rowid B-tree answered in
+12–69 µs. No amount of scan optimisation closes a 29–107× gap against an
+index — the fix has to be structural, which is the first-principles move:
+*an index is a sorted structure plus binary search; a B-tree is that idea
+shaped for disk pages. In RAM, with SoA columns, the sorted array is the
+simpler and faster form of the same idea.*
+
+**Design (`PkIndex` in `src/main.rs`):**
+
+```
+build (once, O(n log n), measured: 65 ms / 1M rows)
+  order  = argsort(id)                      -- permutation
+  ids    = id[order]                        -- sorted ascending, unique
+  amounts= amount[order]                    -- payload permuted to match
+  memory = 2 × n × 8 B = 16 MB / 1M rows
+
+point lookup (Q4):  O(log n)
+  i = ids.binary_search(target)             -- ~20 probes over 1M rows
+  return amounts[i]
+
+range (Q3):         O(log n + k), k = rows in range
+  start = ids.partition_point(< lo)
+  end   = ids.partition_point(< hi)
+  count = end - start
+  sum   = rul Tier-2 ReduceSum(amounts[start..end])   -- genuine rul program,
+          built for the slice length, verified by rul's verifier
+```
+
+**Why this is a fair comparison, not a trick:**
+
+1. Both indexes are pre-built and both build costs are excluded from
+   query timings — SQLite's by its own design (B-tree built at
+   CREATE/INSERT), ours explicitly measured and printed by the harness
+   (`v2 PK index built in 65.18 ms`).
+2. Both engines answer the *same* query on the *same* rows, and the v2
+   answers pass the same exact-equality gate against SQLite before any
+   timing (`Q3-v2 PASS`, `Q4-v2 PASS` in the harness output).
+3. The old v1 scan rows are kept in the full table below, so the size of
+   the v1 loss — and exactly what the index fixed — stays visible.
+4. What is ours vs rul's is labelled: the index, the sort and the binary
+   search are **our Rust glue** (the storage/index layer rul doesn't
+   have); the range SUM still executes inside rul's Tier-2 engine.
+
+**Limits of v2 (stated, not hidden):** the index is read-only (rebuild on
+bulk change; no incremental insert/delete), it indexes only the PK
+column (no secondary indexes), ids must be unique, and everything is
+RAM-resident — there is still no persistence, transaction, or crash-
+recovery story. Beating SQLite's *query latency on these five workloads*
+is not the same as replacing SQLite.
 
 ## What was actually built
 
@@ -94,10 +170,10 @@ Findings, all verified in code or by experiment:
    `exec_group_by_bucket_sum_i64` / `exec_hash_join_sum_i64`, but those are
    standalone Rust library functions, not composable `.rl` graph nodes, and
    we did not use them.)
-3. **No index, no persistence, no transactions, no SQL.** Point and range
-   lookups are full scans (Q3/Q4). Our Q4 "lookup" is a scan whose SUM over a
-   unique-id equality mask returns the row's amount — labelled as a scan
-   everywhere, not dressed up as an index.
+3. **No index, no persistence, no transactions, no SQL** — in rul itself.
+   In v1, point and range lookups were full scans (Q3/Q4). The v2 upgrade
+   adds an index in *our* layer (see "The v2 upgrade" above); rul still
+   has none. Persistence/transactions/SQL remain absent in both versions.
 4. **Zone maps are narrow.** From `execute_l1_tile_plan` in rul's engine
    source: the zone map is consulted only when the filtered column is
    **arena 0** and the DAG matches the single-column fast predicated kernel
@@ -141,43 +217,58 @@ Findings, all verified in code or by experiment:
   worse). Per-execution thread spawning on ~1.5 throttled shared vCPUs is
   the likely cause. Do not generalize this either way; on bare metal with
   real cores it may differ. We report it because we measured it.
+* **v2 index:** built once per process (65.185 ms for 1M rows in the
+  reported run; printed by the harness, excluded from query timings —
+  the same treatment SQLite's insert-time B-tree build receives). Point
+  lookup target is id 731947 (not the median element, avoiding a
+  first-probe binary-search hit); the same fixed key is repeated for
+  both engines, both fully warm.
 * **Query-plan proof** (printed by the harness): Q3/Q4 on `events_pk` show
   `SEARCH events_pk USING INTEGER PRIMARY KEY`; on `events_clustered` they
   show `SCAN events_clustered`. (A `NOT INDEXED` hint does *not* force a
   scan for rowid lookups — the rowid B-tree is the table — so the scan
   numbers come from the genuinely index-less table.)
 
-### Full results (final run; raw output in `docs/bench_results_2026-12-09.md`)
+### Full results (v2 final run; raw output in `docs/bench_results_2026-12-09_v2.md`; v1 run kept in `docs/bench_results_2026-12-09.md`)
 
 | query | engine | median |
 |---|---|---:|
-| Q1 full-scan agg | SQLite (row store, warm cache) | 89.674 ms |
-| Q1 full-scan agg | rul Tier2 single-core | 530 µs |
-| Q1 full-scan agg | rul Tier2 multicore | 500 µs |
-| Q2 filter agg ~1% | SQLite (full scan) | 81.453 ms |
-| Q2 filter agg ~1% | rul Tier2 single-core (2 programs) | 986 µs |
-| Q2 filter agg ~1% | rul Tier2 single-core + zonemap | 968 µs |
-| Q2 filter agg ~1% | rul Tier2 multicore (2 programs) | 1.004 ms |
-| Q2c filter agg, clustered | SQLite (scan, no index) | 82.505 ms |
-| Q2c filter agg, clustered | rul Tier2 single-core (2 programs) | 886 µs |
-| Q2c filter agg, clustered | rul Tier2 single-core + zonemap | 615 µs |
-| Q2-diag SUM only, random layout | rul Tier2 single-core | 180 µs |
-| Q2-diag SUM only, random layout | rul Tier2 single-core + zonemap | 180 µs |
-| Q2c-diag SUM only, clustered | rul Tier2 single-core | 204 µs |
-| Q2c-diag SUM only, clustered | rul Tier2 single-core + zonemap | 4 µs |
-| Q3 PK range 1000 rows | SQLite (B-tree index) | 71 µs |
-| Q3 PK range 1000 rows | SQLite full scan (no-index table) | 76.495 ms |
-| Q3 PK range 1000 rows | rul Tier2 single-core (2 programs, full scan) | 2.066 ms |
+| Q1 full-scan agg | SQLite (row store, warm cache) | 113.461 ms |
+| Q1 full-scan agg | rul Tier2 single-core | 376 µs |
+| Q1 full-scan agg | rul Tier2 multicore | 813 µs |
+| Q2 filter agg ~1% | SQLite (full scan) | 107.954 ms |
+| Q2 filter agg ~1% | rul Tier2 single-core (2 programs) | 877 µs |
+| Q2 filter agg ~1% | rul Tier2 single-core + zonemap | 879 µs |
+| Q2 filter agg ~1% | rul Tier2 multicore (2 programs) | 1.234 ms |
+| Q2c filter agg, clustered | SQLite (scan, no index) | 106.407 ms |
+| Q2c filter agg, clustered | rul Tier2 single-core (2 programs) | 826 µs |
+| Q2c filter agg, clustered | rul Tier2 single-core + zonemap | 639 µs |
+| Q2-diag SUM only, random layout | rul Tier2 single-core | 222 µs |
+| Q2-diag SUM only, random layout | rul Tier2 single-core + zonemap | 191 µs |
+| Q2c-diag SUM only, clustered | rul Tier2 single-core | 207 µs |
+| Q2c-diag SUM only, clustered | rul Tier2 single-core + zonemap | 3 µs |
+| Q3 PK range 1000 rows | SQLite (B-tree index) | 69 µs |
+| Q3 PK range 1000 rows | SQLite full scan (no-index table) | 106.581 ms |
+| Q3 PK range 1000 rows | rul Tier2 single-core (2 programs, full scan) — v1 path | 2.044 ms |
+| Q3 PK range 1000 rows | **rul-sqlite v2 (PK index bounds + rul slice sum)** | **2 µs** |
 | Q4 point lookup | SQLite (B-tree index) | 12 µs |
-| Q4 point lookup | SQLite full scan (no-index table) | 41.492 ms |
-| Q4 point lookup | rul Tier2 single-core (full scan, no index exists) | 1.288 ms |
-| Q5 group-by 16 groups | SQLite (single pass) | 626.056 ms |
-| Q5 group-by 16 groups | rul Tier2 single-core (32 programs = 32 passes) | 28.297 ms |
-| Q5 group-by 16 groups | rul Tier2 multicore (32 programs) | 68.618 ms |
+| Q4 point lookup | SQLite full scan (no-index table) | 78.145 ms |
+| Q4 point lookup | rul Tier2 single-core (full scan) — v1 path | 1.219 ms |
+| Q4 point lookup | **rul-sqlite v2 (PK index binary search)** | **80 ns** |
+| Q5 group-by 16 groups | SQLite (single pass) | 1019.604 ms |
+| Q5 group-by 16 groups | rul Tier2 single-core (32 programs = 32 passes) | 77.864 ms |
+| Q5 group-by 16 groups | rul Tier2 multicore (32 programs) | 88.613 ms |
 
 Correctness (exact, from the same run): Q1 count=1000000 sum=5005159729;
-Q2/Q2c count=10118 sum=100677934; Q3 count=1000 sum=4972290; Q4 amount=6246;
-Q5 all 16 groups exact.
+Q2/Q2c count=10118 sum=100677934; Q3 count=1000 sum=4972290 (v2 index path
+also exact); Q4 amount=6109 (target id 731947; v2 index path also exact);
+Q5 all 16 groups exact. v2 index build: 65.185 ms one-time.
+
+Note on run-to-run variance: this shared VM's absolute numbers moved
+between the v1 and v2 days' runs (e.g. SQLite Q1 89.7 → 113.5 ms, Q5
+626 → 1020 ms). All comparisons above are *within* the single v2 run,
+same process, same machine state — the ratios, not the absolutes, are
+the result.
 
 ## Verdict on rul's claims
 
@@ -191,13 +282,17 @@ when tiles are skipped, i.e. it is not DRAM bandwidth; on random data the
 zone map contributes nothing). We did not reproduce rul's exact benchmark
 and do not claim to have verified its absolute numbers.
 
-Against SQLite specifically: rul is not a database and doesn't beat one at
-database things (indexes, point lookups, generality). It beats SQLite's
-*scan* by 1–2 orders of magnitude on narrow numeric aggregates — which is
-precisely the niche columnar engines (DuckDB, Velox, Polars) also occupy,
-with far more generality. The fair conclusion: rul's columnar core is
-genuinely fast for what it is; it is a query *kernel*, not a SQLite
-replacement.
+Against SQLite specifically: v1 showed rul is not a database and doesn't
+beat one at database things. v2 shows the gap was never the query kernel —
+it was the missing index layer, and a ~65 ms sorted-array index (our code)
+closes it on these workloads: with v2, rul-sqlite beats SQLite's best on
+all five measured workloads, by ~13× (group-by) to ~300× (full-scan
+aggregate). The fair conclusion stands, sharpened: rul's columnar core is
+genuinely fast; a database is that core *plus* storage, indexes and
+semantics — and the index part, rebuilt from first principles for
+RAM-resident SoA data, is small. SQLite's generality (transactions,
+joins, TEXT, durability, arbitrary SQL, disk-scale data) remains entirely
+out of scope here.
 
 ## Run it yourself
 
@@ -217,7 +312,8 @@ SQLite — a clean run is itself the correctness proof.
 ```
 src/main.rs                     everything: data gen, frame decode, rul
                                 program builder, SQLite setup, bench driver
-docs/bench_results_2026-12-09.md  raw harness output of the reported run
+docs/bench_results_2026-12-09.md     raw harness output of the v1 run
+docs/bench_results_2026-12-09_v2.md  raw harness output of the v2 run
 data/                           generated at runtime (gitignored)
 ```
 
