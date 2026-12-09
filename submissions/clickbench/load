@@ -1,0 +1,12 @@
+#!/bin/bash
+# DRAFT — loads the numeric hits columns needed by the expressible
+# queries (AdvEngineID, ResolutionWidth, UserID, ClientIP) into
+# rul-sqlite's columnar in-RAM format.
+#
+# NOT IMPLEMENTED: requires the CSV ingest path from roadmap F7.
+# At submission time this script must:
+#   1. read hits.csv (downloaded by the ClickBench common driver),
+#   2. extract the four numeric columns as f64 SoA column files,
+#   3. print nothing on success; the driver measures load time.
+echo "load: hits CSV loader (roadmap F7) not implemented yet" >&2
+exit 1
