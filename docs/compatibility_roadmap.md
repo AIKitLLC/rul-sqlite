@@ -88,6 +88,32 @@ programs / glue kernels → results.
   never a silent wrong result.
 - DDL/DML beyond loading, subqueries, expressions/functions library:
   later, driven by test-suite coverage numbers.
+- **Phase 5 status (2026-12-09): SHIPPED** — new crate `rulite-sql`
+  (sqlparser-rs 0.59, SQLite dialect) compiles the subset DOWN to
+  the existing machinery only: frame `Pred` types + Phase-1
+  `filter_agg_multi` kernel for numeric AND predicates, L1
+  dictionary codes + `filter_agg_in` for TEXT IN, `count_distinct`
+  for COUNT DISTINCT, L2 `hash_join_pairs` + `gather_f64` /
+  `agg_over_indices` for joins and grouped aggregates. Subset as
+  built: SELECT with COUNT/SUM/MIN/MAX/AVG + COUNT DISTINCT, WHERE
+  comparisons (=, !=, <, <=, >, >=) / AND / IN / BETWEEN on numeric
+  and TEXT columns, GROUP BY (multi-column, numeric + TEXT),
+  ORDER BY + LIMIT/OFFSET over row/grouped/aggregate output,
+  SELECT DISTINCT, one two-table inner equi-join; CREATE TABLE +
+  INSERT (VALUES rows) for loading; UPDATE/DELETE mapped to the
+  Phase-4 snapshot-rebuild model with the same WHERE subset.
+  Everything else returns a typed UNSUPPORTED error naming the
+  construct. Correctness: a self-built statement suite executed
+  against BOTH rulite-sql and real SQLite (rusqlite) on identical
+  integer-valued data — 228/228 positive statements exact (ordered
+  where ORDER BY present, multiset otherwise), 24/24 negative
+  statements returning UNSUPPORTED, plus scripted UPDATE/DELETE and
+  INSERT-variant parity tests (`cargo test -p rulite-sql`).
+  Deferred sqllogictest counting, discharged for the subset: of
+  the suite's 228 statements, 228 were applicable to the subset
+  and 228 passed; the external sqllogictest corpus run itself
+  remains separately gated on Tony's confirmation (no corpus
+  numbers are claimed).
 
 ### L4 — Persistence & transactions (largest, last)
 - On-disk column format with a manifest (the current `data/*.f64`
@@ -341,5 +367,5 @@ epoch (test asserts).
 | L0 frame-only core (v3) | done | ~0% of general SQL suites (structural) |
 | L1 dictionary TEXT | done (Phase 2, 2026-12-09) | TEXT equality/IN/GROUP BY/point ✅ exact vs SQLite on 1M rows (harness Q11–Q14) + bench-crate edge tests (empty string, unicode, duplicate-heavy, missing values); LIKE/substring/collation/case-insensitive = typed UNSUPPORTED; sqllogictest statement counting deferred to L3 (no SQL frontend yet) |
 | L2 hash JOIN | done (Phase 3, 2026-12-09) | Inner equi-join (one key pair) ✅ exact vs SQLite on 1M rows (harness Q15–Q17) + bench-crate edge tests (cross-product pair multiset, one-side-only keys, empty sides); aggregates COUNT/SUM/MIN/MAX/AVG + GROUP BY over joined rows from either side ✅; outer/cross/multi-way/non-equality = out of scope by design |
-| L3 SQL parser subset | planned | — |
+| L3 SQL parser subset | done (Phase 5, 2026-12-09) | SQL subset ✅ exact vs SQLite: self-built suite 228/228 positive statements (aggregates, numeric+TEXT filters, GROUP BY numeric/TEXT/multi-column, inner equi-join incl. fan-out, ORDER BY/LIMIT, DISTINCT, empty-table/empty-selection edges) + 24/24 out-of-subset statements returning typed UNSUPPORTED; sqllogictest corpus run still separately gated on Tony's confirmation (subset-applicable counting discharged: 228 applicable / 228 passed) |
 | L4 persistence/transactions | done (Phase 4, 2026-12-09) (file-format compat = separate Tony decision, still not implied) | Persistence ✅ (manifest + crash-safe epoch commits, kill -9 20/20), transactions 🟡 atomic epoch commits (no rollback API), CRUD C ✅ (DDL + batch append), U/D ✅ via snapshot-rebuild commits exact vs SQLite (harness Q18–Q20 + bench-crate scripted tests); FK existence checked at commit |

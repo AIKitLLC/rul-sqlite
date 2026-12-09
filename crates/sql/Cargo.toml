@@ -1,0 +1,15 @@
+[package]
+name = "rulite-sql"
+version = "0.1.0"
+edition = "2021"
+description = "rul-sqlite L3: SQL frontend (sqlparser-rs) compiling the roadmap subset down to existing frames/kernels; UNSUPPORTED errors outside the subset."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rulite-columns = { path = "../columns" }
+rulite-frames = { path = "../frames" }
+rulite-kernels = { path = "../kernels" }
+sqlparser = "0.59"
+
+[dev-dependencies]
+rusqlite = { workspace = true }
