@@ -1,0 +1,9 @@
+name = "rul-sqlite-wasm-demo"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+
+# No bindings in this minimal example: the demo table is generated
+# in-Worker. Real deployments would add KV/R2 bindings to load columns.
+# Workers limits that shape this design (see ../../README.md):
+#   128 MB memory, CPU-time limits per request, no filesystem,
+#   no threads / SharedArrayBuffer.

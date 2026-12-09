@@ -1,0 +1,354 @@
+//! rul-sqlite-wasm — the rul-sqlite engine core as WebAssembly.
+//!
+//! Same execution model as the native product (`src/main.rs`): typed
+//! frame shapes are translated into real rul programs via
+//! `SymbolicGraphBuilder`, verified by rul's verifier, and executed by
+//! rul's Tier-2 fused columnar engine over SoA `f64` columns. Group-by
+//! uses the v3 single-pass glue kernel. The v2 PK index (sorted SoA +
+//! binary search) answers point/range frames when built.
+//!
+//! WASM constraints honoured here: in-memory only (columns arrive as
+//! JS `Float64Array`s), no `std::fs`, no `Instant` (the JS host times),
+//! single-threaded (no MultiCore schedule is ever requested — on
+//! wasm32-unknown-unknown there are no threads to spawn).
+
+use std::collections::HashMap;
+
+use js_sys::{Float64Array, Object, Reflect};
+use rul::bytecode::{Opcode, RulProgram, ScheduleHint, TypeLane, CAP_NONE};
+use rul::engine::{execute_tier2_fused, RuntimeValue};
+use rul::transpiler::SymbolicGraphBuilder;
+use rul::verifier::verify_program;
+use wasm_bindgen::prelude::*;
+
+/// Module start hook. Required by the current wasm-bindgen bundler/web
+/// glue, which calls `__wbindgen_start` unconditionally — without a
+/// `#[wasm_bindgen(start)]` function the export does not exist and
+/// workerd fails at load with "__wbindgen_start is not a function"
+/// (found by actually running the Workers example, 2026-12-09).
+#[wasm_bindgen(start)]
+pub fn start() {}
+
+// ---------------------------------------------------------------------------
+// Table state
+// ---------------------------------------------------------------------------
+
+/// v2 PK index, generalised from the native harness: ALL columns are
+/// permuted into key order, so point/range frames can read any value
+/// column from the sorted layout directly.
+struct PkIndex {
+    key_col: usize,
+    sorted_cols: Vec<Vec<f64>>, // sorted_cols[c] is column c in key order
+}
+
+struct GroupIndex {
+    keys: Vec<f64>,       // sorted unique group keys
+    row_group: Vec<u32>,  // per-row index into `keys`
+}
+
+struct Table {
+    cols: Vec<Vec<f64>>,
+    n: usize,
+    pk: Option<PkIndex>,
+    groups: HashMap<usize, GroupIndex>, // by group column index
+}
+
+impl Table {
+    fn col(&self, idx: usize) -> Result<&[f64], JsError> {
+        self.cols
+            .get(idx)
+            .map(|c| c.as_slice())
+            .ok_or_else(|| JsError::new(&format!("no column {idx} (table has {})", self.cols.len())))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rul program building — trimmed, table-general versions of the native
+// harness builders (src/main.rs). One rul program = one scalar output,
+// so COUNT+SUM is two programs, exactly as natively.
+// ---------------------------------------------------------------------------
+
+fn builder(n: u32, ncols: usize) -> (SymbolicGraphBuilder, ScheduleHint) {
+    let mut b = SymbolicGraphBuilder::new(CAP_NONE);
+    for _ in 0..ncols {
+        b.add_arena(n, TypeLane::F64X8, false);
+    }
+    (b, ScheduleHint::fused_simd(1))
+}
+
+fn run_scalar(prog: &RulProgram, inputs: &[&[f64]]) -> Result<f64, JsError> {
+    verify_program(prog).map_err(|e| JsError::new(&format!("rul verify failed: {e:?}")))?;
+    let rep = execute_tier2_fused(prog, inputs)
+        .map_err(|e| JsError::new(&format!("rul execution failed: {e:?}")))?;
+    match rep.output {
+        RuntimeValue::Scalar(v) => Ok(v),
+        other => Err(JsError::new(&format!("expected scalar output, got {other:?}"))),
+    }
+}
+
+fn prog_sum_all(n: usize) -> RulProgram {
+    let (mut b, s) = builder(n as u32, 1);
+    b.emit_arena_input("$v", 0, 1, s).expect("arena input");
+    b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$v", s).expect("reduce");
+    b.finish("$sum").expect("finish")
+}
+
+/// Filter aggregate over columns laid out as [filter] (filter == value)
+/// or [filter, value]. pred: Gt | Lt | Eq.
+fn prog_filter(n: usize, pred: &str, thr: f64, same_col: bool, count: bool) -> Result<RulProgram, JsError> {
+    let (mut b, s) = builder(n as u32, if same_col { 1 } else { 2 });
+    b.emit_arena_input("$f", 0, 1, s).expect("filter input");
+    if !same_col {
+        b.emit_arena_input("$amt", 1, 1, s).expect("value input");
+    }
+    b.emit_const_f64("$thr", thr, s).expect("const");
+    let op = match pred {
+        "gt" => Opcode::CmpGt,
+        "lt" => Opcode::CmpLt,
+        "eq" => Opcode::CmpEq,
+        other => return Err(JsError::new(&format!("unknown predicate '{other}' (use gt|lt|eq)"))),
+    };
+    b.emit_binary_op("$m", op, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp");
+    let val_sym = if same_col { "$f" } else { "$amt" };
+    if count {
+        b.emit_const_f64("$one", 1.0, s).expect("one");
+        b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", "$one", s).expect("sel");
+    } else {
+        b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", val_sym, s).expect("sel");
+    }
+    b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
+    Ok(b.finish("$sum").expect("finish"))
+}
+
+/// Range aggregate over columns laid out as [key] (key == value) or
+/// [key, value]: lo <= key < hi (integer-key convention, as natively:
+/// key > lo-1 AND key < hi).
+fn prog_range(n: usize, lo: f64, hi: f64, same_col: bool, count: bool) -> RulProgram {
+    let (mut b, s) = builder(n as u32, if same_col { 1 } else { 2 });
+    b.emit_arena_input("$k", 0, 1, s).expect("key input");
+    if !same_col {
+        b.emit_arena_input("$amt", 1, 1, s).expect("value input");
+    }
+    b.emit_const_f64("$lo", lo - 1.0, s).expect("lo");
+    b.emit_const_f64("$hi", hi, s).expect("hi");
+    b.emit_binary_op("$mlo", Opcode::CmpGt, TypeLane::MASKX8, "$k", "$lo", s).expect("cmplo");
+    b.emit_binary_op("$mhi", Opcode::CmpLt, TypeLane::MASKX8, "$k", "$hi", s).expect("cmphi");
+    b.emit_binary_op("$m", Opcode::MaskAnd, TypeLane::MASKX8, "$mlo", "$mhi", s).expect("and");
+    let val_sym = if same_col { "$k" } else { "$amt" };
+    if count {
+        b.emit_const_f64("$one", 1.0, s).expect("one");
+        b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", "$one", s).expect("sel");
+    } else {
+        b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", val_sym, s).expect("sel");
+    }
+    b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
+    b.finish("$sum").expect("finish")
+}
+
+/// Point lookup as a scan (used only when no PK index exists): SUM over
+/// a unique-key equality mask. Valid only for unique keys — the same
+/// documented caveat as the native v1 Q4 path.
+fn prog_point_scan(n: usize, target: f64, same_col: bool) -> RulProgram {
+    let (mut b, s) = builder(n as u32, if same_col { 1 } else { 2 });
+    b.emit_arena_input("$k", 0, 1, s).expect("key input");
+    if !same_col {
+        b.emit_arena_input("$amt", 1, 1, s).expect("value input");
+    }
+    b.emit_const_f64("$t", target, s).expect("t");
+    b.emit_binary_op("$m", Opcode::CmpEq, TypeLane::MASKX8, "$k", "$t", s).expect("cmp");
+    let val_sym = if same_col { "$k" } else { "$amt" };
+    b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", val_sym, s).expect("sel");
+    b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
+    b.finish("$sum").expect("finish")
+}
+
+// ---------------------------------------------------------------------------
+// Engine — the wasm-bindgen frame API
+// ---------------------------------------------------------------------------
+
+#[wasm_bindgen]
+pub struct Engine {
+    tables: HashMap<String, Table>,
+}
+
+impl Engine {
+    fn table(&self, name: &str) -> Result<&Table, JsError> {
+        self.tables.get(name).ok_or_else(|| JsError::new(&format!("no table '{name}'")))
+    }
+    fn table_mut(&mut self, name: &str) -> Result<&mut Table, JsError> {
+        self.tables.get_mut(name).ok_or_else(|| JsError::new(&format!("no table '{name}'")))
+    }
+}
+
+#[wasm_bindgen]
+impl Engine {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Engine {
+        Engine { tables: HashMap::new() }
+    }
+
+    /// Create an empty table snapshot. Columns are appended in order
+    /// with `add_column`; column indices are positional (0, 1, 2, …),
+    /// exactly like the native frame layouts.
+    pub fn create_table(&mut self, name: &str) {
+        self.tables.insert(name.to_string(), Table { cols: Vec::new(), n: 0, pk: None, groups: HashMap::new() });
+    }
+
+    /// Append one column (copied out of the JS typed array) to a table.
+    /// All columns of a table must have equal length.
+    pub fn add_column(&mut self, table: &str, data: &Float64Array) -> Result<(), JsError> {
+        let col = data.to_vec();
+        let t = self.table_mut(table)?;
+        if t.cols.is_empty() {
+            t.n = col.len();
+        } else if col.len() != t.n {
+            return Err(JsError::new(&format!("column length {} != table rows {}", col.len(), t.n)));
+        }
+        t.cols.push(col);
+        t.pk = None; // layout changed; any index is stale
+        t.groups.clear();
+        Ok(())
+    }
+
+    pub fn row_count(&self, table: &str) -> Result<f64, JsError> {
+        Ok(self.table(table)?.n as f64)
+    }
+
+    pub fn column_count(&self, table: &str) -> Result<f64, JsError> {
+        Ok(self.table(table)?.cols.len() as f64)
+    }
+
+    /// Build the v2 PK index over `key_col`: sorts every column by the
+    /// key (one-time cost, like SQLite's index build at insert time).
+    /// Afterwards `point` and `range_count_sum` use binary search +
+    /// slice programs instead of scans.
+    pub fn build_pk_index(&mut self, table: &str, key_col: usize) -> Result<(), JsError> {
+        let t = self.table_mut(table)?;
+        let keys = t.col(key_col)?.to_vec();
+        let mut order: Vec<usize> = (0..t.n).collect();
+        order.sort_by(|&a, &b| keys[a].partial_cmp(&keys[b]).unwrap());
+        let sorted_cols: Vec<Vec<f64>> =
+            t.cols.iter().map(|c| order.iter().map(|&i| c[i]).collect()).collect();
+        t.pk = Some(PkIndex { key_col, sorted_cols });
+        Ok(())
+    }
+
+    /// Frame: COUNT(*) over the whole table.
+    pub fn count(&self, table: &str) -> Result<f64, JsError> {
+        Ok(self.table(table)?.n as f64)
+    }
+
+    /// Frame: SUM(value_col) via a rul Tier-2 program (native Q1 shape).
+    pub fn sum(&self, table: &str, value_col: usize) -> Result<f64, JsError> {
+        let t = self.table(table)?;
+        let col = t.col(value_col)?;
+        run_scalar(&prog_sum_all(t.n), &[col])
+    }
+
+    /// Frame: [COUNT(*), SUM(value_col)].
+    pub fn count_sum(&self, table: &str, value_col: usize) -> Result<Float64Array, JsError> {
+        let s = self.sum(table, value_col)?;
+        Ok(Float64Array::from(&[self.count(table)?, s][..]))
+    }
+
+    /// Frame: [COUNT, SUM(value_col)] over rows where
+    /// filter_col (gt|lt|eq) thr. Native Q2 shape (two rul programs).
+    pub fn filter_count_sum(
+        &self,
+        table: &str,
+        filter_col: usize,
+        pred: &str,
+        thr: f64,
+        value_col: usize,
+    ) -> Result<Float64Array, JsError> {
+        let t = self.table(table)?;
+        let f = t.col(filter_col)?;
+        let same = filter_col == value_col;
+        let inputs: Vec<&[f64]> = if same { vec![f] } else { vec![f, t.col(value_col)?] };
+        let ps = prog_filter(t.n, pred, thr, same, false)?;
+        let pc = prog_filter(t.n, pred, thr, same, true)?;
+        let sum = run_scalar(&ps, &inputs)?;
+        let cnt = run_scalar(&pc, &inputs)?;
+        Ok(Float64Array::from(&[cnt, sum][..]))
+    }
+
+    /// Frame: [COUNT, SUM(value_col)] over lo <= key < hi, where the key
+    /// is the PK-index column if an index exists, else column 0 (scan).
+    /// Native Q3 / Q3-v2 shapes.
+    pub fn range_count_sum(
+        &self,
+        table: &str,
+        lo: f64,
+        hi: f64,
+        value_col: usize,
+    ) -> Result<Float64Array, JsError> {
+        let t = self.table(table)?;
+        if let Some(pk) = &t.pk {
+            let keys = &pk.sorted_cols[pk.key_col];
+            let start = keys.partition_point(|&v| v < lo);
+            let end = keys.partition_point(|&v| v < hi);
+            let slice = &pk.sorted_cols[value_col][start..end];
+            let sum = if slice.is_empty() { 0.0 } else { run_scalar(&prog_sum_all(slice.len()), &[slice])? };
+            return Ok(Float64Array::from(&[(end - start) as f64, sum][..]));
+        }
+        let k = t.col(0)?;
+        let same = value_col == 0;
+        let inputs: Vec<&[f64]> = if same { vec![k] } else { vec![k, t.col(value_col)?] };
+        let sum = run_scalar(&prog_range(t.n, lo, hi, same, false), &inputs)?;
+        let cnt = run_scalar(&prog_range(t.n, lo, hi, same, true), &inputs)?;
+        Ok(Float64Array::from(&[cnt, sum][..]))
+    }
+
+    /// Frame: value_col of the row whose key == `key`. Uses the PK index
+    /// when present (binary search, native Q4-v2); otherwise a scan over
+    /// column 0 as key (unique keys only, native Q4 v1 caveat).
+    /// Returns NaN when the key is absent (index path).
+    pub fn point(&self, table: &str, key: f64, value_col: usize) -> Result<f64, JsError> {
+        let t = self.table(table)?;
+        if let Some(pk) = &t.pk {
+            let keys = &pk.sorted_cols[pk.key_col];
+            return Ok(match keys.binary_search_by(|v| v.partial_cmp(&key).unwrap()) {
+                Ok(i) => pk.sorted_cols[value_col][i],
+                Err(_) => f64::NAN,
+            });
+        }
+        let k = t.col(0)?;
+        let same = value_col == 0;
+        let inputs: Vec<&[f64]> = if same { vec![k] } else { vec![k, t.col(value_col)?] };
+        run_scalar(&prog_point_scan(t.n, key, same), &inputs)
+    }
+
+    /// Frame: GROUP BY group_col over value_col — v3 single-pass glue
+    /// kernel (one pass, all groups). Group keys must be integer-valued
+    /// f64 (the native dataset convention). Returns a JS object
+    /// `{ keys, counts, sums }` of Float64Arrays, keys ascending.
+    pub fn group_by(&mut self, table: &str, group_col: usize, value_col: usize) -> Result<JsValue, JsError> {
+        // Build (or reuse) the per-row group index for this column.
+        if !self.table(table)?.groups.contains_key(&group_col) {
+            let t = self.table(table)?;
+            let gcol = t.col(group_col)?;
+            let mut keys: Vec<f64> = gcol.to_vec();
+            keys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            keys.dedup();
+            let pos: HashMap<i64, u32> =
+                keys.iter().enumerate().map(|(i, &k)| (k as i64, i as u32)).collect();
+            let row_group: Vec<u32> = gcol.iter().map(|&v| pos[&(v as i64)]).collect();
+            self.table_mut(table)?.groups.insert(group_col, GroupIndex { keys, row_group });
+        }
+        let t = self.table(table)?;
+        let gi = &t.groups[&group_col];
+        let amount = t.col(value_col)?;
+        let mut counts = vec![0f64; gi.keys.len()];
+        let mut sums = vec![0f64; gi.keys.len()];
+        for (i, &a) in amount.iter().enumerate() {
+            let g = gi.row_group[i] as usize;
+            counts[g] += 1.0;
+            sums[g] += a;
+        }
+        let obj = Object::new();
+        Reflect::set(&obj, &"keys".into(), &Float64Array::from(&gi.keys[..])).unwrap();
+        Reflect::set(&obj, &"counts".into(), &Float64Array::from(&counts[..])).unwrap();
+        Reflect::set(&obj, &"sums".into(), &Float64Array::from(&sums[..])).unwrap();
+        Ok(obj.into())
+    }
+}

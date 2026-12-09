@@ -1,0 +1,139 @@
+# rul-sqlite-wasm — the engine as WebAssembly
+
+Production WASM build of the rul-sqlite engine core (rul Tier-2 fused
+columnar engine + v2 PK index + v3 single-pass group-by glue), exposed
+through a wasm-bindgen **frame API**. Built for two runtimes:
+
+- **Cloudflare Workers / workerd** — agents reach a table through a
+  fetch endpoint (see `examples/workers/`).
+- **Web (browser)** — in-page analytics over columns the page already
+  has (see `examples/web/`).
+- Plus a **Node** build (`pkg-node/`) used by the smoke test and suited
+  to MCP hosts / agent sidecars running Node.
+
+Same rules as the native product: frames are the only execution path;
+results on the benchmark dataset are exact-equal to the native engine.
+
+## Build
+
+Prereqs: Rust with the `wasm32-unknown-unknown` target, the
+`wasm-bindgen` CLI **0.2.130** (must match the crate pin in
+`Cargo.toml`), Node for the smoke test.
+
+```sh
+cd wasm/
+./build.sh        # vendors patched rul, compiles +simd128, emits
+                  # pkg-node/ pkg-web/ pkg-bundler/
+node smoke.mjs    # exact-equality smoke test on the 1M-row dataset
+```
+
+`build.sh` step 1 reproduces the patched rul dependency from a pristine
+checkout: it copies `../upstream-rul` (or clones
+`https://github.com/AIKitLLC/rul` at the pinned rev
+`ca578a4deca5d844305157a21fc932b7d67da54b`) into `vendor/rul-patched/`
+(gitignored) and applies `../wasm-spike/rul-wasm.patch` — ~82 lines,
+`engine.rs` only: cfg fallbacks for the Tier-0 OS/FFI code that has no
+non-unix/windows definition, plus a clock shim because
+`Instant::now()` panics on wasm32-unknown-unknown. The Tier-2 kernel,
+verifier and transpiler needed **zero** changes. The patch file is the
+committed artifact; `vendor/` is generated, never committed.
+
+Build flags: `RUSTFLAGS="-C target-feature=+simd128"`. The rul kernel
+contains no SIMD intrinsics — it is scalar Rust with 8 accumulators
+that LLVM auto-vectorises; simd128 bought ~10% on Q1 in the spike for
+free (docs/parallel_and_wasm_2026-12-09.md).
+
+## Sizes (measured 2026-12-09, this build)
+
+| artifact | raw | gzip |
+|---|---:|---:|
+| `rul_sqlite_wasm_bg.wasm` | 406,649 B | 129,820 B |
+| Workers bundle total upload (wrangler dry-run) | 408.92 KiB | 130.19 KiB |
+
+## API surface (wasm-bindgen, class `Engine`)
+
+| method | frame shape | engine path |
+|---|---|---|
+| `create_table(name)` | — | new empty snapshot |
+| `add_column(table, Float64Array)` | — | appends a column (copied); invalidates index |
+| `build_pk_index(table, key_col)` | — | v2 sorted-SoA index over all columns |
+| `row_count(table)` / `column_count(table)` | — | metadata |
+| `count(table)` | COUNT(*) | metadata |
+| `sum(table, value_col)` | Q1 SUM | rul Tier-2 program |
+| `count_sum(table, value_col)` | Q1 COUNT+SUM | rul program + count |
+| `filter_count_sum(table, filter_col, "gt"\|"lt"\|"eq", thr, value_col)` | Q2 filter agg | 2 rul programs |
+| `range_count_sum(table, lo, hi, value_col)` | Q3 range agg, `lo <= key < hi` | PK index bounds + rul slice sum, else scan programs |
+| `point(table, key, value_col)` | Q4 point lookup | PK index binary search (NaN if absent), else unique-key scan |
+| `group_by(table, group_col, value_col)` | Q5 GROUP BY | v3 single-pass glue; returns `{keys, counts, sums}` Float64Arrays; group keys must be integer-valued f64 |
+
+Programs are built and verified per call in this version — the
+pre-verified plan cache is roadmap item F8. Cold first-call Q1 in Node
+measured 16.5 ms end-to-end (build + verify + execute); warm medians
+(Node, this VM, 1M rows): Q1 0.814 ms, Q2 3.015 ms, Q3 index range
+0.009 ms, Q5 group-by 3.338 ms. The spike's prebuilt-program C-ABI path
+measured Q1 at 0.481–0.490 ms, which is roughly the headroom F8
+recovers.
+
+## Runtime limits per target
+
+**Cloudflare Workers (workerd)**
+- 128 MB memory per isolate; CPU time per request is limited
+  (plan-dependent) — a 1M-row full scan (~1 ms) is fine, a 100M-row
+  scan is not a Workers workload.
+- No filesystem, no threads, no SharedArrayBuffer: this build is
+  in-memory and single-threaded by design. Columns must arrive over
+  fetch/KV/R2 as ArrayBuffers and be handed in as `Float64Array`s.
+- **Use the `--target web` output with explicit `init(wasmModule)`**,
+  as `examples/workers/` does. The `--target bundler` output bundles
+  under wrangler 4.172.1 but fails at runtime in workerd
+  ("__wbindgen_start is not a function") because the wasm's shim
+  imports cannot be resolved in the bundled layout. `pkg-bundler/` is
+  still produced for toolchains that handle it.
+- Verified 2026-12-09: `wrangler deploy --dry-run` bundles cleanly,
+  and `wrangler dev` (local workerd) served all example routes with
+  correct results. **Not verified: a real deploy** — no Cloudflare
+  account access is authorised for this repo's automation.
+
+**Browser (web target)**
+- Runs on the main thread or in a Web Worker; no threads/SAB are used,
+  so no COOP/COEP headers are required for this build.
+- The page must be served over HTTP (file:// blocks module wasm);
+  `examples/web/` expects the repo root as the server root.
+- Memory is the tab's: 3 columns × 1M rows = 24 MB — comfortable;
+  100M rows is not a browser workload either.
+
+**Node (nodejs target)**
+- For MCP hosts and agent sidecars: `import { Engine } from
+  "./pkg-node/rul_sqlite_wasm.js"` — synchronous, no init call.
+- Verified by `smoke.mjs` (all checks exact vs JS references and the
+  native Q1 sum 5005159729).
+
+## How an agent / MCP host calls it
+
+The frame API *is* the agent interface — there is no SQL to generate
+or parse. An MCP tool maps 1:1 onto a frame, e.g. a tool
+`aggregate { table, op: "filter_count_sum", filter_col, pred, thr,
+value_col }` dispatches straight to `engine.filter_count_sum(...)`.
+Two hosting shapes:
+
+1. **In-process (Node MCP server / agent sidecar):** load `pkg-node/`,
+   keep one `Engine` per session, load columns once from
+   Float64Arrays, answer frames in-process (~10 µs–3 ms at 1M rows).
+2. **Remote (Workers):** the Worker holds the table (loaded from
+   KV/R2 at init or per request), the MCP server calls the fetch
+   endpoint per frame and returns the JSON result as the tool result —
+   this is the shape AI Kit Studio's per-app dynamic MCP (#7950) would
+   use, with the app's collection schema generating the tool list.
+
+## Layout
+
+```
+wasm/
+  Cargo.toml / Cargo.lock   crate: rul-sqlite-wasm (cdylib), own workspace
+  build.sh                  vendor patch + build + bindgen x3
+  src/lib.rs                the frame API + trimmed program builders
+  smoke.mjs                 Node exact-equality smoke test (1M rows)
+  examples/workers/         wrangler.toml + worker.js (web target + init)
+  examples/web/             index.html browser demo (Q1 + Q5, timed)
+  vendor/ pkg-*/ target/    generated — gitignored
+```

@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>rul-sqlite-wasm — browser demo</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 46rem; }
+  pre { background: #111; color: #ddd; padding: 1rem; overflow-x: auto; }
+  .ok { color: #2a2; } .fail { color: #c33; }
+</style>
+</head>
+<body>
+<h1>rul-sqlite in the browser</h1>
+<p>
+  Generates the same deterministic 1,000,000-row dataset as the native
+  benchmark harness (splitmix64), loads it as SoA columns into the WASM
+  engine, and runs Q1 (full-scan SUM via rul Tier-2) and Q5 (single-pass
+  glue group-by) with timings. Expected Q1 sum:
+  <code>5005159729</code>.
+</p>
+<p>Serve the <b>repository root</b> over HTTP (module + wasm MIME types
+required), e.g. <code>python3 -m http.server</code> from the repo root,
+then open <code>/wasm/examples/web/</code>.</p>
+<pre id="out">loading…</pre>
+
+<script type="module">
+import init, { Engine } from "../../pkg-web/rul_sqlite_wasm.js";
+
+const out = document.getElementById("out");
+const log = (s) => { out.textContent += s + "\n"; };
+
+const N = 1_000_000;
+const MASK = (1n << 64n) - 1n;
+let state = 0xA175EED00000001n; // 0xA17_5EED_0000_0001
+function nextU64() {
+  state = (state + 0x9E3779B97F4A7C15n) & MASK;
+  let z = state;
+  z = ((z ^ (z >> 30n)) * 0xBF58476D1CE4E5B9n) & MASK;
+  z = ((z ^ (z >> 27n)) * 0x94D049BB133111EBn) & MASK;
+  return z ^ (z >> 31n);
+}
+
+await init();
+out.textContent = "";
+
+let t = performance.now();
+const id = new Float64Array(N), category = new Float64Array(N), amount = new Float64Array(N);
+for (let i = 0; i < N; i++) {
+  id[i] = i;
+  category[i] = Number(nextU64() % 16n);
+  amount[i] = Number(1n + (nextU64() % 10000n));
+}
+log(`dataset generated in ${(performance.now() - t).toFixed(1)} ms`);
+
+const e = new Engine();
+e.create_table("events");
+t = performance.now();
+e.add_column("events", id); e.add_column("events", category); e.add_column("events", amount);
+log(`columns loaded in ${(performance.now() - t).toFixed(1)} ms`);
+
+t = performance.now();
+const sum = e.sum("events", 2);
+const q1ms = performance.now() - t;
+log(`Q1 SUM(amount) = ${sum}  in ${q1ms.toFixed(3)} ms  ${sum === 5005159729 ? "✓ exact vs native" : "✗ MISMATCH"}`);
+
+t = performance.now();
+const g = e.group_by("events", 1, 2);
+const q5ms = performance.now() - t;
+log(`Q5 GROUP BY category in ${q5ms.toFixed(3)} ms:`);
+for (let i = 0; i < g.keys.length; i++) {
+  log(`  category ${g.keys[i]}: count=${g.counts[i]} sum=${g.sums[i]}`);
+}
+</script>
+</body>
+</html>
