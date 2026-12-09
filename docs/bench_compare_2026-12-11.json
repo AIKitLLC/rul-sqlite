@@ -1,0 +1,138 @@
+{
+  "date": "2026-12-11",
+  "rows": 1000000,
+  "native": {
+    "gates_pass": 24,
+    "sqlite_version": "3.46.0",
+    "diag_rul_ms": 0.000396,
+    "diag_sqlite_ms": 0.012,
+    "rows": {
+      "Q1 full-scan agg :: SQLite (row store, warm cache)": 59.339,
+      "Q1 full-scan agg :: rul Tier2 single-core": 0.39,
+      "Q1 full-scan agg :: rul Tier2 multicore": 0.47000000000000003,
+      "Q2 filter agg ~1% :: SQLite (full scan)": 53.936,
+      "Q2 filter agg ~1% :: rul Tier2 single-core (2 programs)": 1.675,
+      "Q2 filter agg ~1% :: rul Tier2 single-core + zonemap": 1.678,
+      "Q2 filter agg ~1% :: rul Tier2 multicore (2 programs)": 1.391,
+      "Q2c filter agg, clustered :: SQLite (scan, no index)": 54.858,
+      "Q2c filter agg, clustered :: rul Tier2 single-core (2 programs)": 1.672,
+      "Q2c filter agg, clustered :: rul Tier2 single-core + zonemap": 1.42,
+      "Q2-diag SUM only, random layout :: rul Tier2 single-core": 0.271,
+      "Q2-diag SUM only, random layout :: rul Tier2 single-core + zonemap": 0.276,
+      "Q2c-diag SUM only, clustered :: rul Tier2 single-core": 0.279,
+      "Q2c-diag SUM only, clustered :: rul Tier2 single-core + zonemap": 0.004,
+      "Q3 PK range 1000 rows :: SQLite (B-tree index)": 0.081,
+      "Q3 PK range 1000 rows :: SQLite full scan (no-index table)": 49.328,
+      "Q3 PK range 1000 rows :: rul Tier2 single-core (2 programs, full scan)": 4.203,
+      "Q3 PK range 1000 rows :: rul-sqlite v2 (PK index bounds + rul slice sum)": 0.002,
+      "Q4 point lookup :: SQLite (B-tree index)": 0.017,
+      "Q4 point lookup :: SQLite full scan (no-index table)": 27.541,
+      "Q4 point lookup :: rul Tier2 single-core (full scan, no index exists)": 1.789,
+      "Q4 point lookup :: rul-sqlite v2 (PK index binary search)": 6.1e-05,
+      "Q5 group-by 16 groups :: SQLite (single pass)": 435.573,
+      "Q5 group-by 16 groups :: rul Tier2 single-core (32 programs = 32 passes)": 53.579,
+      "Q5 group-by 16 groups :: rul Tier2 multicore (32 programs)": 69.884,
+      "Q5 group-by 16 groups :: rul-sqlite v3 (single-pass glue group-by, u8 category)": 1.244,
+      "Q6 min/max full scan :: SQLite (single pass)": 82.391,
+      "Q6 min/max full scan :: rul Tier2 (ReduceMin+ReduceMax, plan-cached)": 1.628,
+      "Q7 avg full scan :: SQLite (single pass)": 57.588,
+      "Q7 avg full scan :: rul Tier2 (composed SUM+COUNT frame, plan-cached)": 0.433,
+      "Q8 count-distinct amount :: SQLite (single pass)": 447.734,
+      "Q8 count-distinct amount :: rul-sqlite glue (exact hash-set)": 39.874,
+      "Q9 multi-pred AND all aggs :: SQLite (single pass, 5 aggs)": 8.671,
+      "Q9 multi-pred AND all aggs :: rul-sqlite glue (single-pass AggSet)": 16.884,
+      "Q9 multi-pred AND all aggs :: rul Tier2 (5 reduce calls, plan-cached)": 47.57,
+      "Q10 group-by (category, bucket) :: SQLite (single pass)": 745.79,
+      "Q10 group-by (category, bucket) :: rul-sqlite glue (single-pass multi-key)": 45.643,
+      "Q11 text eq agg (city) :: SQLite (index on city)": 32.173,
+      "Q11 text eq agg (city) :: rul Tier2 (code-equality masked reduce, plan-cached)": 4.864,
+      "Q13 text group-by city :: SQLite (index-ordered scan, per EXPLAIN)": 4748.213,
+      "Q13 text group-by city :: rul-sqlite glue (group-by codes, keys decoded once)": 19.564,
+      "Q14 text point lookup :: SQLite (B-tree index on city)": 0.026000000000000002,
+      "Q14 text point lookup :: rul-sqlite (dictionary + code index, no scan)": 0.00023999999999999998,
+      "Q15 join agg events\u22c8dim :: SQLite (index nested-loop join)": 181.196,
+      "Q15 join agg events\u22c8dim :: rul-sqlite glue (hash join + agg over pairs)": 16.894,
+      "Q16 join agg fan-out \u22c8facts :: SQLite (index nested-loop join)": 52556.048,
+      "Q16 join agg fan-out \u22c8facts :: rul-sqlite glue (hash join + agg over pairs)": 345.667,
+      "Q17 join group-by tier :: SQLite (index nested-loop join)": 441.869,
+      "Q17 join group-by tier :: rul-sqlite glue (hash join + gather + group-by)": 49.723,
+      "Q4-diag mixed keys (per lookup) :: rul-sqlite v2 (PK index binary search)": 0.000396,
+      "Q4-diag mixed keys (per lookup) :: SQLite (prepared, B-tree)": 0.012
+    }
+  },
+  "duckdb": {
+    "engine": "duckdb",
+    "status": "OK",
+    "version": "v2.0.1 (Cyanoptera) 8d78114e90",
+    "configs": {
+      "native_t1": {
+        "Q1": 2.0,
+        "Q2": 3.0,
+        "Q3": 1.0,
+        "Q4": 1.0,
+        "Q5": 16.0
+      },
+      "native_t4": {
+        "Q1": 1.0,
+        "Q2": 2.0,
+        "Q3": 1.0,
+        "Q4": 1.0,
+        "Q5": 7.0
+      },
+      "native_batch": {
+        "Q1": 2.288,
+        "Q3": 0.765,
+        "Q4": 0.564
+      },
+      "parquet_t1": {
+        "Q1": 6.0,
+        "Q2": 5.0,
+        "Q3": 4.0,
+        "Q4": 3.0,
+        "Q5": 20.0
+      },
+      "parquet_t4": {
+        "Q1": 3.0,
+        "Q2": 5.0,
+        "Q3": 4.0,
+        "Q4": 3.0,
+        "Q5": 9.0
+      }
+    }
+  },
+  "polars": {
+    "engine": "polars",
+    "status": "OK",
+    "version": "2.2.0",
+    "configs": {
+      "t4": {
+        "Q1": 3.339,
+        "Q2": 3.424,
+        "Q3": 2.875,
+        "Q4": 2.596,
+        "Q5": 7.632
+      },
+      "t1": {
+        "Q1": 4.14,
+        "Q2": 5.939,
+        "Q3": 2.413,
+        "Q4": 2.158,
+        "Q5": 16.156
+      }
+    }
+  },
+  "summary_rul_ms": {
+    "Q1": 0.39,
+    "Q2": 1.678,
+    "Q3": 0.002,
+    "Q5": 1.244,
+    "Q4": 0.000396
+  },
+  "summary_sqlite_ms": {
+    "Q1": 59.339,
+    "Q2": 53.936,
+    "Q3": 0.081,
+    "Q5": 435.573,
+    "Q4": 0.012
+  }
+}
