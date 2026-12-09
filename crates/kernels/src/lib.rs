@@ -190,6 +190,50 @@ pub fn group_by_multi(key_cols: &[&[f64]], value: &[f64]) -> Vec<(Vec<f64>, i64,
     rows
 }
 
+// ---------------------------------------------------------------------------
+// L1 kernels — aggregates over dictionary CODE columns. Codes are
+// plain f64 columns, so these are the same single-pass shapes as the
+// numeric kernels; only the membership test / key type is text-aware
+// (via the code set / code key). String decoding happens once, in
+// the caller, never per row.
+// ---------------------------------------------------------------------------
+
+/// IN filter feeding COUNT/SUM/MIN/MAX/AVG in one pass: rows whose
+/// code is in `code_set` are selected. An empty set selects nothing
+/// (SQLite `IN ()` is never true). Same [`AggSet`] NULL semantics
+/// as [`filter_agg_multi`].
+pub fn filter_agg_in(code_col: &[f64], code_set: &std::collections::HashSet<u32>, value: &[f64]) -> AggSet {
+    let mut out = AggSet { count: 0, sum: 0.0, min: None, max: None };
+    if code_set.is_empty() {
+        return out;
+    }
+    for (i, &v) in value.iter().enumerate() {
+        if code_set.contains(&(code_col[i] as u32)) {
+            out.count += 1;
+            out.sum += v;
+            out.min = Some(out.min.map_or(v, |m: f64| m.min(v)));
+            out.max = Some(out.max.map_or(v, |m: f64| m.max(v)));
+        }
+    }
+    out
+}
+
+/// GROUP BY over a code column in one pass: returns
+/// (code, count, sum of value) sorted ascending by code. The caller
+/// decodes codes to strings and applies SQLite's string ordering —
+/// code order is dictionary (first-appearance) order, not sort order.
+pub fn group_by_codes(code_col: &[f64], value: &[f64]) -> Vec<(u32, i64, f64)> {
+    let mut map: std::collections::HashMap<u32, (i64, f64)> = std::collections::HashMap::new();
+    for (i, &v) in value.iter().enumerate() {
+        let e = map.entry(code_col[i] as u32).or_insert((0, 0.0));
+        e.0 += 1;
+        e.1 += v;
+    }
+    let mut rows: Vec<(u32, i64, f64)> = map.into_iter().map(|(c, (n, s))| (c, n, s)).collect();
+    rows.sort_by_key(|r| r.0);
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +348,37 @@ mod tests {
         let one = group_by_multi(&[&cat], &amt);
         assert_eq!(one.len(), 16);
         assert_eq!(one.iter().map(|r| r.1).sum::<i64>(), n as i64);
+    }
+
+    #[test]
+    fn filter_agg_in_and_group_by_codes_match_brute_force() {
+        let n = 5_000;
+        // duplicate-heavy codes over 7 distinct values
+        let codes: Vec<f64> = (0..n).map(|i| ((i * 11 + 5) % 7) as f64).collect();
+        let amt: Vec<f64> = (0..n).map(|i| ((i * 13) % 10_000 + 1) as f64).collect();
+        let set: std::collections::HashSet<u32> = [1u32, 4, 6].into_iter().collect();
+        let got = filter_agg_in(&codes, &set, &amt);
+        let sel: Vec<f64> = (0..n).filter(|&i| set.contains(&(codes[i] as u32))).map(|i| amt[i]).collect();
+        assert_eq!(got.count, sel.len() as i64);
+        assert_eq!(got.sum, sel.iter().sum::<f64>());
+        assert_eq!(got.min, sel.iter().copied().reduce(f64::min));
+        assert_eq!(got.max, sel.iter().copied().reduce(f64::max));
+        // empty set selects nothing; a set of absent codes too
+        let none = filter_agg_in(&codes, &std::collections::HashSet::new(), &amt);
+        assert_eq!(none, AggSet { count: 0, sum: 0.0, min: None, max: None });
+        let absent = filter_agg_in(&codes, &[99u32].into_iter().collect(), &amt);
+        assert_eq!(absent.count, 0);
+        // group-by over codes
+        let groups = group_by_codes(&codes, &amt);
+        assert_eq!(groups.len(), 7);
+        assert_eq!(groups.iter().map(|g| g.1).sum::<i64>(), n as i64);
+        for (code, cnt, sum) in &groups {
+            let s: Vec<f64> = (0..n).filter(|&i| codes[i] == *code as f64).map(|i| amt[i]).collect();
+            assert_eq!(*cnt, s.len() as i64);
+            assert_eq!(*sum, s.iter().sum::<f64>());
+        }
+        // sorted ascending by code
+        assert!(groups.windows(2).all(|w| w[0].0 < w[1].0));
     }
 
     #[test]

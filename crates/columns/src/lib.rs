@@ -78,6 +78,195 @@ pub fn gen_dataset(n: usize) -> Dataset {
 }
 
 // ---------------------------------------------------------------------------
+// L1 — TEXT via dictionary encoding (docs/compatibility_roadmap.md).
+//
+// A text column is stored as a [`Dictionary`] (each distinct string
+// once) plus a code column: one f64 per row holding the string's u32
+// dictionary code. The code column is an ordinary SoA f64 column, so
+// the SIMD layout, the rul programs and the glue kernels all work on
+// it unchanged — text equality is code equality, text IN is code-set
+// membership, text GROUP BY is group-by over codes with the keys
+// decoded once at the end. Codes are assigned in first-appearance
+// order and are exact in f64 (cardinality is far below 2^53).
+// ---------------------------------------------------------------------------
+
+/// Unique strings ↔ u32 codes. Code order is first-appearance order
+/// in the data the dictionary was built from — NOT sorted order;
+/// callers that need SQLite's `ORDER BY` (BINARY collation) sort the
+/// decoded strings, exactly as the engine's text GROUP BY does.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Dictionary {
+    values: Vec<String>,
+    index: std::collections::HashMap<String, u32>,
+}
+
+impl Dictionary {
+    pub fn new() -> Dictionary {
+        Dictionary::default()
+    }
+
+    /// Return the code for `s`, interning it if new.
+    pub fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&c) = self.index.get(s) {
+            return c;
+        }
+        let c = self.values.len() as u32;
+        self.values.push(s.to_string());
+        self.index.insert(s.to_string(), c);
+        c
+    }
+
+    /// The code for `s`, or `None` if the string is not in the
+    /// dictionary. A missing value is a normal empty-result case for
+    /// queries, never an error and never a panic.
+    pub fn code(&self, s: &str) -> Option<u32> {
+        self.index.get(s).copied()
+    }
+
+    /// The string for `code`, or `None` if out of range.
+    pub fn value(&self, code: u32) -> Option<&str> {
+        self.values.get(code as usize).map(String::as_str)
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// All distinct strings, in code order.
+    pub fn values(&self) -> &[String] {
+        &self.values
+    }
+}
+
+/// One dictionary-encoded TEXT column: the dictionary plus the
+/// per-row codes as an f64 SoA column (the storage layout every
+/// other column in this engine uses).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextColumn {
+    pub dict: Dictionary,
+    /// Row codes as f64, one per row, same length as the table.
+    pub codes: Vec<f64>,
+}
+
+impl TextColumn {
+    /// Build a text column from owned strings, interning as we go.
+    pub fn from_strings(values: &[String]) -> TextColumn {
+        let mut dict = Dictionary::new();
+        let codes = values.iter().map(|v| dict.intern(v) as f64).collect();
+        TextColumn { dict, codes }
+    }
+
+    /// Build a text column from string slices.
+    pub fn from_strs(values: &[&str]) -> TextColumn {
+        let mut dict = Dictionary::new();
+        let codes = values.iter().map(|v| dict.intern(v) as f64).collect();
+        TextColumn { dict, codes }
+    }
+
+    pub fn len(&self) -> usize {
+        self.codes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.codes.is_empty()
+    }
+
+    /// Code for a query string; `None` = not present in this column.
+    pub fn code_of(&self, s: &str) -> Option<u32> {
+        self.dict.code(s)
+    }
+
+    /// The string stored at `row`.
+    pub fn value_at(&self, row: usize) -> &str {
+        self.dict.value(self.codes[row] as u32).expect("row code in dictionary")
+    }
+
+    /// Decode every row back to its string (test/reference helper —
+    /// query paths never materialise this).
+    pub fn decode_all(&self) -> Vec<String> {
+        self.codes.iter().map(|&c| self.dict.value(c as u32).unwrap().to_string()).collect()
+    }
+}
+
+/// The events dataset plus two TEXT columns: `city` (realistic
+/// cardinality, ~200 distinct values incl. unicode names and the
+/// empty string) and `status` (duplicate-heavy, 12 distinct values).
+/// The base columns are exactly [`gen_dataset`]'s, so the text table
+/// joins the numeric table row-for-row on `id`.
+pub struct TextDataset {
+    pub base: Dataset,
+    pub city: TextColumn,
+    pub status: TextColumn,
+}
+
+/// City pool for the generated dataset: hand-picked specials first
+/// (empty string, unicode, multi-word), then generated names up to
+/// `CITY_CARDINALITY` distinct values.
+pub const CITY_CARDINALITY: usize = 200;
+pub const STATUS_VALUES: [&str; 12] = [
+    "completed", "pending", "failed", "refunded", "shipped", "processing",
+    "cancelled", "on_hold", "delivered", "returned", "paid", "unpaid",
+];
+
+fn city_pool() -> Vec<String> {
+    let mut pool: Vec<String> = [
+        "",           // empty string is a real value, not a NULL
+        "Zürich",     // non-ASCII (2-byte UTF-8)
+        "São Paulo",  // multi-word + non-ASCII
+        "Đà Nẵng",    // Vietnamese diacritics (3-byte UTF-8 sequences)
+        "München",
+        "New York",
+        "San Francisco",
+        "東京",        // CJK
+        "naïve café ☕", // mixed scripts + symbol
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let mut i = 0;
+    while pool.len() < CITY_CARDINALITY {
+        pool.push(format!("City{i:03}"));
+        i += 1;
+    }
+    pool
+}
+
+/// Deterministic text columns for `n` rows. City picks are bell-
+/// distributed over the pool (average of two uniform draws), so a
+/// few cities dominate and the tail is long — realistic skew, still
+/// fully deterministic. Status is uniform over 12 values.
+pub fn gen_text_dataset(n: usize) -> TextDataset {
+    let base = gen_dataset(n);
+    let pool = city_pool();
+    let p = pool.len() as u64;
+    let mut rng = SplitMix64(SEED ^ 0xC17E_0000_0000_0001);
+    let mut cities: Vec<String> = Vec::with_capacity(n);
+    let mut statuses: Vec<String> = Vec::with_capacity(n);
+    for i in 0..n {
+        // The first rows cycle the full pools once, so every distinct
+        // value (incl. the tail specials) is guaranteed present; the
+        // rest is bell-distributed (city) / uniform (status) draws.
+        if i < pool.len() {
+            cities.push(pool[i].clone());
+        } else {
+            let a = rng.next_u64() % p;
+            let b = rng.next_u64() % p;
+            cities.push(pool[((a + b) / 2) as usize].clone());
+        }
+        if i < STATUS_VALUES.len() {
+            statuses.push(STATUS_VALUES[i].to_string());
+        } else {
+            statuses.push(STATUS_VALUES[(rng.next_u64() % 12) as usize].to_string());
+        }
+    }
+    TextDataset { base, city: TextColumn::from_strings(&cities), status: TextColumn::from_strings(&statuses) }
+}
+
+// ---------------------------------------------------------------------------
 // Binary column files: 8-byte u64 row count + n * 8 bytes of f64 LE.
 // ---------------------------------------------------------------------------
 
@@ -136,6 +325,56 @@ mod tests {
             let src = cl.id[i] as usize;
             assert_eq!(cl.amount[i], ds.amount[src]);
             assert_eq!(cl.category[i], ds.category[src]);
+        }
+    }
+
+    #[test]
+    fn dictionary_interns_and_looks_up() {
+        let mut d = Dictionary::new();
+        assert_eq!(d.code("x"), None);
+        assert_eq!(d.intern("alpha"), 0);
+        assert_eq!(d.intern("beta"), 1);
+        assert_eq!(d.intern("alpha"), 0, "re-interning returns the same code");
+        assert_eq!(d.intern(""), 2, "empty string is a normal dictionary value");
+        assert_eq!(d.code("beta"), Some(1));
+        assert_eq!(d.code("missing"), None);
+        assert_eq!(d.value(0), Some("alpha"));
+        assert_eq!(d.value(99), None);
+        assert_eq!(d.len(), 3);
+    }
+
+    #[test]
+    fn text_column_roundtrips_strings() {
+        let vals: Vec<String> = ["a", "b", "a", "", "Zürich", "a", ""].iter().map(|s| s.to_string()).collect();
+        let col = TextColumn::from_strings(&vals);
+        assert_eq!(col.len(), 7);
+        assert_eq!(col.dict.len(), 4);
+        assert_eq!(col.decode_all(), vals);
+        assert_eq!(col.value_at(3), "");
+        assert_eq!(col.value_at(4), "Zürich");
+        assert_eq!(col.code_of("not there"), None);
+        // codes are exact small integers in f64
+        assert!(col.codes.iter().all(|&c| c == c.trunc() && c >= 0.0));
+    }
+
+    #[test]
+    fn text_dataset_is_deterministic_with_realistic_cardinality() {
+        let a = gen_text_dataset(50_000);
+        let b = gen_text_dataset(50_000);
+        assert_eq!(a.city, b.city);
+        assert_eq!(a.status, b.status);
+        assert_eq!(a.base.amount, b.base.amount, "base columns match gen_dataset");
+        assert_eq!(a.city.len(), 50_000);
+        // cardinality in the roadmap's 50..=500 band for city; status duplicate-heavy
+        assert!((50..=500).contains(&a.city.dict.len()), "city cardinality {}", a.city.dict.len());
+        assert_eq!(a.status.dict.len(), 12);
+        // specials are present in the dictionary
+        for s in ["", "Zürich", "São Paulo", "Đà Nẵng"] {
+            assert!(a.city.dict.code(s).is_some(), "missing special {s:?}");
+        }
+        // every row decodes through the dictionary
+        for i in (0..50_000).step_by(997) {
+            assert_eq!(a.city.value_at(i), a.city.decode_all()[i]);
         }
     }
 

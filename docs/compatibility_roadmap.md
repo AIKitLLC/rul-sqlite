@@ -39,6 +39,20 @@ programs / glue kernels → results.
   only with a measured use case).
 - Gate: sqllogictest/TCL statements using only equality on TEXT columns
   become runnable; coverage counted, not asserted.
+- **Phase 2 status (2026-12-09): SHIPPED** — `Dictionary` + `TextColumn`
+  (f64 code column, SoA) in rulite-columns; code index (sorted
+  (code, row) runs) in rulite-index; frame shapes TextEqAgg (rul
+  masked-reduce over the code column, plan-cached), TextInAgg /
+  TextGroupBy (glue kernels), TextPoint (dictionary + code index) in
+  rulite-frames, composed by `TextEngine` in rulite-engine. Exact vs
+  SQLite on 1M rows (harness gates Q11–Q14: equality agg incl.
+  unicode/empty-string/missing-value, IN incl. missing + empty list,
+  GROUP BY city/status with string keys, point lookup + code range),
+  plus edge-case integration tests vs rusqlite in the bench crate.
+  LIKE/substring/collation/case-insensitive return a typed
+  UNSUPPORTED error. The sqllogictest/TCL gate above stays a
+  counted-coverage item for L3 (no SQL frontend exists yet to run
+  the statements through).
 
 ### L2 — JOIN via hash join (glue)
 - Inner equi-join first: build hash table on the smaller side's key
@@ -278,7 +292,7 @@ epoch (test asserts).
 |---|---|---|
 | Phase 1 quick kernels + F8 plan cache | done except F8 ≤1 µs acceptance (blocked upstream, see F8) | MIN/MAX ✅, AVG ✅, exact COUNT DISTINCT ✅, multi-predicate AND ✅, multi-column GROUP BY ✅ — harness gates Q6–Q10 exact vs SQLite on 1M rows; 9/9 original gates green |
 | L0 frame-only core (v3) | done | ~0% of general SQL suites (structural) |
-| L1 dictionary TEXT | planned | — |
+| L1 dictionary TEXT | done (Phase 2, 2026-12-09) | TEXT equality/IN/GROUP BY/point ✅ exact vs SQLite on 1M rows (harness Q11–Q14) + bench-crate edge tests (empty string, unicode, duplicate-heavy, missing values); LIKE/substring/collation/case-insensitive = typed UNSUPPORTED; sqllogictest statement counting deferred to L3 (no SQL frontend yet) |
 | L2 hash JOIN | planned | — |
 | L3 SQL parser subset | planned | — |
 | L4 persistence/transactions | planned (file-format compat = separate Tony decision) | — |

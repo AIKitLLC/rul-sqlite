@@ -44,6 +44,22 @@ pub const KIND_COUNT_DISTINCT: u8 = 10;
 /// Phase 1: multi-column GROUP BY (one frame per group column,
 /// value column in byte 1; glue kernel).
 pub const KIND_GROUP_MULTI: u8 = 11;
+/// L1: equality filter on a dictionary TEXT column (filter_col = the
+/// text column, threshold = the resolved dictionary code as f64,
+/// pred = Eq, aux = Agg::code). The string itself never travels in a
+/// frame — the caller resolves it through the dictionary first, and
+/// a string with no code is an empty selection, encoded by the
+/// caller as "no query" (see the engine's text facade).
+pub const KIND_TEXT_EQ: u8 = 12;
+/// L1: IN filter on a text column (one frame per resolved code,
+/// aux = Agg::code, identical on every frame; glue kernel).
+pub const KIND_TEXT_IN: u8 = 13;
+/// L1: GROUP BY on a text column (filter_col = the text column;
+/// glue kernel, keys decoded to strings by the caller).
+pub const KIND_TEXT_GROUP: u8 = 14;
+/// L1: point lookup by text key (filter_col = the text column,
+/// threshold = the resolved dictionary code; code-index lookup).
+pub const KIND_TEXT_POINT: u8 = 15;
 
 /// Dataset column indices used by the frame conventions. The benchmark
 /// dataset has exactly three columns; filter/group shapes always take
@@ -51,6 +67,10 @@ pub const KIND_GROUP_MULTI: u8 = 11;
 pub const COL_ID: usize = 0;
 pub const COL_CATEGORY: usize = 1;
 pub const COL_AMOUNT: usize = 2;
+/// L1 text dataset column indices: the dictionary code columns of
+/// the text table (see `rulite_columns::TextDataset`).
+pub const COL_CITY: usize = 3;
+pub const COL_STATUS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pred {
@@ -164,6 +184,22 @@ pub enum Query {
     /// Phase 1: GROUP BY over several columns (value = amount),
     /// single-pass glue kernel.
     GroupMulti { group_cols: Vec<usize> },
+    /// L1: `text_col = <string>` feeding one aggregate over the
+    /// amount column, where the string has already been resolved to
+    /// its dictionary `code`. Executed by the same masked-reduce rul
+    /// programs as FilterReduce (the code column is a plain f64
+    /// column; equality on codes IS equality on strings).
+    TextEqAgg { text_col: usize, code: f64, agg: Agg },
+    /// L1: `text_col IN (<strings>)` feeding one aggregate; `codes`
+    /// are the resolved dictionary codes (strings with no code are
+    /// dropped by the resolver — they can match no row). Glue kernel.
+    TextInAgg { text_col: usize, codes: Vec<f64>, agg: Agg },
+    /// L1: GROUP BY on a text column (value = amount); the result
+    /// keys are dictionary strings. Glue kernel.
+    TextGroupBy { text_col: usize },
+    /// L1: point lookup by text key: the rows carrying `code` on
+    /// `text_col`, via the code index (no scan).
+    TextPoint { text_col: usize, code: f64 },
 }
 
 /// One 16-byte query frame. See the crate docs for the byte layout.
@@ -317,6 +353,57 @@ impl Query {
                     aux: 0.0,
                 })
                 .collect(),
+            Query::TextEqAgg { text_col, code, agg } => vec![Frame {
+                kind: KIND_TEXT_EQ,
+                value_col: COL_AMOUNT as u8,
+                filter_col: *text_col as u8,
+                pred: Pred::Eq.code(),
+                threshold: *code,
+                aux: agg.code(),
+            }],
+            Query::TextInAgg { text_col, codes, agg } => {
+                if codes.is_empty() {
+                    // An IN list that resolved to zero codes can match
+                    // no row; it still needs a decodable frame
+                    // sequence, so it carries one frame with the
+                    // never-matching code -1 (codes are >= 0).
+                    return vec![Frame {
+                        kind: KIND_TEXT_IN,
+                        value_col: COL_AMOUNT as u8,
+                        filter_col: *text_col as u8,
+                        pred: Pred::Eq.code(),
+                        threshold: -1.0,
+                        aux: agg.code(),
+                    }];
+                }
+                codes
+                    .iter()
+                    .map(|&code| Frame {
+                        kind: KIND_TEXT_IN,
+                        value_col: COL_AMOUNT as u8,
+                        filter_col: *text_col as u8,
+                        pred: Pred::Eq.code(),
+                        threshold: code,
+                        aux: agg.code(),
+                    })
+                    .collect()
+            }
+            Query::TextGroupBy { text_col } => vec![Frame {
+                kind: KIND_TEXT_GROUP,
+                value_col: COL_AMOUNT as u8,
+                filter_col: *text_col as u8,
+                pred: Pred::Eq.code(),
+                threshold: 0.0,
+                aux: 0.0,
+            }],
+            Query::TextPoint { text_col, code } => vec![Frame {
+                kind: KIND_TEXT_POINT,
+                value_col: COL_AMOUNT as u8,
+                filter_col: *text_col as u8,
+                pred: Pred::Eq.code(),
+                threshold: *code,
+                aux: 0.0,
+            }],
         }
     }
 
@@ -380,6 +467,32 @@ impl Query {
                     group_cols: frames.iter().map(|x| x.filter_col as usize).collect(),
                 })
             }
+            KIND_TEXT_EQ if frames.len() == 1 => Some(Query::TextEqAgg {
+                text_col: f.filter_col as usize,
+                code: f.threshold,
+                agg: Agg::from_code(f.aux)?,
+            }),
+            KIND_TEXT_IN => {
+                if frames.is_empty() || frames.iter().any(|x| x.kind != KIND_TEXT_IN) {
+                    return None;
+                }
+                let agg = Agg::from_code(f.aux)?;
+                if frames.iter().any(|x| x.aux != f.aux || x.filter_col != f.filter_col) {
+                    return None; // agg and column must agree on every frame
+                }
+                // negative thresholds are the empty-IN sentinel (see
+                // encode) and any other out-of-dictionary marker:
+                // they match no row, so they decode away.
+                let codes: Vec<f64> = frames.iter().map(|x| x.threshold).filter(|&c| c >= 0.0).collect();
+                Some(Query::TextInAgg { text_col: f.filter_col as usize, codes, agg })
+            }
+            KIND_TEXT_GROUP if frames.len() == 1 => {
+                Some(Query::TextGroupBy { text_col: f.filter_col as usize })
+            }
+            KIND_TEXT_POINT if frames.len() == 1 => Some(Query::TextPoint {
+                text_col: f.filter_col as usize,
+                code: f.threshold,
+            }),
             _ => None,
         }
     }
@@ -427,6 +540,12 @@ pub fn layout(q: &Query) -> Vec<usize> {
             }
             cols
         }
+        Query::TextEqAgg { text_col, .. }
+        | Query::TextInAgg { text_col, .. }
+        | Query::TextGroupBy { text_col }
+        | Query::TextPoint { text_col, .. } => {
+            if *text_col == COL_AMOUNT { vec![COL_AMOUNT] } else { vec![*text_col, COL_AMOUNT] }
+        }
     }
 }
 
@@ -471,6 +590,27 @@ mod tests {
         });
         roundtrip(Query::CountDistinct { col: 1 });
         roundtrip(Query::GroupMulti { group_cols: vec![1, 2] });
+        // L1 text shapes
+        roundtrip(Query::TextEqAgg { text_col: COL_CITY, code: 42.0, agg: Agg::Sum });
+        roundtrip(Query::TextEqAgg { text_col: COL_STATUS, code: 0.0, agg: Agg::Count });
+        roundtrip(Query::TextInAgg { text_col: COL_CITY, codes: vec![1.0, 2.0, 3.0], agg: Agg::Avg });
+        roundtrip(Query::TextInAgg { text_col: COL_CITY, codes: vec![], agg: Agg::Count });
+        roundtrip(Query::TextGroupBy { text_col: COL_CITY });
+        roundtrip(Query::TextPoint { text_col: COL_STATUS, code: 7.0 });
+    }
+
+    #[test]
+    fn l1_layouts_and_in_validation() {
+        assert_eq!(layout(&Query::TextEqAgg { text_col: COL_CITY, code: 0.0, agg: Agg::Sum }), vec![COL_CITY, COL_AMOUNT]);
+        assert_eq!(layout(&Query::TextGroupBy { text_col: COL_STATUS }), vec![COL_STATUS, COL_AMOUNT]);
+        // IN frames with disagreeing agg codes are malformed
+        let mut frames = Query::TextInAgg { text_col: COL_CITY, codes: vec![1.0, 2.0], agg: Agg::Sum }.encode();
+        frames[1].aux = Agg::Count.code();
+        assert_eq!(Query::decode(&frames), None);
+        // IN frames with disagreeing columns are malformed
+        let mut frames = Query::TextInAgg { text_col: COL_CITY, codes: vec![1.0, 2.0], agg: Agg::Sum }.encode();
+        frames[1].filter_col = COL_STATUS as u8;
+        assert_eq!(Query::decode(&frames), None);
     }
 
     #[test]

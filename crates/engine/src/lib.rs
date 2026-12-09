@@ -15,12 +15,18 @@
 
 use rulite_frames::layout;
 
-pub use rulite_columns::{gen_columns, gen_dataset, read_col, write_col, ClusteredDataset, Dataset, SplitMix64, SEED};
+pub use rulite_columns::{
+    gen_columns, gen_dataset, gen_text_dataset, read_col, write_col, ClusteredDataset, Dataset,
+    Dictionary, SplitMix64, TextColumn, TextDataset, SEED,
+};
 pub use rulite_index::PkIndex;
-pub use rulite_frames::{Agg, Frame, Pred, Query};
-pub use rulite_index::build_pk_index;
+pub use rulite_frames::{Agg, Frame, Pred, Query, COL_CITY, COL_STATUS};
+pub use rulite_index::{build_code_index, build_pk_index, CodeIndex};
 pub use rulite_kernels::{categories_u8, group_by_parallel, group_by_single_pass};
-pub use rulite_kernels::{avg as kernel_avg, count_distinct, filter_agg_multi, group_by_multi, min_max, AggSet};
+pub use rulite_kernels::{
+    avg as kernel_avg, count_distinct, filter_agg_in, filter_agg_multi, group_by_codes,
+    group_by_multi, min_max, AggSet,
+};
 pub use rulite_rul::{
     build_program, build_zone_map, frame_hash, mc_allowed, program_size_bytes, run_scalar,
     run_scalar_report, run_scalar_zm, verify_program, ArenaZoneMap, PlanCache, PlanKey, RulProgram,
@@ -262,6 +268,225 @@ impl Engine {
     }
 }
 
+// ---------------------------------------------------------------------------
+// L1 — TEXT facade over a [`TextDataset`].
+//
+// Strings never enter the execution path: the facade resolves a
+// query string through the column's dictionary ONCE, then runs the
+// existing machinery on the f64 code column — rul masked-reduce
+// programs for equality aggregates (via the plan cache), glue
+// kernels for IN and GROUP BY, the code index for point lookups.
+// A string with no dictionary code is an empty selection with
+// SQLite semantics (COUNT → 0, SUM/MIN/MAX/AVG → NULL/None), never
+// an error and never a panic.
+// ---------------------------------------------------------------------------
+
+/// Error for text operations L1 deliberately does not support.
+/// LIKE / substring / collation / case-insensitive compare break
+/// the fixed-width code layout (roadmap L1 scope) — they return
+/// this error rather than ever producing a wrong result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextError {
+    Unsupported(String),
+}
+
+impl std::fmt::Display for TextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TextError::Unsupported(what) => write!(f, "UNSUPPORTED (L1 dictionary TEXT): {what}"),
+        }
+    }
+}
+
+impl std::error::Error for TextError {}
+
+/// Engine over a text dataset: the base numeric columns plus the
+/// dictionary-encoded city/status columns, their code indexes, and
+/// a plan cache for the text-equality rul programs. Immutable after
+/// construction (snapshot semantics, like the rest of the engine).
+pub struct TextEngine {
+    tds: TextDataset,
+    city_index: CodeIndex,
+    status_index: CodeIndex,
+    cache: std::cell::RefCell<PlanCache>,
+}
+
+impl TextEngine {
+    pub fn new(tds: TextDataset) -> TextEngine {
+        let city_index = build_code_index(&tds.city.codes);
+        let status_index = build_code_index(&tds.status.codes);
+        TextEngine { tds, city_index, status_index, cache: std::cell::RefCell::new(PlanCache::new()) }
+    }
+
+    pub fn text_dataset(&self) -> &TextDataset {
+        &self.tds
+    }
+
+    pub fn dataset(&self) -> &Dataset {
+        &self.tds.base
+    }
+
+    fn text_column(&self, text_col: usize) -> &TextColumn {
+        match text_col {
+            rulite_frames::COL_CITY => &self.tds.city,
+            rulite_frames::COL_STATUS => &self.tds.status,
+            _ => panic!("not a text column index (expected COL_CITY/COL_STATUS), got {text_col}"),
+        }
+    }
+
+    fn code_index(&self, text_col: usize) -> &CodeIndex {
+        match text_col {
+            rulite_frames::COL_CITY => &self.city_index,
+            rulite_frames::COL_STATUS => &self.status_index,
+            _ => panic!("not a text column index, got {text_col}"),
+        }
+    }
+
+    /// Arena-ordered slices over all five columns of the text table.
+    fn inputs<'a>(&'a self, q: &Query) -> Vec<&'a [f64]> {
+        let cols: Vec<&'a [f64]> = vec![
+            &self.tds.base.id,
+            &self.tds.base.category,
+            &self.tds.base.amount,
+            &self.tds.city.codes,
+            &self.tds.status.codes,
+        ];
+        layout(q).iter().map(|&ci| cols[ci]).collect()
+    }
+
+    fn prepare_cached(&self, q: &Query) -> (Option<RulProgram>, Option<RulProgram>) {
+        let key = PlanKey {
+            frame_hash: frame_hash(q),
+            n: self.tds.base.n as u32,
+            mc: false,
+            schema_epoch: 0,
+            dataset_version: 0,
+        };
+        self.cache.borrow_mut().get_or_build(key, || build_program(self.tds.base.n, q, false))
+    }
+
+    /// `text_col = value` feeding one aggregate over amount, through
+    /// the rul masked-reduce programs (plan-cached). SQLite NULL
+    /// semantics: a value absent from the dictionary (or an empty
+    /// selection) gives COUNT = Some(0), everything else None.
+    pub fn text_eq_agg(&self, text_col: usize, value: &str, agg: Agg) -> Option<f64> {
+        let col = self.text_column(text_col);
+        let Some(code) = col.code_of(value) else {
+            return if agg == Agg::Count { Some(0.0) } else { None };
+        };
+        let q = Query::TextEqAgg { text_col, code: code as f64, agg };
+        let (sum_p, cnt_p) = self.prepare_cached(&q);
+        let inp = self.inputs(&q);
+        let cnt = run_scalar(&cnt_p.expect("text-eq shapes always build a count program"), &inp);
+        if agg == Agg::Count {
+            return Some(cnt);
+        }
+        if cnt == 0.0 {
+            return None;
+        }
+        let primary = run_scalar(&sum_p.expect("non-count text-eq shapes build a primary program"), &inp);
+        match agg {
+            Agg::Sum | Agg::Min | Agg::Max => Some(primary),
+            Agg::Avg => Some(primary / cnt),
+            Agg::Count => unreachable!("count returned above"),
+        }
+    }
+
+    /// The glue single-pass counterpart of [`TextEngine::text_eq_agg`]
+    /// returning the whole [`AggSet`] — cross-checked against the rul
+    /// path and SQLite in the harness/tests.
+    pub fn text_eq_agg_glue(&self, text_col: usize, value: &str) -> AggSet {
+        let col = self.text_column(text_col);
+        let Some(code) = col.code_of(value) else {
+            return AggSet { count: 0, sum: 0.0, min: None, max: None };
+        };
+        let spec = rulite_kernels::PredSpec { col: &col.codes, cmp: rulite_kernels::cmp_eq, thr: code as f64 };
+        filter_agg_multi(&[spec], &self.tds.base.amount)
+    }
+
+    /// `text_col IN (values...)` feeding one aggregate over amount
+    /// (glue kernel). Values absent from the dictionary match no row
+    /// and are silently dropped, exactly as in SQLite.
+    pub fn text_in_agg(&self, text_col: usize, values: &[&str], agg: Agg) -> Option<f64> {
+        let col = self.text_column(text_col);
+        let set: std::collections::HashSet<u32> = values.iter().filter_map(|v| col.code_of(v)).collect();
+        let got = filter_agg_in(&col.codes, &set, &self.tds.base.amount);
+        match agg {
+            Agg::Count => Some(got.count as f64),
+            Agg::Sum => {
+                if got.count == 0 { None } else { Some(got.sum) }
+            }
+            Agg::Min => got.min,
+            Agg::Max => got.max,
+            Agg::Avg => got.avg(),
+        }
+    }
+
+    /// GROUP BY on a text column over amount: (key, count, sum)
+    /// sorted by key in SQLite BINARY collation order (byte order —
+    /// Rust's `str` ordering on UTF-8 is byte order).
+    pub fn text_group_by(&self, text_col: usize) -> Vec<(String, i64, f64)> {
+        let col = self.text_column(text_col);
+        let mut rows: Vec<(String, i64, f64)> = group_by_codes(&col.codes, &self.tds.base.amount)
+            .into_iter()
+            .map(|(code, cnt, sum)| (col.dict.value(code).expect("group code in dictionary").to_string(), cnt, sum))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    /// Point lookup by text key through the dictionary + code index
+    /// (no scan): the FIRST row carrying `value` as (row index,
+    /// amount). `None` iff the value is not in the dictionary.
+    pub fn text_point(&self, text_col: usize, value: &str) -> Option<(usize, f64)> {
+        let rows = self.text_rows(text_col, value);
+        rows.first().map(|&row| (row, self.tds.base.amount[row]))
+    }
+
+    /// All rows carrying `value` on `text_col`, ascending, from the
+    /// code index. Empty slice iff the value is not in the dictionary.
+    pub fn text_rows(&self, text_col: usize, value: &str) -> &[usize] {
+        let col = self.text_column(text_col);
+        match col.code_of(value) {
+            Some(code) => self.code_index(text_col).rows_for_code(code as f64),
+            None => &[],
+        }
+    }
+
+    /// Rows whose code on `text_col` lies in `[lo, hi)` (dictionary
+    /// codes), from the code index — range access over the code
+    /// column through the existing index layer.
+    pub fn text_code_range(&self, text_col: usize, lo: u32, hi: u32) -> &[usize] {
+        self.code_index(text_col).rows_in_code_range(lo as f64, hi as f64)
+    }
+
+    // -- Out of L1 scope: clear UNSUPPORTED errors, never wrong results.
+
+    /// LIKE is out of L1 scope (roadmap): patterns need substring
+    /// semantics that fixed-width codes cannot express.
+    pub fn text_like_agg(&self, _text_col: usize, _pattern: &str, _agg: Agg) -> Result<Option<f64>, TextError> {
+        Err(TextError::Unsupported(
+            "LIKE pattern matching on TEXT columns (needs substring semantics; see roadmap F9/L1 scope)".to_string(),
+        ))
+    }
+
+    /// Substring search (`instr(col, x) > 0`) is out of L1 scope.
+    pub fn text_substring_agg(&self, _text_col: usize, _needle: &str, _agg: Agg) -> Result<Option<f64>, TextError> {
+        Err(TextError::Unsupported(
+            "substring search on TEXT columns (out of L1 scope: fixed-width dictionary codes carry no substring structure)".to_string(),
+        ))
+    }
+
+    /// Case-insensitive comparison is out of L1 scope: dictionary
+    /// codes are exact-string codes; folding case would need a
+    /// separate collation dictionary.
+    pub fn text_ilike_agg(&self, _text_col: usize, _value: &str, _agg: Agg) -> Result<Option<f64>, TextError> {
+        Err(TextError::Unsupported(
+            "case-insensitive TEXT comparison (dictionary codes are exact; no collation in L1)".to_string(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +583,98 @@ mod tests {
         engine.set_dataset(gen_dataset(100));
         assert_eq!(engine.plan_cache_stats().3, 0);
         assert_eq!(engine.dataset().n, 100);
+    }
+
+    fn small_text_engine() -> TextEngine {
+        // duplicate-heavy status, unicode + empty-string cities
+        let cities: Vec<String> = ["Zürich", "Oslo", "Zürich", "", "Oslo", "Zürich", "Đà Nẵng", ""]
+            .iter().map(|s| s.to_string()).collect();
+        let statuses: Vec<String> = ["paid", "paid", "unpaid", "paid", "paid", "unpaid", "paid", "paid"]
+            .iter().map(|s| s.to_string()).collect();
+        let n = cities.len();
+        let base = Dataset {
+            n,
+            id: (0..n).map(|i| i as f64).collect(),
+            category: vec![0.0; n],
+            amount: vec![100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0],
+        };
+        TextEngine::new(TextDataset {
+            base,
+            city: TextColumn::from_strings(&cities),
+            status: TextColumn::from_strings(&statuses),
+        })
+    }
+
+    #[test]
+    fn text_engine_shapes_match_brute_force() {
+        use rulite_frames::{COL_CITY, COL_STATUS};
+        let e = small_text_engine();
+        // equality aggregates, rul path and glue path agree
+        for agg in [Agg::Count, Agg::Sum, Agg::Min, Agg::Max, Agg::Avg] {
+            assert_eq!(e.text_eq_agg(COL_CITY, "Zürich", agg), {
+                let sel = [100.0, 300.0, 600.0];
+                match agg {
+                    Agg::Count => Some(3.0),
+                    Agg::Sum => Some(sel.iter().sum()),
+                    Agg::Min => Some(100.0),
+                    Agg::Max => Some(600.0),
+                    Agg::Avg => Some(sel.iter().sum::<f64>() / 3.0),
+                }
+            }, "agg {agg:?}");
+        }
+        let glue = e.text_eq_agg_glue(COL_CITY, "Zürich");
+        assert_eq!((glue.count, glue.sum), (3, 1000.0));
+        // empty string is a value
+        assert_eq!(e.text_eq_agg(COL_CITY, "", Agg::Count), Some(2.0));
+        assert_eq!(e.text_eq_agg(COL_CITY, "", Agg::Sum), Some(1200.0));
+        // value not in dictionary: empty result, no panic
+        assert_eq!(e.text_eq_agg(COL_CITY, "Atlantis", Agg::Count), Some(0.0));
+        assert_eq!(e.text_eq_agg(COL_CITY, "Atlantis", Agg::Sum), None);
+        assert_eq!(e.text_eq_agg(COL_CITY, "Atlantis", Agg::Avg), None);
+        assert_eq!(e.text_point(COL_CITY, "Atlantis"), None);
+        assert!(e.text_rows(COL_CITY, "Atlantis").is_empty());
+        // IN: mixes present + absent values; absent match nothing
+        assert_eq!(e.text_in_agg(COL_CITY, &["Oslo", "Atlantis"], Agg::Count), Some(2.0));
+        assert_eq!(e.text_in_agg(COL_CITY, &["Oslo", "Đà Nẵng"], Agg::Sum), Some(1400.0));
+        assert_eq!(e.text_in_agg(COL_CITY, &[], Agg::Count), Some(0.0));
+        assert_eq!(e.text_in_agg(COL_CITY, &[], Agg::Sum), None);
+        assert_eq!(e.text_in_agg(COL_STATUS, &["paid"], Agg::Count), Some(6.0));
+        // GROUP BY: string keys, SQLite BINARY (byte) order: "" < "Oslo" < "Zürich" < "Đà Nẵng"
+        let groups = e.text_group_by(COL_CITY);
+        assert_eq!(
+            groups,
+            vec![
+                ("".to_string(), 2, 1200.0),
+                ("Oslo".to_string(), 2, 700.0),
+                ("Zürich".to_string(), 3, 1000.0),
+                ("Đà Nẵng".to_string(), 1, 700.0),
+            ]
+        );
+        // point lookup: first row carrying the key
+        assert_eq!(e.text_point(COL_CITY, "Zürich"), Some((0, 100.0)));
+        assert_eq!(e.text_point(COL_CITY, ""), Some((3, 400.0)));
+        assert_eq!(e.text_rows(COL_CITY, "Zürich"), &[0usize, 2, 5][..]);
+        // code range over the status column: codes are first-appearance
+        // (paid=0, unpaid=1); range [0,1) = paid rows only
+        let paid_rows = e.text_code_range(COL_STATUS, 0, 1);
+        assert_eq!(paid_rows.len(), 6);
+        assert!(paid_rows.iter().all(|&r| e.text_dataset().status.value_at(r) == "paid"));
+    }
+
+    #[test]
+    fn text_unsupported_ops_error_never_answer() {
+        use rulite_frames::COL_CITY;
+        let e = small_text_engine();
+        for r in [
+            e.text_like_agg(COL_CITY, "Zür%", Agg::Count),
+            e.text_substring_agg(COL_CITY, "ür", Agg::Count),
+            e.text_ilike_agg(COL_CITY, "zürich", Agg::Count),
+        ] {
+            match r {
+                Err(TextError::Unsupported(msg)) => assert!(msg.contains("L1") || msg.contains("scope") || msg.contains("collation")),
+                other => panic!("expected Unsupported, got {other:?}"),
+            }
+        }
     }
 
     #[test]
