@@ -9,3 +9,11 @@ bench_results_raw.txt
 wasm-spike/rul-patched/
 wasm-spike/target/
 wasm-spike/target-simd/
+
+# production wasm crate (generated artifacts)
+/wasm/vendor/
+/wasm/pkg-node/
+/wasm/pkg-web/
+/wasm/pkg-bundler/
+/wasm/target/
+/wasm/examples/workers/.wrangler/

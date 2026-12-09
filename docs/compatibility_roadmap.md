@@ -83,6 +83,165 @@ programs / glue kernels → results.
   NOT implied by "full compatibility" of query behaviour. Escalate
   to Tony before starting it.
 
+## Feature adoption (F-series) — big features from famous databases
+
+Adopted 2026-12-09 (Tony's direction: add the big features of the
+well-known databases, plus ship the WASM build). Every candidate was
+scored Impact / Effort / Fit (1–5 each; priority score = I + F − E)
+against THIS architecture — frame-first, columnar SoA, RAM-resident,
+single-writer-per-table, agent-native. A feature is adopted only as a
+mechanism that fits frames/SoA/snapshots, never as a copy of the
+source database's internals, and the frame-path perf gate (>3%
+regression blocks merge) applies to all of them.
+
+### Adopted, in priority order
+
+**F1 — Column compression codecs** (ClickHouse) — I5 E3 F5, score 7.
+Per-tile codec choice in the column store: Delta + DoubleDelta for
+monotonic-ish integer columns (ids, timestamps), Gorilla/XOR for
+general f64, LZ4/ZSTD as the general fallback; codec id stored per
+tile in the manifest (L4). Decompression happens inside the scan
+kernel's tile loop, so frames never see the encoding. Depends on: L4
+manifest (interim: in-RAM compressed columns first).
+Acceptance: on the 1M-row events dataset, storage ≤50% of raw f64 on
+the amount/id columns; Q1/Q2 within 10% of uncompressed timings (or
+faster); all 9 exact-equality gates unchanged.
+
+**F4 — Approximate aggregates** (ClickHouse approx_count / quantiles)
+— I4 E2 F5, score 7. New frame shapes: `ApproxCountDistinct`
+(HyperLogLog over a column, mergeable partial states) and
+`ApproxQuantile` (t-digest-style sketch). Agents asking "roughly how
+many / roughly p99" stop paying for exact scans; sketches are tiny
+fixed-size values that travel inside frames and MCP results.
+Depends on: nothing (pure glue kernels).
+Acceptance: count-distinct relative error <2% at 1M rows vs the exact
+gate; p50/p99 within 1% rank error on the benchmark dataset; sketch
+state ≤16 KB per column.
+
+**F5 — Pruning & membership structures** (ClickHouse partition pruning
++ sparse indexes; Redis-style bloom filters) — I4 E2 F5, score 7.
+Generalise the existing zone map: per-tile min/max already exists for
+the fast path only — extend to (a) zone maps on ANY column (not just
+arena 0), (b) a sparse primary index (one min/max entry per tile over
+the sorted PK), (c) per-tile bloom filters for equality membership so
+`Eq` frames skip tiles without touching the column. All three are
+snapshot metadata, rebuilt at commit, read-only at query time.
+Depends on: nothing for (a)/(c) in-RAM; L4 for persistence.
+Acceptance: Q2c-style clustered filter ≥ the current zonemap numbers
+on non-arena-0 columns too; point-existence check on a missing key
+answers from bloom filters alone (0 column bytes read) in ≥99% of
+negative cases at 1M rows.
+
+**F8 — Frame optimiser: pushdown + pre-verified plan cache**
+(Polars/DataFusion predicate & projection pushdown; Postgres planner,
+frame edition) — I4 E3 F5, score 6. Frames are already plans, so the
+"optimiser" is a frame rewriter, not a SQL planner: (a) projection
+pushdown — frames declare only the columns they read, loader never
+materialises the rest; (b) predicate pushdown into the index/zone-map
+layer (range frames become index bounds before any scan, as Q3-v2
+does by hand today); (c) plan cache — rul re-verifies inside every
+execute (1.4–1.9 µs measured in the audit, most of a 2 µs slice
+query), so verified programs are cached by frame hash and re-verified
+only when the schema epoch changes. Depends on: nothing.
+Acceptance: Q3-v2 slice query ≤1 µs median (from ~2 µs); loading a
+10-column table and running a 1-column frame reads only that column's
+bytes (asserted by instrumented loader); 9/9 gates green.
+
+**F2 — Vector columns + ANN similarity search** (LanceDB / Turso)
+— I5 E4 F5, score 6. A fixed-dimension f32 vector column type beside
+the f64 columns (embeddings are the agent-native data type: memory,
+RAG, tool traces). Frame shape `NearestK { vector_col, query, k,
+filter? }`: brute-force SIMD distance over SoA vectors first
+(exact, honest), then an IVF/HNSW-style index as a snapshot structure
+when a measured workload needs it. Filter-then-search composes with
+F5 pruning. Depends on: L1-era column-type machinery; index stage
+depends on L4 snapshots.
+Acceptance: exact k-NN (k=10, 1M × 128-dim, ESTIMATE dataset) returns
+results identical to a reference brute force; ANN stage (when built)
+recall@10 ≥0.95 at ≥5× the brute-force throughput.
+
+**F3 — Maintained aggregates & materialised views** (Kafka streaming
+aggregation; ClickHouse materialised views) — I4 E3 F5, score 6.
+Because writes are append-mostly under single-writer-per-table, a
+registered aggregate frame (count/sum/group-by, and F4 sketches) can
+be maintained incrementally: the writer updates the aggregate state
+for appended rows only, commits it in the same epoch as the data
+(L4), and readers query the maintained state in O(groups) instead of
+O(rows). This is the streaming model with the log replaced by our
+own append path. Depends on: L4 epochs; sketches from F4.
+Acceptance: maintained Q5 group-by state after 1M appends equals the
+from-scratch single-pass result exactly; query latency for the
+maintained aggregate <10 µs regardless of table size; incremental
+update cost per appended row ≤ the per-row scan cost.
+
+**F7 — Data interchange: ingest/export + Arrow IPC** (DuckDB
+Parquet/CSV/JSON; Polars/DataFusion Arrow) — I5 E3 F4, score 6.
+Our columns are already Arrow-shaped SoA buffers. (a) Arrow IPC as
+the bulk load/export format for frames hosts (zero-copy where the
+host allows); (b) CSV/JSON-lines ingest for human/tool-produced data;
+(c) Parquet ingest/export for dataset compatibility (ClickBench /
+TPC-H files arrive as Parquet). Ingest lands as a new snapshot via
+the normal writer path — never a side door around epochs.
+Depends on: nothing for Arrow/CSV; Parquet via the `parquet` crate.
+Acceptance: round-trip the 1M-row dataset rul-sqlite → Arrow IPC →
+rul-sqlite with exact equality; load a published Parquet dataset
+(e.g. a ClickBench partition) and reproduce its reference aggregate
+for one query exactly.
+
+**F9 — Full-text search over dictionary text** (SQLite FTS5) — I4 E3
+F4, score 5. L1 stores text as dictionary + codes; FTS adds an
+inverted index over TOKENS: token → posting list of row ids (itself
+stored as compressed SoA, F1 applies). Frame shape `TextMatch {
+text_col, terms, mode: any|all|phrase }` returning matching row ids
+that compose with the existing aggregate frames (search-then-sum).
+Depends on: L1. Acceptance: on a 1M-doc synthetic corpus, term lookup
+returns exactly the reference posting set; phrase mode matches a
+brute-force scan's results on a 10k-doc sample.
+
+**F-small — Generated columns + snapshot TTL** (SQLite generated
+columns; Redis TTL) — I3 E1–2 F4, score 5. (a) A column may be defined
+as a frame over sibling columns, materialised by the writer at
+append/commit time (never computed at read time — frame path stays
+pure scans). (b) Snapshots and tables carry an optional TTL; the
+commit path drops expired snapshots (retention for telemetry/agent
+trace tables, the Redis expiry idea at snapshot granularity).
+Depends on: L4 manifest/commit path. Acceptance: generated column
+values equal the same frame computed ad hoc, on every gate dataset;
+an expired snapshot is unreachable by any reader pinning a later
+epoch (test asserts).
+
+### Already core / covered elsewhere (no new workstream)
+
+- **Vectorised batch execution** (DuckDB) — already the engine's
+  model: rul Tier-2 executes fused programs over 1,024-element tiles.
+  No adoption needed; batch behaviour is tuned, not added.
+- **MVCC snapshots** (Postgres) — already the L4 design: immutable
+  snapshots + global commit epoch + pinned-epoch readers IS our MVCC,
+  deliberately simpler than Postgres's in-place version chains
+  because our columns are immutable. Tracked by the L4 issue.
+
+### Deferred / rejected — with reasons (no silent drops)
+
+- **Cost-based optimiser** (Postgres) — DEFER until L3 lands: the
+  frame path has no optimiser by design (the caller/agent supplies
+  the plan); a CBO only earns its complexity once a SQL frontend
+  must choose plans itself.
+- **Window functions** (DuckDB/SQLite) — DEFER: ordering-sensitive
+  operators don't fit any current frame shape; revisit after L3
+  with sqllogictest window coverage counted.
+- **Pivot** (DuckDB) — DEFER: presentation sugar over group-by;
+  agents consume long-form results natively.
+- **Embedded replicas / sync** (Turso libSQL) — DEFER: replication
+  is a distributed-systems product of its own; single-node snapshots
+  first (L4), sync only with a measured multi-machine need.
+- **Out-of-core spilling** (DuckDB) — REJECT for now: contradicts
+  the RAM-resident premise that makes the frame path fast; a
+  spill-to-disk engine is a different product. Revisit only if a
+  real workload exceeds RAM.
+- **Extensible/pluggable index types** (Postgres) — REJECT: we have
+  two index structures (sorted PK, zone map) plus F5/F2 additions;
+  a plugin API for indexes is complexity with no second customer.
+
 ## Coverage gates (how "full" is proven, layer by layer)
 
 - After each layer: re-run the suite assessment in
