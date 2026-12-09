@@ -16,16 +16,16 @@
 use rulite_frames::layout;
 
 pub use rulite_columns::{
-    gen_columns, gen_dataset, gen_text_dataset, read_col, write_col, ClusteredDataset, Dataset,
-    Dictionary, SplitMix64, TextColumn, TextDataset, SEED,
+    gen_columns, gen_dataset, gen_join_dataset, gen_text_dataset, read_col, write_col,
+    ClusteredDataset, Dataset, Dictionary, JoinDataset, SplitMix64, TextColumn, TextDataset, SEED,
 };
 pub use rulite_index::PkIndex;
 pub use rulite_frames::{Agg, Frame, Pred, Query, COL_CITY, COL_STATUS};
 pub use rulite_index::{build_code_index, build_pk_index, CodeIndex};
 pub use rulite_kernels::{categories_u8, group_by_parallel, group_by_single_pass};
 pub use rulite_kernels::{
-    avg as kernel_avg, count_distinct, filter_agg_in, filter_agg_multi, group_by_codes,
-    group_by_multi, min_max, AggSet,
+    agg_over_indices, avg as kernel_avg, count_distinct, filter_agg_in, filter_agg_multi,
+    gather_f64, group_by_codes, group_by_multi, hash_join_pairs, min_max, AggSet, JoinPairs,
 };
 pub use rulite_rul::{
     build_program, build_zone_map, frame_hash, mc_allowed, program_size_bytes, run_scalar,
@@ -487,6 +487,72 @@ impl TextEngine {
     }
 }
 
+// ---------------------------------------------------------------------------
+// L2 — JOIN facade over a [`JoinDataset`].
+//
+// The join itself is a glue kernel ([`hash_join_pairs`]): rul's DAG
+// has no join node. The facade owns the two dataset joins and the
+// aggregate-over-join compositions; every aggregate runs over the
+// emitted row-index pairs — [`agg_over_indices`] for whole-join
+// aggregates, gather + [`group_by_multi`] for GROUP BY over a column
+// from either side. Immutable after construction (snapshot
+// semantics, like the rest of the engine).
+// ---------------------------------------------------------------------------
+
+pub struct JoinEngine {
+    jds: JoinDataset,
+}
+
+impl JoinEngine {
+    pub fn new(jds: JoinDataset) -> JoinEngine {
+        JoinEngine { jds }
+    }
+
+    pub fn join_dataset(&self) -> &JoinDataset {
+        &self.jds
+    }
+
+    /// events ⋈ dim on category (dim = build side, 20 rows).
+    pub fn events_dim_join(&self) -> JoinPairs {
+        hash_join_pairs(&self.jds.events.category, &self.jds.dim_key)
+    }
+
+    /// events ⋈ facts on bucket = fact_key (facts = build side).
+    /// Fans out: duplicate keys on both sides.
+    pub fn events_facts_join(&self) -> JoinPairs {
+        hash_join_pairs(&self.jds.bucket, &self.jds.fact_key)
+    }
+
+    /// COUNT/SUM/MIN/MAX/AVG over one column of the LEFT table,
+    /// gathered through the join pairs.
+    pub fn join_agg_left(&self, pairs: &JoinPairs, value: &[f64]) -> AggSet {
+        agg_over_indices(&pairs.left, value)
+    }
+
+    /// COUNT/SUM/MIN/MAX/AVG over one column of the RIGHT table,
+    /// gathered through the join pairs.
+    pub fn join_agg_right(&self, pairs: &JoinPairs, value: &[f64]) -> AggSet {
+        agg_over_indices(&pairs.right, value)
+    }
+
+    /// GROUP BY a key column from either side over the joined rows:
+    /// gather the key column (through the pairs of its side) and the
+    /// value column (through the pairs of its side), then the usual
+    /// single-pass multi-key group-by kernel. Returns
+    /// (key, count, sum) sorted ascending by key — SQLite's
+    /// `GROUP BY k ORDER BY k` order on this data.
+    pub fn join_group_by(
+        &self,
+        pairs: &JoinPairs,
+        key: (&[f64], bool),   // (column, is_left)
+        value: (&[f64], bool), // (column, is_left)
+    ) -> Vec<(Vec<f64>, i64, f64)> {
+        let key_col = gather_f64(if key.1 { &pairs.left } else { &pairs.right }, key.0);
+        let val_col = gather_f64(if value.1 { &pairs.left } else { &pairs.right }, value.0);
+        group_by_multi(&[&key_col], &val_col)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +741,43 @@ mod tests {
                 other => panic!("expected Unsupported, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn join_engine_matches_brute_force() {
+        let e = JoinEngine::new(gen_join_dataset(20_000));
+        let j = e.join_dataset();
+        // events ⋈ dim: every event matches exactly one dim row
+        // (categories 0..15 ⊆ dim keys 0..19), dim keys 16..19 drop.
+        let pairs = e.events_dim_join();
+        assert_eq!(pairs.len(), 20_000);
+        assert!(!pairs.build_on_left, "dim (20 rows) is the build side");
+        for i in 0..pairs.len() {
+            assert_eq!(j.events.category[pairs.left[i] as usize], j.dim_key[pairs.right[i] as usize]);
+        }
+        let agg_amt = e.join_agg_left(&pairs, &j.events.amount);
+        assert_eq!(agg_amt.count, 20_000);
+        assert_eq!(agg_amt.sum, j.events.amount.iter().sum::<f64>());
+        let agg_bonus = e.join_agg_right(&pairs, &j.dim_bonus);
+        let want_bonus: f64 = j.events.category.iter().map(|&c| j.dim_bonus[c as usize]).sum();
+        assert_eq!(agg_bonus.sum, want_bonus);
+        // GROUP BY from the dim side (tier) and from the events side (category)
+        let by_tier = e.join_group_by(&pairs, ((&j.dim_tier), false), ((&j.events.amount), true));
+        assert_eq!(by_tier.len(), 4);
+        assert_eq!(by_tier.iter().map(|r| r.1).sum::<i64>(), 20_000);
+        let by_cat = e.join_group_by(&pairs, ((&j.events.category), true), ((&j.events.amount), true));
+        assert_eq!(by_cat.len(), 16);
+        // fan-out join vs brute-force count
+        let fpairs = e.events_facts_join();
+        let brute: usize = j
+            .bucket
+            .iter()
+            .map(|&b| j.fact_key.iter().filter(|&&k| k == b).count())
+            .sum();
+        assert_eq!(fpairs.len(), brute);
+        assert!(fpairs.len() > j.fact_key.len(), "duplicate keys on both sides must fan out beyond the fact row count");
+        let fagg = e.join_agg_right(&fpairs, &j.fact_score);
+        assert_eq!(fagg.count, brute as i64);
     }
 
     #[test]

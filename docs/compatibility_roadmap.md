@@ -62,6 +62,21 @@ programs / glue kernels → results.
   lives in glue (rul's DAG has no join node).
 - Out of scope initially: outer/cross joins, multi-way joins,
   join on non-equality predicates.
+- **Phase 3 status (2026-12-09): SHIPPED** — `hash_join_pairs`
+  (build hash table on the smaller side's key column, probe with
+  the larger, emit joined row-index pairs) plus `gather_f64` /
+  `agg_over_indices` in rulite-kernels, composed by `JoinEngine`
+  in rulite-engine over a deterministic two-join dataset
+  (`JoinDataset` in rulite-columns: events ⋈ dim on category, and
+  events ⋈ facts on bucket with duplicate keys on both sides).
+  Exact vs SQLite on 1M rows (harness gates Q15–Q17: join
+  COUNT/SUM/MIN/MAX/AVG over columns from either side, fan-out
+  cross-product count 16,762,000 for the bucket join, GROUP BY a
+  column from either side over joined rows), plus edge-case
+  integration tests vs rusqlite in the bench crate (pair-multiset
+  equality incl. cross product, one-side-only keys, empty sides).
+  Outer/cross/multi-way/non-equality joins remain out of scope,
+  as designed above.
 
 ### L3 — SQL parser subset (frontend)
 - Use an existing parser (`sqlparser-rs`), do **not** write one.
@@ -293,6 +308,6 @@ epoch (test asserts).
 | Phase 1 quick kernels + F8 plan cache | done except F8 ≤1 µs acceptance (blocked upstream, see F8) | MIN/MAX ✅, AVG ✅, exact COUNT DISTINCT ✅, multi-predicate AND ✅, multi-column GROUP BY ✅ — harness gates Q6–Q10 exact vs SQLite on 1M rows; 9/9 original gates green |
 | L0 frame-only core (v3) | done | ~0% of general SQL suites (structural) |
 | L1 dictionary TEXT | done (Phase 2, 2026-12-09) | TEXT equality/IN/GROUP BY/point ✅ exact vs SQLite on 1M rows (harness Q11–Q14) + bench-crate edge tests (empty string, unicode, duplicate-heavy, missing values); LIKE/substring/collation/case-insensitive = typed UNSUPPORTED; sqllogictest statement counting deferred to L3 (no SQL frontend yet) |
-| L2 hash JOIN | planned | — |
+| L2 hash JOIN | done (Phase 3, 2026-12-09) | Inner equi-join (one key pair) ✅ exact vs SQLite on 1M rows (harness Q15–Q17) + bench-crate edge tests (cross-product pair multiset, one-side-only keys, empty sides); aggregates COUNT/SUM/MIN/MAX/AVG + GROUP BY over joined rows from either side ✅; outer/cross/multi-way/non-equality = out of scope by design |
 | L3 SQL parser subset | planned | — |
 | L4 persistence/transactions | planned (file-format compat = separate Tony decision) | — |

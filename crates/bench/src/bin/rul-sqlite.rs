@@ -27,10 +27,10 @@ use std::time::Instant;
 
 use rulite_bench::{fmt_ms, median_time};
 use rulite_engine::{
-    build_zone_map, gen_dataset, gen_text_dataset, group_by_multi as glue_group_by_multi,
-    group_by_single_pass, mc_allowed, program_size_bytes, read_col, run_scalar, run_scalar_zm,
-    verify_program, write_col, Agg, Dataset, Engine, Pred, Query, RulProgram, SplitMix64,
-    TextEngine, COL_CITY, COL_STATUS,
+    build_zone_map, gen_dataset, gen_join_dataset, gen_text_dataset,
+    group_by_multi as glue_group_by_multi, group_by_single_pass, mc_allowed, program_size_bytes,
+    read_col, run_scalar, run_scalar_zm, verify_program, write_col, Agg, Dataset, Engine,
+    JoinEngine, Pred, Query, RulProgram, SplitMix64, TextEngine, COL_CITY, COL_STATUS,
 };
 use rusqlite::{params, Connection};
 
@@ -105,6 +105,61 @@ fn setup_sqlite_text(te: &TextEngine, db_path: &Path) -> Connection {
         for i in 0..tds.base.n {
             st.execute(params![tds.base.id[i] as i64, tds.city.value_at(i), tds.status.value_at(i), tds.base.amount[i]])
                 .expect("insert text");
+        }
+    }
+    tx.commit().expect("commit");
+    conn
+}
+
+/// L2: the join tables for the SQLite side — the same rows as the
+/// JoinDataset: events (with its bucket key materialised), the dim
+/// table, and the fact table. Indexes on every join key give SQLite
+/// its fair best case (both builds are one-time, outside timings);
+/// SQLite has no hash join, so its plan is index nested-loop.
+fn setup_sqlite_join(jds: &rulite_engine::JoinDataset, db_path: &Path) -> Connection {
+    if db_path.exists() {
+        let conn = Connection::open(db_path).expect("open existing join db");
+        if let Ok(cnt) = conn.query_row("SELECT COUNT(*) FROM events_j", [], |r| r.get::<_, i64>(0)) {
+            if cnt as usize == jds.events.n {
+                return conn;
+            }
+        }
+        drop(conn);
+        std::fs::remove_file(db_path).unwrap();
+    }
+    let mut conn = Connection::open(db_path).expect("create join db");
+    conn.execute_batch(
+        "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
+         CREATE TABLE events_j(id INTEGER PRIMARY KEY, category INTEGER NOT NULL, amount REAL NOT NULL, bucket INTEGER NOT NULL);
+         CREATE TABLE dim_j(category INTEGER PRIMARY KEY, bonus REAL NOT NULL, tier INTEGER NOT NULL);
+         CREATE TABLE facts_j(bucket INTEGER NOT NULL, score REAL NOT NULL, region INTEGER NOT NULL);
+         CREATE INDEX idx_events_j_cat ON events_j(category);
+         CREATE INDEX idx_events_j_bucket ON events_j(bucket);
+         CREATE INDEX idx_facts_j_bucket ON facts_j(bucket);",
+    )
+    .expect("join schema");
+    let tx = conn.transaction().expect("tx");
+    {
+        let mut st = tx
+            .prepare("INSERT INTO events_j(id, category, amount, bucket) VALUES (?1, ?2, ?3, ?4)")
+            .expect("prep events_j");
+        for i in 0..jds.events.n {
+            st.execute(params![
+                jds.events.id[i] as i64,
+                jds.events.category[i] as i64,
+                jds.events.amount[i],
+                jds.bucket[i] as i64
+            ])
+            .expect("insert events_j");
+        }
+        let mut st = tx.prepare("INSERT INTO dim_j(category, bonus, tier) VALUES (?1, ?2, ?3)").expect("prep dim_j");
+        for i in 0..jds.dim_key.len() {
+            st.execute(params![jds.dim_key[i] as i64, jds.dim_bonus[i], jds.dim_tier[i] as i64]).expect("insert dim_j");
+        }
+        let mut st = tx.prepare("INSERT INTO facts_j(bucket, score, region) VALUES (?1, ?2, ?3)").expect("prep facts_j");
+        for i in 0..jds.fact_key.len() {
+            st.execute(params![jds.fact_key[i] as i64, jds.fact_score[i], jds.fact_region[i] as i64])
+                .expect("insert facts_j");
         }
     }
     tx.commit().expect("commit");
@@ -510,6 +565,123 @@ fn main() {
     assert_eq!(range_sum, sq_rs, "Q14 code-range sum mismatch");
     println!("Q14 PASS text point lookup (first row {sq_row}, {} rows for key) + code range [0,10) count={sq_rc}", all_zurich.len());
 
+    // ================= L2 gates (Q15–Q17) — hash JOIN =================
+    // events ⋈ dim on category (dim keys 16..19 are dim-side only and
+    // must drop out of the inner join) and events ⋈ facts on bucket
+    // (duplicate keys on both sides → fan-out cross product per key;
+    // fact keys 1000..1199 are fact-side only and must drop out).
+    let jengine = JoinEngine::new(gen_join_dataset(n));
+    let jds = jengine.join_dataset();
+    assert_eq!(jds.events.amount, ds.amount, "join dataset events must equal the numeric dataset");
+    println!(
+        "L2 join dataset: dim {} rows (keys 0..20), facts {} rows (keys 0..1200, non-unique)",
+        jds.dim_key.len(),
+        jds.fact_key.len()
+    );
+    let t_load = Instant::now();
+    let jconn = setup_sqlite_join(jds, &data_dir.join("events_join.db"));
+    println!("sqlite join db ready in {:?} (includes one-time insert if db was absent)", t_load.elapsed());
+
+    // Q15 inner equi-join events ⋈ dim: COUNT/SUM/MIN/MAX/AVG over
+    // columns from BOTH sides, exact vs SQLite.
+    let (sq15_cnt, sq15_samt, sq15_sbonus, sq15_mn, sq15_mx, sq15_av): (i64, f64, f64, f64, f64, f64) = jconn
+        .query_row(
+            "SELECT COUNT(*), SUM(e.amount), SUM(d.bonus), MIN(e.amount), MAX(e.amount), AVG(e.amount) \
+             FROM events_j e JOIN dim_j d ON d.category = e.category",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .expect("sqlite q15");
+    let pairs15 = jengine.events_dim_join();
+    assert!(!pairs15.build_on_left, "Q15 dim side must be the build side");
+    assert_eq!(pairs15.len() as i64, sq15_cnt, "Q15 joined count mismatch (dim-only keys must drop out)");
+    let agg15_amt = jengine.join_agg_left(&pairs15, &jds.events.amount);
+    let agg15_bonus = jengine.join_agg_right(&pairs15, &jds.dim_bonus);
+    assert_eq!(agg15_amt.count, sq15_cnt, "Q15 count mismatch");
+    assert_eq!(agg15_amt.sum, sq15_samt, "Q15 sum(amount) mismatch");
+    assert_eq!(agg15_bonus.sum, sq15_sbonus, "Q15 sum(bonus) mismatch");
+    assert_eq!(agg15_amt.min, Some(sq15_mn), "Q15 min mismatch");
+    assert_eq!(agg15_amt.max, Some(sq15_mx), "Q15 max mismatch");
+    assert_eq!(agg15_amt.avg(), Some(sq15_av), "Q15 avg mismatch");
+    println!("Q15 PASS join events⋈dim count={sq15_cnt} sum(amount)={sq15_samt} sum(bonus)={sq15_sbonus} (build=dim, probe=events)");
+
+    // Q16 fan-out join events ⋈ facts on bucket: duplicate keys on
+    // both sides — the joined count is the per-key cross product,
+    // exact vs SQLite, with aggregates over both sides' columns.
+    let (sq16_cnt, sq16_samt, sq16_sscore, sq16_mn, sq16_mx, sq16_av): (i64, f64, f64, f64, f64, f64) = jconn
+        .query_row(
+            "SELECT COUNT(*), SUM(e.amount), SUM(f.score), MIN(f.score), MAX(f.score), AVG(e.amount) \
+             FROM events_j e JOIN facts_j f ON f.bucket = e.bucket",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .expect("sqlite q16");
+    let pairs16 = jengine.events_facts_join();
+    assert!(!pairs16.build_on_left, "Q16 fact side must be the build side");
+    assert_eq!(pairs16.len() as i64, sq16_cnt, "Q16 joined count mismatch (cross-product semantics)");
+    assert!(pairs16.len() > n, "Q16 must fan out beyond the events row count");
+    let agg16_amt = jengine.join_agg_left(&pairs16, &jds.events.amount);
+    let agg16_score = jengine.join_agg_right(&pairs16, &jds.fact_score);
+    assert_eq!(agg16_amt.count, sq16_cnt, "Q16 count mismatch");
+    assert_eq!(agg16_amt.sum, sq16_samt, "Q16 sum(amount) mismatch");
+    assert_eq!(agg16_score.sum, sq16_sscore, "Q16 sum(score) mismatch");
+    assert_eq!(agg16_score.min, Some(sq16_mn), "Q16 min mismatch");
+    assert_eq!(agg16_score.max, Some(sq16_mx), "Q16 max mismatch");
+    assert_eq!(agg16_amt.avg(), Some(sq16_av), "Q16 avg mismatch");
+    println!(
+        "Q16 PASS fan-out join events⋈facts count={sq16_cnt} (×{:.1} fan-out) sum(amount)={sq16_samt} sum(score)={sq16_sscore}",
+        sq16_cnt as f64 / n as f64
+    );
+
+    // Q17 GROUP BY over the join result, key from either side:
+    // (a) events-side key (category) over the dim join, (b) dim-side
+    // key (tier) over the dim join, (c) fact-side key (region) over
+    // the fan-out join — full result equality vs SQLite.
+    let group_check = |label: &str, sql: &str, got: Vec<(Vec<f64>, i64, f64)>| {
+        let mut stmt = jconn.prepare(sql).expect("prep join group");
+        let sq: Vec<(f64, i64, f64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("join group query")
+            .collect::<Result<_, _>>()
+            .expect("join group rows");
+        drop(stmt);
+        let got: Vec<(f64, i64, f64)> = got.into_iter().map(|(k, c, s)| (k[0], c, s)).collect();
+        assert_eq!(got, sq, "Q17 group-by {label} mismatch");
+        println!("Q17 PASS group-by {label}: {} groups exact", got.len());
+    };
+    group_check(
+        "category (events side, dim join)",
+        "SELECT e.category, COUNT(*), SUM(e.amount) FROM events_j e JOIN dim_j d ON d.category = e.category GROUP BY e.category ORDER BY e.category",
+        jengine.join_group_by(&pairs15, (&jds.events.category, true), (&jds.events.amount, true)),
+    );
+    group_check(
+        "tier (dim side, dim join)",
+        "SELECT d.tier, COUNT(*), SUM(e.amount) FROM events_j e JOIN dim_j d ON d.category = e.category GROUP BY d.tier ORDER BY d.tier",
+        jengine.join_group_by(&pairs15, (&jds.dim_tier, false), (&jds.events.amount, true)),
+    );
+    group_check(
+        "region (fact side, fan-out join)",
+        "SELECT f.region, COUNT(*), SUM(e.amount) FROM events_j e JOIN facts_j f ON f.bucket = e.bucket GROUP BY f.region ORDER BY f.region",
+        jengine.join_group_by(&pairs16, (&jds.fact_region, false), (&jds.events.amount, true)),
+    );
+
+    // Join build+probe time at this row count (pairs only, no
+    // aggregates) — measured, reported, not gated; the SQLite
+    // comparison numbers are the Q15/Q16 timing rows below.
+    let join_probe15 = median_time(11, || {
+        std::hint::black_box(jengine.events_dim_join());
+    });
+    let join_probe16 = median_time(5, || {
+        std::hint::black_box(jengine.events_facts_join());
+    });
+    println!(
+        "L2 join build+probe (pairs only, median): events⋈dim {} for {} joined rows; events⋈facts {} for {} joined rows",
+        fmt_ms(join_probe15),
+        pairs15.len(),
+        fmt_ms(join_probe16),
+        pairs16.len()
+    );
+
     // ======================= timing =======================
     println!("\n## timings (median; warmup 3; rul includes per-run verify)");
 
@@ -711,6 +883,43 @@ fn main() {
     }));
     add("Q14 text point lookup", "rul-sqlite (dictionary + code index, no scan)", median_time(201, || {
         std::hint::black_box(tengine.text_point(COL_CITY, "Zürich"));
+    }));
+    // L2 timing rows (new shapes; not part of the Q1–Q5 gate set).
+    // SQLite gets indexes on every join key (its best case; it has no
+    // hash join, so the plan is index nested-loop). The rul rows are
+    // hash join (build+probe) + the aggregate pass(es) over pairs.
+    add("Q15 join agg events⋈dim", "SQLite (index nested-loop join)", median_time(11, || {
+        std::hint::black_box(jconn.query_row(
+            "SELECT COUNT(*), SUM(e.amount), SUM(d.bonus) FROM events_j e JOIN dim_j d ON d.category = e.category",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?)),
+        ).expect("sqlite q15 timed"));
+    }));
+    add("Q15 join agg events⋈dim", "rul-sqlite glue (hash join + agg over pairs)", median_time(11, || {
+        let p = jengine.events_dim_join();
+        std::hint::black_box(jengine.join_agg_left(&p, &jds.events.amount));
+        std::hint::black_box(jengine.join_agg_right(&p, &jds.dim_bonus));
+    }));
+    add("Q16 join agg fan-out ⋈facts", "SQLite (index nested-loop join)", median_time(5, || {
+        std::hint::black_box(jconn.query_row(
+            "SELECT COUNT(*), SUM(e.amount), SUM(f.score) FROM events_j e JOIN facts_j f ON f.bucket = e.bucket",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?)),
+        ).expect("sqlite q16 timed"));
+    }));
+    add("Q16 join agg fan-out ⋈facts", "rul-sqlite glue (hash join + agg over pairs)", median_time(5, || {
+        let p = jengine.events_facts_join();
+        std::hint::black_box(jengine.join_agg_left(&p, &jds.events.amount));
+        std::hint::black_box(jengine.join_agg_right(&p, &jds.fact_score));
+    }));
+    add("Q17 join group-by tier", "SQLite (index nested-loop join)", median_time(11, || {
+        let mut st = jconn.prepare_cached("SELECT d.tier, COUNT(*), SUM(e.amount) FROM events_j e JOIN dim_j d ON d.category = e.category GROUP BY d.tier ORDER BY d.tier").expect("prep");
+        let v: Vec<(i64, i64, f64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).expect("q").collect::<Result<_, _>>().expect("rows");
+        std::hint::black_box(v);
+    }));
+    add("Q17 join group-by tier", "rul-sqlite glue (hash join + gather + group-by)", median_time(11, || {
+        let p = jengine.events_dim_join();
+        std::hint::black_box(jengine.join_group_by(&p, (&jds.dim_tier, false), (&jds.events.amount, true)));
     }));
     {
         let (h, m, v, len) = engine.plan_cache_stats();
