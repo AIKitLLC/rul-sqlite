@@ -58,7 +58,11 @@ pub fn inputs_for<'a>(
 pub struct Engine {
     ds: Dataset,
     pk: PkIndex,
-    cache: PlanCache,
+    /// Interior-mutable so the cached query paths stay `&self`, like
+    /// the rest of the read API (callers hold dataset borrows across
+    /// queries; the cache is not Sync and the engine is single-thread
+    /// per instance by design, as before).
+    cache: std::cell::RefCell<PlanCache>,
     schema_epoch: u64,
     dataset_version: u64,
 }
@@ -67,7 +71,7 @@ impl Engine {
     /// Build the engine (and its one-time PK index) over a dataset.
     pub fn new(ds: Dataset) -> Engine {
         let pk = rulite_index::build_pk_index(&ds);
-        Engine { ds, pk, cache: PlanCache::new(), schema_epoch: 0, dataset_version: 0 }
+        Engine { ds, pk, cache: std::cell::RefCell::new(PlanCache::new()), schema_epoch: 0, dataset_version: 0 }
     }
 
     pub fn dataset(&self) -> &Dataset {
@@ -85,18 +89,20 @@ impl Engine {
         self.pk = rulite_index::build_pk_index(&ds);
         self.ds = ds;
         self.dataset_version += 1;
-        self.cache.invalidate();
+        self.cache.borrow_mut().invalidate();
     }
 
     /// Record a schema change: bumps the schema epoch and invalidates
     /// the plan cache.
     pub fn bump_schema_epoch(&mut self) {
         self.schema_epoch += 1;
-        self.cache.invalidate();
+        self.cache.borrow_mut().invalidate();
     }
 
-    pub fn plan_cache(&self) -> &PlanCache {
-        &self.cache
+    /// (hits, misses, verifications, entries) of the plan cache.
+    pub fn plan_cache_stats(&self) -> (u64, u64, u64, usize) {
+        let c = self.cache.borrow();
+        (c.hits, c.misses, c.verifications, c.len())
     }
 
     /// Translate a query into rul program(s) sized for the full dataset.
@@ -113,14 +119,14 @@ impl Engine {
     /// F8 cached prepare: build + verify once per (frame hash, n, mc,
     /// schema epoch, dataset version), then serve clones from the
     /// plan cache without rebuilding or re-verifying at our layer.
-    pub fn prepare_cached(&mut self, q: &Query, mc: bool) -> (Option<RulProgram>, Option<RulProgram>) {
+    pub fn prepare_cached(&self, q: &Query, mc: bool) -> (Option<RulProgram>, Option<RulProgram>) {
         self.prepare_sized_cached(self.ds.n, q, mc)
     }
 
     /// [`Engine::prepare_cached`] for an explicit arena length (the
     /// Q3-v2 slice path: the slice length is part of the key).
     pub fn prepare_sized_cached(
-        &mut self,
+        &self,
         n: usize,
         q: &Query,
         mc: bool,
@@ -132,7 +138,7 @@ impl Engine {
             schema_epoch: self.schema_epoch,
             dataset_version: self.dataset_version,
         };
-        self.cache.get_or_build(key, || build_program(n, q, mc))
+        self.cache.borrow_mut().get_or_build(key, || build_program(n, q, mc))
     }
 
     // -- Phase 1 executions (SQLite semantics: empty selection → None
@@ -140,7 +146,7 @@ impl Engine {
 
     /// MIN or MAX over a whole column via a rul ReduceMin/ReduceMax
     /// program (cached). `None` iff the dataset is empty.
-    pub fn minmax_all(&mut self, value_col: usize, max: bool) -> Option<f64> {
+    pub fn minmax_all(&self, value_col: usize, max: bool) -> Option<f64> {
         if self.ds.n == 0 {
             return None;
         }
@@ -153,7 +159,7 @@ impl Engine {
     /// AVG over a whole column as one composed call: cached SUM
     /// program + the arena length as COUNT, divided here. `None` iff
     /// the dataset is empty (SQLite AVG of no rows is NULL).
-    pub fn avg_all(&mut self, value_col: usize) -> Option<f64> {
+    pub fn avg_all(&self, value_col: usize) -> Option<f64> {
         if self.ds.n == 0 {
             return None;
         }
@@ -166,7 +172,7 @@ impl Engine {
     /// Execute a FilterReduce or MultiFilterAgg query end-to-end
     /// through the plan cache, returning the aggregate with SQLite
     /// NULL semantics. COUNT returns Some(0) on an empty selection.
-    pub fn filter_reduce(&mut self, q: &Query) -> Option<f64> {
+    pub fn filter_reduce(&self, q: &Query) -> Option<f64> {
         let agg = match q {
             Query::FilterReduce { agg, .. } => *agg,
             Query::MultiFilterAgg { agg, .. } => *agg,
@@ -337,19 +343,20 @@ mod tests {
         assert_eq!(rows.len(), 16);
         assert_eq!(rows.iter().map(|r| r.1).sum::<i64>(), 5_000);
         // plan cache: repeated prepares verify once; epoch bump invalidates
-        let v_before = engine.plan_cache().verifications;
-        let h_before = engine.plan_cache().hits;
+        let (_, _, v_before, _) = engine.plan_cache_stats();
+        let (h_before, _, _, _) = engine.plan_cache_stats();
         let _ = engine.prepare_cached(&Query::SumAll { value_col: 2 }, false);
         let _ = engine.prepare_cached(&Query::SumAll { value_col: 2 }, false);
-        assert_eq!(engine.plan_cache().verifications, v_before + 1);
-        assert!(engine.plan_cache().hits > h_before);
+        let (hits, _, verifs, _) = engine.plan_cache_stats();
+        assert_eq!(verifs, v_before + 1);
+        assert!(hits > h_before);
         engine.bump_schema_epoch();
-        assert!(engine.plan_cache().is_empty());
+        assert_eq!(engine.plan_cache_stats().3, 0);
         // dataset swap invalidates too
         let _ = engine.prepare_cached(&Query::SumAll { value_col: 2 }, false);
-        assert!(!engine.plan_cache().is_empty());
+        assert!(engine.plan_cache_stats().3 > 0);
         engine.set_dataset(gen_dataset(100));
-        assert!(engine.plan_cache().is_empty());
+        assert_eq!(engine.plan_cache_stats().3, 0);
         assert_eq!(engine.dataset().n, 100);
     }
 

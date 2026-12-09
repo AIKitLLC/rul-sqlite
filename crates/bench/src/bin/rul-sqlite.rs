@@ -27,9 +27,9 @@ use std::time::Instant;
 
 use rulite_bench::{fmt_ms, median_time};
 use rulite_engine::{
-    build_zone_map, gen_dataset, group_by_single_pass, mc_allowed, program_size_bytes,
-    read_col, run_scalar, run_scalar_zm, verify_program, write_col, Dataset, Engine, Pred, Query,
-    RulProgram, SplitMix64,
+    build_zone_map, gen_dataset, group_by_multi as glue_group_by_multi, group_by_single_pass,
+    mc_allowed, program_size_bytes, read_col, run_scalar, run_scalar_zm, verify_program, write_col,
+    Agg, Dataset, Engine, Pred, Query, RulProgram, SplitMix64,
 };
 use rusqlite::{params, Connection};
 
@@ -106,7 +106,7 @@ fn main() {
     };
     let cl = ds.clustered();
 
-    let engine = Engine::new(ds);
+    let mut engine = Engine::new(ds);
     let ds = engine.dataset();
     let pk_index = engine.pk_index();
     println!("v2 PK index built in {:?} (one-time, sorted SoA, {} rows)", pk_index.build_time, pk_index.ids.len());
@@ -239,6 +239,121 @@ fn main() {
         assert_eq!(gb_sums[g], ss, "Q5 v3 sum mismatch group {g}");
     }
     println!("Q5-v3 PASS (single-pass glue group-by) 16 groups exact");
+
+    // ================= Phase 1 gates (Q6–Q10) =================
+    // Q6 MIN/MAX — whole column (rul ReduceMin/ReduceMax) and filtered
+    // (masked reduce programs), incl. the empty-selection NULL case.
+    let (sq_min, sq_max): (Option<f64>, Option<f64>) = conn
+        .query_row("SELECT MIN(amount), MAX(amount) FROM events_pk", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("sqlite min/max");
+    assert_eq!(engine.minmax_all(2, false), sq_min, "Q6 min mismatch");
+    assert_eq!(engine.minmax_all(2, true), sq_max, "Q6 max mismatch");
+    let (sq_fmin, sq_fmax): (Option<f64>, Option<f64>) = conn
+        .query_row("SELECT MIN(amount), MAX(amount) FROM events_pk WHERE amount > ?1", params![thr], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("sqlite filtered min/max");
+    let fr = |agg: Agg| Query::FilterReduce { filter_col: 2, pred: Pred::Gt, thr, agg };
+    assert_eq!(engine.filter_reduce(&fr(Agg::Min)), sq_fmin, "Q6 filtered min mismatch");
+    assert_eq!(engine.filter_reduce(&fr(Agg::Max)), sq_fmax, "Q6 filtered max mismatch");
+    let (sq_emin, sq_emax): (Option<f64>, Option<f64>) = conn
+        .query_row("SELECT MIN(amount), MAX(amount) FROM events_pk WHERE amount > 20000", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("sqlite empty min/max");
+    assert_eq!((sq_emin, sq_emax), (None, None), "sqlite empty min/max should be NULL");
+    let fre = |agg: Agg| Query::FilterReduce { filter_col: 2, pred: Pred::Gt, thr: 20_000.0, agg };
+    assert_eq!(engine.filter_reduce(&fre(Agg::Min)), None, "Q6 empty min must be None");
+    assert_eq!(engine.filter_reduce(&fre(Agg::Max)), None, "Q6 empty max must be None");
+    assert_eq!(engine.filter_reduce(&fre(Agg::Sum)), None, "Q6 empty sum must be None (SQLite NULL)");
+    assert_eq!(engine.filter_reduce(&fre(Agg::Avg)), None, "Q6 empty avg must be None (SQLite NULL)");
+    assert_eq!(engine.filter_reduce(&fre(Agg::Count)), Some(0.0), "Q6 empty count must be 0");
+    println!("Q6 PASS min={} max={} filtered min={} max={} (empty selection → NULL semantics exact)", sq_min.unwrap(), sq_max.unwrap(), sq_fmin.unwrap(), sq_fmax.unwrap());
+
+    // Q7 AVG — native composed frame (SUM+COUNT in one engine call),
+    // whole column and filtered.
+    let sq_avg: Option<f64> = conn.query_row("SELECT AVG(amount) FROM events_pk", [], |r| r.get(0)).expect("sqlite avg");
+    assert_eq!(engine.avg_all(2), sq_avg, "Q7 avg mismatch");
+    let sq_favg: Option<f64> = conn
+        .query_row("SELECT AVG(amount) FROM events_pk WHERE amount > ?1", params![thr], |r| r.get(0))
+        .expect("sqlite filtered avg");
+    assert_eq!(engine.filter_reduce(&fr(Agg::Avg)), sq_favg, "Q7 filtered avg mismatch");
+    println!("Q7 PASS avg={} filtered avg={}", sq_avg.unwrap(), sq_favg.unwrap());
+
+    // Q8 exact COUNT DISTINCT (glue hash-set kernel) on category and amount.
+    let sq_dc_cat: i64 = conn.query_row("SELECT COUNT(DISTINCT category) FROM events_pk", [], |r| r.get(0)).expect("sqlite distinct cat");
+    let sq_dc_amt: i64 = conn.query_row("SELECT COUNT(DISTINCT amount) FROM events_pk", [], |r| r.get(0)).expect("sqlite distinct amt");
+    assert_eq!(engine.count_distinct(1), sq_dc_cat, "Q8 distinct category mismatch");
+    assert_eq!(engine.count_distinct(2), sq_dc_amt, "Q8 distinct amount mismatch");
+    println!("Q8 PASS count-distinct category={sq_dc_cat} amount={sq_dc_amt}");
+
+    // Q9 multi-predicate AND (amount>5000 AND category=7 AND id in
+    // [100000, 200000)) feeding COUNT/SUM/MIN/MAX/AVG — rul programs
+    // and the single-pass glue AggSet, both vs SQLite.
+    let (sq9_cnt, sq9_sum, sq9_min, sq9_max, sq9_avg): (i64, f64, f64, f64, f64) = conn
+        .query_row(
+            "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM events_pk \
+             WHERE amount > 5000 AND category = 7 AND id >= 100000 AND id < 200000",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .expect("sqlite multi-pred");
+    let mf = |agg: Agg| Query::MultiFilterAgg {
+        preds: vec![
+            (2, Pred::Gt, 5000.0),
+            (1, Pred::Eq, 7.0),
+            (0, Pred::Ge, 100_000.0),
+            (0, Pred::Lt, 200_000.0),
+        ],
+        agg,
+    };
+    assert_eq!(engine.filter_reduce(&mf(Agg::Count)), Some(sq9_cnt as f64), "Q9 count mismatch");
+    assert_eq!(engine.filter_reduce(&mf(Agg::Sum)), Some(sq9_sum), "Q9 sum mismatch");
+    assert_eq!(engine.filter_reduce(&mf(Agg::Min)), Some(sq9_min), "Q9 min mismatch");
+    assert_eq!(engine.filter_reduce(&mf(Agg::Max)), Some(sq9_max), "Q9 max mismatch");
+    assert_eq!(engine.filter_reduce(&mf(Agg::Avg)), Some(sq9_avg), "Q9 avg mismatch");
+    let glue9 = engine.filter_agg_glue(&mf(Agg::Count));
+    assert_eq!(glue9.count, sq9_cnt, "Q9 glue count mismatch");
+    assert_eq!(glue9.sum, sq9_sum, "Q9 glue sum mismatch");
+    assert_eq!(glue9.min, Some(sq9_min), "Q9 glue min mismatch");
+    assert_eq!(glue9.max, Some(sq9_max), "Q9 glue max mismatch");
+    assert_eq!(glue9.avg(), Some(sq9_avg), "Q9 glue avg mismatch");
+    println!("Q9 PASS multi-pred AND count={sq9_cnt} sum={sq9_sum} min={sq9_min} max={sq9_max} avg={sq9_avg} (rul + glue)");
+
+    // Q10 multi-column GROUP BY (single-pass glue): (category, amount)
+    // two real columns via the engine, and (category, amount-bucket)
+    // with a materialised bucket column via the kernel directly.
+    let mut stmt = conn
+        .prepare("SELECT category, amount, COUNT(*), SUM(amount) FROM events_pk GROUP BY category, amount ORDER BY category, amount")
+        .expect("prep group multi");
+    let sq10: Vec<(f64, f64, i64, f64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .expect("group multi query")
+        .collect::<Result<_, _>>()
+        .expect("group multi rows");
+    drop(stmt);
+    let got10: Vec<(f64, f64, i64, f64)> = engine
+        .group_by_multi(&[1, 2])
+        .into_iter()
+        .map(|(k, c, s)| (k[0], k[1], c, s))
+        .collect();
+    assert_eq!(got10, sq10, "Q10 (category, amount) group-by mismatch");
+    let bucket: Vec<f64> = ds.amount.iter().map(|&a| (a / 1000.0).floor()).collect();
+    let mut stmt = conn
+        .prepare("SELECT category, CAST(amount/1000 AS INTEGER), COUNT(*), SUM(amount) FROM events_pk GROUP BY category, CAST(amount/1000 AS INTEGER) ORDER BY category, 2")
+        .expect("prep group bucket");
+    let sq10b: Vec<(f64, f64, i64, f64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .expect("group bucket query")
+        .collect::<Result<_, _>>()
+        .expect("group bucket rows");
+    drop(stmt);
+    let got10b: Vec<(f64, f64, i64, f64)> = glue_group_by_multi(&[&ds.category, &bucket], &ds.amount)
+        .into_iter()
+        .map(|(k, c, s)| (k[0], k[1], c, s))
+        .collect();
+    assert_eq!(got10b, sq10b, "Q10 (category, bucket) group-by mismatch");
+    println!("Q10 PASS multi-column group-by: {} (category,amount) groups, {} (category,bucket) groups", got10.len(), got10b.len());
 
     // ======================= timing =======================
     println!("\n## timings (median; warmup 3; rul includes per-run verify)");
@@ -373,6 +488,57 @@ fn main() {
     add("Q5 group-by 16 groups", "rul-sqlite v3 (single-pass glue group-by, u8 category)", median_time(11, || {
         std::hint::black_box(group_by_single_pass(&cat_u8, &ds.amount));
     }));
+
+    // Phase 1 timing rows (new shapes; not part of the Q1–Q5 gate set).
+    add("Q6 min/max full scan", "SQLite (single pass)", median_time(21, || {
+        std::hint::black_box(conn.query_row("SELECT MIN(amount), MAX(amount) FROM events_pk", [], |r| {
+            Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))
+        }).expect("sqlite minmax"));
+    }));
+    add("Q6 min/max full scan", "rul Tier2 (ReduceMin+ReduceMax, plan-cached)", median_time(21, || {
+        std::hint::black_box(engine.minmax_all(2, false));
+        std::hint::black_box(engine.minmax_all(2, true));
+    }));
+    add("Q7 avg full scan", "SQLite (single pass)", median_time(21, || {
+        std::hint::black_box(conn.query_row("SELECT AVG(amount) FROM events_pk", [], |r| r.get::<_, f64>(0)).expect("sqlite avg"));
+    }));
+    add("Q7 avg full scan", "rul Tier2 (composed SUM+COUNT frame, plan-cached)", median_time(21, || {
+        std::hint::black_box(engine.avg_all(2));
+    }));
+    add("Q8 count-distinct amount", "SQLite (single pass)", median_time(11, || {
+        std::hint::black_box(conn.query_row("SELECT COUNT(DISTINCT amount) FROM events_pk", [], |r| r.get::<_, i64>(0)).expect("sqlite distinct"));
+    }));
+    add("Q8 count-distinct amount", "rul-sqlite glue (exact hash-set)", median_time(11, || {
+        std::hint::black_box(engine.count_distinct(2));
+    }));
+    add("Q9 multi-pred AND all aggs", "SQLite (single pass, 5 aggs)", median_time(21, || {
+        std::hint::black_box(conn.query_row(
+            "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM events_pk \
+             WHERE amount > 5000 AND category = 7 AND id >= 100000 AND id < 200000",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, f64>(4)?)),
+        ).expect("sqlite q9"));
+    }));
+    add("Q9 multi-pred AND all aggs", "rul-sqlite glue (single-pass AggSet)", median_time(21, || {
+        std::hint::black_box(engine.filter_agg_glue(&mf(Agg::Count)));
+    }));
+    add("Q9 multi-pred AND all aggs", "rul Tier2 (5 reduce calls, plan-cached)", median_time(21, || {
+        for a in [Agg::Count, Agg::Sum, Agg::Min, Agg::Max, Agg::Avg] {
+            std::hint::black_box(engine.filter_reduce(&mf(a)));
+        }
+    }));
+    add("Q10 group-by (category, bucket)", "SQLite (single pass)", median_time(11, || {
+        let mut st = conn.prepare_cached("SELECT category, CAST(amount/1000 AS INTEGER), COUNT(*), SUM(amount) FROM events_pk GROUP BY category, CAST(amount/1000 AS INTEGER)").expect("prep");
+        let v: Vec<(i64, i64, i64, f64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).expect("q").collect::<Result<_, _>>().expect("rows");
+        std::hint::black_box(v);
+    }));
+    add("Q10 group-by (category, bucket)", "rul-sqlite glue (single-pass multi-key)", median_time(11, || {
+        std::hint::black_box(glue_group_by_multi(&[&ds.category, &bucket], &ds.amount));
+    }));
+    {
+        let (h, m, v, len) = engine.plan_cache_stats();
+        println!("\nF8 plan cache after harness run: {len} entries, {h} hits, {m} misses, {v} verifications at our layer (rul still re-verifies internally per execute — no public skip-verify entry point at this rul rev)");
+    }
 
     // Q4 diagnostic (audit DO NOW #4): mixed-key point lookups. The Q4
     // headline repeats ONE warm key; this diagnostic cycles 10,000
