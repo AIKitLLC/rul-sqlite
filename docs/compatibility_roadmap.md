@@ -56,7 +56,28 @@ programs / glue kernels → results.
 ### L4 — Persistence & transactions (largest, last)
 - On-disk column format with a manifest (the current `data/*.f64`
   files formalised), crash-safe commit via write-new-manifest +
-  atomic rename; single-writer transactions first.
+  atomic rename.
+- **Write model (Tony decision 2026-12-09): single writer PER TABLE**
+  — one step finer than SQLite's single-writer-per-database. Writers
+  on different tables proceed concurrently; readers are never blocked
+  (they read pinned immutable snapshots). Feasible here because each
+  table is an independent set of SoA columns swapped by atomic
+  pointer; SQLite cannot do this cheaply because all its tables share
+  one B-tree file, page cache and journal.
+- Three hard rules that come with per-table writers:
+  1. **Lock ordering:** multi-table write transactions acquire table
+     write locks in strictly increasing table-id order — no deadlock
+     by construction.
+  2. **Global commit epoch:** every commit bumps a global epoch;
+     a multi-table commit publishes its epoch only after all its
+     table swaps are done. Readers pin an epoch at start and only
+     read snapshots ≤ that epoch (cheap: snapshots are immutable).
+  3. **DDL takes a separate global lock** (rare; acceptable);
+     cross-table foreign keys are checked at commit time against
+     the commit epoch.
+- Still out of scope: two writers on the SAME table (they queue,
+  exactly like SQLite), partition/row-level write locks, conflict
+  detection — revisit only with a measured workload demanding it.
 - SQLite `.db` file-format compatibility is a *separate* decision —
   it is the most expensive item in the whole SQLite surface and is
   NOT implied by "full compatibility" of query behaviour. Escalate
