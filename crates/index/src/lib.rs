@@ -43,6 +43,60 @@ pub fn build_pk_index(ds: &Dataset) -> PkIndex {
     PkIndex { ids, amounts, build_time: t.elapsed() }
 }
 
+// ---------------------------------------------------------------------------
+// L1 — code index over a dictionary code column (same idea as the PK
+// index, generalised: keys repeat, so a lookup returns a contiguous
+// SLICE of row indices instead of one row).
+//
+// Rows are stored sorted by (code, row): all rows carrying one code
+// form a contiguous run, found with two partition_points — the text
+// point lookup never scans the column. Build is a one-time
+// O(n log n) sort, like the PK index.
+// ---------------------------------------------------------------------------
+
+pub struct CodeIndex {
+    /// Codes in sorted order, one per row.
+    pub codes: Vec<f64>,
+    /// Row indices, permuted so `rows[i]` is a row whose code is
+    /// `codes[i]`; within one code, rows are ascending.
+    pub rows: Vec<usize>,
+    pub build_time: Duration,
+}
+
+pub fn build_code_index(code_col: &[f64]) -> CodeIndex {
+    let t = std::time::Instant::now();
+    let mut order: Vec<usize> = (0..code_col.len()).collect();
+    order.sort_by(|&a, &b| {
+        code_col[a].partial_cmp(&code_col[b]).unwrap().then(a.cmp(&b))
+    });
+    let codes: Vec<f64> = order.iter().map(|&i| code_col[i]).collect();
+    CodeIndex { codes, rows: order, build_time: t.elapsed() }
+}
+
+impl CodeIndex {
+    /// All rows whose code equals `code`, ascending — the contiguous
+    /// run for that code (empty slice for a code with no rows).
+    pub fn rows_for_code(&self, code: f64) -> &[usize] {
+        let start = self.codes.partition_point(|&v| v < code);
+        let end = self.codes.partition_point(|&v| v <= code);
+        &self.rows[start..end]
+    }
+
+    /// All rows with `lo <= code < hi` (grouped by code, ascending
+    /// within a code) — range access over the code column.
+    pub fn rows_in_code_range(&self, lo: f64, hi: f64) -> &[usize] {
+        let start = self.codes.partition_point(|&v| v < lo);
+        let end = self.codes.partition_point(|&v| v < hi);
+        if start >= end { &[] } else { &self.rows[start..end] }
+    }
+
+    /// Number of distinct codes present.
+    pub fn distinct(&self) -> usize {
+        self.codes.windows(2).filter(|w| w[0] != w[1]).count()
+            + usize::from(!self.codes.is_empty())
+    }
+}
+
 impl PkIndex {
     pub fn point(&self, target: f64) -> Option<f64> {
         self.ids
@@ -92,6 +146,22 @@ mod tests {
                 .collect();
             assert_eq!(&pk.amounts[s..e], &brute[..], "range {lo}..{hi}");
         }
+    }
+
+    #[test]
+    fn code_index_rows_match_brute_force() {
+        // duplicate-heavy code column with gaps (code 2 absent)
+        let col: Vec<f64> = vec![3.0, 0.0, 3.0, 1.0, 3.0, 0.0, 4.0, 1.0];
+        let idx = build_code_index(&col);
+        for code in [0.0, 1.0, 2.0, 3.0, 4.0, 9.0] {
+            let want: Vec<usize> = (0..col.len()).filter(|&i| col[i] == code).collect();
+            assert_eq!(idx.rows_for_code(code), &want[..], "code {code}");
+        }
+        assert_eq!(idx.distinct(), 4);
+        // range [1, 4): codes 1 and 3, grouped by code
+        assert_eq!(idx.rows_in_code_range(1.0, 4.0), &[3usize, 7, 0, 2, 4][..]);
+        assert_eq!(idx.rows_in_code_range(2.0, 3.0), &[] as &[usize]);
+        assert!(idx.build_time >= Duration::ZERO);
     }
 
     #[test]

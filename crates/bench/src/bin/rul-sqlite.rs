@@ -27,9 +27,10 @@ use std::time::Instant;
 
 use rulite_bench::{fmt_ms, median_time};
 use rulite_engine::{
-    build_zone_map, gen_dataset, group_by_multi as glue_group_by_multi, group_by_single_pass,
-    mc_allowed, program_size_bytes, read_col, run_scalar, run_scalar_zm, verify_program, write_col,
-    Agg, Dataset, Engine, Pred, Query, RulProgram, SplitMix64,
+    build_zone_map, gen_dataset, gen_text_dataset, group_by_multi as glue_group_by_multi,
+    group_by_single_pass, mc_allowed, program_size_bytes, read_col, run_scalar, run_scalar_zm,
+    verify_program, write_col, Agg, Dataset, Engine, Pred, Query, RulProgram, SplitMix64,
+    TextEngine, COL_CITY, COL_STATUS,
 };
 use rusqlite::{params, Connection};
 
@@ -65,6 +66,45 @@ fn setup_sqlite(ds: &Dataset, db_path: &Path) -> Connection {
         let mut st2 = tx.prepare("INSERT INTO events_clustered(id, category, amount) VALUES (?1, ?2, ?3)").expect("prep clustered");
         for i in 0..ds.n {
             st2.execute(params![cl.id[i] as i64, cl.category[i] as i64, cl.amount[i]]).expect("insert clustered");
+        }
+    }
+    tx.commit().expect("commit");
+    conn
+}
+
+/// L1: the text table for the SQLite side — same rows as the text
+/// dataset (id joins the numeric table), strings stored as TEXT,
+/// amount duplicated as REAL so single-table aggregates compare
+/// directly. A B-tree index on city gives SQLite its fair best case
+/// for the point lookup, mirroring the pre-built code index on our
+/// side (both builds are one-time and outside query timings).
+fn setup_sqlite_text(te: &TextEngine, db_path: &Path) -> Connection {
+    let tds = te.text_dataset();
+    if db_path.exists() {
+        let conn = Connection::open(db_path).expect("open existing text db");
+        if let Ok(cnt) = conn.query_row("SELECT COUNT(*) FROM events_text", [], |r| r.get::<_, i64>(0)) {
+            if cnt as usize == tds.base.n {
+                return conn;
+            }
+        }
+        drop(conn);
+        std::fs::remove_file(db_path).unwrap();
+    }
+    let mut conn = Connection::open(db_path).expect("create text db");
+    conn.execute_batch(
+        "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
+         CREATE TABLE events_text(id INTEGER PRIMARY KEY, city TEXT NOT NULL, status TEXT NOT NULL, amount REAL NOT NULL);
+         CREATE INDEX idx_text_city ON events_text(city);",
+    )
+    .expect("text schema");
+    let tx = conn.transaction().expect("tx");
+    {
+        let mut st = tx
+            .prepare("INSERT INTO events_text(id, city, status, amount) VALUES (?1, ?2, ?3, ?4)")
+            .expect("prep text");
+        for i in 0..tds.base.n {
+            st.execute(params![tds.base.id[i] as i64, tds.city.value_at(i), tds.status.value_at(i), tds.base.amount[i]])
+                .expect("insert text");
         }
     }
     tx.commit().expect("commit");
@@ -355,6 +395,121 @@ fn main() {
     assert_eq!(got10b, sq10b, "Q10 (category, bucket) group-by mismatch");
     println!("Q10 PASS multi-column group-by: {} (category,amount) groups, {} (category,bucket) groups", got10.len(), got10b.len());
 
+    // ================= L1 gates (Q11–Q14) — dictionary TEXT =================
+    // Same rows as the numeric table (identical base columns), city
+    // ~200 distinct values (incl. unicode + empty string), status 12
+    // duplicate-heavy values. Every shape exact vs SQLite TEXT.
+    let tengine = TextEngine::new(gen_text_dataset(n));
+    let tds = tengine.text_dataset();
+    assert_eq!(tds.base.amount, ds.amount, "text dataset base must equal the numeric dataset");
+    println!(
+        "L1 text dataset: city cardinality {}, status cardinality {} (dictionary + f64 code columns)",
+        tds.city.dict.len(),
+        tds.status.dict.len()
+    );
+    let t_load = Instant::now();
+    let tconn = setup_sqlite_text(&tengine, &data_dir.join("events_text.db"));
+    println!("sqlite text db ready in {:?} (includes one-time insert if db was absent)", t_load.elapsed());
+
+    // Q11 text equality filter feeding COUNT/SUM/MIN/MAX/AVG — rul
+    // masked-reduce programs over the code column + glue cross-check.
+    let probe_city = tds.city.value_at(123_456).to_string();
+    let agg_row = |conn: &Connection, sql: &str, p: &[&dyn rusqlite::ToSql]| -> (i64, Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+        conn.query_row(sql, p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).expect("sqlite text agg")
+    };
+    let check_eq = |col: usize, colname: &str, value: &str| {
+        let sql = format!("SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM events_text WHERE {colname} = ?1");
+        let (c, s, mn, mx, av) = agg_row(&tconn, &sql, &[&value]);
+        assert_eq!(tengine.text_eq_agg(col, value, Agg::Count), Some(c as f64), "Q11 count {colname}={value:?}");
+        assert_eq!(tengine.text_eq_agg(col, value, Agg::Sum), s, "Q11 sum {colname}={value:?}");
+        assert_eq!(tengine.text_eq_agg(col, value, Agg::Min), mn, "Q11 min {colname}={value:?}");
+        assert_eq!(tengine.text_eq_agg(col, value, Agg::Max), mx, "Q11 max {colname}={value:?}");
+        assert_eq!(tengine.text_eq_agg(col, value, Agg::Avg), av, "Q11 avg {colname}={value:?}");
+        let glue = tengine.text_eq_agg_glue(col, value);
+        assert_eq!(glue.count, c, "Q11 glue count {colname}={value:?}");
+        assert_eq!(glue.avg(), av, "Q11 glue avg {colname}={value:?}");
+        if c > 0 {
+            assert_eq!(Some(glue.sum), s, "Q11 glue sum {colname}={value:?}");
+        }
+    };
+    check_eq(COL_CITY, "city", &probe_city);
+    check_eq(COL_CITY, "city", "Zürich"); // unicode value
+    check_eq(COL_CITY, "city", ""); // empty string is a value, not NULL
+    check_eq(COL_STATUS, "status", "completed"); // duplicate-heavy column
+    check_eq(COL_CITY, "city", "NoSuchCity-xyz"); // not in dictionary → empty result
+    println!("Q11 PASS text equality agg (rul + glue) city={probe_city:?}, unicode, empty-string, status, missing-value cases exact");
+
+    // Q12 IN filter over resolved codes (glue kernel), incl. a value
+    // that is not in the dictionary (matches nothing, as in SQLite).
+    let in_values: Vec<&str> = vec![
+        tds.city.dict.value(0).unwrap(),
+        tds.city.dict.value(1).unwrap(),
+        tds.city.dict.value(2).unwrap(),
+        tds.city.dict.value(100).unwrap(),
+        "NoSuchCity-xyz",
+    ];
+    let placeholders = in_values.iter().enumerate().map(|(i, _)| format!("?{}", i + 1)).collect::<Vec<_>>().join(",");
+    let sql12 = format!(
+        "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM events_text WHERE city IN ({placeholders})"
+    );
+    let params12: Vec<&dyn rusqlite::ToSql> = in_values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+    let (c12, s12, mn12, mx12, av12) = agg_row(&tconn, &sql12, &params12);
+    assert_eq!(tengine.text_in_agg(COL_CITY, &in_values, Agg::Count), Some(c12 as f64), "Q12 count");
+    assert_eq!(tengine.text_in_agg(COL_CITY, &in_values, Agg::Sum), s12, "Q12 sum");
+    assert_eq!(tengine.text_in_agg(COL_CITY, &in_values, Agg::Min), mn12, "Q12 min");
+    assert_eq!(tengine.text_in_agg(COL_CITY, &in_values, Agg::Max), mx12, "Q12 max");
+    assert_eq!(tengine.text_in_agg(COL_CITY, &in_values, Agg::Avg), av12, "Q12 avg");
+    // IN over only-missing values and IN () → empty selection semantics
+    assert_eq!(tengine.text_in_agg(COL_CITY, &["NoSuchCity-xyz"], Agg::Count), Some(0.0));
+    assert_eq!(tengine.text_in_agg(COL_CITY, &["NoSuchCity-xyz"], Agg::Sum), None);
+    assert_eq!(tengine.text_in_agg(COL_CITY, &[], Agg::Count), Some(0.0));
+    println!("Q12 PASS text IN agg count={c12} sum={} (incl. missing-value and empty-IN cases)", s12.unwrap());
+
+    // Q13 GROUP BY on text columns returning string keys, full result
+    // equality (SQLite GROUP BY + ORDER BY, BINARY collation).
+    for (col, colname) in [(COL_CITY, "city"), (COL_STATUS, "status")] {
+        let sql = format!("SELECT {colname}, COUNT(*), SUM(amount) FROM events_text GROUP BY {colname} ORDER BY {colname}");
+        let mut stmt = tconn.prepare(&sql).expect("prep text group");
+        let sq: Vec<(String, i64, f64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("text group query")
+            .collect::<Result<_, _>>()
+            .expect("text group rows");
+        drop(stmt);
+        let got = tengine.text_group_by(col);
+        assert_eq!(got, sq, "Q13 group-by {colname} mismatch");
+        println!("Q13 PASS group-by {colname}: {} groups, string keys exact", got.len());
+    }
+
+    // Q14 point lookup by text key (dictionary + code index, no scan)
+    // and range access over the code column via the code index.
+    let (sq_row, sq_amt): (i64, f64) = tconn
+        .query_row("SELECT id, amount FROM events_text WHERE city = ?1 ORDER BY id LIMIT 1", params!["Zürich"], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("sqlite text point");
+    let (row14, amt14) = tengine.text_point(COL_CITY, "Zürich").expect("Zürich must exist");
+    assert_eq!(row14 as i64, sq_row, "Q14 first-row mismatch");
+    assert_eq!(amt14, sq_amt, "Q14 amount mismatch");
+    assert_eq!(tengine.text_point(COL_CITY, "NoSuchCity-xyz"), None, "Q14 missing key must be None");
+    let all_zurich = tengine.text_rows(COL_CITY, "Zürich");
+    let sq_zurich: i64 = tconn
+        .query_row("SELECT COUNT(*) FROM events_text WHERE city = 'Zürich'", [], |r| r.get(0))
+        .expect("sqlite zurich count");
+    assert_eq!(all_zurich.len() as i64, sq_zurich, "Q14 rows-for-key count mismatch");
+    // code range [0, 10) over the city code column == the IN set of
+    // the first 10 dictionary strings, counted and summed both ways.
+    let range_rows = tengine.text_code_range(COL_CITY, 0, 10);
+    let range_sum: f64 = range_rows.iter().map(|&r| tds.base.amount[r]).sum();
+    let first10: Vec<&str> = (0..10).map(|c| tds.city.dict.value(c).unwrap()).collect();
+    let ph10 = first10.iter().enumerate().map(|(i, _)| format!("?{}", i + 1)).collect::<Vec<_>>().join(",");
+    let sql14 = format!("SELECT COUNT(*), SUM(amount) FROM events_text WHERE city IN ({ph10})");
+    let params14: Vec<&dyn rusqlite::ToSql> = first10.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+    let (sq_rc, sq_rs) = sqlite_count_sum(&tconn, &sql14, &params14);
+    assert_eq!(range_rows.len() as i64, sq_rc, "Q14 code-range count mismatch");
+    assert_eq!(range_sum, sq_rs, "Q14 code-range sum mismatch");
+    println!("Q14 PASS text point lookup (first row {sq_row}, {} rows for key) + code range [0,10) count={sq_rc}", all_zurich.len());
+
     // ======================= timing =======================
     println!("\n## timings (median; warmup 3; rul includes per-run verify)");
 
@@ -534,6 +689,28 @@ fn main() {
     }));
     add("Q10 group-by (category, bucket)", "rul-sqlite glue (single-pass multi-key)", median_time(11, || {
         std::hint::black_box(glue_group_by_multi(&[&ds.category, &bucket], &ds.amount));
+    }));
+    // L1 timing rows (new shapes; not part of the Q1–Q5 gate set).
+    add("Q11 text eq agg (city)", "SQLite (index on city)", median_time(21, || {
+        std::hint::black_box(sqlite_count_sum(&tconn, "SELECT COUNT(*), SUM(amount) FROM events_text WHERE city = ?1", &[&probe_city.as_str()]));
+    }));
+    add("Q11 text eq agg (city)", "rul Tier2 (code-equality masked reduce, plan-cached)", median_time(21, || {
+        std::hint::black_box(tengine.text_eq_agg(COL_CITY, &probe_city, Agg::Count));
+        std::hint::black_box(tengine.text_eq_agg(COL_CITY, &probe_city, Agg::Sum));
+    }));
+    add("Q13 text group-by city", "SQLite (index-ordered scan, per EXPLAIN)", median_time(11, || {
+        let mut st = tconn.prepare_cached("SELECT city, COUNT(*), SUM(amount) FROM events_text GROUP BY city ORDER BY city").expect("prep");
+        let v: Vec<(String, i64, f64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).expect("q").collect::<Result<_, _>>().expect("rows");
+        std::hint::black_box(v);
+    }));
+    add("Q13 text group-by city", "rul-sqlite glue (group-by codes, keys decoded once)", median_time(11, || {
+        std::hint::black_box(tengine.text_group_by(COL_CITY));
+    }));
+    add("Q14 text point lookup", "SQLite (B-tree index on city)", median_time(201, || {
+        let _: (i64, f64) = tconn.query_row("SELECT id, amount FROM events_text WHERE city = ?1 ORDER BY id LIMIT 1", params!["Zürich"], |r| Ok((r.get(0)?, r.get(1)?))).expect("text point");
+    }));
+    add("Q14 text point lookup", "rul-sqlite (dictionary + code index, no scan)", median_time(201, || {
+        std::hint::black_box(tengine.text_point(COL_CITY, "Zürich"));
     }));
     {
         let (h, m, v, len) = engine.plan_cache_stats();

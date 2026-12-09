@@ -189,6 +189,9 @@ fn build_reduce_pair(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Opti
     let (preds, agg): (Vec<(usize, Pred, f64)>, Agg) = match q {
         Query::FilterReduce { filter_col, pred, thr, agg } => (vec![(*filter_col, *pred, *thr)], *agg),
         Query::MultiFilterAgg { preds, agg } => (preds.clone(), *agg),
+        // L1: text equality IS code equality — the same masked-reduce
+        // program over the code column, no text anywhere in the engine.
+        Query::TextEqAgg { text_col, code, agg } => (vec![(*text_col, Pred::Eq, *code)], *agg),
         _ => unreachable!("reduce pair only for reduce shapes"),
     };
     let cols = layout(q);
@@ -289,8 +292,12 @@ pub fn build_program(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Opti
             b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$v", s).expect("reduce");
             (Some(b.finish("$sum").expect("finish")), None)
         }
-        Query::FilterReduce { .. } => build_reduce_pair(n, q, mc),
-        Query::CountDistinct { .. } | Query::GroupMulti { .. } => (None, None),
+        Query::FilterReduce { .. } | Query::TextEqAgg { .. } => build_reduce_pair(n, q, mc),
+        // Glue-only shapes: no rul program by design (rul's DAG has
+        // no set-membership, group-by or index node) — executed by
+        // rulite-kernels / rulite-index.
+        Query::CountDistinct { .. } | Query::GroupMulti { .. } | Query::TextInAgg { .. }
+        | Query::TextGroupBy { .. } | Query::TextPoint { .. } => (None, None),
         Query::MultiFilterAgg { .. } => unreachable!("handled before the match"),
         Query::PointLookup { target_id } => {
             // rul's columnar engine has NO index. This is a full scan whose
@@ -527,6 +534,35 @@ mod tests {
         let id: Vec<f64> = (0..n).map(|i| i as f64).collect();
         let inputs2: Vec<&[f64]> = vec![&id, &amt]; // layout = [0, 2]
         assert_eq!(run_scalar(&c.unwrap(), &inputs2), 100.0);
+    }
+
+    #[test]
+    fn text_eq_program_is_code_equality() {
+        use rulite_frames::Agg;
+        let n = 3_000;
+        // a "city code" column (duplicate-heavy) + amount
+        let codes: Vec<f64> = (0..n).map(|i| ((i * 11 + 5) % 7) as f64).collect();
+        let amt: Vec<f64> = (0..n).map(|i| ((i * 13) % 10_000 + 1) as f64).collect();
+        let inputs: Vec<&[f64]> = vec![&codes, &amt]; // layout = [text_col, amount]
+        for agg in [Agg::Count, Agg::Sum, Agg::Min, Agg::Max, Agg::Avg] {
+            let q = Query::TextEqAgg { text_col: 3, code: 4.0, agg };
+            let (sum_p, cnt_p) = build_program(n, &q, false);
+            let sel: Vec<f64> = (0..n).filter(|&i| codes[i] == 4.0).map(|i| amt[i]).collect();
+            assert_eq!(run_scalar(&cnt_p.unwrap(), &inputs), sel.len() as f64, "agg {agg:?} count");
+            if agg != Agg::Count {
+                let primary = run_scalar(&sum_p.unwrap(), &inputs);
+                let want = match agg {
+                    Agg::Sum | Agg::Avg => sel.iter().sum::<f64>(),
+                    Agg::Min => sel.iter().copied().reduce(f64::min).unwrap(),
+                    Agg::Max => sel.iter().copied().reduce(f64::max).unwrap(),
+                    Agg::Count => unreachable!(),
+                };
+                assert_eq!(primary, want, "agg {agg:?}");
+            }
+        }
+        // glue-only text shapes build no program
+        let (a, b) = build_program(n, &Query::TextGroupBy { text_col: 3 }, false);
+        assert!(a.is_none() && b.is_none());
     }
 
     #[test]
