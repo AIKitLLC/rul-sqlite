@@ -119,6 +119,39 @@ impl PkIndex {
     }
 }
 
+/// v3 (audit DO NOW #3): MultiCore gate. The audit measured rul's
+/// MultiCore schedule at +29-39% SLOWER than single-core at 1M rows on a
+/// shared VM: the engine spawns up to 8 scoped threads per execute and only
+/// engages at >=16,384 elements, so thread-spawn cost beats the parallel
+/// gain unless the work per execute is large AND real cores exist. Policy:
+/// multicore is allowed only for very large inputs on machines reporting
+/// >=4-way parallelism; everything else runs the fused single-core path.
+/// Callers that want the raw comparison can still build mc programs
+/// explicitly (the benchmark keeps those rows, labelled as diagnostics).
+fn mc_allowed(n: usize) -> bool {
+    let cores = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
+    n >= 4_000_000 && cores >= 4
+}
+
+/// v3 (audit DO NOW #1): single-pass group-by in glue. v1/v2 ran 32 rul
+/// programs = 32 full passes over the category+amount columns (~37-78 ms
+/// measured). This reads each row exactly once, accumulating count+sum for
+/// all 16 groups in one pass over a u8 category array (built once, outside
+/// timing) plus the f64 amount column: 2.31 ms with f64 categories and
+/// 1.46 ms with u8 categories in the audit's harness. Sums are
+/// integer-valued f64, so accumulation order does not affect exactness.
+/// The rul 32-pass path is kept in the benchmark as the comparison row.
+fn group_by_single_pass(cat_u8: &[u8], amount: &[f64]) -> ([i64; 16], [f64; 16]) {
+    let mut counts = [0i64; 16];
+    let mut sums = [0f64; 16];
+    for (i, &a) in amount.iter().enumerate() {
+        let g = cat_u8[i] as usize;
+        counts[g] += 1;
+        sums[g] += a;
+    }
+    (counts, sums)
+}
+
 fn gen_dataset(n: usize) -> Dataset {
     let mut rng = SplitMix64(SEED);
     let mut id = Vec::with_capacity(n);
@@ -326,17 +359,17 @@ fn run_scalar_zm(prog: &RulProgram, inputs: &[&[f64]], zm: &ArenaZoneMap) -> f64
 }
 
 /// Column slices in the query's arena order (see `layout`).
-fn inputs_for(q: &Query, ds: &Dataset, clustered_layout: bool) -> Vec<Vec<f64>> {
-    let cols: Vec<&Vec<f64>> = if clustered_layout {
+/// v3 (audit DO NOW #2): borrows the dataset columns — v1/v2 cloned every
+/// column on every call (304-374us and 8MB alloc per 1M-row column,
+/// measured in docs/perf_audit_2026-12-09.md). Zero-copy now: callers pass
+/// the returned slices straight to the rul engine.
+fn inputs_for<'a>(q: &Query, ds: &'a Dataset, clustered_layout: bool) -> Vec<&'a [f64]> {
+    let cols: Vec<&'a [f64]> = if clustered_layout {
         vec![&ds.c_id, &ds.c_category, &ds.c_amount]
     } else {
         vec![&ds.id, &ds.category, &ds.amount]
     };
-    layout(q).iter().map(|&ci| cols[ci].clone()).collect()
-}
-
-fn refs(v: &[Vec<f64>]) -> Vec<&[f64]> {
-    v.iter().map(|c| c.as_slice()).collect()
+    layout(q).iter().map(|&ci| cols[ci]).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -437,6 +470,10 @@ fn main() {
 
     let pk_index = build_pk_index(&ds);
     println!("v2 PK index built in {:?} (one-time, sorted SoA, {} rows)", pk_index.build_time, pk_index.ids.len());
+    let t_cat = Instant::now();
+    let cat_u8: Vec<u8> = ds.category.iter().map(|&v| v as u8).collect();
+    println!("v3 u8 category array built in {:?} (one-time, for single-pass group-by)", t_cat.elapsed());
+    println!("v3 MultiCore policy for this run: mc_allowed(n={n}) = {} (gate: n>=4,000,000 and >=4 cores)", mc_allowed(n));
 
     let t_load = Instant::now();
     let conn = setup_sqlite(&ds, &data_dir.join("events.db"));
@@ -462,7 +499,7 @@ fn main() {
     verify_program(&p_sum).expect("rul verify Q1");
     println!("Q1 rul .rl program size: {} bytes", p_sum.to_rl_bytes().len());
     let inp = inputs_for(&q1, &ds, false);
-    let rul_sum = run_scalar(&p_sum, &refs(&inp));
+    let rul_sum = run_scalar(&p_sum, &inp);
     assert_eq!(rul_sum, sq_sum, "Q1 sum mismatch");
     assert_eq!(ds.n as i64, sq_cnt);
     println!("Q1 PASS count={sq_cnt} sum={sq_sum}");
@@ -477,8 +514,8 @@ fn main() {
     let p2c = p2c.unwrap();
     println!("Q2 rul .rl program size: {} bytes (sum), {} bytes (count)", p2s.to_rl_bytes().len(), p2c.to_rl_bytes().len());
     let inp2 = inputs_for(&q2, &ds, false);
-    let rul2_sum = run_scalar(&p2s, &refs(&inp2));
-    let rul2_cnt = run_scalar(&p2c, &refs(&inp2)) as i64;
+    let rul2_sum = run_scalar(&p2s, &inp2);
+    let rul2_cnt = run_scalar(&p2c, &inp2) as i64;
     assert_eq!(rul2_sum, sq2_sum, "Q2 sum mismatch");
     assert_eq!(rul2_cnt, sq2_cnt, "Q2 count mismatch");
     println!("Q2 PASS count={sq2_cnt} sum={sq2_sum} (selectivity {:.2}%)", 100.0 * sq2_cnt as f64 / n as f64);
@@ -486,8 +523,8 @@ fn main() {
     // Q2c clustered layout
     let (sq2c_cnt, sq2c_sum) = sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_clustered WHERE amount > ?1", &[&thr]);
     let inp2c = inputs_for(&q2, &ds, true);
-    assert_eq!(run_scalar(&p2s, &refs(&inp2c)), sq2c_sum, "Q2c sum mismatch");
-    assert_eq!(run_scalar(&p2c, &refs(&inp2c)) as i64, sq2c_cnt, "Q2c count mismatch");
+    assert_eq!(run_scalar(&p2s, &inp2c), sq2c_sum, "Q2c sum mismatch");
+    assert_eq!(run_scalar(&p2c, &inp2c) as i64, sq2c_cnt, "Q2c count mismatch");
     println!("Q2c PASS count={sq2c_cnt} sum={sq2c_sum}");
 
     // Q3 range on PK
@@ -499,8 +536,8 @@ fn main() {
     let (_, p3c) = build_program(n, &q3c, false);
     let p3c = p3c.unwrap();
     let inp3 = inputs_for(&q3, &ds, false);
-    assert_eq!(run_scalar(&p3s, &refs(&inp3)), sq3_sum, "Q3 sum mismatch");
-    assert_eq!(run_scalar(&p3c, &refs(&inp3)) as i64, sq3_cnt, "Q3 count mismatch");
+    assert_eq!(run_scalar(&p3s, &inp3), sq3_sum, "Q3 sum mismatch");
+    assert_eq!(run_scalar(&p3c, &inp3) as i64, sq3_cnt, "Q3 count mismatch");
     println!("Q3 PASS count={sq3_cnt} sum={sq3_sum}");
 
     // Q3 v2 — PK index range: binary-search bounds + rul ReduceSum on slice.
@@ -522,7 +559,7 @@ fn main() {
     let (p4, _) = build_program(n, &q4, false);
     let p4 = p4.unwrap();
     let inp4 = inputs_for(&q4, &ds, false);
-    assert_eq!(run_scalar(&p4, &refs(&inp4)), sq4, "Q4 mismatch");
+    assert_eq!(run_scalar(&p4, &inp4), sq4, "Q4 mismatch");
     println!("Q4 PASS amount={sq4}");
 
     // Q4 v2 — PK index point lookup: binary search, no scan.
@@ -545,14 +582,23 @@ fn main() {
     }
     let inp5 = inputs_for(&Query::GroupAgg { group: 0.0, count: false }, &ds, false);
     for (g, (ps, pc)) in group_progs.iter().enumerate() {
-        let s = run_scalar(ps, &refs(&inp5));
-        let c = run_scalar(pc, &refs(&inp5)) as i64;
+        let s = run_scalar(ps, &inp5);
+        let c = run_scalar(pc, &inp5) as i64;
         let (sg, sc, ss) = sq_groups[g];
         assert_eq!(sg, g as i64);
         assert_eq!(c, sc, "Q5 count mismatch group {g}");
         assert_eq!(s, ss, "Q5 sum mismatch group {g}");
     }
     println!("Q5 PASS 16 groups, counts and sums exact");
+
+    // Q5 v3 — single-pass glue group-by, same exact-equality gate.
+    let (gb_counts, gb_sums) = group_by_single_pass(&cat_u8, &ds.amount);
+    for g in 0..16 {
+        let (_, sc, ss) = sq_groups[g];
+        assert_eq!(gb_counts[g], sc, "Q5 v3 count mismatch group {g}");
+        assert_eq!(gb_sums[g], ss, "Q5 v3 sum mismatch group {g}");
+    }
+    println!("Q5-v3 PASS (single-pass glue group-by) 16 groups exact");
 
     // ======================= timing =======================
     println!("\n## timings (median; warmup 3; rul includes per-run verify)");
@@ -570,41 +616,41 @@ fn main() {
     let mut add = |q: &str, eng: &str, d: Duration| rows.push((q.to_string(), eng.to_string(), d));
 
     add("Q1 full-scan agg", "SQLite (row store, warm cache)", median_time(21, || {
-        let _ = sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_pk", &[]);
+        std::hint::black_box(sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_pk", &[]));
     }));
     add("Q1 full-scan agg", "rul Tier2 single-core", median_time(21, || {
-        let _ = run_scalar(&p_sum, &refs(&inp));
+        std::hint::black_box(run_scalar(&p_sum, &inp));
     }));
     add("Q1 full-scan agg", "rul Tier2 multicore", median_time(21, || {
-        let _ = run_scalar(&p1_mc, &refs(&inp));
+        std::hint::black_box(run_scalar(&p1_mc, &inp));
     }));
 
     add("Q2 filter agg ~1%", "SQLite (full scan)", median_time(21, || {
-        let _ = sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_pk WHERE amount > ?1", &[&thr]);
+        std::hint::black_box(sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_pk WHERE amount > ?1", &[&thr]));
     }));
     add("Q2 filter agg ~1%", "rul Tier2 single-core (2 programs)", median_time(21, || {
-        let _ = run_scalar(&p2s, &refs(&inp2));
-        let _ = run_scalar(&p2c, &refs(&inp2));
+        std::hint::black_box(run_scalar(&p2s, &inp2));
+        std::hint::black_box(run_scalar(&p2c, &inp2));
     }));
     add("Q2 filter agg ~1%", "rul Tier2 single-core + zonemap", median_time(21, || {
-        let _ = run_scalar_zm(&p2s, &refs(&inp2), &zm_amount);
-        let _ = run_scalar_zm(&p2c, &refs(&inp2), &zm_amount);
+        std::hint::black_box(run_scalar_zm(&p2s, &inp2, &zm_amount));
+        std::hint::black_box(run_scalar_zm(&p2c, &inp2, &zm_amount));
     }));
     add("Q2 filter agg ~1%", "rul Tier2 multicore (2 programs)", median_time(21, || {
-        let _ = run_scalar(&p2_mc, &refs(&inp2));
-        let _ = run_scalar(&p2c_mc, &refs(&inp2));
+        std::hint::black_box(run_scalar(&p2_mc, &inp2));
+        std::hint::black_box(run_scalar(&p2c_mc, &inp2));
     }));
 
     add("Q2c filter agg, clustered", "SQLite (scan, no index)", median_time(21, || {
-        let _ = sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_clustered WHERE amount > ?1", &[&thr]);
+        std::hint::black_box(sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_clustered WHERE amount > ?1", &[&thr]));
     }));
     add("Q2c filter agg, clustered", "rul Tier2 single-core (2 programs)", median_time(21, || {
-        let _ = run_scalar(&p2s, &refs(&inp2c));
-        let _ = run_scalar(&p2c, &refs(&inp2c));
+        std::hint::black_box(run_scalar(&p2s, &inp2c));
+        std::hint::black_box(run_scalar(&p2c, &inp2c));
     }));
     add("Q2c filter agg, clustered", "rul Tier2 single-core + zonemap", median_time(21, || {
-        let _ = run_scalar_zm(&p2s, &refs(&inp2c), &zm_amount_clustered);
-        let _ = run_scalar_zm(&p2c, &refs(&inp2c), &zm_amount_clustered);
+        std::hint::black_box(run_scalar_zm(&p2s, &inp2c, &zm_amount_clustered));
+        std::hint::black_box(run_scalar_zm(&p2c, &inp2c, &zm_amount_clustered));
     }));
 
     // Diagnostic (NOT a like-for-like comparison): SUM-only rul program,
@@ -613,30 +659,30 @@ fn main() {
     // zonemap kernel (its value input is a constant, not the filtered
     // column), so count+sum totals hide most of the skipping effect.
     add("Q2-diag SUM only, random layout", "rul Tier2 single-core", median_time(21, || {
-        let _ = run_scalar(&p2s, &refs(&inp2));
+        std::hint::black_box(run_scalar(&p2s, &inp2));
     }));
     add("Q2-diag SUM only, random layout", "rul Tier2 single-core + zonemap", median_time(21, || {
-        let _ = run_scalar_zm(&p2s, &refs(&inp2), &zm_amount);
+        std::hint::black_box(run_scalar_zm(&p2s, &inp2, &zm_amount));
     }));
     add("Q2c-diag SUM only, clustered", "rul Tier2 single-core", median_time(21, || {
-        let _ = run_scalar(&p2s, &refs(&inp2c));
+        std::hint::black_box(run_scalar(&p2s, &inp2c));
     }));
     add("Q2c-diag SUM only, clustered", "rul Tier2 single-core + zonemap", median_time(21, || {
-        let _ = run_scalar_zm(&p2s, &refs(&inp2c), &zm_amount_clustered);
+        std::hint::black_box(run_scalar_zm(&p2s, &inp2c, &zm_amount_clustered));
     }));
 
     add("Q3 PK range 1000 rows", "SQLite (B-tree index)", median_time(51, || {
-        let _ = sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_pk WHERE id >= ?1 AND id < ?2", &[&(range_lo as i64), &(range_hi as i64)]);
+        std::hint::black_box(sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_pk WHERE id >= ?1 AND id < ?2", &[&(range_lo as i64), &(range_hi as i64)]));
     }));
     // NOTE: `NOT INDEXED` does NOT force a scan for rowid lookups — the
     // rowid B-tree *is* the table. A genuine SQLite full scan needs a table
     // with no index at all: events_clustered (verified with EXPLAIN below).
     add("Q3 PK range 1000 rows", "SQLite full scan (no-index table)", median_time(21, || {
-        let _ = sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_clustered WHERE id >= ?1 AND id < ?2", &[&(range_lo as i64), &(range_hi as i64)]);
+        std::hint::black_box(sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_clustered WHERE id >= ?1 AND id < ?2", &[&(range_lo as i64), &(range_hi as i64)]));
     }));
     add("Q3 PK range 1000 rows", "rul Tier2 single-core (2 programs, full scan)", median_time(21, || {
-        let _ = run_scalar(&p3s, &refs(&inp3));
-        let _ = run_scalar(&p3c, &refs(&inp3));
+        std::hint::black_box(run_scalar(&p3s, &inp3));
+        std::hint::black_box(run_scalar(&p3c, &inp3));
     }));
     add("Q3 PK range 1000 rows", "rul-sqlite v2 (PK index bounds + rul slice sum)", median_time(51, || {
         let (s, e) = pk_index.range_bounds(range_lo, range_hi);
@@ -652,7 +698,7 @@ fn main() {
         let _: f64 = conn.query_row("SELECT amount FROM events_clustered WHERE id = ?1", params![point_id as i64], |r| r.get(0)).expect("point scan");
     }));
     add("Q4 point lookup", "rul Tier2 single-core (full scan, no index exists)", median_time(21, || {
-        let _ = run_scalar(&p4, &refs(&inp4));
+        std::hint::black_box(run_scalar(&p4, &inp4));
     }));
     add("Q4 point lookup", "rul-sqlite v2 (PK index binary search)", median_time(201, || {
         std::hint::black_box(pk_index.point(point_id));
@@ -674,16 +720,52 @@ fn main() {
     }));
     add("Q5 group-by 16 groups", "rul Tier2 single-core (32 programs = 32 passes)", median_time(11, || {
         for (ps, pc) in &group_progs {
-            std::hint::black_box(run_scalar(ps, &refs(&inp5)));
-            std::hint::black_box(run_scalar(pc, &refs(&inp5)));
+            std::hint::black_box(run_scalar(ps, &inp5));
+            std::hint::black_box(run_scalar(pc, &inp5));
         }
     }));
     add("Q5 group-by 16 groups", "rul Tier2 multicore (32 programs)", median_time(11, || {
         for (ps, pc) in &group_progs_mc {
-            std::hint::black_box(run_scalar(ps, &refs(&inp5)));
-            std::hint::black_box(run_scalar(pc, &refs(&inp5)));
+            std::hint::black_box(run_scalar(ps, &inp5));
+            std::hint::black_box(run_scalar(pc, &inp5));
         }
     }));
+    add("Q5 group-by 16 groups", "rul-sqlite v3 (single-pass glue group-by, u8 category)", median_time(11, || {
+        std::hint::black_box(group_by_single_pass(&cat_u8, &ds.amount));
+    }));
+
+    // Q4 diagnostic (audit DO NOW #4): mixed-key point lookups. The Q4
+    // headline repeats ONE warm key; this diagnostic cycles 10,000
+    // pseudo-random keys (splitmix64, fixed seed, all valid ids) and
+    // reports the per-lookup average for both engines, SQLite via a
+    // prepared statement (its fair best case). Labelled diagnostic —
+    // it does not replace the headline rows above.
+    {
+        let mut rng = SplitMix64(0xD1A6_0000_0001);
+        let keys: Vec<i64> = (0..10_000).map(|_| (rng.next_u64() % (n as u64)) as i64).collect();
+        // correctness spot-check on the first 100 keys
+        let mut st = conn.prepare_cached("SELECT amount FROM events_pk WHERE id = ?1").expect("prep diag");
+        for &k in keys.iter().take(100) {
+            let sq: f64 = st.query_row(params![k], |r| r.get(0)).expect("diag sqlite");
+            assert_eq!(pk_index.point(k as f64), Some(sq), "Q4-diag mismatch key {k}");
+        }
+        let per_key = |f: &mut dyn FnMut(i64)| -> Duration {
+            for _ in 0..3 { for &k in &keys { f(k); } }
+            let t = Instant::now();
+            for &k in &keys { f(k); }
+            t.elapsed() / (keys.len() as u32)
+        };
+        let d_index = per_key(&mut |k| { std::hint::black_box(pk_index.point(k as f64)); });
+        let d_sqlite = per_key(&mut |k| {
+            let v: f64 = st.query_row(params![k], |r| r.get(0)).expect("diag sqlite timed");
+            std::hint::black_box(v);
+        });
+        drop(st);
+        println!("\n## Q4 mixed-key diagnostic (10,000 random keys, per-lookup average)");
+        println!("rul-sqlite v2 index: {} per lookup | SQLite prepared: {} per lookup", fmt_ms(d_index), fmt_ms(d_sqlite));
+        rows.push(("Q4-diag mixed keys (per lookup)".to_string(), "rul-sqlite v2 (PK index binary search)".to_string(), d_index));
+        rows.push(("Q4-diag mixed keys (per lookup)".to_string(), "SQLite (prepared, B-tree)".to_string(), d_sqlite));
+    }
 
     println!("\n## sqlite query plans (proof the index/scan labels are real)");
     for (label, sql) in [

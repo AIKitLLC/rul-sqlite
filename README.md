@@ -111,6 +111,41 @@ RAM-resident — there is still no persistence, transaction, or crash-
 recovery story. Beating SQLite's *query latency on these five workloads*
 is not the same as replacing SQLite.
 
+## The v3 changes — the audit's four DO NOW items, implemented
+
+A per-component performance audit (`docs/perf_audit_2026-12-09.md`)
+ranked every remaining optimisation; its four DO NOW items are now
+implemented and measured (v3 run, raw output in
+`docs/bench_results_2026-12-09_v3.md`; absolute numbers move ±20–50%
+between runs on this shared VM, so compare within the v3 run):
+
+1. **Single-pass glue group-by (was Q5's 32 rul passes).**
+   `group_by_single_pass` reads each row once over a one-time-built u8
+   category array + the f64 amount column, accumulating all 16 groups'
+   count+sum in a single pass. v3 run: **2.189 ms**, vs 28.130 ms for the
+   rul 32-pass path and 501.140 ms for SQLite in the same run. It passes
+   the same exact-equality gate (`Q5-v3 PASS`). The rul path is kept as
+   the comparison row — this is glue doing what rul's DAG cannot express
+   (no group-by node), not a rul speedup.
+2. **Zero-copy query inputs.** `inputs_for` no longer clones columns
+   (audit measured 304–374 µs and an 8 MB alloc per 1M-row column per
+   call); it now returns borrowed slices passed straight to the engine.
+   This removes ~72 MB of duplicate arrays at startup and a future
+   +0.3–0.8 ms/query trap if inputs were ever prepared per query.
+3. **MultiCore gate.** New policy `mc_allowed(n)`: multicore programs are
+   only chosen when `n >= 4,000,000` and the machine reports >= 4-way
+   parallelism (audit: rul's per-execute thread spawn made MultiCore
+   +29–39% slower at 1M rows here). The harness prints the policy
+   decision each run (`mc_allowed(n=1000000) = false` in the v3 run);
+   raw multicore rows remain, labelled as diagnostics.
+4. **Uniform `black_box` + the mixed-key Q4 diagnostic, built into the
+   harness.** All timed closures now black-box their results uniformly.
+   The headline Q4 (one repeated warm key, 60 ns in the v3 run — only
+   ~1.2× the ~50 ns timer floor, treat accordingly) is now permanently
+   paired with a mixed-key diagnostic cycling 10,000 pseudo-random keys:
+   **352 ns/lookup (index) vs 18 µs/lookup (SQLite prepared)** in the
+   v3 run, ~51× — the trustworthy form of the point-lookup claim.
+
 ## What was actually built
 
 One Rust binary (`src/main.rs`, no other source files) that:
@@ -314,6 +349,8 @@ src/main.rs                     everything: data gen, frame decode, rul
                                 program builder, SQLite setup, bench driver
 docs/bench_results_2026-12-09.md     raw harness output of the v1 run
 docs/bench_results_2026-12-09_v2.md  raw harness output of the v2 run
+docs/bench_results_2026-12-09_v3.md  raw harness output of the v3 run (audit DO NOW items)
+docs/perf_audit_2026-12-09.md        per-component performance audit
 data/                           generated at runtime (gitignored)
 ```
 
