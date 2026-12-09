@@ -1,4 +1,4 @@
-# rulite vs SQLite — feature matrix (2026-12-09)
+# rulite vs SQLite — feature matrix (2026-12-09; updated same day for Phase 1)
 
 Status key: ✅ shipped & measured · 🟡 partial / by composition · 📐 designed, not built · ❌ absent.
 Roadmap refs: L1 TEXT-dict, L2 hash JOIN, L3 SQL frontend, L4 persistence/transactions
@@ -28,14 +28,14 @@ F4 approx aggregates, F5 pruning/bloom, F7 ingest/Arrow, F8 plan cache, F9 FTS.
 | Query interface | ✅ SQL | 🟡 frame API only (canonical for agents); SQL → L3 📐 |
 | Row output (SELECT … rows) | ✅ | ❌ results are scalars / group arrays only |
 | Aggregates COUNT/SUM | ✅ | ✅ measured, ~130–270× SQLite on 1M-row scans |
-| MIN/MAX | ✅ | ❌ micro-kernel pending (noted in ClickBench audit) |
-| AVG | ✅ | 🟡 composed as SUM/COUNT by caller |
-| GROUP BY | ✅ any columns | 🟡 single numeric column, glue single-pass (measured ~229× at v3); multi-column → later |
-| Filters | ✅ full expression language | 🟡 comparison predicates on numeric columns (single-predicate fast paths; AND-composition partial) |
+| MIN/MAX | ✅ | ✅ Phase 1: genuine rul ReduceMin/ReduceMax programs; filtered MIN/MAX via masked-reduce programs (sentinel composition); empty selection → NULL, exact vs SQLite on 1M rows (harness Q6) |
+| AVG | ✅ | ✅ Phase 1: native composed frame — SUM+COUNT in one engine call, exact f64 semantics on integer-valued data; empty → NULL (harness Q7) |
+| GROUP BY | ✅ any columns | ✅ single numeric column glue single-pass (measured ~229× at v3); Phase 1: multi-column GROUP BY, single-pass glue, exact vs SQLite on (category, amount) and (category, bucket) (harness Q10) |
+| Filters | ✅ full expression language | ✅ comparison predicates on numeric columns (single-predicate fast paths); Phase 1: multi-predicate AND frames (incl. BETWEEN via Ge+Lt/Le) feeding COUNT/SUM/MIN/MAX/AVG, exact vs SQLite (harness Q9) |
 | JOIN | ✅ all types | ❌ → L2 📐 |
 | Subqueries / CTE / set ops | ✅ | ❌ → post-L3 |
 | ORDER BY / LIMIT on rows | ✅ | ❌ (no row output); group arrays caller-sorted |
-| DISTINCT | ✅ | ❌ → exact-distinct kernel (F4 covers approx only) |
+| DISTINCT | ✅ | ✅ Phase 1: exact COUNT DISTINCT, hash-set glue kernel, exact vs SQLite on category and amount (harness Q8); approx distinct → F4 |
 | Window functions | ✅ | ❌ deferred post-L3 |
 | Scalar/date/string functions | ✅ large library | ❌ |
 | Full-text search | ✅ FTS5 | ❌ → F9 (after L1) |
