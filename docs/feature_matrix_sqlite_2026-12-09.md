@@ -1,4 +1,4 @@
-# rulite vs SQLite — feature matrix (2026-12-09; updated same day for Phase 1, Phase 2/L1, Phase 3/L2 and Phase 4/L4)
+# rulite vs SQLite — feature matrix (2026-12-09; updated same day for Phase 1, Phase 2/L1, Phase 3/L2, Phase 4/L4 and Phase 5/L3)
 
 Status key: ✅ shipped & measured · 🟡 partial / by composition · 📐 designed, not built · ❌ absent.
 Roadmap refs: L1 TEXT-dict, L2 hash JOIN, L3 SQL frontend, L4 persistence/transactions
@@ -25,8 +25,8 @@ F4 approx aggregates, F5 pruning/bloom, F7 ingest/Arrow, F8 plan cache, F9 FTS.
 
 | Capability | SQLite | rulite today |
 |---|---|---|
-| Query interface | ✅ SQL | 🟡 frame API only (canonical for agents); SQL → L3 📐 |
-| Row output (SELECT … rows) | ✅ | ❌ results are scalars / group arrays only |
+| Query interface | ✅ SQL | 🟡 frame API (canonical for agents) + Phase 5 (L3): SQL subset frontend (`rulite-sql`, sqlparser-rs) compiling down to the same frames/kernels — SELECT aggregates/filters/GROUP BY/ORDER BY/LIMIT, one inner equi-join, CREATE TABLE/INSERT/UPDATE/DELETE; everything outside the subset = typed UNSUPPORTED |
+| Row output (SELECT … rows) | ✅ | 🟡 Phase 5 (L3): row output for the SQL subset (projected columns over filtered single-table and joined rows, plus grouped/aggregate rows); the frame API itself still returns scalars / group arrays |
 | Aggregates COUNT/SUM | ✅ | ✅ measured, ~130–270× SQLite on 1M-row scans |
 | MIN/MAX | ✅ | ✅ Phase 1: genuine rul ReduceMin/ReduceMax programs; filtered MIN/MAX via masked-reduce programs (sentinel composition); empty selection → NULL, exact vs SQLite on 1M rows (harness Q6) |
 | AVG | ✅ | ✅ Phase 1: native composed frame — SUM+COUNT in one engine call, exact f64 semantics on integer-valued data; empty → NULL (harness Q7) |
@@ -34,7 +34,7 @@ F4 approx aggregates, F5 pruning/bloom, F7 ingest/Arrow, F8 plan cache, F9 FTS.
 | Filters | ✅ full expression language | ✅ comparison predicates on numeric columns (single-predicate fast paths); Phase 1: multi-predicate AND frames (incl. BETWEEN via Ge+Lt/Le) feeding COUNT/SUM/MIN/MAX/AVG, exact vs SQLite (harness Q9); Phase 2 (L1): TEXT equality + IN filters via dictionary codes feeding COUNT/SUM/MIN/MAX/AVG, exact vs SQLite (harness Q11/Q12); LIKE/substring/collation/case-insensitive ❌ by L1 design — clear UNSUPPORTED error, never a wrong result |
 | JOIN | ✅ all types | ✅ Phase 3 (L2): inner equi-join on one key column pair — glue hash join (build on the smaller side, joined row-index pairs, frame aggregates over gathered columns), exact vs SQLite on 1M rows incl. fan-out with duplicate keys on both sides and one-side-only keys dropped (harness Q15–Q17); outer/cross/multi-way/non-equality joins ❌ (out of L2 scope) |
 | Subqueries / CTE / set ops | ✅ | ❌ → post-L3 |
-| ORDER BY / LIMIT on rows | ✅ | ❌ (no row output); group arrays caller-sorted |
+| ORDER BY / LIMIT on rows | ✅ | 🟡 Phase 5 (L3): ORDER BY (cols/aliases/ordinals, ASC/DESC) + LIMIT/OFFSET over row, grouped and aggregate SQL output; frame-API group arrays still caller-sorted |
 | DISTINCT | ✅ | ✅ Phase 1: exact COUNT DISTINCT, hash-set glue kernel, exact vs SQLite on category and amount (harness Q8); approx distinct → F4 |
 | Window functions | ✅ | ❌ deferred post-L3 |
 | Scalar/date/string functions | ✅ large library | ❌ (TEXT equality/IN/GROUP BY/point only via L1 dictionary codes; no string function library) |
@@ -49,8 +49,8 @@ F4 approx aggregates, F5 pruning/bloom, F7 ingest/Arrow, F8 plan cache, F9 FTS.
 
 | Op | SQLite | rulite today |
 |---|---|---|
-| **C**reate | ✅ CREATE TABLE + INSERT row-by-row, transactional | ✅ Phase 4 (L4): create_table DDL (global DDL lock) + row-batch append API per table, committed as a new epoch; bulk load still available |
-| **R**ead | ✅ everything | ✅ for the shipped aggregate/point/range shapes (the product's strength) + Phase 2 TEXT equality/IN/GROUP BY/point-by-key + Phase 3 inner equi-join aggregates/GROUP BY over joined rows; ❌ general row retrieval |
+| **C**reate | ✅ CREATE TABLE + INSERT row-by-row, transactional | ✅ Phase 4 (L4): create_table DDL (global DDL lock) + row-batch append API per table, committed as a new epoch; bulk load still available; Phase 5 (L3): SQL CREATE TABLE + INSERT ... VALUES (multi-row) into the SQL frontend's catalog |
+| **R**ead | ✅ everything | ✅ for the shipped aggregate/point/range shapes (the product's strength) + Phase 2 TEXT equality/IN/GROUP BY/point-by-key + Phase 3 inner equi-join aggregates/GROUP BY over joined rows; 🟡 general row retrieval only via the Phase 5 (L3) SQL subset |
 | **U**pdate | ✅ in-place, any predicate | ✅ Phase 4 (L4): UPDATE via snapshot-rebuild commit — frame predicate shapes (single/multi-predicate AND) select rows, f64 assignments applied, new snapshot committed atomically as a new epoch; exact vs SQLite after every scripted step (bench tests) + harness Q19 |
 | **D**elete | ✅ any predicate + triggers/FK actions | ✅ Phase 4 (L4): DELETE via snapshot-rebuild commit with the same predicate shapes; exact vs SQLite after every scripted step + harness Q19; triggers/FK actions ❌ |
 
@@ -62,5 +62,7 @@ F4 approx aggregates, F5 pruning/bloom, F7 ingest/Arrow, F8 plan cache, F9 FTS.
   group-by/point via L1 dictionary codes and inner equi-join aggregates via L2).
 - CRUD: C ~80% (DDL + batch append; no single-row INSERT API), R ~60% (aggregates yes, rows no), U ~70%, D ~70% (snapshot-rebuild semantics, predicate shapes only) → a read-optimised analytics kernel that now persists and supports epoch-committed C/U/D. It is not yet a general OLTP database (no SQL frontend — L3 — and no row output).
 - The honest one-liner: **rulite already out-computes SQLite on its chosen terrain and
-  cannot yet replace SQLite where SQL or OLTP semantics are required — durability +
-  C/U/D via epoch commits landed in Phase 4 (L4).** Remaining closing item: L3 (SQL) per roadmap.
+  cannot yet replace SQLite where full SQL or OLTP semantics are required — durability +
+  C/U/D via epoch commits landed in Phase 4 (L4), and the L3 SQL subset frontend in
+  Phase 5 (exact vs SQLite on a 228-statement self-built suite).** Remaining gaps are
+  the post-L3 list (subqueries, OR, window functions, expressions, .db file format).
