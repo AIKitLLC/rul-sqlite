@@ -1,0 +1,38 @@
+{
+  "dataset": {
+    "docs": 100000,
+    "pageSize": 100,
+    "jsonlBytes": 11497068,
+    "generatedMs": 423.2
+  },
+  "baseline": {
+    "callsPerQuestion": 1000,
+    "bytesPerQuestion": 11497068,
+    "tokenProxyPerQuestion": 2874267,
+    "latencyMs": {
+      "q1": 108.37,
+      "q2": 75.71,
+      "q3": 73.95
+    }
+  },
+  "integrated": {
+    "materialiseMs": 116.4,
+    "callsPerQuestion": 1,
+    "bytesReturned": {
+      "q1": 1817,
+      "q2": 67,
+      "q3": 56
+    },
+    "latencyMs": {
+      "q1": 0.228,
+      "q2": 0.43,
+      "q3": 1.292
+    }
+  },
+  "checks": {
+    "q1_exact": true,
+    "q2_exact": true,
+    "q3_exact": true
+  },
+  "allExact": true
+}

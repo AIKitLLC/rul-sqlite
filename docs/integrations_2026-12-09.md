@@ -1,0 +1,166 @@
+# Integration paths with AI Kit products — map, prototype, measured verdict
+
+2026-12-09. Companion to `docs/market_and_studio_application_2026-12-09.md`
+(which scored the Studio candidates); this doc maps **all** realistic
+integration paths, then **prototypes the #1 path and measures it**
+(`integrations/booking-pilot/`). Governing rule throughout:
+**rul-sqlite holds derived, rebuildable snapshots only — D1 / the
+doc store stays the source of truth.** Scores: Impact / Effort / Fit
+(1–5), Priority = I + F − E (same convention as the market report).
+
+## Part 1 — Integration map
+
+| # | Path | Data flow | Host | I/E/F | Priority |
+|---|---|---|---|---|---|
+| 1 | **Dynamic App collection analytics via per-app dynamic MCP** (lumilink-be #7950) | App doc store (LP-17 JSON docs) → materialiser (single writer per collection table; numbers→f64, strings→dict codes, timestamps→epoch, + generated columns) → frame queries → `aggregate_<collection>` MCP tool → agents | Phase 1 sidecar on a Fleet computer; Phase 2 WASM inside the Worker | 5/4/5 | **6** |
+| 2 | **Fleet / agent telemetry store** (per Fleet computer) | Agent daemon appends tool-call / latency / token / outcome events → per-table column snapshots (one writer) → agents query own history by frames | Fleet native | 3/2/5 | 6 |
+| 3 | **Studio platform analytics** (usage events, ARCADE, PR/CI metrics) | Scheduled export from D1 → append-only column tables → dashboards/briefings query frames, prod D1 untouched | Fleet sidecar | 3/2/5 | 6 |
+| 4 | **Business-data snapshots from Google Sheets** (Ops Board, CFO Ledger, trackers) | Sheets export (scheduled/manual) → materialise tabs into columns → agents answer revenue-by-channel / deadline / pipeline questions from aggregates instead of pulling whole tabs into context | Fleet native | 3/2/4 | 5 |
+| 5 | **Browser WASM analytics inside Dynamic Apps** (C3) | Materialised collection snapshot (versioned) shipped to the browser → app dashboard widgets aggregate locally via the WASM module; offline, zero server query cost | Browser WASM | 4/3/4 | 5 |
+| 6 | **nexus-crm reporting snapshots** | D1 export (read-only) → columns → pipeline/revenue reporting frames. CRM OLTP stays in D1 — only derived reporting crosses over | Fleet sidecar | 3/3/4 | 4 |
+| 7 | **Public catalog pre-aggregation** (#7897) | Catalog source data → column snapshots in R2 → aggregate endpoints served by WASM in the Worker; D1 leaves the public read path | Worker WASM | 3/3/4 | 4 — **blocked**: catalog still has 0 public skills seeded |
+| 8 | Grok Bot / Slack digest aggregation | Monitoring events → aggregate before digest composition | Fleet native | 2/3/3 | 2 — **deferred (weak fit)** |
+| — | AGUL dynamic-app runtime | Not a separate path: AGUL-generated apps *are* Dynamic Apps — their agent-facing analytics is path 1, their in-app analytics is path 5 | — | — | folded into 1/5 |
+| — | NEBULA / 3D WASM products | — | — | — | **REJECTED** |
+
+**Why the weak fits are weak, plainly:**
+
+- *Slack/Grok digests (#8):* the digest bottleneck is **data
+  collection** (Slack is monitored indirectly via Gmail/Drive; there
+  is no direct Slack API) — not aggregation compute. The engine would
+  only speed the last mile of a pipeline whose cost sits elsewhere.
+- *NEBULA (#rejected):* the 3D pipeline is procedural particle
+  rendering; it has **no tabular query workload**. The only
+  contrived hook (FPS/render telemetry) is already path 2. No real
+  data path exists — do not force one.
+- *nexus-crm (#6) is deliberately read-only:* CRM state is OLTP and
+  multi-writer — exactly what rul-sqlite must not own today. Only
+  exported, rebuildable reporting snapshots qualify.
+
+**Ranking:** 1 (flagship — the only path that is a *product* feature
+for other people's agents/apps, and the one measured below) → 2/3
+(cheap dogfood that hardens the materialiser) → 4 → 5 → 6 → 7
+(blocked on seeding) → 8 deferred; AGUL folded; NEBULA rejected.
+
+**Measurable hypothesis for #1 (tested in Part 2):** today an agent
+answering an analytics question over an app collection must page the
+docs out (collection size ÷ page size tool calls), pull the full JSON
+payload into context, and do arithmetic in-context. The integrated
+path should cut **calls by ~1,000×**, **payload/tokens by
+~10³–10⁵×**, and **latency by ~10²×** at 100k docs — if the measured
+numbers land far below that, the path is marginal and should be
+re-scored.
+
+## Part 2 — Prototype: booking-app collection analytics (path 1)
+
+Prototype: `integrations/booking-pilot/bench.mjs` (Node 24, this VM).
+Raw results: `integrations/booking-pilot/results_2026-12-09.json`.
+
+**Corpus.** 100,000 booking docs (deterministic splitmix64 generator),
+JSONL on disk = the LP-17 doc-store shape:
+`{id, service (8 values), status (completed/cancelled/pending/no_show),
+amount_cents, duration_min, created_at (epoch, spread over 2026)}`.
+File size **11,497,068 bytes**. Money is integer cents → all sums
+exact in f64.
+
+**Baseline (today's agent path).** For *each* question the agent
+pages the whole collection at 100 docs/call (**1,000 calls**), parses
+every JSON doc, aggregates in JS. Latency = median of 3 full passes.
+Bytes = the full JSONL payload per question; token proxy =
+bytes/4 (**ESTIMATE** — a proxy for what the payload would cost in an
+LLM context, not a tokenizer count).
+
+**Integrated path.** A materialiser pass (single writer) projects
+the docs once into 9 columns: numbers→f64, `service`/`status`→
+dictionary codes, `created_at`→epoch f64, plus generated columns
+`month`, `svcMonth = service*12 + month` (composite group key), and
+`amount_completed` (amount if completed else 0 — the standard
+generated-column trick that turns "revenue by service by month" into
+one group-by frame). Columns load into the **pkg-node WASM build**
+(the production shape for Workers/browser), PK index on `id`.
+Questions are single frame calls; latency = median of 20.
+
+**Questions.** Q1 revenue by service by month (completed only);
+Q2 bookings by status; Q3 average `amount_cents` for
+status=completed.
+
+### Measured results
+
+| Metric | Q1 | Q2 | Q3 |
+|---|---|---|---|
+| Baseline latency (paged JSON, median of 3) | 108.37 ms | 75.71 ms | 73.95 ms |
+| Integrated latency (1 frame call, median of 20) | 0.228 ms | 0.430 ms | 1.292 ms |
+| **Latency improvement** | **~475×** | **~176×** | **~57×** |
+| Baseline tool calls | 1,000 | 1,000 | 1,000 |
+| Integrated tool calls | 1 | 1 | 1 |
+| Baseline bytes into agent context | 11,497,068 | 11,497,068 | 11,497,068 |
+| Integrated bytes returned | 1,817 | 67 | 56 |
+| **Payload reduction** | **~6,300×** | **~171,600×** | **~205,300×** |
+| Token proxy (bytes/4, ESTIMATE) | 2,874,267 → ~454 | 2,874,267 → ~17 | 2,874,267 → ~14 |
+
+Repeat runs put integrated Q3 at 0.79–1.29 ms (it pays the per-call
+program build+verify cost — the headroom the F8 plan cache, issue
+#8, removes) and materialisation at 116–240 ms. Baseline latencies
+varied 74–116 ms across runs. Multiples above use the committed run
+and are conservative within those ranges.
+
+**Correctness gate:** all three answers are **exact-equal** between
+the two paths (integer cents; Q3 compared on count, sum, and the
+derived average). The bench exits non-zero on any mismatch.
+
+**One-time cost & break-even.** Materialisation (parse + project +
+load + index) = **116–240 ms once per snapshot** for 100k docs. Each
+question then saves ~73–108 ms of latency versus the baseline pass,
+so the latency break-even is **~2–4 questions**. On the agent-facing
+metrics there is no break-even to wait for: the *first* question
+already avoids 999 calls and ~2.87M proxy tokens. In production the
+materialiser is incremental (append per doc write), so the one-time
+cost is a boot/rebuild cost, not a per-question tax.
+
+### Verdict
+
+**The improvement is STRONG — order-of-magnitude or better on every
+agent-facing metric:** calls 1,000→1 per question, payload
+~6,300×–205,000× smaller, latency ~57×–475× faster, at 100k docs —
+and the gap *widens* with collection size (baseline scales linearly
+in docs and payload; frame latency scales in columns touched, and
+the returned payload stays the size of the answer). This confirms
+the market report's C1 scoring with measurements, not estimates:
+the doc-paging path is not a slower version of the same thing, it is
+a different cost regime — the payload *is* the cost for agents.
+
+Caveats, plainly: the baseline is a local simulation (in-process
+paging, no network/MCP round-trips — real doc-tool calls would make
+the baseline *worse*, so these multiples are lower bounds on the
+call/latency side); the token figure is a bytes/4 proxy; and the
+prototype materialiser is a full rebuild — incremental append is
+designed (L4 epoch model) but not yet built.
+
+## Part 3 — Workers hosting path (reused measurements, not re-run)
+
+The Phase-2 host for path 1 is the same WASM module inside a
+Cloudflare Worker. From the production-WASM round
+(`docs/parallel_and_wasm_2026-12-09.md`, `wasm/README.md`) — **reused,
+not re-measured here**: the Workers example (aggregate / point /
+group-by routes) ran correctly on **local workerd** via
+`wrangler dev`; warm frame timings in Node at 1M rows were Q1
+0.814 ms and Q5 group-by 3.338 ms, with a 16.5 ms cold first call
+(per-call build+verify; F8 plan cache is the fix). Bundle:
+408.92 KiB / 130.19 KiB gzip by wrangler dry-run. A live Cloudflare
+deploy remains unverified (no account access authorised) — the
+hosting risk for path 1 Phase 2 is therefore *deployment*, not
+performance.
+
+## Recommended next integration step
+
+1. **Specify path 1 into lumilink-be #7950**: the
+   `aggregate_<collection>` tool contract proven here (filters →
+   filter frames, group_by → group-by frames incl. composite keys,
+   measures count/sum/avg; unmaterialised fields → `UNSUPPORTED`),
+   Phase-1 hosting = sidecar on a Fleet computer, booking app as
+   pilot, success criteria = the Part-2 metrics re-measured on the
+   real collection.
+2. **Dogfood path 2 (Fleet telemetry) in parallel** — cheapest way
+   to harden the materialiser + incremental append before the pilot.
+3. Land **F8 (plan cache)** early: it is the measured headroom on
+   every filter-frame call (Q3 above) in both native and WASM paths.
