@@ -1,0 +1,15 @@
+[package]
+name = "rul-sqlite"
+version = "0.1.0"
+edition = "2021"
+description = "A minimal columnar, SQLite-inspired query engine built on the rul binary language — honestly benchmarked against real SQLite"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rul = { git = "https://github.com/AIKitLLC/rul", rev = "ca578a4deca5d844305157a21fc932b7d67da54b" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
