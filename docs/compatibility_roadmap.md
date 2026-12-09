@@ -294,6 +294,27 @@ Acceptance: round-trip the 1M-row dataset rul-sqlite → Arrow IPC →
 rul-sqlite with exact equality; load a published Parquet dataset
 (e.g. a ClickBench partition) and reproduce its reference aggregate
 for one query exactly.
+**Phase 6 status (2026-12-09): SHIPPED** — new crate
+`rulite-interchange` (arrow/arrow-ipc/parquet 57.3): CSV ingest
+(header row, whole-column f64-vs-TEXT inference, malformed-row
+errors naming the 1-based row), JSONL ingest (flat numeric/string
+objects; missing field = error with line number, documented),
+Arrow IPC **file format** export/import (f64 = Float64, TEXT =
+Dictionary(UInt32, Utf8)), Parquet import AND export via the
+parquet crate's Arrow bridge. Every ingest lands via the normal
+Phase-4 writer path (`create_table` + `append`, epoch commits) —
+no side door. Acceptance (crate tests): (a) 1M-row events dataset
+rulite → Arrow IPC → rulite round-trip exact — table checksum
+(f64 bits + TEXT dictionaries), aggregates and spot rows;
+(b) CSV and JSONL loads of the same logical dataset reproduce
+rusqlite reference aggregates exactly; (c) Parquet fixture
+(written with the Rust parquet crate's Arrow writer — no pyarrow
+on this machine) aggregate exact vs rusqlite + export/import
+round-trip exact. Ingest throughput (1M rows, in-session, context
+not gated): CSV ~517k rows/s, Arrow IPC ~2.43M rows/s. The
+"published Parquet dataset" acceptance variant was met with a
+locally generated fixture instead of a downloaded ClickBench
+partition; no external dataset was fetched.
 
 **F9 — Full-text search over dictionary text** (SQLite FTS5) — I4 E3
 F4, score 5. L1 stores text as dictionary + codes; FTS adds an
@@ -368,4 +389,5 @@ epoch (test asserts).
 | L1 dictionary TEXT | done (Phase 2, 2026-12-09) | TEXT equality/IN/GROUP BY/point ✅ exact vs SQLite on 1M rows (harness Q11–Q14) + bench-crate edge tests (empty string, unicode, duplicate-heavy, missing values); LIKE/substring/collation/case-insensitive = typed UNSUPPORTED; sqllogictest statement counting deferred to L3 (no SQL frontend yet) |
 | L2 hash JOIN | done (Phase 3, 2026-12-09) | Inner equi-join (one key pair) ✅ exact vs SQLite on 1M rows (harness Q15–Q17) + bench-crate edge tests (cross-product pair multiset, one-side-only keys, empty sides); aggregates COUNT/SUM/MIN/MAX/AVG + GROUP BY over joined rows from either side ✅; outer/cross/multi-way/non-equality = out of scope by design |
 | L3 SQL parser subset | done (Phase 5, 2026-12-09) | SQL subset ✅ exact vs SQLite: self-built suite 228/228 positive statements (aggregates, numeric+TEXT filters, GROUP BY numeric/TEXT/multi-column, inner equi-join incl. fan-out, ORDER BY/LIMIT, DISTINCT, empty-table/empty-selection edges) + 24/24 out-of-subset statements returning typed UNSUPPORTED; sqllogictest corpus run still separately gated on Tony's confirmation (subset-applicable counting discharged: 228 applicable / 228 passed) |
+| F7 data interchange | done (Phase 6, 2026-12-09) | CSV/JSONL ingest ✅ (row-numbered errors; JSONL missing field = error), Arrow IPC file-format import/export ✅ 1M-row round-trip bit-exact incl. TEXT dictionaries, Parquet import+export ✅ fixture aggregate exact vs SQLite; ingest via normal store writer path only |
 | L4 persistence/transactions | done (Phase 4, 2026-12-09) (file-format compat = separate Tony decision, still not implied) | Persistence ✅ (manifest + crash-safe epoch commits, kill -9 20/20), transactions 🟡 atomic epoch commits (no rollback API), CRUD C ✅ (DDL + batch append), U/D ✅ via snapshot-rebuild commits exact vs SQLite (harness Q18–Q20 + bench-crate scripted tests); FK existence checked at commit |

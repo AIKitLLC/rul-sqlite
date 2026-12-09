@@ -1,4 +1,4 @@
-# rulite vs SQLite — feature matrix (2026-12-09; updated same day for Phase 1, Phase 2/L1, Phase 3/L2, Phase 4/L4 and Phase 5/L3)
+# rulite vs SQLite — feature matrix (2026-12-09; updated same day for Phase 1, Phase 2/L1, Phase 3/L2, Phase 4/L4, Phase 5/L3 and Phase 6/F7)
 
 Status key: ✅ shipped & measured · 🟡 partial / by composition · 📐 designed, not built · ❌ absent.
 Roadmap refs: L1 TEXT-dict, L2 hash JOIN, L3 SQL frontend, L4 persistence/transactions
@@ -17,6 +17,7 @@ F4 approx aggregates, F5 pruning/bloom, F7 ingest/Arrow, F8 plan cache, F9 FTS.
 | Constraints (PK/FK/UNIQUE/CHECK/NOT NULL) | ✅ enforced | 🟡 Phase 4 (L4): cross-table FK existence checked at commit against the commit epoch, violation aborts the commit unpublished; PK/UNIQUE/CHECK/NOT NULL still ❌ (PK ordering only, by index construction) |
 | Compression | ❌ (page-level via extensions) | ❌ → F1 (codecs per tile) |
 | Backup / vacuum / incremental blob IO | ✅ | ❌ |
+| Data interchange (ingest/export) | 🟡 (.import/.dump, no Arrow/Parquet core) | ✅ Phase 6 (F7): `rulite-interchange` — CSV + JSONL ingest (row-numbered errors), Arrow IPC file-format import/export (1M-row round-trip bit-exact), Parquet import + export; all ingest via the normal store writer/epoch path; CSV ~517k rows/s, Arrow IPC ~2.43M rows/s ingest (1M rows, in-session) |
 | File-format compatibility (.db) | — | ❌ separate Tony decision, not implied by L4 |
 | In-browser storage | 🟡 via sqlite-wasm + OPFS | ✅ WASM + IndexedDB column buffers (demo verified live) |
 | Concurrency model | ✅ 1 writer/DB (WAL: + parallel readers) | ✅ Phase 4 (L4): 1 writer **per table** (same-table writers queue on the table mutex, different tables concurrent), readers pin an epoch and are never blocked; multi-table commits lock in increasing table-id order and publish one global epoch; tested (no lost appends, no torn cross-table reads) |
