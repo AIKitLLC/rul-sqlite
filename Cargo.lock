@@ -161,11 +161,49 @@ version = "1.2.0"
 source = "git+https://github.com/AIKitLLC/rul?rev=ca578a4deca5d844305157a21fc932b7d67da54b#ca578a4deca5d844305157a21fc932b7d67da54b"
 
 [[package]]
-name = "rul-sqlite"
+name = "rulite-bench"
+version = "0.1.0"
+dependencies = [
+ "rulite-engine",
+ "rusqlite",
+]
+
+[[package]]
+name = "rulite-columns"
+version = "0.1.0"
+
+[[package]]
+name = "rulite-engine"
+version = "0.1.0"
+dependencies = [
+ "rulite-columns",
+ "rulite-frames",
+ "rulite-index",
+ "rulite-kernels",
+ "rulite-rul",
+]
+
+[[package]]
+name = "rulite-frames"
+version = "0.1.0"
+
+[[package]]
+name = "rulite-index"
+version = "0.1.0"
+dependencies = [
+ "rulite-columns",
+]
+
+[[package]]
+name = "rulite-kernels"
+version = "0.1.0"
+
+[[package]]
+name = "rulite-rul"
 version = "0.1.0"
 dependencies = [
  "rul",
- "rusqlite",
+ "rulite-frames",
 ]
 
 [[package]]

@@ -1,8 +1,9 @@
 //! parallel_bench — measurement harness for docs/parallel_and_wasm_2026-12-09.md.
 //!
-//! NOT part of the product. It reuses the same query->rul-program machinery
-//! as src/main.rs (copied, trimmed: no clustered layout, no column files) to
-//! measure two different things that are often confused:
+//! NOT part of the product. It uses the same modular engine crates as
+//! the main harness (rulite-frames / rulite-rul / rulite-kernels /
+//! rulite-index via the rulite-engine facade) to measure two different
+//! things that are often confused:
 //!
 //!   Part A (intra-query): ONE query, single-core vs rul MultiCore vs a
 //!   chunked std::thread glue group-by, at 1M / 4M / 16M rows.
@@ -12,268 +13,23 @@
 //!   SQLite: N connections on one WAL DB file. rul-sqlite: N threads over
 //!   shared in-memory columns + the v2 PK index.
 //!
-//! Select part with PARBENCH_PART=a|b (default: all). All datasets use the
-//! same splitmix64 seed and integer-valued data as the main harness, so
-//! every SUM is exact in f64 and results are checked for exact equality.
+//! Select part with PARBENCH_PART=a|b (default: all). All datasets use
+//! the same splitmix64 seed and integer-valued data as the main harness,
+//! so every SUM is exact in f64 and results are checked for exact
+//! equality. (Shared timing helpers come from the rulite-bench lib;
+//! its median_time warms up 3× — the pre-refactor copy in this file
+//! warmed up 2×. Warmup count only; no measurement semantics changed.)
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rul::bytecode::{ExecPolicy, Opcode, RulProgram, ScheduleHint, TypeLane, CAP_NONE};
-use rul::engine::{execute_tier2_fused, RuntimeValue};
-use rul::transpiler::SymbolicGraphBuilder;
+use rulite_bench::{fmt_ms, median_time};
+use rulite_engine::{
+    build_pk_index, build_program, gen_dataset, group_by_parallel, group_by_single_pass,
+    inputs_for, run_scalar, Dataset, Pred, Query, SplitMix64,
+};
 use rusqlite::{params, Connection, OpenFlags};
-
-// ---------------------------------------------------------------------------
-// Data generation (same as src/main.rs)
-// ---------------------------------------------------------------------------
-
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-}
-
-const SEED: u64 = 0xA17_5EED_0000_0001;
-
-struct Dataset {
-    n: usize,
-    id: Vec<f64>,
-    category: Vec<f64>,
-    amount: Vec<f64>,
-}
-
-fn gen_dataset(n: usize) -> Dataset {
-    let mut rng = SplitMix64(SEED);
-    let mut id = Vec::with_capacity(n);
-    let mut category = Vec::with_capacity(n);
-    let mut amount = Vec::with_capacity(n);
-    for i in 0..n {
-        id.push(i as f64);
-        category.push((rng.next_u64() % 16) as f64);
-        amount.push((1 + rng.next_u64() % 10_000) as f64);
-    }
-    Dataset { n, id, category, amount }
-}
-
-// ---------------------------------------------------------------------------
-// Query -> rul program machinery (copied from src/main.rs, trimmed)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pred {
-    Gt,
-    #[allow(dead_code)]
-    Lt,
-    #[allow(dead_code)]
-    Eq,
-}
-
-#[derive(Clone, Debug)]
-enum Query {
-    SumAll { value_col: usize },
-    FilterAgg { filter_col: usize, pred: Pred, thr: f64, count: bool },
-    GroupAgg { group: f64, count: bool },
-}
-
-fn sched_mc() -> ScheduleHint {
-    ScheduleHint { fusion_group: 1, policy: ExecPolicy::MultiCore }
-}
-
-fn layout(q: &Query) -> Vec<usize> {
-    match *q {
-        Query::SumAll { value_col } => vec![value_col],
-        Query::FilterAgg { filter_col, .. } => {
-            if filter_col == 2 { vec![2] } else { vec![filter_col, 2] }
-        }
-        Query::GroupAgg { .. } => vec![1, 2],
-    }
-}
-
-fn arena_of(q: &Query, dataset_col: usize) -> u32 {
-    layout(q).iter().position(|&c| c == dataset_col).expect("col in layout") as u32
-}
-
-fn builder(n: u32, ncols: usize, mc: bool) -> (SymbolicGraphBuilder, ScheduleHint) {
-    let mut b = SymbolicGraphBuilder::new(CAP_NONE);
-    for _ in 0..ncols {
-        b.add_arena(n, TypeLane::F64X8, false);
-    }
-    let s = if mc { sched_mc() } else { ScheduleHint::fused_simd(1) };
-    (b, s)
-}
-
-fn input(b: &mut SymbolicGraphBuilder, label: &str, arena: u32, s: ScheduleHint) {
-    b.emit_arena_input(label, arena, 1, s).expect("arena input");
-}
-
-fn build_program(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Option<RulProgram>) {
-    let n32 = n as u32;
-    let wrap = |p: RulProgram, count: bool| if count { (None, Some(p)) } else { (Some(p), None) };
-    match *q {
-        Query::SumAll { value_col } => {
-            let (mut b, s) = builder(n32, layout(q).len(), mc);
-            input(&mut b, "$v", arena_of(q, value_col), s);
-            b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$v", s).expect("reduce");
-            (Some(b.finish("$sum").expect("finish")), None)
-        }
-        Query::FilterAgg { filter_col, pred, thr, count } => {
-            let (mut b, s) = builder(n32, layout(q).len(), mc);
-            input(&mut b, "$f", arena_of(q, filter_col), s);
-            if filter_col != 2 {
-                input(&mut b, "$amt", arena_of(q, 2), s);
-            }
-            b.emit_const_f64("$thr", thr, s).expect("const");
-            let op = match pred { Pred::Gt => Opcode::CmpGt, Pred::Lt => Opcode::CmpLt, Pred::Eq => Opcode::CmpEq };
-            b.emit_binary_op("$m", op, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp");
-            let val_sym = if filter_col == 2 { "$f" } else { "$amt" };
-            if count {
-                b.emit_const_f64("$one", 1.0, s).expect("one");
-                b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", "$one", s).expect("sel");
-            } else {
-                b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", val_sym, s).expect("sel");
-            }
-            b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
-            wrap(b.finish("$sum").expect("finish"), count)
-        }
-        Query::GroupAgg { group, count } => {
-            let (mut b, s) = builder(n32, layout(q).len(), mc);
-            input(&mut b, "$cat", arena_of(q, 1), s);
-            input(&mut b, "$amt", arena_of(q, 2), s);
-            b.emit_const_f64("$g", group, s).expect("g");
-            b.emit_binary_op("$m", Opcode::CmpEq, TypeLane::MASKX8, "$cat", "$g", s).expect("cmp");
-            if count {
-                b.emit_const_f64("$one", 1.0, s).expect("one");
-                b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", "$one", s).expect("sel");
-            } else {
-                b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", "$amt", s).expect("sel");
-            }
-            b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
-            wrap(b.finish("$sum").expect("finish"), count)
-        }
-    }
-}
-
-fn run_scalar(prog: &RulProgram, inputs: &[&[f64]]) -> f64 {
-    let rep = execute_tier2_fused(prog, inputs).expect("rul tier2 execution");
-    match rep.output {
-        RuntimeValue::Scalar(v) => v,
-        other => panic!("expected scalar output, got {other:?}"),
-    }
-}
-
-fn inputs_for<'a>(q: &Query, ds: &'a Dataset) -> Vec<&'a [f64]> {
-    let cols: Vec<&'a [f64]> = vec![&ds.id, &ds.category, &ds.amount];
-    layout(q).iter().map(|&ci| cols[ci]).collect()
-}
-
-// ---------------------------------------------------------------------------
-// Group-by: v3 single-pass glue + a chunked parallel prototype
-// ---------------------------------------------------------------------------
-
-fn group_by_single_pass(cat_u8: &[u8], amount: &[f64]) -> ([i64; 16], [f64; 16]) {
-    let mut counts = [0i64; 16];
-    let mut sums = [0f64; 16];
-    for (i, &a) in amount.iter().enumerate() {
-        let g = cat_u8[i] as usize;
-        counts[g] += 1;
-        sums[g] += a;
-    }
-    (counts, sums)
-}
-
-/// PROTOTYPE ONLY (measurement, not production code): split both columns
-/// into `threads` contiguous chunks, each thread accumulates private
-/// [16] count/sum arrays, then merge. Exactness holds because all sums
-/// are integer-valued f64 < 2^53.
-fn group_by_parallel(cat_u8: &[u8], amount: &[f64], threads: usize) -> ([i64; 16], [f64; 16]) {
-    let n = amount.len();
-    let chunk = n.div_ceil(threads);
-    let partials: Vec<([i64; 16], [f64; 16])> = std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for t in 0..threads {
-            let lo = t * chunk;
-            if lo >= n {
-                break;
-            }
-            let hi = ((t + 1) * chunk).min(n);
-            let c = &cat_u8[lo..hi];
-            let a = &amount[lo..hi];
-            handles.push(s.spawn(move || group_by_single_pass(c, a)));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    let mut counts = [0i64; 16];
-    let mut sums = [0f64; 16];
-    for (pc, ps) in partials {
-        for g in 0..16 {
-            counts[g] += pc[g];
-            sums[g] += ps[g];
-        }
-    }
-    (counts, sums)
-}
-
-// ---------------------------------------------------------------------------
-// PK index (v2 glue, point lookups only here)
-// ---------------------------------------------------------------------------
-
-struct PkIndex {
-    ids: Vec<f64>,
-    amounts: Vec<f64>,
-}
-
-fn build_pk_index(ds: &Dataset) -> PkIndex {
-    let mut order: Vec<usize> = (0..ds.n).collect();
-    order.sort_by(|&a, &b| ds.id[a].partial_cmp(&ds.id[b]).unwrap());
-    let ids: Vec<f64> = order.iter().map(|&i| ds.id[i]).collect();
-    let amounts: Vec<f64> = order.iter().map(|&i| ds.amount[i]).collect();
-    PkIndex { ids, amounts }
-}
-
-impl PkIndex {
-    fn point(&self, target: f64) -> Option<f64> {
-        self.ids
-            .binary_search_by(|v| v.partial_cmp(&target).unwrap())
-            .ok()
-            .map(|i| self.amounts[i])
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Timing helpers
-// ---------------------------------------------------------------------------
-
-fn median_time<F: FnMut()>(reps: usize, mut f: F) -> Duration {
-    for _ in 0..2 {
-        f();
-    }
-    let mut times: Vec<Duration> = Vec::with_capacity(reps);
-    for _ in 0..reps {
-        let t = Instant::now();
-        f();
-        times.push(t.elapsed());
-    }
-    times.sort();
-    times[times.len() / 2]
-}
-
-fn fmt_ms(d: Duration) -> String {
-    if d.as_micros() >= 1000 {
-        format!("{:.3} ms", d.as_secs_f64() * 1000.0)
-    } else if d.as_nanos() >= 1000 {
-        format!("{} µs", d.as_micros())
-    } else {
-        format!("{} ns", d.as_nanos())
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Part A — intra-query scaling
@@ -282,7 +38,7 @@ fn fmt_ms(d: Duration) -> String {
 fn part_a() {
     println!("\n==== PART A: intra-query scaling (one query; medians) ====");
     for &n in &[1_000_000usize, 4_000_000, 16_000_000] {
-        let ds = gen_dataset(n);
+        let ds: Dataset = gen_dataset(n);
         let cat_u8: Vec<u8> = ds.category.iter().map(|&v| v as u8).collect();
 
         // Q1 = COUNT+SUM as two rul programs (count = amount>0 count prog).
@@ -296,8 +52,8 @@ fn part_a() {
         let p_sum_mc = p_sum_mc.unwrap();
         let (_, p_cnt_mc) = build_program(n, &q_cnt, true);
         let p_cnt_mc = p_cnt_mc.unwrap();
-        let inp_sum = inputs_for(&q_sum, &ds);
-        let inp_cnt = inputs_for(&q_cnt, &ds);
+        let inp_sum = inputs_for(&q_sum, &ds, None);
+        let inp_cnt = inputs_for(&q_cnt, &ds, None);
 
         // correctness vs plain Rust reference
         let ref_sum: f64 = ds.amount.iter().sum();
@@ -323,7 +79,7 @@ fn part_a() {
         );
 
         // Q5 group-by: rul 32 programs (16 sum + 16 count), single vs MC.
-        let mk_progs = |mc: bool| -> Vec<(RulProgram, RulProgram)> {
+        let mk_progs = |mc: bool| -> Vec<(rulite_engine::RulProgram, rulite_engine::RulProgram)> {
             (0..16)
                 .map(|g| {
                     let qs = Query::GroupAgg { group: g as f64, count: false };
@@ -336,8 +92,8 @@ fn part_a() {
         };
         let progs_1 = mk_progs(false);
         let progs_mc = mk_progs(true);
-        let inp5 = inputs_for(&Query::GroupAgg { group: 0.0, count: false }, &ds);
-        let run32 = |progs: &Vec<(RulProgram, RulProgram)>| {
+        let inp5 = inputs_for(&Query::GroupAgg { group: 0.0, count: false }, &ds, None);
+        let run32 = |progs: &Vec<(rulite_engine::RulProgram, rulite_engine::RulProgram)>| {
             for (ps, pc) in progs {
                 std::hint::black_box(run_scalar(ps, &inp5));
                 std::hint::black_box(run_scalar(pc, &inp5));

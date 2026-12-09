@@ -1,0 +1,9 @@
+[package]
+name = "rulite-index"
+version = "0.1.0"
+edition = "2021"
+description = "rul-sqlite v2 PK sorted-array index: build, binary-search point lookup, range bounds."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rulite-columns = { path = "../columns" }

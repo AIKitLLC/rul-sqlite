@@ -1,0 +1,6 @@
+[package]
+name = "rulite-kernels"
+version = "0.1.0"
+edition = "2021"
+description = "rul-sqlite glue compute kernels over raw slices: single-pass and threaded group-by."
+license = "MIT OR Apache-2.0"

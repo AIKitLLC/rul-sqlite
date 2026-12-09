@@ -1,0 +1,10 @@
+[package]
+name = "rulite-bench"
+version = "0.1.0"
+edition = "2021"
+description = "rul-sqlite benchmark harness binaries (rul-sqlite, parallel_bench). The ONLY crate that depends on rusqlite/SQLite."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rulite-engine = { path = "../engine" }
+rusqlite = { workspace = true }

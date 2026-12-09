@@ -1,0 +1,10 @@
+[package]
+name = "rulite-rul"
+version = "0.1.0"
+edition = "2021"
+description = "The ONLY native crate that depends on rul: frame->rul program translation, verify, Tier-2 execute wrappers, MultiCore gate."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rul = { workspace = true }
+rulite-frames = { path = "../frames" }

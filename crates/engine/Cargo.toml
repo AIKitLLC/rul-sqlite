@@ -1,0 +1,13 @@
+[package]
+name = "rulite-engine"
+version = "0.1.0"
+edition = "2021"
+description = "rul-sqlite thin facade: composes frames/columns/index/kernels/rul-adapter into the query API the harness and agents call."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rulite-frames = { path = "../frames" }
+rulite-columns = { path = "../columns" }
+rulite-index = { path = "../index" }
+rulite-kernels = { path = "../kernels" }
+rulite-rul = { path = "../rul-adapter" }
