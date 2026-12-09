@@ -7,4 +7,5 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 rulite-engine = { path = "../engine" }
+rulite-store = { path = "../store" }
 rusqlite = { workspace = true }

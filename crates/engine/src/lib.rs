@@ -20,6 +20,7 @@ pub use rulite_columns::{
     ClusteredDataset, Dataset, Dictionary, JoinDataset, SplitMix64, TextColumn, TextDataset, SEED,
 };
 pub use rulite_index::PkIndex;
+pub use rulite_store::{ColKind, Column, ColumnBatch, ColumnDef, ForeignKey, Reader as StoreReader, Store, TableData};
 pub use rulite_frames::{Agg, Frame, Pred, Query, COL_CITY, COL_STATUS};
 pub use rulite_index::{build_code_index, build_pk_index, CodeIndex};
 pub use rulite_kernels::{categories_u8, group_by_parallel, group_by_single_pass};

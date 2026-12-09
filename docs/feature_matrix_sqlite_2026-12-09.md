@@ -1,4 +1,4 @@
-# rulite vs SQLite — feature matrix (2026-12-09; updated same day for Phase 1, Phase 2/L1 and Phase 3/L2)
+# rulite vs SQLite — feature matrix (2026-12-09; updated same day for Phase 1, Phase 2/L1, Phase 3/L2 and Phase 4/L4)
 
 Status key: ✅ shipped & measured · 🟡 partial / by composition · 📐 designed, not built · ❌ absent.
 Roadmap refs: L1 TEXT-dict, L2 hash JOIN, L3 SQL frontend, L4 persistence/transactions
@@ -9,17 +9,17 @@ F4 approx aggregates, F5 pruning/bloom, F7 ingest/Arrow, F8 plan cache, F9 FTS.
 
 | Capability | SQLite | rulite today |
 |---|---|---|
-| Durable on-disk database | ✅ single .db file, ACID | ❌ RAM-resident snapshots; raw .f64 column files only, no manifest/crash safety → L4 📐 |
-| Transactions / rollback | ✅ full ACID | ❌ → L4 📐 (commit epoch design) |
-| WAL / crash recovery | ✅ | ❌ → L4 |
+| Durable on-disk database | ✅ single .db file, ACID | ✅ Phase 4 (L4): per-table column files + MANIFEST (tables/columns/row counts/epoch, per-column checksums), crash-safe commit (temp files → fsync → atomic manifest rename → dir fsync); kill -9 mid-commit recovery 20/20 rounds consistent |
+| Transactions / rollback | ✅ full ACID | 🟡 Phase 4 (L4): atomic epoch commits (single- and multi-table, one epoch published after all swaps); no rollback/abort API beyond failed-commit-no-publish (incl. FK-check aborts) |
+| WAL / crash recovery | ✅ | 🟡 Phase 4 (L4): no WAL by design — immutable epoch files + atomic manifest rename; recovery = open latest manifest, checksums verified on open; kill -9 tested 20/20 |
 | Data types | ✅ INTEGER/REAL/TEXT/BLOB/NULL + type affinity | 🟡 f64 + TEXT: Phase 2 (L1) dictionary-encoded TEXT (unique strings once + f64 code column, SoA/SIMD layout preserved); BLOB/NULL ❌, vectors → F2 |
 | Indexes | ✅ B-tree, unique, partial, expression, multi-column | 🟡 one sorted-PK array index per table + zone maps (arena-0) → F5 generalises |
-| Constraints (PK/FK/UNIQUE/CHECK/NOT NULL) | ✅ enforced | ❌ (PK ordering only, by index construction) |
+| Constraints (PK/FK/UNIQUE/CHECK/NOT NULL) | ✅ enforced | 🟡 Phase 4 (L4): cross-table FK existence checked at commit against the commit epoch, violation aborts the commit unpublished; PK/UNIQUE/CHECK/NOT NULL still ❌ (PK ordering only, by index construction) |
 | Compression | ❌ (page-level via extensions) | ❌ → F1 (codecs per tile) |
 | Backup / vacuum / incremental blob IO | ✅ | ❌ |
 | File-format compatibility (.db) | — | ❌ separate Tony decision, not implied by L4 |
 | In-browser storage | 🟡 via sqlite-wasm + OPFS | ✅ WASM + IndexedDB column buffers (demo verified live) |
-| Concurrency model | ✅ 1 writer/DB (WAL: + parallel readers) | 📐 designed 1 writer **per table** + lock-free snapshot readers (L4); today: read-only snapshots, parallel readers ✅ measured |
+| Concurrency model | ✅ 1 writer/DB (WAL: + parallel readers) | ✅ Phase 4 (L4): 1 writer **per table** (same-table writers queue on the table mutex, different tables concurrent), readers pin an epoch and are never blocked; multi-table commits lock in increasing table-id order and publish one global epoch; tested (no lost appends, no torn cross-table reads) |
 
 ## Compute
 
@@ -49,19 +49,18 @@ F4 approx aggregates, F5 pruning/bloom, F7 ingest/Arrow, F8 plan cache, F9 FTS.
 
 | Op | SQLite | rulite today |
 |---|---|---|
-| **C**reate | ✅ CREATE TABLE + INSERT row-by-row, transactional | 🟡 bulk load only: build/load whole columns (native files, WASM add_column, JS materialiser); no row INSERT API, no schema DDL |
+| **C**reate | ✅ CREATE TABLE + INSERT row-by-row, transactional | ✅ Phase 4 (L4): create_table DDL (global DDL lock) + row-batch append API per table, committed as a new epoch; bulk load still available |
 | **R**ead | ✅ everything | ✅ for the shipped aggregate/point/range shapes (the product's strength) + Phase 2 TEXT equality/IN/GROUP BY/point-by-key + Phase 3 inner equi-join aggregates/GROUP BY over joined rows; ❌ general row retrieval |
-| **U**pdate | ✅ in-place, any predicate | ❌ snapshots are immutable — update = rebuild & swap a snapshot (works for derived data, not OLTP) → L4 epoch commits |
-| **D**elete | ✅ any predicate + triggers/FK actions | ❌ same as Update: only whole-snapshot replacement |
+| **U**pdate | ✅ in-place, any predicate | ✅ Phase 4 (L4): UPDATE via snapshot-rebuild commit — frame predicate shapes (single/multi-predicate AND) select rows, f64 assignments applied, new snapshot committed atomically as a new epoch; exact vs SQLite after every scripted step (bench tests) + harness Q19 |
+| **D**elete | ✅ any predicate + triggers/FK actions | ✅ Phase 4 (L4): DELETE via snapshot-rebuild commit with the same predicate shapes; exact vs SQLite after every scripted step + harness Q19; triggers/FK actions ❌ |
 
 ## Coverage estimate (rough, labelled as estimate — not measured)
 
-- Storage: ~20% of SQLite's surface (the read-side structures exist; durability stack is design-only).
+- Storage: ~45% of SQLite's surface (Phase 4/L4: durability stack shipped — manifest, crash-safe epoch commits, recovery-on-open; still no .db format, no WAL, no backup/vacuum).
 - Compute: ~40% overall — but ~90% of the narrow agent-analytics shapes it targets
   (scan/filter/aggregate/group-by/point on numeric data, now incl. TEXT equality/IN/
   group-by/point via L1 dictionary codes and inner equi-join aggregates via L2).
-- CRUD: C ~40% (bulk only), R ~60% (aggregates yes, rows no), U 0%, D 0% → not yet a
-  general CRUD database. It is, today, a read-optimised analytics kernel with bulk load.
+- CRUD: C ~80% (DDL + batch append; no single-row INSERT API), R ~60% (aggregates yes, rows no), U ~70%, D ~70% (snapshot-rebuild semantics, predicate shapes only) → a read-optimised analytics kernel that now persists and supports epoch-committed C/U/D. It is not yet a general OLTP database (no SQL frontend — L3 — and no row output).
 - The honest one-liner: **rulite already out-computes SQLite on its chosen terrain and
-  cannot yet replace SQLite anywhere CRUD + durability are required.** Closing order:
-  L4 (durability + U/D via epoch commits) → L1 (TEXT) → L2 (JOIN) → L3 (SQL) per roadmap.
+  cannot yet replace SQLite where SQL or OLTP semantics are required — durability +
+  C/U/D via epoch commits landed in Phase 4 (L4).** Remaining closing item: L3 (SQL) per roadmap.
