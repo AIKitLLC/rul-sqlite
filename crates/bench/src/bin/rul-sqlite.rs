@@ -698,7 +698,7 @@ fn main() {
         std::hint::black_box(tengine.text_eq_agg(COL_CITY, &probe_city, Agg::Count));
         std::hint::black_box(tengine.text_eq_agg(COL_CITY, &probe_city, Agg::Sum));
     }));
-    add("Q13 text group-by city", "SQLite (single pass)", median_time(11, || {
+    add("Q13 text group-by city", "SQLite (index-ordered scan, per EXPLAIN)", median_time(11, || {
         let mut st = tconn.prepare_cached("SELECT city, COUNT(*), SUM(amount) FROM events_text GROUP BY city ORDER BY city").expect("prep");
         let v: Vec<(String, i64, f64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).expect("q").collect::<Result<_, _>>().expect("rows");
         std::hint::black_box(v);
