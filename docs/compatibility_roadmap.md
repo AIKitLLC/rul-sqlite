@@ -19,6 +19,13 @@ programs / glue kernels → results.
   change that regresses the frame-path benchmarks (Q1–Q5, Q4-diag) by
   >3% in the harness does not merge. Compatibility lives in layers
   *around* the core, not inside its hot loops.
+- **Benchmark gate (standing rule, Tony 2026-12-09):** after every
+  L-series or F-series feature, the benchmark documentation and the
+  competitor comparison are re-run and updated — comparison doc
+  committed, Pages site tables refreshed, delta commented on the
+  feature's issue — before the issue may be closed. The full
+  procedure is `docs/benchmark_protocol.md`; the tooling is
+  `scripts/bench_compare/`.
 
 ## Layers, in implementation order (value ÷ cost)
 
