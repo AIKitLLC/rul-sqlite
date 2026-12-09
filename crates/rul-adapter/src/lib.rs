@@ -13,7 +13,17 @@
 
 use rul::bytecode::{ExecPolicy, Opcode, ScheduleHint, TypeLane, CAP_NONE};
 use rul::engine::execute_tier2_fused;
-use rulite_frames::{arena_of, layout, Pred, Query};
+use rulite_frames::{arena_of, layout, Agg, Pred, Query};
+
+/// Sentinel magnitude for masked MIN/MAX (Phase 1). rul has ReduceMin/
+/// ReduceMax opcodes but no general `Select` (only `SelectZero`), so a
+/// filtered MIN is built as `ReduceMin(SelectZero(m, v) + SelectZero(!m
+/// as mask, SENTINEL))`: excluded rows contribute +SENTINEL (for MIN)
+/// or −SENTINEL (for MAX) and never win, selected rows contribute
+/// exactly their value (+0). Exact for |value| < SENTINEL; the
+/// benchmark data is ≤ 1e4. Emptiness is decided by the paired COUNT
+/// program, never by comparing against the sentinel.
+pub const MINMAX_SENTINEL: f64 = 1e300;
 
 pub use rul::bytecode::RulProgram;
 pub use rul::engine::ArenaZoneMap;
@@ -67,12 +77,145 @@ fn input(b: &mut rul::transpiler::SymbolicGraphBuilder, label: &str, arena: u32,
     b.emit_arena_input(label, arena, 1, s).expect("arena input");
 }
 
+/// Emit a comparison mask `label = col_sym <pred> thr_sym`. Ge/Le have
+/// no rul opcode: they are composed as MaskOr(CmpGt, CmpEq) /
+/// MaskOr(CmpLt, CmpEq) — two extra nodes per predicate (upstream gap:
+/// no CmpGe/CmpLe, no column MaskNot to derive them by negation).
+fn emit_cmp(
+    b: &mut rul::transpiler::SymbolicGraphBuilder,
+    label: &str,
+    pred: Pred,
+    col_sym: &str,
+    thr_sym: &str,
+    s: ScheduleHint,
+) {
+    let op = match pred {
+        Pred::Gt => Opcode::CmpGt,
+        Pred::Lt => Opcode::CmpLt,
+        Pred::Eq => Opcode::CmpEq,
+        Pred::Ge | Pred::Le => {
+            let strict = if pred == Pred::Ge { Opcode::CmpGt } else { Opcode::CmpLt };
+            let a = format!("{label}_s");
+            let e = format!("{label}_e");
+            b.emit_binary_op(&a, strict, TypeLane::MASKX8, col_sym, thr_sym, s).expect("cmp strict");
+            b.emit_binary_op(&e, Opcode::CmpEq, TypeLane::MASKX8, col_sym, thr_sym, s).expect("cmp eq");
+            b.emit_binary_op(label, Opcode::MaskOr, TypeLane::MASKX8, &a, &e, s).expect("mask or");
+            return;
+        }
+    };
+    b.emit_binary_op(label, op, TypeLane::MASKX8, col_sym, thr_sym, s).expect("cmp");
+}
+
+/// Which reduction tail a reduce program ends in.
+#[derive(Clone, Copy, PartialEq)]
+enum Tail {
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
+/// Build ONE reduce program: arenas for `layout_cols`, inputs, the AND
+/// of all predicate masks, then the requested reduction tail over the
+/// amount column. Rebuilt per tail because a rul program has exactly
+/// one scalar output.
+fn build_masked_reduce(
+    n: u32,
+    layout_cols: &[usize],
+    preds: &[(usize, Pred, f64)],
+    tail: Tail,
+    mc: bool,
+) -> RulProgram {
+    let (mut b, s) = builder(n, layout_cols.len(), mc);
+    let sym = |col: usize| format!("$in{col}");
+    for (arena, &col) in layout_cols.iter().enumerate() {
+        input(&mut b, &sym(col), arena as u32, s);
+    }
+    let mut mask: Option<String> = None;
+    for (i, &(col, pred, thr)) in preds.iter().enumerate() {
+        let t = format!("$t{i}");
+        b.emit_const_f64(&t, thr, s).expect("thr const");
+        let m = format!("$m{i}");
+        emit_cmp(&mut b, &m, pred, &sym(col), &t, s);
+        mask = Some(match mask {
+            None => m,
+            Some(prev) => {
+                let a = format!("$mand{i}");
+                b.emit_binary_op(&a, Opcode::MaskAnd, TypeLane::MASKX8, &prev, &m, s).expect("mask and");
+                a
+            }
+        });
+    }
+    let m = mask.expect("at least one predicate");
+    let amt = sym(rulite_frames::COL_AMOUNT);
+    match tail {
+        Tail::Count => {
+            b.emit_const_f64("$one", 1.0, s).expect("one");
+            b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, &m, "$one", s).expect("sel");
+            b.emit_unary_op("$out", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
+        }
+        Tail::Sum => {
+            b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, &m, &amt, s).expect("sel");
+            b.emit_unary_op("$out", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
+        }
+        Tail::Min | Tail::Max => {
+            // sel = selected values (0 elsewhere); sel1 = 1.0 on selected
+            // rows; cm = mask of EXCLUDED rows (sel1 == 0); comp =
+            // ±SENTINEL on excluded rows, 0 on selected; masked = sel +
+            // comp is exactly the value on selected rows and ±SENTINEL
+            // on excluded rows, so ReduceMin/ReduceMax ignore them.
+            b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, &m, &amt, s).expect("sel");
+            b.emit_const_f64("$one", 1.0, s).expect("one");
+            b.emit_binary_op("$sel1", Opcode::SelectZero, TypeLane::F64X8, &m, "$one", s).expect("sel1");
+            b.emit_const_f64("$zero", 0.0, s).expect("zero");
+            b.emit_binary_op("$cm", Opcode::CmpEq, TypeLane::MASKX8, "$sel1", "$zero", s).expect("cm");
+            let sentinel = if tail == Tail::Min { MINMAX_SENTINEL } else { -MINMAX_SENTINEL };
+            b.emit_const_f64("$sent", sentinel, s).expect("sent");
+            b.emit_binary_op("$comp", Opcode::SelectZero, TypeLane::F64X8, "$cm", "$sent", s).expect("comp");
+            b.emit_binary_op("$masked", Opcode::Add, TypeLane::F64X8, "$sel", "$comp", s).expect("masked");
+            let op = if tail == Tail::Min { Opcode::ReduceMin } else { Opcode::ReduceMax };
+            b.emit_unary_op("$out", op, TypeLane::F64_SCALAR, "$masked", s).expect("reduce");
+        }
+    }
+    b.finish("$out").expect("finish")
+}
+
+/// Build the program pair for a FilterReduce / MultiFilterAgg shape,
+/// in build_program's (sum_slot, count_slot) convention:
+/// Count → (None, count); Sum → (sum, count) — count included so the
+/// caller can apply SQLite's SUM-of-empty = NULL rule; Min/Max →
+/// (minmax, count); Avg → (sum, count), divided by the caller.
+fn build_reduce_pair(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Option<RulProgram>) {
+    let (preds, agg): (Vec<(usize, Pred, f64)>, Agg) = match q {
+        Query::FilterReduce { filter_col, pred, thr, agg } => (vec![(*filter_col, *pred, *thr)], *agg),
+        Query::MultiFilterAgg { preds, agg } => (preds.clone(), *agg),
+        _ => unreachable!("reduce pair only for reduce shapes"),
+    };
+    let cols = layout(q);
+    let n32 = n as u32;
+    let prog = |tail: Tail| build_masked_reduce(n32, &cols, &preds, tail, mc);
+    match agg {
+        Agg::Count => (None, Some(prog(Tail::Count))),
+        Agg::Sum => (Some(prog(Tail::Sum)), Some(prog(Tail::Count))),
+        Agg::Min => (Some(prog(Tail::Min)), Some(prog(Tail::Count))),
+        Agg::Max => (Some(prog(Tail::Max)), Some(prog(Tail::Count))),
+        Agg::Avg => (Some(prog(Tail::Sum)), Some(prog(Tail::Count))),
+    }
+}
+
 /// Translate a query into rul program(s). Returns (sum_program,
 /// count_program); exactly one is Some for filter-like queries, only
-/// sum for SumAll/PointLookup.
+/// sum for SumAll/PointLookup. For the Phase-1 reduce shapes the pair
+/// follows [`build_reduce_pair`]'s convention; glue-only shapes
+/// (CountDistinct, GroupMulti) return (None, None) — they have no rul
+/// program by design and are executed by rulite-kernels.
 pub fn build_program(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Option<RulProgram>) {
     let n32 = n as u32;
     let wrap = |p: RulProgram, count: bool| if count { (None, Some(p)) } else { (Some(p), None) };
+    // Vec-carrying shapes first (cannot be matched out of *q).
+    if matches!(q, Query::MultiFilterAgg { .. }) {
+        return build_reduce_pair(n, q, mc);
+    }
     match *q {
         Query::SumAll { value_col } => {
             let (mut b, s) = builder(n32, layout(q).len(), mc);
@@ -87,8 +230,7 @@ pub fn build_program(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Opti
                 input(&mut b, "$amt", arena_of(q, 2), s);
             }
             b.emit_const_f64("$thr", thr, s).expect("const");
-            let op = match pred { Pred::Gt => Opcode::CmpGt, Pred::Lt => Opcode::CmpLt, Pred::Eq => Opcode::CmpEq };
-            b.emit_binary_op("$m", op, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp");
+            emit_cmp(&mut b, "$m", pred, "$f", "$thr", s);
             let val_sym = if filter_col == 2 { "$f" } else { "$amt" };
             if count {
                 b.emit_const_f64("$one", 1.0, s).expect("one");
@@ -132,6 +274,24 @@ pub fn build_program(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Opti
             b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
             wrap(b.finish("$sum").expect("finish"), count)
         }
+        Query::MinMaxAll { value_col, max } => {
+            let (mut b, s) = builder(n32, layout(q).len(), mc);
+            input(&mut b, "$v", arena_of(q, value_col), s);
+            let op = if max { Opcode::ReduceMax } else { Opcode::ReduceMin };
+            b.emit_unary_op("$out", op, TypeLane::F64_SCALAR, "$v", s).expect("reduce min/max");
+            (Some(b.finish("$out").expect("finish")), None)
+        }
+        Query::AvgAll { value_col } => {
+            // The SUM half of the composed AVG frame; the engine divides
+            // by the arena length (the COUNT half) in the same call.
+            let (mut b, s) = builder(n32, layout(q).len(), mc);
+            input(&mut b, "$v", arena_of(q, value_col), s);
+            b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$v", s).expect("reduce");
+            (Some(b.finish("$sum").expect("finish")), None)
+        }
+        Query::FilterReduce { .. } => build_reduce_pair(n, q, mc),
+        Query::CountDistinct { .. } | Query::GroupMulti { .. } => (None, None),
+        Query::MultiFilterAgg { .. } => unreachable!("handled before the match"),
         Query::PointLookup { target_id } => {
             // rul's columnar engine has NO index. This is a full scan whose
             // SUM over a unique-id equality mask returns the amount (valid
@@ -160,12 +320,123 @@ pub fn run_scalar(prog: &RulProgram, inputs: &[&[f64]]) -> f64 {
     }
 }
 
+/// Execute and return the full report (output + rul telemetry, incl.
+/// the verifier/executor nanosecond split). Used by the F8 plan-cache
+/// work to attribute per-execute overhead honestly.
+pub fn run_scalar_report(prog: &RulProgram, inputs: &[&[f64]]) -> (f64, rul::engine::ExecutionReport) {
+    let rep = execute_tier2_fused(prog, inputs).expect("rul tier2 execution");
+    match rep.output {
+        rul::engine::RuntimeValue::Scalar(v) => (v, rep),
+        other => panic!("expected scalar output, got {other:?}"),
+    }
+}
+
 /// Execute with a zone map (tile skipping) over the arena-0 column.
 pub fn run_scalar_zm(prog: &RulProgram, inputs: &[&[f64]], zm: &ArenaZoneMap) -> f64 {
     let rep = rul::engine::execute_tier2_with_zonemap(prog, inputs, Some(zm)).expect("rul tier2+zonemap");
     match rep.output {
         rul::engine::RuntimeValue::Scalar(v) => v,
         other => panic!("expected scalar output, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F8 — pre-verified plan cache.
+//
+// rul re-verifies inside every execute (measured: ~0.65 µs of a
+// ~1.95 µs Q3-v2 slice execute on this VM) and there is NO public
+// execute-without-verify or pre-planned-handle entry point at this
+// rul rev, so the cache cannot remove rul's internal verify — it
+// removes OUR build + explicit verify, which the naive repeated-query
+// path pays on every call (~1.0 µs of the ~2.95 µs naive slice path).
+// Verify once at insert; on a hit the stored program is returned
+// without rebuilding or re-verifying at our layer.
+// ---------------------------------------------------------------------------
+
+/// FNV-1a hash of a query's encoded frame bytes. The frame encoding
+/// covers kind, columns, predicate codes, thresholds and the agg code,
+/// so two queries with different semantics never share a hash input;
+/// the remaining key fields below cover everything else that affects
+/// program validity.
+pub fn frame_hash(q: &Query) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for f in q.encode() {
+        for byte in f.to_bytes() {
+            h ^= byte as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// Everything that affects a cached program's validity: the frame
+/// hash (query semantics incl. thresholds/constants baked into the
+/// program), the arena length `n` (baked into the program), the
+/// MultiCore schedule flag, the schema epoch and the dataset version
+/// (either changing invalidates every entry, conservatively — dataset
+/// VALUES do not affect validity, but a dataset swap bumps the
+/// version in `Engine::set_dataset`, so stale programs built for a
+/// previous dataset generation are never served).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PlanKey {
+    pub frame_hash: u64,
+    pub n: u32,
+    pub mc: bool,
+    pub schema_epoch: u64,
+    pub dataset_version: u64,
+}
+
+/// A cache of built + verified program pairs, keyed by [`PlanKey`].
+#[derive(Default)]
+pub struct PlanCache {
+    entries: std::collections::HashMap<PlanKey, (Option<RulProgram>, Option<RulProgram>)>,
+    pub hits: u64,
+    pub misses: u64,
+    /// Explicit verifications performed at insert time (our layer).
+    /// rul's internal per-execute verify is separate and cannot be
+    /// skipped via the public API — see the section comment above.
+    pub verifications: u64,
+}
+
+impl PlanCache {
+    pub fn new() -> PlanCache {
+        PlanCache::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Return the cached pair for `key`, or build it, verify each
+    /// program once, store it, and return it. Panics if a freshly
+    /// built program fails verification (a builder bug — fail loud,
+    /// never cache or serve an unverified program).
+    pub fn get_or_build(
+        &mut self,
+        key: PlanKey,
+        build: impl FnOnce() -> (Option<RulProgram>, Option<RulProgram>),
+    ) -> (Option<RulProgram>, Option<RulProgram>) {
+        if let Some(e) = self.entries.get(&key) {
+            self.hits += 1;
+            return e.clone();
+        }
+        self.misses += 1;
+        let pair = build();
+        for p in pair.0.iter().chain(pair.1.iter()) {
+            verify_program(p).expect("plan cache: built program must verify");
+            self.verifications += 1;
+        }
+        self.entries.insert(key, pair.clone());
+        pair
+    }
+
+    /// Drop every entry (schema/dataset invalidation).
+    pub fn invalidate(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -198,6 +469,98 @@ mod tests {
         let (_, pc) = build_program(amt.len(), &qc, false);
         assert_eq!(run_scalar(&ps.unwrap(), &[&amt]), want_sum);
         assert_eq!(run_scalar(&pc.unwrap(), &[&amt]), want_count);
+    }
+
+    #[test]
+    fn minmax_programs_exact_including_negatives() {
+        // negative values included: ReduceMin/ReduceMax are genuine
+        // rul reductions, not the SelectZero trick (which would clamp
+        // at 0 and fail here).
+        let col: Vec<f64> = (0..2_000).map(|i| ((i * 37 % 500) as f64) - 250.0).collect();
+        for max in [false, true] {
+            let q = Query::MinMaxAll { value_col: 2, max };
+            let (p, _) = build_program(col.len(), &q, false);
+            let got = run_scalar(&p.unwrap(), &[&col]);
+            let want = if max { col.iter().copied().reduce(f64::max) } else { col.iter().copied().reduce(f64::min) }.unwrap();
+            assert_eq!(got, want, "max={max}");
+        }
+    }
+
+    #[test]
+    fn filter_reduce_all_aggs_exact() {
+        use rulite_frames::Agg;
+        let n = 3_000;
+        let cat: Vec<f64> = (0..n).map(|i| ((i * 7 + 3) % 16) as f64).collect();
+        let amt: Vec<f64> = (0..n).map(|i| ((i * 13) % 10_000 + 1) as f64).collect();
+        let sel: Vec<f64> = (0..n).filter(|&i| amt[i] > 5000.0 && cat[i] == 7.0).map(|i| amt[i]).collect();
+        let preds_q = |agg: Agg| Query::MultiFilterAgg {
+            preds: vec![(2, Pred::Gt, 5000.0), (1, Pred::Eq, 7.0)],
+            agg,
+        };
+        let inputs: Vec<&[f64]> = vec![&amt, &cat]; // layout = [2, 1]
+        let run = |q: &Query| {
+            let (sum_p, cnt_p) = build_program(n, q, false);
+            (sum_p.map(|p| run_scalar(&p, &inputs)), cnt_p.map(|p| run_scalar(&p, &inputs)))
+        };
+        let (s, c) = run(&preds_q(Agg::Sum));
+        assert_eq!(c, Some(sel.len() as f64));
+        assert_eq!(s, Some(sel.iter().sum::<f64>()));
+        let (mn, _) = run(&preds_q(Agg::Min));
+        assert_eq!(mn, sel.iter().copied().reduce(f64::min));
+        let (mx, _) = run(&preds_q(Agg::Max));
+        assert_eq!(mx, sel.iter().copied().reduce(f64::max));
+        let (sum2, c2) = run(&preds_q(Agg::Avg));
+        assert_eq!(sum2.unwrap() / c2.unwrap(), sel.iter().sum::<f64>() / sel.len() as f64);
+        // single-predicate FilterReduce with Ge (composed opcode path)
+        let q = Query::FilterReduce { filter_col: 2, pred: Pred::Ge, thr: 9900.0, agg: Agg::Min };
+        let (p, c) = build_program(n, &q, false);
+        let want: Vec<f64> = amt.iter().copied().filter(|&v| v >= 9900.0).collect();
+        assert!(!want.is_empty());
+        assert_eq!(run_scalar(&c.unwrap(), &[&amt]), want.len() as f64);
+        assert_eq!(run_scalar(&p.unwrap(), &[&amt]), want.iter().copied().reduce(f64::min).unwrap());
+        // BETWEEN via Ge + Lt on id, Le variant too
+        let q = Query::MultiFilterAgg {
+            preds: vec![(0, Pred::Ge, 100.0), (0, Pred::Le, 199.0)],
+            agg: Agg::Count,
+        };
+        let (_, c) = build_program(n, &q, false);
+        let id: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let inputs2: Vec<&[f64]> = vec![&id, &amt]; // layout = [0, 2]
+        assert_eq!(run_scalar(&c.unwrap(), &inputs2), 100.0);
+    }
+
+    #[test]
+    fn plan_cache_verifies_once_and_keys_correctly() {
+        let q = Query::SumAll { value_col: 2 };
+        let key = |n: u32, epoch: u64, ver: u64| PlanKey {
+            frame_hash: frame_hash(&q), n, mc: false, schema_epoch: epoch, dataset_version: ver,
+        };
+        let mut cache = PlanCache::new();
+        let col: Vec<f64> = (1..=100).map(|i| i as f64).collect();
+        let build = |cache: &mut PlanCache, k: PlanKey| {
+            cache.get_or_build(k, || build_program(100, &q, false))
+        };
+        let (p1, _) = build(&mut cache, key(100, 0, 0));
+        assert_eq!(run_scalar(&p1.unwrap(), &[&col]), 5050.0);
+        assert_eq!((cache.misses, cache.hits, cache.verifications), (1, 0, 1));
+        // same key → hit, no re-verify, no rebuild
+        let (p2, _) = build(&mut cache, key(100, 0, 0));
+        assert!(p2.is_some());
+        assert_eq!((cache.misses, cache.hits, cache.verifications), (1, 1, 1));
+        // schema epoch bump → miss + re-verify
+        let _ = build(&mut cache, key(100, 1, 0));
+        assert_eq!((cache.misses, cache.verifications), (2, 2));
+        // dataset version bump → miss
+        let _ = build(&mut cache, key(100, 1, 7));
+        assert_eq!(cache.misses, 3);
+        // different n → miss (arena length is baked into the program)
+        let _ = build(&mut cache, key(50, 1, 7));
+        assert_eq!(cache.misses, 4);
+        // different threshold → different frame hash → miss
+        let q2 = Query::FilterAgg { filter_col: 2, pred: Pred::Gt, thr: 5.0, count: false };
+        assert_ne!(frame_hash(&q), frame_hash(&q2));
+        cache.invalidate();
+        assert!(cache.is_empty());
     }
 
     #[test]

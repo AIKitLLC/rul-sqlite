@@ -69,6 +69,127 @@ pub fn group_by_parallel(cat_u8: &[u8], amount: &[f64], threads: usize) -> ([i64
     (counts, sums)
 }
 
+// ---------------------------------------------------------------------------
+// Phase 1 kernels (glue — rul's columnar DAG has no distinct, no
+// multi-column group-by, and returns one scalar per program).
+// ---------------------------------------------------------------------------
+
+/// Canonical bit key for exact distinct/grouping: `-0.0` and `0.0`
+/// share a key (SQLite treats them as the same value for DISTINCT /
+/// GROUP BY); every other value keys by its exact bits, so distinct
+/// counting is exact, never approximate.
+fn canon_bits(v: f64) -> u64 {
+    if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() }
+}
+
+/// Exact COUNT DISTINCT over one column (hash-set; O(n) expected).
+/// Matches SQLite `COUNT(DISTINCT col)` on the integer-valued data
+/// this engine stores (no NULLs in a column; SQLite would ignore
+/// NULLs, and NaN — which SQLite stores as NULL — does not occur).
+pub fn count_distinct(col: &[f64]) -> i64 {
+    let mut seen = std::collections::HashSet::with_capacity(col.len());
+    for &v in col {
+        seen.insert(canon_bits(v));
+    }
+    seen.len() as i64
+}
+
+/// All aggregates over one filtered selection, computed in ONE pass —
+/// the glue counterpart of the rul multi-filter programs. SQLite
+/// semantics: `count` is 0 on an empty selection; `sum`, `min`,
+/// `max` (and therefore `avg`) are NULL — `None` here — on empty.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AggSet {
+    pub count: i64,
+    pub sum: f64,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+impl AggSet {
+    pub fn avg(&self) -> Option<f64> {
+        if self.count == 0 { None } else { Some(self.sum / self.count as f64) }
+    }
+}
+
+/// One predicate over one column, evaluated directly on f64 (exact
+/// IEEE semantics, matching SQLite comparisons on REAL values).
+#[derive(Clone, Copy, Debug)]
+pub struct PredSpec<'a> {
+    pub col: &'a [f64],
+    pub cmp: fn(f64, f64) -> bool,
+    pub thr: f64,
+}
+
+pub fn cmp_gt(v: f64, t: f64) -> bool { v > t }
+pub fn cmp_lt(v: f64, t: f64) -> bool { v < t }
+pub fn cmp_eq(v: f64, t: f64) -> bool { v == t }
+pub fn cmp_ge(v: f64, t: f64) -> bool { v >= t }
+pub fn cmp_le(v: f64, t: f64) -> bool { v <= t }
+
+/// Multi-predicate AND filter feeding COUNT/SUM/MIN/MAX/AVG in a
+/// single pass over the value column. All predicate columns and the
+/// value column must have the same length.
+pub fn filter_agg_multi(preds: &[PredSpec], value: &[f64]) -> AggSet {
+    let mut out = AggSet { count: 0, sum: 0.0, min: None, max: None };
+    for (i, &v) in value.iter().enumerate() {
+        if preds.iter().all(|p| (p.cmp)(p.col[i], p.thr)) {
+            out.count += 1;
+            out.sum += v;
+            out.min = Some(out.min.map_or(v, |m: f64| m.min(v)));
+            out.max = Some(out.max.map_or(v, |m: f64| m.max(v)));
+        }
+    }
+    out
+}
+
+/// MIN/MAX over a whole column; `None` on empty (SQLite NULL).
+pub fn min_max(col: &[f64]) -> Option<(f64, f64)> {
+    let mut it = col.iter();
+    let &first = it.next()?;
+    let mut mn = first;
+    let mut mx = first;
+    for &v in it {
+        if v < mn { mn = v; }
+        if v > mx { mx = v; }
+    }
+    Some((mn, mx))
+}
+
+/// AVG over a whole column; `None` on empty (SQLite NULL). Sum is
+/// accumulated in row order in one pass; on integer-valued data
+/// (< 2^53) this is bit-exact vs SQLite.
+pub fn avg(col: &[f64]) -> Option<f64> {
+    if col.is_empty() {
+        return None;
+    }
+    Some(col.iter().sum::<f64>() / col.len() as f64)
+}
+
+/// Multi-column GROUP BY in one pass: keys are the tuples of the
+/// `key_cols` values at each row; returns (key, count, sum of value)
+/// sorted ascending by key tuple — the order SQLite's
+/// `GROUP BY k1, k2 ... ORDER BY k1, k2` produces on this data.
+pub fn group_by_multi(key_cols: &[&[f64]], value: &[f64]) -> Vec<(Vec<f64>, i64, f64)> {
+    let mut map: std::collections::HashMap<Vec<u64>, (Vec<f64>, i64, f64)> =
+        std::collections::HashMap::new();
+    for (i, &v) in value.iter().enumerate() {
+        let bits: Vec<u64> = key_cols.iter().map(|c| canon_bits(c[i])).collect();
+        let entry = map.entry(bits).or_insert_with(|| {
+            (key_cols.iter().map(|c| c[i]).collect(), 0, 0.0)
+        });
+        entry.1 += 1;
+        entry.2 += v;
+    }
+    let mut rows: Vec<(Vec<f64>, i64, f64)> = map.into_values().collect();
+    rows.sort_by(|a, b| {
+        a.0.iter().zip(b.0.iter()).fold(std::cmp::Ordering::Equal, |ord, (x, y)| {
+            ord.then_with(|| x.partial_cmp(y).unwrap())
+        })
+    });
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +228,82 @@ mod tests {
         for threads in [1, 2, 3, 4, 7, 16] {
             assert_eq!(group_by_parallel(&cat, &amt, threads), want, "threads={threads}");
         }
+    }
+
+    #[test]
+    fn count_distinct_exact() {
+        assert_eq!(count_distinct(&[]), 0);
+        assert_eq!(count_distinct(&[7.0, 7.0, 7.0]), 1);
+        let col: Vec<f64> = (0..10_000).map(|i| (i % 16) as f64).collect();
+        assert_eq!(count_distinct(&col), 16);
+        let amt: Vec<f64> = (0..10_000).map(|i| ((i * 37) % 10_000 + 1) as f64).collect();
+        assert_eq!(count_distinct(&amt), 10_000);
+        // -0.0 and 0.0 are one distinct value, as in SQLite
+        assert_eq!(count_distinct(&[-0.0, 0.0, 1.0]), 2);
+    }
+
+    #[test]
+    fn filter_agg_multi_matches_brute_force() {
+        let n = 5_000;
+        let cat: Vec<f64> = (0..n).map(|i| ((i * 7 + 3) % 16) as f64).collect();
+        let amt: Vec<f64> = (0..n).map(|i| ((i * 13) % 10_000 + 1) as f64).collect();
+        let id: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let preds = [
+            PredSpec { col: &amt, cmp: cmp_gt, thr: 5000.0 },
+            PredSpec { col: &cat, cmp: cmp_eq, thr: 7.0 },
+            PredSpec { col: &id, cmp: cmp_ge, thr: 1000.0 },
+            PredSpec { col: &id, cmp: cmp_lt, thr: 4000.0 },
+        ];
+        let got = filter_agg_multi(&preds, &amt);
+        // brute-force reference
+        let sel: Vec<f64> = (0..n)
+            .filter(|&i| amt[i] > 5000.0 && cat[i] == 7.0 && id[i] >= 1000.0 && id[i] < 4000.0)
+            .map(|i| amt[i])
+            .collect();
+        assert_eq!(got.count, sel.len() as i64);
+        assert_eq!(got.sum, sel.iter().sum::<f64>());
+        assert_eq!(got.min, sel.iter().copied().reduce(f64::min));
+        assert_eq!(got.max, sel.iter().copied().reduce(f64::max));
+        assert_eq!(got.avg(), if sel.is_empty() { None } else { Some(got.sum / sel.len() as f64) });
+        // empty selection → SQLite NULL semantics
+        let none = filter_agg_multi(&[PredSpec { col: &amt, cmp: cmp_gt, thr: 99_999.0 }], &amt);
+        assert_eq!(none, AggSet { count: 0, sum: 0.0, min: None, max: None });
+        assert_eq!(none.avg(), None);
+    }
+
+    #[test]
+    fn min_max_and_avg_edges() {
+        assert_eq!(min_max(&[]), None);
+        assert_eq!(avg(&[]), None);
+        assert_eq!(min_max(&[3.0, -1.5, 9.0, 9.0]), Some((-1.5, 9.0)));
+        assert_eq!(avg(&[1.0, 2.0, 3.0, 4.0]), Some(2.5));
+    }
+
+    #[test]
+    fn group_by_multi_matches_brute_force() {
+        let n = 4_096;
+        let cat: Vec<f64> = (0..n).map(|i| ((i * 7 + 3) % 16) as f64).collect();
+        let bucket: Vec<f64> = (0..n).map(|i| (((i * 13) % 10_000) / 1000) as f64).collect();
+        let amt: Vec<f64> = (0..n).map(|i| ((i * 13) % 10_000 + 1) as f64).collect();
+        let got = group_by_multi(&[&cat, &bucket], &amt);
+        // brute-force reference, sorted by (cat, bucket)
+        let mut want: Vec<(Vec<f64>, i64, f64)> = Vec::new();
+        for c in 0..16 {
+            for b in 0..10 {
+                let sel: Vec<f64> = (0..n)
+                    .filter(|&i| cat[i] == c as f64 && bucket[i] == b as f64)
+                    .map(|i| amt[i])
+                    .collect();
+                if !sel.is_empty() {
+                    want.push((vec![c as f64, b as f64], sel.len() as i64, sel.iter().sum()));
+                }
+            }
+        }
+        assert_eq!(got, want);
+        // single-column multi group-by degenerates to the classic shape
+        let one = group_by_multi(&[&cat], &amt);
+        assert_eq!(one.len(), 16);
+        assert_eq!(one.iter().map(|r| r.1).sum::<i64>(), n as i64);
     }
 
     #[test]

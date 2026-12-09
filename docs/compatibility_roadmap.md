@@ -153,6 +153,19 @@ only when the schema epoch changes. Depends on: nothing.
 Acceptance: Q3-v2 slice query ≤1 µs median (from ~2 µs); loading a
 10-column table and running a 1-column frame reads only that column's
 bytes (asserted by instrumented loader); 9/9 gates green.
+**Phase 1 status (2026-12-09): plan cache (c) SHIPPED** — pre-verified
+program cache keyed by frame hash + arena length + schedule flag +
+schema epoch + dataset version, verify-once at insert, invalidated on
+epoch bump / dataset swap (crates rul-adapter `PlanCache`, engine
+`prepare_cached`). Measured same-session: naive repeated slice query
+3.03 µs → cached 2.17 µs median; repeated Q5 group-by prepare
+62 µs → 4.9 µs per 32-program round. **The ≤1 µs slice acceptance is
+NOT met and cannot be met at this rul rev**: the execute-only floor
+is ~1.9 µs because rul re-verifies inside every public execute entry
+point (0.65 µs by rul's own telemetry) and rebuilds its L1 tile plan
+per execute (~1.06 µs exec telemetry) — there is no public
+skip-verify or pre-planned-handle API. Issue #8 stays open on that
+upstream gap. Parts (a)/(b) remain as designed above.
 
 **F2 — Vector columns + ANN similarity search** (LanceDB / Turso)
 — I5 E4 F5, score 6. A fixed-dimension f32 vector column type beside
@@ -263,6 +276,7 @@ epoch (test asserts).
 
 | Layer | Status | Applicable coverage (measured) |
 |---|---|---|
+| Phase 1 quick kernels + F8 plan cache | done except F8 ≤1 µs acceptance (blocked upstream, see F8) | MIN/MAX ✅, AVG ✅, exact COUNT DISTINCT ✅, multi-predicate AND ✅, multi-column GROUP BY ✅ — harness gates Q6–Q10 exact vs SQLite on 1M rows; 9/9 original gates green |
 | L0 frame-only core (v3) | done | ~0% of general SQL suites (structural) |
 | L1 dictionary TEXT | planned | — |
 | L2 hash JOIN | planned | — |

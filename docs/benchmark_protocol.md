@@ -5,6 +5,25 @@ Rule (Tony, 2026-12-09): **after every feature — L-series
 documentation and the competitor comparison are updated. No exceptions,
 no "docs later".**
 
+## Standing process rule — phases land as PRs with BEFORE/AFTER (Tony, 2026-12-09)
+
+Every phase / F-item lands as **its own pull request** (never direct
+to main). The PR body MUST contain a **BEFORE/AFTER section**:
+
+- the benchmark table **before** (previous baseline numbers) vs
+  **after** (this phase's bench+compare run),
+- the **gates status** (the 9/9 exact-equality harness gates plus any
+  new feature gates/tests added by the phase),
+- the **feature-matrix delta** (which rows of
+  `docs/feature_matrix_sqlite_*.md` changed status).
+
+If the body cannot carry it all, the bench delta also goes in as a PR
+comment. **After the PR merges**, the Pages site (`docs/index.html`)
+is updated on main with the latest status/numbers/roadmap status and
+verified live (Pages build status + fetch the served page and confirm
+the new numbers are present) — Pages updates do not ride inside the
+feature PR.
+
 ## Close-out requirements for a feature issue
 
 An L/F feature issue (issues #1–#13 and any future ones) may **not** be
