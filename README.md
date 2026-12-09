@@ -6,6 +6,8 @@ A minimal, columnar, SQLite-*inspired* query engine built **on top of the real
 honestly benchmarked against **real SQLite** on the same dataset, same machine,
 same process.
 
+**Live site — benchmarks, module/ARCADE visibility, and a working in-browser WASM demo with IndexedDB persistence:** https://aikitllc.github.io/rul-sqlite-web/ (source: [AIKitLLC/rul-sqlite-web](https://github.com/AIKitLLC/rul-sqlite-web))
+
 This is an independent check of rul's self-reported performance claims — not
 marketing. Where SQLite wins, this README says so, with numbers.
 
