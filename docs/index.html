@@ -562,13 +562,18 @@ const handlers = {
     let g;
     const ms = medianMs(() => { g = engine.group_by("events", 1, 2); });
     let totC = 0, totS = 0, rows = [];
-    for (let i = 0; i < g.keys.length; i++) { totC += g.counts[i]; totS += g.sums[i]; rows.push(`cat ${g.keys[i]}: count=${fmt(g.counts[i])} sum=${fmt(g.sums[i])}`); }
-    $("#r-q5").textContent = `16 groups in median ${ms.toFixed(3)} ms\n` + rows.join("\n");
-    const max = Math.max(...g.sums);
-    $("#q5-chart").innerHTML = g.keys.map((k, i) =>
-      `<div class="bar-row"><span class="lab">cat ${k} · ${fmt(g.counts[i])}</span>` +
-      `<div class="bar" style="width:${Math.max(2, (g.sums[i] / max) * 55)}%"></div>` +
-      `<span class="val">${fmt(g.sums[i])}</span></div>`).join("");
+    const groups = [];
+    for (let i = 0; i < g.keys.length; i++) {
+      if (!Number.isFinite(g.keys[i]) || !Number.isFinite(g.counts[i]) || !Number.isFinite(g.sums[i])) continue;
+      groups.push({ k: g.keys[i], c: g.counts[i], s: g.sums[i] });
+    }
+    for (const gr of groups) { totC += gr.c; totS += gr.s; rows.push(`cat ${gr.k}: count=${fmt(gr.c)} sum=${fmt(gr.s)}`); }
+    $("#r-q5").textContent = `${groups.length} groups in median ${ms.toFixed(3)} ms\n` + rows.join("\n");
+    const max = Math.max(...groups.map(gr => gr.s));
+    $("#q5-chart").innerHTML = groups.map(gr =>
+      `<div class="bar-row"><span class="lab">cat ${gr.k} · ${fmt(gr.c)}</span>` +
+      `<div class="bar" style="width:${Math.max(2, (gr.s / max) * 55)}%"></div>` +
+      `<span class="val">${fmt(gr.s)}</span></div>`).join("");
     checkQ5 = (totC === curN && totS === jsRef()); updateCheck();
   },
   q5js() {
