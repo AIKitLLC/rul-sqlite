@@ -4,3 +4,8 @@
 *.db
 *.f64
 bench_results_raw.txt
+
+# wasm spike (patch file is the artifact, not the copied tree)
+wasm-spike/rul-patched/
+wasm-spike/target/
+wasm-spike/target-simd/

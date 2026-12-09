@@ -1,0 +1,24 @@
+[package]
+name = "rul-wasm-spike"
+version = "0.1.0"
+edition = "2021"
+description = "SPIKE ONLY: can the rul-sqlite engine core (rul Tier-2 + SoA glue) compile and run as wasm32-unknown-unknown?"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Same pinned rul rev as the product crate. NOTE: the pristine rul does NOT
+# compile for wasm32-unknown-unknown (15 errors, all in engine.rs Tier-0
+# OS/FFI code — see docs/parallel_and_wasm_2026-12-09.md). To build this
+# spike: copy ../upstream-rul to ./rul-patched, apply ./rul-wasm.patch
+# (5 cfg fallbacks + a wasm Instant shim, ~82 added lines, engine.rs only),
+# and point this dependency at "rul-patched". As committed it points at the
+# pristine tree so the compile failure is reproducible.
+rul = { path = "../upstream-rul" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,201 @@
+--- a/src/engine.rs
++++ b/src/engine.rs
+@@ -31,6 +31,31 @@
+ use std::thread::JoinHandle;
+ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+ 
++// SPIKE PATCH (wasm support): std::time::Instant::now() PANICS on
++// wasm32-unknown-unknown ("time not implemented on this platform"), and the
++// Tier-1/Tier-2 entry points call it unconditionally for telemetry
++// (verify_ns / exec_ns). spike_now() is Instant::now() everywhere except
++// wasm, where it returns a zero-elapsed stand-in so telemetry reads 0.
++#[cfg(not(target_family = "wasm"))]
++fn spike_now() -> Instant {
++    Instant::now()
++}
++
++#[cfg(target_family = "wasm")]
++fn spike_now() -> SpikeInstant {
++    SpikeInstant
++}
++
++#[cfg(target_family = "wasm")]
++struct SpikeInstant;
++
++#[cfg(target_family = "wasm")]
++impl SpikeInstant {
++    fn elapsed(&self) -> Duration {
++        Duration::ZERO
++    }
++}
++
+ use crate::aot::{
+     compile_ffi_bridge_worker_elf64, AOT_EXIT_CAST_ERR, AOT_EXIT_CONTRACT_FAILED,
+     AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB, AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM,
+@@ -1130,6 +1155,13 @@
+     }
+ 
+     fn resolve_path(&self, dirfd: i64, path_bytes: &[u8]) -> Result<PathBuf, i64> {
++        #[cfg(not(any(unix, windows)))]
++        let (os_path, is_abs) = {
++            let Ok(s) = std::str::from_utf8(path_bytes) else {
++                return Err(-22); // -EINVAL
++            };
++            (Path::new(s), path_bytes.first() == Some(&b'/'))
++        };
+         #[cfg(unix)]
+         let (os_path, is_abs) = (
+             OsStr::from_bytes(path_bytes),
+@@ -1668,6 +1700,17 @@
+ }
+ 
+ fn write_stat_fields(meta: &std::fs::Metadata, out_slice: &mut [i64]) {
++    #[cfg(not(any(unix, windows)))]
++    let fields: [i64; 8] = [
++        meta.len() as i64,
++        if meta.is_dir() { 0o040_755 } else { 0o100_644 },
++        0,
++        0,
++        0,
++        0,
++        1,
++        0,
++    ];
+     #[cfg(unix)]
+     let fields: [i64; 8] = {
+         #[expect(
+@@ -2065,6 +2108,18 @@
+                     }
+                 }
+             };
++            #[cfg(not(any(unix, windows)))]
++            let file = {
++                let _ = mode;
++                // No real filesystem on this target (e.g.
++                // wasm32-unknown-unknown): std::fs opens simply fail, and
++                // the error is mapped to a negative errno as on other
++                // targets.
++                match OpenOptions::new().read(true).write(true).open(&full_path) {
++                    Ok(f) => f,
++                    Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
++                }
++            };
+             let is_dir = file.metadata().map(|m| m.is_dir()).unwrap_or(false);
+             let stored_path = if full_path.is_absolute() {
+                 full_path
+@@ -3933,7 +3988,7 @@
+     inputs: &[&[f64]],
+     io_env: &Tier0IoEnv<'_>,
+ ) -> Result<Tier0IoReport, ExecError> {
+-    let t_verify = Instant::now();
++    let t_verify = spike_now();
+     verify_program(program).map_err(ExecError::VerificationFailed)?;
+     let verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
+ 
+@@ -3942,7 +3997,7 @@
+     let input_region_bytes: &[u8] = if has_input_region { io_env.stdin } else { &[] };
+     let fd_table = Arc::new(Tier0FdTable::new(io_env, has_input_region));
+ 
+-    let t_exec = Instant::now();
++    let t_exec = spike_now();
+     if program.uses_structured_control_or_locals() {
+         let (values, intermediate_bytes, output_bytes, early_exit) =
+             eval_structured_tier0_with_io(program, inputs, input_region_bytes, &fd_table)?;
+@@ -4024,13 +4079,13 @@
+     inputs: &[&[f64]],
+     input_bytes: &[u8],
+ ) -> Result<ExecutionReport, ExecError> {
+-    let t_verify = Instant::now();
++    let t_verify = spike_now();
+     verify_program(program).map_err(ExecError::VerificationFailed)?;
+     let verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
+ 
+     let elements_processed = validate_inputs(program, inputs)?;
+ 
+-    let t_exec = Instant::now();
++    let t_exec = spike_now();
+     let (values, intermediate_bytes, output_bytes) = if program.uses_structured_control_or_locals()
+     {
+         eval_structured_tier0(program, inputs, input_bytes)?
+@@ -4332,12 +4387,28 @@
+     stream: UnixStream,
+     #[cfg(windows)]
+     stream: TcpStream,
++    #[cfg(not(any(unix, windows)))]
++    stream: std::io::Cursor<Vec<u8>>,
+     bridge: Arc<Tier0FfiBridge>,
+ }
+ 
+ type FfiWritebackBuffers = [Option<Vec<u8>>; 6];
+ 
+ impl Tier0FfiBridge {
++    #[cfg(not(any(unix, windows)))]
++    fn spawn(_ffi_meta: &FfiMetadata) -> Result<Arc<Self>, ExecError> {
++        Err(ExecError::FfiBridgeFailed(
++            "Tier-0 FFI bridge is not available on this target".to_owned(),
++        ))
++    }
++
++    #[cfg(not(any(unix, windows)))]
++    fn connect(self: &Arc<Self>) -> Result<Tier0FfiConn, ExecError> {
++        Err(ExecError::FfiBridgeFailed(
++            "Tier-0 FFI bridge is not available on this target".to_owned(),
++        ))
++    }
++
+     #[cfg(unix)]
+     fn spawn(ffi_meta: &FfiMetadata) -> Result<Arc<Self>, ExecError> {
+         let elf_bytes = compile_ffi_bridge_worker_elf64(ffi_meta)
+@@ -9549,7 +9620,7 @@
+     program: &RulProgram,
+     inputs: &[&[f64]],
+ ) -> Result<ExecutionReport, ExecError> {
+-    let t_verify = Instant::now();
++    let t_verify = spike_now();
+     verify_program(program).map_err(ExecError::VerificationFailed)?;
+     let verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
+ 
+@@ -9559,7 +9630,7 @@
+ 
+     let elements_processed = validate_inputs(program, inputs)?;
+ 
+-    let t_exec = Instant::now();
++    let t_exec = spike_now();
+     let live = compute_live_nodes(program);
+     let mut values: Vec<EvalValue<'_>> = Vec::with_capacity(program.nodes.len());
+     let mut intermediate_bytes = 0usize;
+@@ -9624,7 +9695,7 @@
+     inputs: &[&[f64]],
+     zonemap_a0: Option<&ArenaZoneMap>,
+ ) -> Result<ExecutionReport, ExecError> {
+-    let t_verify = Instant::now();
++    let t_verify = spike_now();
+     verify_program(program).map_err(ExecError::VerificationFailed)?;
+     let verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
+ 
+@@ -9634,7 +9705,7 @@
+ 
+     let elements_processed = validate_inputs(program, inputs)?;
+ 
+-    let t_exec = Instant::now();
++    let t_exec = spike_now();
+     let live = compute_live_nodes(program);
+ 
+     // Check if the live DAG is eligible for Zero-Allocation L1-Cache Tile Fusion.
+@@ -11070,14 +11141,14 @@
+     program: &RulProgram,
+     inputs: &[&[f64]],
+ ) -> Result<ProgramTraceReport, ExecError> {
+-    let t_verify = Instant::now();
++    let t_verify = spike_now();
+     verify_program(program).map_err(ExecError::VerificationFailed)?;
+     let verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
+ 
+     let elements_processed = validate_inputs(program, inputs)?;
+     let live = compute_live_nodes(program);
+ 
+-    let t_exec = Instant::now();
++    let t_exec = spike_now();
+     let mut entries: Vec<NodeTraceEntry> = Vec::with_capacity(program.nodes.len());
+     let (values, intermediate_bytes) = if program.uses_structured_control_or_locals() {
+         let (vals, inter_bytes, _out_bytes) = eval_structured_tier0(program, inputs, &[])?;
