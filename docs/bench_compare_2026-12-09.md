@@ -6,11 +6,11 @@ Engines: rul-sqlite (native harness, this repo) · SQLite 3.46.0 (rusqlite bundl
 
 | Query | SQLite (rusqlite) | DuckDB native t1 | DuckDB native t4 | DuckDB Parquet t4 | Polars Parquet t1 | Polars Parquet t4 | **rul-sqlite** | rul vs best competitor |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Q1 COUNT+SUM full scan | 62.10 ms | 2.39 ms | 1.00 ms | 3.00 ms | 4.04 ms | 2.59 ms | **0.478 ms** | **~2.1× faster** |
-| Q2 filter agg (~1%) | 56.84 ms | 3.00 ms | 2.00 ms | 3.00 ms | 6.06 ms | 3.54 ms | **1.72 ms** | **~1.2× faster** |
-| Q3 PK range 1,000 rows † | 0.075 ms | 0.824 ms | 1.00 ms | 4.00 ms | 2.68 ms | 3.33 ms | **2.000 µs** | **~37.5× faster** |
-| Q4 point lookup, per lookup † | 0.012 ms | 0.549 ms | 1.00 ms | 4.00 ms | 2.58 ms | 2.73 ms | **0.387 µs** | **~31.0× faster** |
-| Q5 GROUP BY 16 groups | 514.9 ms | 15.00 ms | 6.00 ms | 9.00 ms | 16.62 ms | 8.89 ms | **1.93 ms** | **~3.1× faster** |
+| Q1 COUNT+SUM full scan | 63.95 ms | 2.21 ms | 1.00 ms | 4.00 ms | 4.10 ms | 2.32 ms | **0.406 ms** | **~2.5× faster** |
+| Q2 filter agg (~1%) | 54.60 ms | 4.00 ms | 2.00 ms | 4.00 ms | 7.03 ms | 3.27 ms | **1.73 ms** | **~1.2× faster** |
+| Q3 PK range 1,000 rows † | 0.075 ms | 0.832 ms | 1.00 ms | 7.00 ms | 2.78 ms | 2.81 ms | **2.000 µs** | **~37.5× faster** |
+| Q4 point lookup, per lookup † | 0.012 ms | 0.529 ms | 1.00 ms | 4.00 ms | 2.50 ms | 2.44 ms | **0.362 µs** | **~33.1× faster** |
+| Q5 GROUP BY 16 groups | 449.6 ms | 14.00 ms | 6.00 ms | 11.00 ms | 16.90 ms | 8.61 ms | **1.76 ms** | **~3.4× faster** |
 
 † Overhead-dominated rows: Q3/Q4 numbers for DuckDB/Polars are ~entirely per-statement cost (SQL parse/plan or Python-API dispatch), and the rul/SQLite Q4 figures are mixed-key diagnostic averages (10,000 random keys) while DuckDB's Q4 is a batch-timed repeated single key (id=731947) and Polars' is a full lazy collect per lookup. These rows show the frame API's fixed-cost advantage in a many-small-queries regime; they are **not** kernel-speed comparisons and must not be quoted as such.
 
@@ -20,25 +20,34 @@ Method notes: DuckDB `.timer` medians (15 reps, first 2 dropped); Q3/Q4 (and Q1 
 
 | Query | previous rul-sqlite | this run | verdict |
 |---|---:|---:|---|
-| Q1 | 0.423 ms | 0.478 ms | REGRESSED (+13.0%) |
-| Q2 | 0.773 ms | 1.72 ms | REGRESSED (+122.6%) |
+| Q1 | 0.423 ms | 0.406 ms | improved (-4.0%) |
+| Q2 | 0.773 ms | 1.73 ms | REGRESSED (+124.1%) |
 | Q3 | 2.000 µs | 2.000 µs | unchanged (+0.0%) |
-| Q4 | 0.352 µs | 0.387 µs | REGRESSED (+9.9%) |
-| Q5 | 2.19 ms | 1.93 ms | improved (-11.9%) |
+| Q4 | 0.352 µs | 0.362 µs | unchanged (+2.8%) |
+| Q5 | 2.19 ms | 1.76 ms | improved (-19.7%) |
 
 Verdict band: ±3% = unchanged (the roadmap's frame-path regression gate). This VM's run-to-run variance is ±20–50%, so single-run deltas inside roughly ±30% should be read as noise unless they repeat.
 
-## Baseline notes (first entry of the series)
+
+## Baseline notes
 
 - This run is the **post-refactor baseline** (workspace split, commit
   `e277d74`) that every L/F feature is compared against from now on.
-- **Q2 needs investigation**: the two-program filter path measured
-  1.66–1.72 ms across three consecutive driver runs today, vs
-  0.773 ms published for v3 — a repeatable ~2.2× slowdown on this one
-  shape, while Q1/Q3/Q4 stayed within noise and Q5 improved. Not yet
-  attributed (post-refactor change vs environment); it is recorded
-  here, not explained away, and should be bisected before the first
-  feature baseline is taken as "normal".
+- **Q2 flag RESOLVED (Phase 0 bisect, `docs/phase0_q2_bisect.md`):
+  environment noise, not a regression.** The flag compared single
+  runs from different sessions (v3: 0.773 ms; baseline day: 1.66–1.72
+  ms). Interleaved same-session A/B of v3 (`6353481`) vs HEAD
+  (`cb42360`) — 6 alternating full-harness rounds, 9/9 gates PASS in
+  every run — measured Q2+zonemap medians of **814 µs (HEAD) vs
+  824 µs (v3)**, and telemetry micro-benches of both builds agree
+  (pair ≈ 0.74–0.83 ms; SUM program ~0.19 ms + COUNT program
+  ~0.55 ms). The Q2 code path is source-identical across the
+  refactor. This generator run itself landed in a slow window
+  (Q2 1.73 ms) — as did two other generator runs today (1.85 ms,
+  2.35 ms, the latter with SQLite Q5 also degraded to 1,397 ms) —
+  which is precisely the documented ±20–50% cross-session variance.
+  Read the delta table's Q2 line with that verdict attached: on this
+  VM a single-run Q2 delta cannot carry a regression claim.
 - DuckDB `.timer` has a 1 ms floor: several DuckDB cells are exact
   whole milliseconds for that reason; the batch-refined values are
   used for native t1 on Q1/Q3/Q4.

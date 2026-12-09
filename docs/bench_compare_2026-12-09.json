@@ -4,36 +4,36 @@
   "native": {
     "gates_pass": 9,
     "sqlite_version": "3.46.0",
-    "diag_rul_ms": 0.000387,
+    "diag_rul_ms": 0.00036199999999999996,
     "diag_sqlite_ms": 0.012,
     "rows": {
-      "Q1 full-scan agg :: SQLite (row store, warm cache)": 62.104,
-      "Q1 full-scan agg :: rul Tier2 single-core": 0.47800000000000004,
-      "Q1 full-scan agg :: rul Tier2 multicore": 0.794,
-      "Q2 filter agg ~1% :: SQLite (full scan)": 56.841,
-      "Q2 filter agg ~1% :: rul Tier2 single-core (2 programs)": 1.74,
-      "Q2 filter agg ~1% :: rul Tier2 single-core + zonemap": 1.721,
-      "Q2 filter agg ~1% :: rul Tier2 multicore (2 programs)": 2.66,
-      "Q2c filter agg, clustered :: SQLite (scan, no index)": 64.27,
-      "Q2c filter agg, clustered :: rul Tier2 single-core (2 programs)": 1.619,
-      "Q2c filter agg, clustered :: rul Tier2 single-core + zonemap": 1.347,
-      "Q2-diag SUM only, random layout :: rul Tier2 single-core": 0.28200000000000003,
-      "Q2-diag SUM only, random layout :: rul Tier2 single-core + zonemap": 0.28700000000000003,
-      "Q2c-diag SUM only, clustered :: rul Tier2 single-core": 0.28300000000000003,
+      "Q1 full-scan agg :: SQLite (row store, warm cache)": 63.952,
+      "Q1 full-scan agg :: rul Tier2 single-core": 0.406,
+      "Q1 full-scan agg :: rul Tier2 multicore": 0.534,
+      "Q2 filter agg ~1% :: SQLite (full scan)": 54.599,
+      "Q2 filter agg ~1% :: rul Tier2 single-core (2 programs)": 1.735,
+      "Q2 filter agg ~1% :: rul Tier2 single-core + zonemap": 1.732,
+      "Q2 filter agg ~1% :: rul Tier2 multicore (2 programs)": 1.393,
+      "Q2c filter agg, clustered :: SQLite (scan, no index)": 56.024,
+      "Q2c filter agg, clustered :: rul Tier2 single-core (2 programs)": 1.769,
+      "Q2c filter agg, clustered :: rul Tier2 single-core + zonemap": 1.407,
+      "Q2-diag SUM only, random layout :: rul Tier2 single-core": 0.27,
+      "Q2-diag SUM only, random layout :: rul Tier2 single-core + zonemap": 0.274,
+      "Q2c-diag SUM only, clustered :: rul Tier2 single-core": 0.271,
       "Q2c-diag SUM only, clustered :: rul Tier2 single-core + zonemap": 0.004,
       "Q3 PK range 1000 rows :: SQLite (B-tree index)": 0.075,
-      "Q3 PK range 1000 rows :: SQLite full scan (no-index table)": 49.668,
-      "Q3 PK range 1000 rows :: rul Tier2 single-core (2 programs, full scan)": 4.168,
+      "Q3 PK range 1000 rows :: SQLite full scan (no-index table)": 51.079,
+      "Q3 PK range 1000 rows :: rul Tier2 single-core (2 programs, full scan)": 4.308,
       "Q3 PK range 1000 rows :: rul-sqlite v2 (PK index bounds + rul slice sum)": 0.002,
       "Q4 point lookup :: SQLite (B-tree index)": 0.012,
-      "Q4 point lookup :: SQLite full scan (no-index table)": 26.974,
-      "Q4 point lookup :: rul Tier2 single-core (full scan, no index exists)": 1.822,
+      "Q4 point lookup :: SQLite full scan (no-index table)": 27.815,
+      "Q4 point lookup :: rul Tier2 single-core (full scan, no index exists)": 1.84,
       "Q4 point lookup :: rul-sqlite v2 (PK index binary search)": 5.9999999999999995e-05,
-      "Q5 group-by 16 groups :: SQLite (single pass)": 514.897,
-      "Q5 group-by 16 groups :: rul Tier2 single-core (32 programs = 32 passes)": 55.787,
-      "Q5 group-by 16 groups :: rul Tier2 multicore (32 programs)": 80.859,
-      "Q5 group-by 16 groups :: rul-sqlite v3 (single-pass glue group-by, u8 category)": 1.928,
-      "Q4-diag mixed keys (per lookup) :: rul-sqlite v2 (PK index binary search)": 0.000387,
+      "Q5 group-by 16 groups :: SQLite (single pass)": 449.63,
+      "Q5 group-by 16 groups :: rul Tier2 single-core (32 programs = 32 passes)": 55.666,
+      "Q5 group-by 16 groups :: rul Tier2 multicore (32 programs)": 82.234,
+      "Q5 group-by 16 groups :: rul-sqlite v3 (single-pass glue group-by, u8 category)": 1.757,
+      "Q4-diag mixed keys (per lookup) :: rul-sqlite v2 (PK index binary search)": 0.00036199999999999996,
       "Q4-diag mixed keys (per lookup) :: SQLite (prepared, B-tree)": 0.012
     }
   },
@@ -43,11 +43,11 @@
     "version": "v2.0.1 (Cyanoptera) 8d78114e90",
     "configs": {
       "native_t1": {
-        "Q1": 2.0,
-        "Q2": 3.0,
+        "Q1": 3.0,
+        "Q2": 4.0,
         "Q3": 1.0,
         "Q4": 1.0,
-        "Q5": 15.0
+        "Q5": 14.0
       },
       "native_t4": {
         "Q1": 1.0,
@@ -57,23 +57,23 @@
         "Q5": 6.0
       },
       "native_batch": {
-        "Q1": 2.393,
-        "Q3": 0.824,
-        "Q4": 0.549
+        "Q1": 2.205,
+        "Q3": 0.832,
+        "Q4": 0.529
       },
       "parquet_t1": {
         "Q1": 6.0,
         "Q2": 6.0,
         "Q3": 4.0,
-        "Q4": 3.0,
+        "Q4": 4.0,
         "Q5": 20.0
       },
       "parquet_t4": {
-        "Q1": 3.0,
-        "Q2": 3.0,
-        "Q3": 4.0,
+        "Q1": 4.0,
+        "Q2": 4.0,
+        "Q3": 7.0,
         "Q4": 4.0,
-        "Q5": 9.0
+        "Q5": 11.0
       }
     }
   },
@@ -83,33 +83,33 @@
     "version": "2.2.0",
     "configs": {
       "t4": {
-        "Q1": 2.592,
-        "Q2": 3.544,
-        "Q3": 3.335,
-        "Q4": 2.731,
-        "Q5": 8.892
+        "Q1": 2.319,
+        "Q2": 3.265,
+        "Q3": 2.805,
+        "Q4": 2.443,
+        "Q5": 8.612
       },
       "t1": {
-        "Q1": 4.045,
-        "Q2": 6.058,
-        "Q3": 2.677,
-        "Q4": 2.578,
-        "Q5": 16.622
+        "Q1": 4.102,
+        "Q2": 7.032,
+        "Q3": 2.781,
+        "Q4": 2.498,
+        "Q5": 16.901
       }
     }
   },
   "summary_rul_ms": {
-    "Q1": 0.47800000000000004,
-    "Q2": 1.721,
+    "Q1": 0.406,
+    "Q2": 1.732,
     "Q3": 0.002,
-    "Q5": 1.928,
-    "Q4": 0.000387
+    "Q5": 1.757,
+    "Q4": 0.00036199999999999996
   },
   "summary_sqlite_ms": {
-    "Q1": 62.104,
-    "Q2": 56.841,
+    "Q1": 63.952,
+    "Q2": 54.599,
     "Q3": 0.075,
-    "Q5": 514.897,
+    "Q5": 449.63,
     "Q4": 0.012
   }
 }
