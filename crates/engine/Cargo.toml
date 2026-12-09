@@ -11,3 +11,4 @@ rulite-columns = { path = "../columns" }
 rulite-index = { path = "../index" }
 rulite-kernels = { path = "../kernels" }
 rulite-rul = { path = "../rul-adapter" }
+rulite-store = { path = "../store" }

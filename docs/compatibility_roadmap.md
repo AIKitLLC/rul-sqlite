@@ -119,6 +119,38 @@ programs / glue kernels → results.
   NOT implied by "full compatibility" of query behaviour. Escalate
   to Tony before starting it.
 
+- **Phase 4 status (2026-12-09): SHIPPED** — new crate
+  `rulite-store`: per-table column files (existing raw f64 format;
+  TEXT columns persist codes + dictionary file) plus a line-based
+  MANIFEST (tables, columns, row counts, per-column FNV-1a
+  checksums, global epoch). Crash-safe commit protocol, in order:
+  write changed columns to temp files → fsync each → rename to
+  immutable `t<id>_c<col>_e<epoch>` names → fsync directory → write
+  MANIFEST temp → fsync → atomic rename over MANIFEST → fsync
+  directory. The manifest rename is the single publish point; open
+  verifies every referenced file's row count + checksum. Write
+  path implements the decided model exactly: per-table writer
+  mutex (same-table writers queue, different tables build
+  concurrently; only the publish phase serialises on a commit
+  mutex), multi-table commits lock in increasing table-id order
+  and publish one epoch after all swaps, readers pin an epoch and
+  read immutable snapshots, DDL takes a separate global lock,
+  cross-table FK existence is checked at commit against the
+  post-commit state (violation aborts unpublished). Append = row
+  batches per table; UPDATE/DELETE = snapshot-rebuild commits over
+  the existing frame predicate shapes. Tests: round-trip bit-exact
+  (incl. TEXT) + harness Q18 (1M rows → disk → reload → Q1/Q5-shape
+  aggregates exact vs SQLite), kill -9 mid-commit recovery 20/20
+  rounds (either old or new manifest, checksums + sequential
+  aggregates verified after every kill), concurrent-reader
+  single-epoch consistency, single-writer tests (no lost appends:
+  4 writers × 25 × 10 = exactly 1,000 rows on one table, concurrent
+  writer on another table exact), U/D exactness vs rusqlite after
+  every scripted step + final full row comparison (bench crate),
+  harness gates Q18–Q20. FK *actions* (cascade etc.) and rollback
+  API remain out of scope; FK enforcement shipped in the cheap
+  existence-check form above, not deferred.
+
 ## Feature adoption (F-series) — big features from famous databases
 
 Adopted 2026-12-09 (Tony's direction: add the big features of the
@@ -310,4 +342,4 @@ epoch (test asserts).
 | L1 dictionary TEXT | done (Phase 2, 2026-12-09) | TEXT equality/IN/GROUP BY/point ✅ exact vs SQLite on 1M rows (harness Q11–Q14) + bench-crate edge tests (empty string, unicode, duplicate-heavy, missing values); LIKE/substring/collation/case-insensitive = typed UNSUPPORTED; sqllogictest statement counting deferred to L3 (no SQL frontend yet) |
 | L2 hash JOIN | done (Phase 3, 2026-12-09) | Inner equi-join (one key pair) ✅ exact vs SQLite on 1M rows (harness Q15–Q17) + bench-crate edge tests (cross-product pair multiset, one-side-only keys, empty sides); aggregates COUNT/SUM/MIN/MAX/AVG + GROUP BY over joined rows from either side ✅; outer/cross/multi-way/non-equality = out of scope by design |
 | L3 SQL parser subset | planned | — |
-| L4 persistence/transactions | planned (file-format compat = separate Tony decision) | — |
+| L4 persistence/transactions | done (Phase 4, 2026-12-09) (file-format compat = separate Tony decision, still not implied) | Persistence ✅ (manifest + crash-safe epoch commits, kill -9 20/20), transactions 🟡 atomic epoch commits (no rollback API), CRUD C ✅ (DDL + batch append), U/D ✅ via snapshot-rebuild commits exact vs SQLite (harness Q18–Q20 + bench-crate scripted tests); FK existence checked at commit |

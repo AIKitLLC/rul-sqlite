@@ -1,0 +1,10 @@
+[package]
+name = "rulite-store"
+version = "0.1.0"
+edition = "2021"
+description = "rul-sqlite L4: on-disk column store with manifest, crash-safe epoch commits, single-writer-per-table write path, pinned-epoch readers."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rulite-columns = { path = "../columns" }
+rulite-frames = { path = "../frames" }

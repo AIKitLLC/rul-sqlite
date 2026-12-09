@@ -682,6 +682,103 @@ fn main() {
         pairs16.len()
     );
 
+
+    // ================= L4 gates (Q18–Q20) — store =================
+    // Q18: the full harness dataset → disk (manifest + column files)
+    // → reload → columns bit-exact and aggregates identical to the
+    // in-RAM dataset / SQLite (this is the round-trip gate).
+    {
+        use rulite_store::{ColKind, ColumnBatch, ColumnDef, Store};
+        let sdir = data_dir.join("store_q18");
+        if sdir.exists() { std::fs::remove_dir_all(&sdir).unwrap(); }
+        let defs = |names: &[&str]| names.iter().map(|n| ColumnDef { name: n.to_string(), kind: ColKind::F64 }).collect::<Vec<_>>();
+        let store = Store::open(&sdir).unwrap();
+        store.create_table(1, "events", defs(&["id", "category", "amount"]), vec![]).unwrap();
+        store.append(1, vec![
+            ColumnBatch::F64(ds.id.clone()),
+            ColumnBatch::F64(ds.category.clone()),
+            ColumnBatch::F64(ds.amount.clone()),
+        ]).unwrap();
+        drop(store);
+        let store = Store::open(&sdir).unwrap();
+        let t = store.reader().table(1).unwrap();
+        assert_eq!(t.columns[0].as_f64(), &ds.id[..], "Q18 id round-trip");
+        assert_eq!(t.columns[1].as_f64(), &ds.category[..], "Q18 category round-trip");
+        assert_eq!(t.columns[2].as_f64(), &ds.amount[..], "Q18 amount round-trip");
+        let (q18_cnt, q18_sum) = t.agg(2);
+        let (sq_cnt2, sq_sum2) = sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_pk", &[]);
+        assert_eq!(q18_cnt, sq_cnt2, "Q18 count vs SQLite");
+        assert_eq!(q18_sum, sq_sum2, "Q18 sum vs SQLite");
+        let cats18: Vec<u8> = t.columns[1].as_f64().iter().map(|&v| v as u8).collect();
+        let (gc, gs) = group_by_single_pass(&cats18, t.columns[2].as_f64());
+        for g in 0..16usize {
+            let (sc, ss) = sqlite_count_sum(&conn, "SELECT COUNT(*), COALESCE(SUM(amount),0) FROM events_pk WHERE category=?1", &[&(g as i64)]);
+            assert_eq!(gc[g], sc, "Q18 group {g} count");
+            assert_eq!(gs[g], ss, "Q18 group {g} sum");
+        }
+        println!("Q18 PASS store round-trip 1M rows bit-exact, count={q18_cnt} sum={q18_sum}, 16 groups exact vs SQLite (epoch {})", store.epoch());
+
+        // Q19: appends/UPDATE/DELETE on the store-backed dataset,
+        // mirrored in a scratch SQLite table; aggregates exact after
+        // each step (full scripted exactness lives in
+        // crates/bench/tests/store_sqlite.rs).
+        let scratch = data_dir.join("store_q19.db");
+        if scratch.exists() { std::fs::remove_file(&scratch).unwrap(); }
+        let mut sconn = Connection::open(&scratch).unwrap();
+        sconn.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, category INTEGER NOT NULL, amount REAL NOT NULL)").unwrap();
+        {
+            let tx = sconn.transaction().unwrap();
+            let mut st = tx.prepare("INSERT INTO t VALUES (?1,?2,?3)").unwrap();
+            for i in 0..ds.n { st.execute(params![ds.id[i] as i64, ds.category[i] as i64, ds.amount[i]]).unwrap(); }
+            drop(st);
+            tx.commit().unwrap();
+        }
+        let check19 = |store: &Store, sconn: &Connection, step: &str| {
+            let t = store.reader().table(1).unwrap();
+            let (c, sm) = t.agg(2);
+            let (sc, ss) = sqlite_count_sum(sconn, "SELECT COUNT(*), COALESCE(SUM(amount),0) FROM t", &[]);
+            assert_eq!(c, sc, "Q19 {step} count");
+            assert_eq!(sm, ss, "Q19 {step} sum");
+            println!("Q19 PASS {step}: count={c} sum={sm} exact vs SQLite");
+        };
+        store.update(1, vec![(1, Pred::Eq, 3.0)], vec![(2, 777.0)]).unwrap();
+        sconn.execute("UPDATE t SET amount=777 WHERE category=3", []).unwrap();
+        check19(&store, &sconn, "update category=3 set amount=777");
+        store.delete(1, vec![(2, Pred::Lt, 100.0)]).unwrap();
+        sconn.execute("DELETE FROM t WHERE amount<100", []).unwrap();
+        check19(&store, &sconn, "delete amount<100");
+        let extra: Vec<f64> = (0..1000).map(|i| (n + i) as f64).collect();
+        store.append(1, vec![
+            ColumnBatch::F64(extra.clone()),
+            ColumnBatch::F64(extra.iter().map(|&i| (i as i64 % 16) as f64).collect()),
+            ColumnBatch::F64(extra.iter().map(|_| 500.0).collect()),
+        ]).unwrap();
+        {
+            let tx = sconn.transaction().unwrap();
+            let mut st = tx.prepare("INSERT INTO t VALUES (?1,?2,?3)").unwrap();
+            for &i in &extra { st.execute(params![i as i64, (i as i64 % 16), 500.0]).unwrap(); }
+            drop(st);
+            tx.commit().unwrap();
+        }
+        check19(&store, &sconn, "append 1000 rows");
+        drop(sconn);
+        std::fs::remove_file(&scratch).ok();
+
+        // Q20: pinned-epoch reader + multi-table single-epoch publish.
+        store.create_table(2, "shadow", defs(&["v"]), vec![]).unwrap();
+        let pinned = store.reader();
+        let pinned_rows = pinned.rows(1).unwrap();
+        store.append_multi(vec![
+            (1, vec![ColumnBatch::F64(vec![0.0]), ColumnBatch::F64(vec![0.0]), ColumnBatch::F64(vec![1.0])]),
+            (2, vec![ColumnBatch::F64(vec![1.0])]),
+        ]).unwrap();
+        assert_eq!(pinned.rows(1), Some(pinned_rows), "Q20 pinned reader must not move");
+        let now = store.reader();
+        assert_eq!(now.rows(1), Some(pinned_rows + 1), "Q20 multi-table commit must publish table 1");
+        assert_eq!(now.rows(2), Some(1), "Q20 multi-table commit must publish table 2 in the same epoch");
+        println!("Q20 PASS pinned epoch {} stable while multi-table commit published epoch {}", pinned.epoch(), now.epoch());
+    }
+
     // ======================= timing =======================
     println!("\n## timings (median; warmup 3; rul includes per-run verify)");
 
