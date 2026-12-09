@@ -234,6 +234,136 @@ pub fn group_by_codes(code_col: &[f64], value: &[f64]) -> Vec<(u32, i64, f64)> {
     rows
 }
 
+// ---------------------------------------------------------------------------
+// L2 kernels — inner equi-join via hash join (glue; rul's DAG has no
+// join node — roadmap L2). Reference shape: rul's own `cas.rs`
+// `exec_hash_join_sum_i64` (build a hash table on one side's keys,
+// probe with the other side) — generalised here from "sum one i64
+// column" to "emit the joined row-index pairs", so the existing
+// frame aggregates run over gathered columns afterwards.
+// ---------------------------------------------------------------------------
+
+/// Joined row-index pairs of an inner equi-join: `left[i]` and
+/// `right[i]` are row indices into the left and right tables whose
+/// key values are equal. Pairs are emitted in probe-side row order;
+/// the matches for one probe row appear in build-side row order.
+/// (Aggregate results never depend on pair order — sums are
+/// integer-valued f64 < 2^53, exact in any order — and the multiset
+/// of pairs is exactly SQLite's inner-join cross product per key.)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JoinPairs {
+    pub left: Vec<u32>,
+    pub right: Vec<u32>,
+    /// True when the hash table was built on the LEFT key column
+    /// (the left side was the smaller one); the probe side is the
+    /// other one. Informational — the pairs are the same either way.
+    pub build_on_left: bool,
+}
+
+impl JoinPairs {
+    pub fn len(&self) -> usize {
+        self.left.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.left.is_empty()
+    }
+}
+
+/// splitmix64 finaliser as a `BuildHasher` for u64 keys: the keys
+/// here are canonical f64 bit patterns (small integers dominate),
+/// whose low bits are a terrible hash for a power-of-two table —
+/// the finaliser's avalanche is what makes the probing uniform.
+/// (Same mixing constant family as rul cas.rs's multiplicative hash.)
+struct CanonBuildHasher;
+
+struct CanonHasher(u64);
+
+impl std::hash::Hasher for CanonHasher {
+    fn finish(&self) -> u64 {
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x0100_0000_0000_01B3);
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = v;
+    }
+}
+
+impl std::hash::BuildHasher for CanonBuildHasher {
+    type Hasher = CanonHasher;
+    fn build_hasher(&self) -> CanonHasher {
+        CanonHasher(0)
+    }
+}
+
+/// Inner equi-join on one key column pair: build a hash table
+/// (key → build-side row indices, in row order) on the SMALLER
+/// side's key column, probe with the larger side, emit the joined
+/// row-index pairs. Keys compare by canonical bits, so `-0.0` joins
+/// `0.0` exactly as in SQLite; NaN never occurs in stored columns
+/// (SQLite stores NaN as NULL, and NULL never joins). Rows whose key
+/// has no match on the other side are dropped — inner-join
+/// semantics. Duplicate keys on both sides produce the full cross
+/// product for that key, exactly as SQLite does.
+pub fn hash_join_pairs(left_keys: &[f64], right_keys: &[f64]) -> JoinPairs {
+    let build_on_left = left_keys.len() <= right_keys.len();
+    let (build_keys, probe_keys) = if build_on_left { (left_keys, right_keys) } else { (right_keys, left_keys) };
+    let mut table: std::collections::HashMap<u64, Vec<u32>, CanonBuildHasher> =
+        std::collections::HashMap::with_hasher(CanonBuildHasher);
+    table.reserve(build_keys.len());
+    for (row, &k) in build_keys.iter().enumerate() {
+        table.entry(canon_bits(k)).or_default().push(row as u32);
+    }
+    let mut out = JoinPairs { left: Vec::new(), right: Vec::new(), build_on_left };
+    for (probe_row, &k) in probe_keys.iter().enumerate() {
+        if let Some(build_rows) = table.get(&canon_bits(k)) {
+            for &build_row in build_rows {
+                if build_on_left {
+                    out.left.push(build_row);
+                    out.right.push(probe_row as u32);
+                } else {
+                    out.left.push(probe_row as u32);
+                    out.right.push(build_row);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Gather one column through row indices: `out[i] = col[indices[i]]`.
+/// The roadmap's join→aggregate bridge: gather the columns a frame
+/// aggregate needs, then run the usual kernels over the result.
+pub fn gather_f64(indices: &[u32], col: &[f64]) -> Vec<f64> {
+    indices.iter().map(|&i| col[i as usize]).collect()
+}
+
+/// The full [`AggSet`] (count/sum/min/max, avg via `AggSet::avg`)
+/// over the rows of `value` selected by `indices` — one pass over
+/// the index list, no gathered column materialised. Same SQLite
+/// NULL semantics as [`filter_agg_multi`]: empty selection →
+/// count 0, sum/min/max `None`.
+pub fn agg_over_indices(indices: &[u32], value: &[f64]) -> AggSet {
+    let mut out = AggSet { count: 0, sum: 0.0, min: None, max: None };
+    for &i in indices {
+        let v = value[i as usize];
+        out.count += 1;
+        out.sum += v;
+        out.min = Some(out.min.map_or(v, |m: f64| m.min(v)));
+        out.max = Some(out.max.map_or(v, |m: f64| m.max(v)));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,6 +509,76 @@ mod tests {
         }
         // sorted ascending by code
         assert!(groups.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    fn brute_join(left: &[f64], right: &[f64]) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        for (l, &lk) in left.iter().enumerate() {
+            for (r, &rk) in right.iter().enumerate() {
+                if canon_bits(lk) == canon_bits(rk) {
+                    out.push((l as u32, r as u32));
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn hash_join_matches_brute_force_multiset() {
+        // duplicate keys on BOTH sides, keys present on one side only
+        let left: Vec<f64> = (0..2_000).map(|i| ((i * 7 + 3) % 29) as f64).collect();
+        let right: Vec<f64> = (0..1_500).map(|i| ((i * 11 + 5) % 31) as f64).collect();
+        let pairs = hash_join_pairs(&left, &right);
+        assert!(!pairs.build_on_left, "smaller side (right) must be the build side");
+        let mut got: Vec<(u32, u32)> = pairs.left.iter().copied().zip(pairs.right.iter().copied()).collect();
+        got.sort_unstable();
+        assert_eq!(got, brute_join(&left, &right));
+        assert!(pairs.len() > left.len(), "fan-out: duplicates on both sides multiply");
+        // swapped argument order: same multiset, transposed; build side flips
+        let swapped = hash_join_pairs(&right, &left);
+        assert!(swapped.build_on_left);
+        let mut got2: Vec<(u32, u32)> = swapped.left.iter().copied().zip(swapped.right.iter().copied()).collect();
+        got2.sort_unstable();
+        let mut want2: Vec<(u32, u32)> = brute_join(&left, &right).iter().map(|&(l, r)| (r, l)).collect();
+        want2.sort_unstable();
+        assert_eq!(got2, want2);
+        // -0.0 joins 0.0 (canonical bits), as in SQLite
+        let z = hash_join_pairs(&[-0.0, 1.0], &[0.0]);
+        assert_eq!((z.left.clone(), z.right.clone()), (vec![0], vec![0]));
+    }
+
+    #[test]
+    fn hash_join_empty_and_no_match_edges() {
+        assert!(hash_join_pairs(&[], &[1.0, 2.0]).is_empty());
+        assert!(hash_join_pairs(&[1.0], &[]).is_empty());
+        assert!(hash_join_pairs(&[], &[]).is_empty());
+        // disjoint key sets → no pairs, both directions
+        assert!(hash_join_pairs(&[1.0, 2.0], &[3.0, 4.0]).is_empty());
+        assert!(hash_join_pairs(&[3.0, 4.0], &[1.0, 2.0]).is_empty());
+        // single matching key, heavy duplication on both sides: 3×4 cross product
+        let p = hash_join_pairs(&[7.0, 7.0, 7.0], &[7.0, 7.0, 7.0, 7.0]);
+        assert_eq!(p.len(), 12);
+    }
+
+    #[test]
+    fn gather_and_agg_over_indices_match_selection() {
+        let col: Vec<f64> = (0..1_000).map(|i| ((i * 13) % 10_000 + 1) as f64).collect();
+        let pairs = hash_join_pairs(
+            &(0..1_000).map(|i| ((i * 7) % 29) as f64).collect::<Vec<_>>(),
+            &(0..700).map(|i| ((i * 11) % 31) as f64).collect::<Vec<_>>(),
+        );
+        let gathered = gather_f64(&pairs.left, &col);
+        let agg = agg_over_indices(&pairs.left, &col);
+        assert_eq!(agg.count, gathered.len() as i64);
+        assert_eq!(agg.sum, gathered.iter().sum::<f64>());
+        assert_eq!(agg.min, gathered.iter().copied().reduce(f64::min));
+        assert_eq!(agg.max, gathered.iter().copied().reduce(f64::max));
+        // empty selection → SQLite NULL semantics
+        let none = agg_over_indices(&[], &col);
+        assert_eq!(none, AggSet { count: 0, sum: 0.0, min: None, max: None });
+        assert_eq!(none.avg(), None);
+        assert!(gather_f64(&[], &col).is_empty());
     }
 
     #[test]

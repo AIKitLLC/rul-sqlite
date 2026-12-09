@@ -267,6 +267,70 @@ pub fn gen_text_dataset(n: usize) -> TextDataset {
 }
 
 // ---------------------------------------------------------------------------
+// L2 — JOIN datasets (docs/compatibility_roadmap.md).
+//
+// Two joins over the base events table, both deterministic:
+//
+// 1. events ⋈ dim on category: `dim` is a classic dimension table —
+//    one row per key, keys 0..20. Events categories are 0..15, so
+//    dim keys 16..19 exist on the dim side only and an inner join
+//    must drop them; every event row matches exactly once.
+//    Attributes: `dim_bonus` (a value column) and `dim_tier`
+//    (key / 5, a low-cardinality GROUP BY key from the dim side).
+//
+// 2. events ⋈ facts on bucket: a fan-out join. The events-side key
+//    is `bucket` = id % 1000 (1,000 distinct keys, ~n/1000 events
+//    each); the fact-like table has n/50 rows with non-unique keys
+//    in 0..1200 — keys 1000..1199 exist on the fact side only
+//    (dropped), and every matched key has duplicates on BOTH sides,
+//    so the join fans out to ~n/50 × n/1000 / 1200 × 1000 ≈ 16.7M
+//    pairs at n = 1M. Attributes: `fact_score` (value column) and
+//    `fact_region` (key % 8, a GROUP BY key from the fact side).
+// ---------------------------------------------------------------------------
+
+pub struct JoinDataset {
+    pub events: Dataset,
+    /// Dimension table (one row per key): join key.
+    pub dim_key: Vec<f64>,
+    /// Dimension attribute: value column from the dim side.
+    pub dim_bonus: Vec<f64>,
+    /// Dimension attribute: GROUP BY key from the dim side (key / 5).
+    pub dim_tier: Vec<f64>,
+    /// Events-side fan-out join key: id % 1000.
+    pub bucket: Vec<f64>,
+    /// Fact table join key: uniform in 0..1200 (non-unique).
+    pub fact_key: Vec<f64>,
+    /// Fact attribute: value column from the fact side.
+    pub fact_score: Vec<f64>,
+    /// Fact attribute: GROUP BY key from the fact side (key % 8).
+    pub fact_region: Vec<f64>,
+}
+
+pub const DIM_KEYS: usize = 20;
+pub const BUCKET_COUNT: u64 = 1_000;
+pub const FACT_KEY_RANGE: u64 = 1_200;
+
+pub fn gen_join_dataset(n: usize) -> JoinDataset {
+    let events = gen_dataset(n);
+    let dim_key: Vec<f64> = (0..DIM_KEYS).map(|k| k as f64).collect();
+    let dim_bonus: Vec<f64> = (0..DIM_KEYS).map(|k| ((k + 1) * 10) as f64).collect();
+    let dim_tier: Vec<f64> = (0..DIM_KEYS).map(|k| (k / 5) as f64).collect();
+    let bucket: Vec<f64> = events.id.iter().map(|&id| (id as u64 % BUCKET_COUNT) as f64).collect();
+    let m = n / 50;
+    let mut rng = SplitMix64(SEED ^ 0x2012_0000_0000_0001);
+    let mut fact_key = Vec::with_capacity(m);
+    let mut fact_score = Vec::with_capacity(m);
+    let mut fact_region = Vec::with_capacity(m);
+    for _ in 0..m {
+        let k = rng.next_u64() % FACT_KEY_RANGE;
+        fact_key.push(k as f64);
+        fact_score.push((1 + rng.next_u64() % 5_000) as f64);
+        fact_region.push((k % 8) as f64);
+    }
+    JoinDataset { events, dim_key, dim_bonus, dim_tier, bucket, fact_key, fact_score, fact_region }
+}
+
+// ---------------------------------------------------------------------------
 // Binary column files: 8-byte u64 row count + n * 8 bytes of f64 LE.
 // ---------------------------------------------------------------------------
 
@@ -376,6 +440,36 @@ mod tests {
         for i in (0..50_000).step_by(997) {
             assert_eq!(a.city.value_at(i), a.city.decode_all()[i]);
         }
+    }
+
+    #[test]
+    fn join_dataset_is_deterministic_and_shaped() {
+        let a = gen_join_dataset(50_000);
+        let b = gen_join_dataset(50_000);
+        assert_eq!(a.events.amount, b.events.amount, "events match gen_dataset");
+        assert_eq!(a.fact_key, b.fact_key);
+        assert_eq!(a.dim_key.len(), DIM_KEYS);
+        // dim keys 16..19 are dim-side only (events categories are 0..15)
+        assert!(a.events.category.iter().all(|&c| c < 16.0));
+        assert_eq!(*a.dim_key.iter().max_by(|x, y| x.partial_cmp(y).unwrap()).unwrap(), 19.0);
+        // bucket is id % 1000, consistent with the events ids
+        for i in (0..50_000).step_by(991) {
+            assert_eq!(a.bucket[i], (i as u64 % BUCKET_COUNT) as f64);
+        }
+        // fact table: n/50 rows, keys in 0..1200 with duplicates,
+        // region consistent with key
+        assert_eq!(a.fact_key.len(), 1_000);
+        let mut sorted = a.fact_key.clone();
+        sorted.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        sorted.dedup();
+        assert!(sorted.len() < a.fact_key.len(), "fact keys must be non-unique");
+        assert!(sorted.iter().all(|&k| (0.0..FACT_KEY_RANGE as f64).contains(&k)));
+        for i in 0..a.fact_key.len() {
+            assert_eq!(a.fact_region[i], (a.fact_key[i] as u64 % 8) as f64);
+            assert!((1.0..=5_000.0).contains(&a.fact_score[i]));
+        }
+        // some fact keys are fact-side only (> 999 can never match a bucket)
+        assert!(a.fact_key.iter().any(|&k| k >= BUCKET_COUNT as f64));
     }
 
     #[test]
