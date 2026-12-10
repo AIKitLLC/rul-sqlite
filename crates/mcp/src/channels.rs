@@ -23,7 +23,7 @@
 //! session. Graph state lives in a registry keyed by an explicit
 //! handle (`g1`, `g2`, …) plus the ingest epoch that produced it;
 //! every graph call names its handle. `tools/list` is a fixed set
-//! of nine tools regardless of how many graphs are registered.
+//! of ten tools regardless of how many graphs are registered.
 //!
 //! Complexity (owner convention — non-trivial only): ingest is
 //! O(total source bytes); vector_search is O(V·D) exact over the
@@ -274,6 +274,88 @@ impl McpServer {
     pub fn arcade_report(&self, handle: &str) -> Result<String, String> {
         self.with_graph(handle, |e| report_json_rul(&mut e.host, &e.graph))
     }
+
+    /// `rulite.graph_lookup` — find nodes by id, by exact name, or
+    /// by partial name (case-insensitive substring), each with a
+    /// kind/path/fan summary. Name search is O(V) over the node
+    /// table; results are in ascending id order and capped at
+    /// MAX_K entries (the response says when it truncated).
+    pub fn graph_lookup(
+        &self,
+        handle: &str,
+        name: Option<&str>,
+        exact: bool,
+        id: Option<u32>,
+    ) -> Result<Value, String> {
+        self.with_graph(handle, |e| {
+            let g = &e.graph;
+            let mut ids: Vec<u32> = Vec::new();
+            match (name, id) {
+                (Some(_), Some(_)) => {
+                    return Err("give exactly one of name / id".to_string())
+                }
+                (None, None) => {
+                    return Err("missing argument: name or id".to_string())
+                }
+                (None, Some(i)) => {
+                    if (i as usize) >= g.node_count() {
+                        return Err(format!(
+                            "node id {i} out of range (graph has {} nodes)",
+                            g.node_count()
+                        ));
+                    }
+                    ids.push(i);
+                }
+                (Some(n), None) => {
+                    if exact {
+                        ids = (0..g.node_count() as u32)
+                            .filter(|&i| g.name_of(i) == n)
+                            .collect();
+                    } else {
+                        let needle = n.to_lowercase();
+                        ids = (0..g.node_count() as u32)
+                            .filter(|&i| {
+                                g.name_of(i).to_lowercase().contains(&needle)
+                            })
+                            .collect();
+                    }
+                }
+            }
+            let total = ids.len();
+            ids.truncate(MAX_K);
+            Ok(json::obj(vec![
+                ("handle", Value::Str(handle.to_string())),
+                ("graph_epoch", json::num(e.epoch as f64)),
+                ("matches", json::num(total as f64)),
+                (
+                    "truncated",
+                    Value::Bool(total > ids.len()),
+                ),
+                (
+                    "nodes",
+                    Value::Arr(
+                        ids.iter()
+                            .map(|&i| {
+                                let mut v = match node_json(g, i) {
+                                    Value::Obj(m) => m,
+                                    _ => unreachable!(),
+                                };
+                                v.push((
+                                    "fan_in".to_string(),
+                                    json::num(g.fan_in(i) as f64),
+                                ));
+                                v.push((
+                                    "fan_out".to_string(),
+                                    json::num(g.fan_out(i) as f64),
+                                ));
+                                Value::Obj(v)
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]))
+        })
+    }
 }
 
 /// Build the SQL-channel bridge over the generated snapshot:
@@ -495,7 +577,7 @@ mod tests {
 
     const N: usize = 100_000;
 
-    fn call(srv: &McpServer, name: &str, args: Value) -> Value {
+    pub(super) fn call(srv: &McpServer, name: &str, args: Value) -> Value {
         let req = json::obj(vec![
             ("jsonrpc", Value::Str("2.0".into())),
             ("id", json::num(1.0)),
@@ -513,7 +595,7 @@ mod tests {
         resp.get("result").expect("result").clone()
     }
 
-    fn sc(result: &Value) -> Value {
+    pub(super) fn sc(result: &Value) -> Value {
         assert_ne!(
             result.get("isError"),
             Some(&Value::Bool(true)),
@@ -569,7 +651,7 @@ mod tests {
         assert_eq!(sql_sum, ds.amount.iter().sum::<f64>());
     }
 
-    fn write_fixture(tag: &str) -> PathBuf {
+    pub(super) fn write_fixture(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "rulite-mcp-p1-{}-{tag}",
             std::process::id()
@@ -590,7 +672,7 @@ mod tests {
         dir
     }
 
-    fn ingest_mcp(srv: &McpServer, path: &Path) -> String {
+    pub(super) fn ingest_mcp(srv: &McpServer, path: &Path) -> String {
         let out = sc(&call(
             srv,
             "rulite.graph_ingest",
@@ -833,5 +915,111 @@ mod tests {
             )
             .unwrap();
         assert_eq!(got_nodes, nat.nodes);
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::tests::*;
+    use super::*;
+    use rulite_codegraph::build_report;
+
+    #[test]
+    fn p1_graph_lookup_exact_vs_direct() {
+        let dir = write_fixture("lk");
+        let srv = McpServer::new(1_000);
+        let handle = ingest_mcp(&srv, &dir);
+        let g = ingest_dir(&dir).expect("direct ingest");
+        let report = build_report(&g);
+        let fan_of = |name: &str| {
+            report
+                .node_fans
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| (f.node, f.fan_in, f.fan_out))
+                .unwrap_or_else(|| panic!("{name} in report"))
+        };
+
+        // Exact name: one node, fan values equal to the direct
+        // report's NodeFan for the same node.
+        let got = sc(&call(
+            &srv,
+            "rulite.graph_lookup",
+            json::obj(vec![
+                ("handle", Value::Str(handle.clone())),
+                ("name", Value::Str("ping_cycle".into())),
+                ("exact", Value::Bool(true)),
+            ]),
+        ));
+        let (node, fi, fo) = fan_of("ping_cycle");
+        let nodes = got.get("nodes").and_then(Value::as_arr).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0].get("id").and_then(Value::as_f64),
+            Some(node as f64)
+        );
+        assert_eq!(
+            nodes[0].get("fan_in").and_then(Value::as_f64),
+            Some(fi as f64)
+        );
+        assert_eq!(
+            nodes[0].get("fan_out").and_then(Value::as_f64),
+            Some(fo as f64)
+        );
+        // Direct adjacency accessors agree with the report too.
+        assert_eq!(g.fan_in(node), fi);
+        assert_eq!(g.fan_out(node), fo);
+
+        // Partial name: "cycle" matches ping_cycle + pong_cycle,
+        // in ascending id order, equal to scanning the direct graph.
+        let got = sc(&call(
+            &srv,
+            "rulite.graph_lookup",
+            json::obj(vec![
+                ("handle", Value::Str(handle.clone())),
+                ("name", Value::Str("cycle".into())),
+            ]),
+        ));
+        let want: Vec<u32> = (0..g.node_count() as u32)
+            .filter(|&i| g.name_of(i).to_lowercase().contains("cycle"))
+            .collect();
+        let got_ids: Vec<u32> = got
+            .get("nodes")
+            .and_then(Value::as_arr)
+            .unwrap()
+            .iter()
+            .map(|n| n.get("id").and_then(Value::as_f64).unwrap() as u32)
+            .collect();
+        assert_eq!(got_ids, want);
+        assert!(want.len() >= 2);
+
+        // By id == by exact name for the same node.
+        let by_id = sc(&call(
+            &srv,
+            "rulite.graph_lookup",
+            json::obj(vec![
+                ("handle", Value::Str(handle.clone())),
+                ("id", json::num(node as f64)),
+            ]),
+        ));
+        assert_eq!(
+            by_id.get("nodes").and_then(Value::as_arr).unwrap()[0]
+                .get("name")
+                .and_then(Value::as_str),
+            Some("ping_cycle")
+        );
+
+        // Both name and id, and neither: clean errors.
+        for args in [
+            json::obj(vec![
+                ("handle", Value::Str(handle.clone())),
+                ("name", Value::Str("x".into())),
+                ("id", json::num(1.0)),
+            ]),
+            json::obj(vec![("handle", Value::Str(handle.clone()))]),
+        ] {
+            let err = call(&srv, "rulite.graph_lookup", args);
+            assert_eq!(err.get("isError"), Some(&Value::Bool(true)));
+        }
     }
 }

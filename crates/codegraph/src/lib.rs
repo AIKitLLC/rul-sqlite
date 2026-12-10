@@ -185,6 +185,16 @@ impl CodeGraph {
         self.embeddings.row(node as usize)
     }
 
+    /// Fan-in of a node: number of incoming edges (all kinds).
+    pub fn fan_in(&self, node: u32) -> usize {
+        self.in_adj[node as usize].len()
+    }
+
+    /// Fan-out of a node: number of outgoing edges (all kinds).
+    pub fn fan_out(&self, node: u32) -> usize {
+        self.out_adj[node as usize].len()
+    }
+
     pub fn count_kind(&self, kind: NodeKind) -> usize {
         (0..self.nodes.len() as u32)
             .filter(|&n| self.kind_of(n) == kind)

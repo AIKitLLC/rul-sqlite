@@ -2,7 +2,7 @@
 //! Slice 1).
 //!
 //! A stdio JSON-RPC 2.0 MCP server that exposes ONE rulite snapshot
-//! to external agents. Nine tools in a fixed set:
+//! to external agents. Ten tools in a fixed set:
 //!
 //! - `rulite.describe` — snapshot schema (table/columns) + epoch.
 //! - `rulite.run_frame` — base64 of the 16-byte frame stream
@@ -335,6 +335,25 @@ impl McpServer {
                 };
                 self.vector_search(handle, &query, k, kinds.as_deref(), metric)
             })(),
+            "rulite.graph_lookup" => (|| {
+                let handle = channels::arg_str(&args, "handle")?;
+                let name = args.get("name").and_then(Value::as_str);
+                let exact = matches!(args.get("exact"), Some(Value::Bool(true)));
+                let id = match args.get("id") {
+                    None => None,
+                    Some(Value::Num(v))
+                        if *v >= 0.0 && v.fract() == 0.0 && *v <= u32::MAX as f64 =>
+                    {
+                        Some(*v as u32)
+                    }
+                    Some(_) => {
+                        return Err(
+                            "argument id must be a non-negative integer".to_string()
+                        )
+                    }
+                };
+                self.graph_lookup(handle, name, exact, id)
+            })(),
             "rulite.graph_expand" => (|| {
                 let handle = channels::arg_str(&args, "handle")?;
                 let seeds = channels::arg_seed_ids(&args, "seeds")?;
@@ -500,6 +519,20 @@ fn tool_defs() -> Vec<Value> {
                 ("k", num_prop("max neighbours (default 5, cap 100)")),
                 ("kind", str_arr_prop("node kinds to keep: file|module|function|type|trait")),
                 ("metric", str_prop("cosine (default) or l2")),
+            ],
+            vec!["handle"],
+        ),
+        tool(
+            "rulite.graph_lookup",
+            "Graph channel: find nodes by id, exact name, or partial name (case-insensitive substring; exact:true for exact name match). Each match carries kind, path, fan_in and fan_out. At most 100 matches.",
+            vec![
+                ("handle", str_prop("graph handle from rulite.graph_ingest")),
+                ("name", str_prop("node name (exact or partial)")),
+                ("id", num_prop("node id")),
+                ("exact", json::obj(vec![
+                    ("type", Value::Str("boolean".into())),
+                    ("description", Value::Str("true = exact name match (default partial)".into())),
+                ])),
             ],
             vec!["handle"],
         ),
@@ -929,7 +962,7 @@ mod tests {
             .unwrap()
             .as_arr()
             .unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
         // describe over the wire
         let d = call(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rulite.describe","arguments":{}}}"#,
