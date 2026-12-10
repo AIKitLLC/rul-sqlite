@@ -84,7 +84,7 @@
     rul-sqlite answers pre-compiled frame queries <b>~150–360× faster than SQLite 3.46</b> on
     full-scan/group-by shapes and <b>~1.2–3.9× faster than DuckDB 2.0's best configuration</b>
     on the same machine — with exact-equality correctness checks on every query.”
-    <small>Numbers: bench+compare Phase 5 run, 2026-12-13 (run executed 2026-12-09; re-measured after every
+    <small>Numbers: bench+compare Phase 6 run, 2026-12-14 (run executed 2026-12-09; re-measured after every
     feature — see the benchmark protocol in the repo).</small>
     <small>Every qualifier is load-bearing: in-memory · single-table · numeric · scan/aggregation ·
     1M rows · pre-compiled frames (not SQL) · versioned baselines · same machine · correctness-gated.
@@ -178,15 +178,27 @@ SQLite baseline: rusqlite bundled amalgamation, SQLite 3.46.0. rul pinned at
 (shared VM, AMD EPYC 9D25, ~1.5 shared vCPUs effective). Exact equality vs SQLite was required
 before any timing — all workloads PASS in every run.</p>
 
-<h3>Current baseline — bench+compare 2026-12-13 (Phase 5 run, executed 2026-12-09; re-run after every feature)</h3>
+<h3>Current baseline — bench+compare 2026-12-14 (Phase 6 run, executed 2026-12-09; re-run after every feature)</h3>
 <table>
 <tr><th>Query</th><th class="num">SQLite (best)</th><th class="num">rul-sqlite (best)</th><th class="num">Ratio</th></tr>
-<tr><td>Q1 full-scan COUNT+SUM</td><td class="num">62.81 ms</td><td class="num">419 µs (rul Tier-2)</td><td class="num">~150×</td></tr>
-<tr><td>Q2 filter amount&gt;9900 (~1%) COUNT+SUM</td><td class="num">52.20 ms</td><td class="num">1.73 ms (rul + zone map)</td><td class="num">~30×</td></tr>
-<tr><td>Q3 PK range 1,000 rows</td><td class="num">69 µs (B-tree)</td><td class="num">2 µs (v2 index + rul slice sum)</td><td class="num">~35×</td></tr>
-<tr><td>Q4-diag mixed keys, per lookup (10k random keys)</td><td class="num">16 µs (prepared)</td><td class="num">346 ns (v2 index)</td><td class="num">~46×</td></tr>
-<tr><td>Q5 GROUP BY 16 groups</td><td class="num">438.1 ms</td><td class="num"><b>1.27 ms</b> (single-pass glue)</td><td class="num">~345×</td></tr>
+<tr><td>Q1 full-scan COUNT+SUM</td><td class="num">59.44 ms</td><td class="num">404 µs (rul Tier-2)</td><td class="num">~147×</td></tr>
+<tr><td>Q2 filter amount&gt;9900 (~1%) COUNT+SUM</td><td class="num">52.75 ms</td><td class="num">1.72 ms (rul + zone map)</td><td class="num">~31×</td></tr>
+<tr><td>Q3 PK range 1,000 rows</td><td class="num">71 µs (B-tree)</td><td class="num">2 µs (v2 index + rul slice sum)</td><td class="num">~35×</td></tr>
+<tr><td>Q4-diag mixed keys, per lookup (10k random keys)</td><td class="num">16 µs (prepared)</td><td class="num">361 ns (v2 index)</td><td class="num">~44×</td></tr>
+<tr><td>Q5 GROUP BY 16 groups</td><td class="num">442.8 ms</td><td class="num"><b>1.28 ms</b> (single-pass glue)</td><td class="num">~346×</td></tr>
 </table>
+<p class="cap"><b>Phase 6 — F7 data interchange (PR #24, merged 2026-12-09):</b> new crate
+<code>rulite-interchange</code> (arrow/arrow-ipc/parquet 57.3) — CSV ingest (header row, whole-column
+f64-vs-TEXT inference, malformed-row errors naming the 1-based row), JSONL ingest (flat numeric/string
+objects; missing field = error with line number), Arrow IPC <b>file format</b> export/import (f64 = Float64,
+TEXT = Dictionary(UInt32, Utf8)) and Parquet import <i>and</i> export via the parquet crate’s Arrow bridge.
+Every ingest lands via the normal Phase-4 writer path (<code>create_table</code> + <code>append</code>, epoch
+commits) — no side door. Acceptance: 1M-row events dataset rulite → Arrow IPC → rulite round-trip exact
+(table checksum incl. TEXT dictionaries, aggregates, spot rows); CSV and JSONL loads of the same logical
+dataset reproduce rusqlite reference aggregates exactly; a Parquet fixture (written with the Rust parquet
+crate’s Arrow writer — no pyarrow on this machine) reproduces its reference aggregate exactly vs SQLite.
+Ingest throughput at 1M rows (in-session, context not gated): CSV ~517k rows/s, Arrow IPC ~2.43M rows/s.
+Frame path vs the Phase 5 baseline: Q1 −3.6%, Q2 −0.6%, Q5 +0.8% — no regression.</p>
 <p class="cap"><b>Phase 5 — L3 SQL frontend (PR #23, merged 2026-12-09):</b> new crate
 <code>rulite-sql</code> — a SQL frontend on sqlparser-rs that compiles the supported subset
 <i>down to the same frames and kernels</i> (never a parallel execution path): SELECT with
@@ -256,7 +268,7 @@ baseline: Q1 +1.5%, Q2 −3.5%, Q5 −2.4% — no regression. The F8 ≤1 µs sl
 <b>not</b> met: rul re-verifies inside every execute (~0.65 µs by its own telemetry) with
 no public skip-verify API, so the execute-only floor is ~1.9 µs — issue #8 stays open on
 that upstream gap.</p>
-<p class="cap">Source: <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/bench_compare_2026-12-13.md">docs/bench_compare_2026-12-13.md</a>,
+<p class="cap">Source: <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/bench_compare_2026-12-14.md">docs/bench_compare_2026-12-14.md</a>,
 generated by <code>scripts/bench_compare/</code> under the
 <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/benchmark_protocol.md">benchmark protocol</a>:
 after every feature, this table is regenerated from one run whose results are exact-equality-checked
@@ -275,14 +287,14 @@ SIGMOD 2008) up to ~695× aggregate on ClickBench at 100M rows. Conversely, on i
 lookups through SQL, SQLite beats DuckDB ~27× in our own head-to-head — columnar does not
 “replace” SQLite. Full calibration: <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/market_and_studio_application_2026-12-09.md">market report</a>.</div>
 
-<h3>Head-to-head vs the real competitors — DuckDB 2.0.1 &amp; Polars 2.2.0 (bench+compare Phase 5 run, 2026-12-13)</h3>
+<h3>Head-to-head vs the real competitors — DuckDB 2.0.1 &amp; Polars 2.2.0 (bench+compare Phase 6 run, 2026-12-14)</h3>
 <table>
 <tr><th>Query</th><th class="num">SQLite 3.46</th><th class="num">DuckDB native (t1 / t4)</th><th class="num">DuckDB Parquet t4</th><th class="num">Polars Parquet (t1 / t4)</th><th class="num">rul-sqlite</th><th class="num">rul vs best competitor</th></tr>
-<tr><td>Q1 COUNT+SUM</td><td class="num">62.81 ms</td><td class="num">1.98 / 1.00 ms</td><td class="num">4.00 ms</td><td class="num">3.54 / 2.89 ms</td><td class="num"><b>0.419 ms</b></td><td class="num">~2.4×</td></tr>
-<tr><td>Q2 filter agg</td><td class="num">52.20 ms</td><td class="num">3.00 / 2.00 ms</td><td class="num">3.00 ms</td><td class="num">5.58 / 3.09 ms</td><td class="num"><b>1.73 ms</b></td><td class="num">~1.2×</td></tr>
-<tr><td>Q5 GROUP BY 16</td><td class="num">438.1 ms</td><td class="num">14.00 / 5.00 ms</td><td class="num">9.00 ms</td><td class="num">16.02 / 8.13 ms</td><td class="num"><b>1.27 ms</b></td><td class="num">~3.9×</td></tr>
-<tr><td>Q3 range (indexed) †</td><td class="num">0.069 ms</td><td class="num">0.806 / 1.00 ms</td><td class="num">4.00 ms</td><td class="num">2.28 / 2.91 ms</td><td class="num"><b>0.002 ms</b></td><td class="num">~34.5× †</td></tr>
-<tr><td>Q4 point, per lookup †</td><td class="num">0.016 ms</td><td class="num">0.529 / 1.00 ms</td><td class="num">4.00 ms</td><td class="num">2.10 / 2.63 ms</td><td class="num"><b>0.000346 ms</b></td><td class="num">~46× †</td></tr>
+<tr><td>Q1 COUNT+SUM</td><td class="num">59.44 ms</td><td class="num">2.15 / 1.00 ms</td><td class="num">3.00 ms</td><td class="num">4.02 / 3.00 ms</td><td class="num"><b>0.404 ms</b></td><td class="num">~2.5×</td></tr>
+<tr><td>Q2 filter agg</td><td class="num">52.75 ms</td><td class="num">3.00 / 1.00 ms</td><td class="num">4.00 ms</td><td class="num">5.90 / 3.00 ms</td><td class="num"><b>1.72 ms</b></td><td class="num">~1.7× slower</td></tr>
+<tr><td>Q5 GROUP BY 16</td><td class="num">442.8 ms</td><td class="num">13.00 / 5.00 ms</td><td class="num">8.00 ms</td><td class="num">17.16 / 6.81 ms</td><td class="num"><b>1.28 ms</b></td><td class="num">~3.9×</td></tr>
+<tr><td>Q3 range (indexed) †</td><td class="num">0.071 ms</td><td class="num">0.831 / 1.00 ms</td><td class="num">4.00 ms</td><td class="num">2.63 / 3.19 ms</td><td class="num"><b>0.002 ms</b></td><td class="num">~35.5× †</td></tr>
+<tr><td>Q4 point, per lookup †</td><td class="num">0.016 ms</td><td class="num">0.553 / 1.00 ms</td><td class="num">4.00 ms</td><td class="num">2.22 / 2.74 ms</td><td class="num"><b>0.000361 ms</b></td><td class="num">~44.3× †</td></tr>
 </table>
 <p class="cap">† Overhead-dominated: the DuckDB/Polars Q3/Q4 numbers are almost entirely per-statement
 parse/plan/API cost — they prove the frame API's fixed-cost advantage in a many-small-queries
@@ -404,7 +416,7 @@ Full report: <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/modu
 <tr><td>F8 Frame optimiser + pre-verified plan cache</td><td>Polars / DataFusion</td><td class="num">6</td><td><b>plan cache shipped (Phase 1, PR #19)</b>; ≤1 µs slice target blocked on rul re-verifying inside every execute — no public skip-verify API (<a href="https://github.com/AIKitLLC/rul-sqlite/issues/8">#8</a> stays open)</td></tr>
 <tr><td>F2 Vector columns + ANN search (NearestK frame for embeddings)</td><td>LanceDB / Turso</td><td class="num">6</td><td><a href="https://github.com/AIKitLLC/rul-sqlite/issues/9">#9</a></td></tr>
 <tr><td>F3 Maintained aggregates / materialised views</td><td>Kafka / ClickHouse</td><td class="num">6</td><td><a href="https://github.com/AIKitLLC/rul-sqlite/issues/10">#10</a></td></tr>
-<tr><td>F7 Data interchange (Arrow IPC, CSV/JSONL, Parquet ingest)</td><td>DuckDB / Polars</td><td class="num">6</td><td><a href="https://github.com/AIKitLLC/rul-sqlite/issues/11">#11</a></td></tr>
+<tr><td>F7 Data interchange (Arrow IPC, CSV/JSONL, Parquet ingest)</td><td>DuckDB / Polars</td><td class="num">6</td><td><b>shipped (Phase 6, PR #24)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/11">#11</a></td></tr>
 <tr><td>F9 FTS inverted index over dictionary text</td><td>SQLite FTS5</td><td class="num">5</td><td><a href="https://github.com/AIKitLLC/rul-sqlite/issues/12">#12</a></td></tr>
 <tr><td>F-small Generated columns + snapshot TTL</td><td>SQLite / Redis</td><td class="num">5</td><td><a href="https://github.com/AIKitLLC/rul-sqlite/issues/13">#13</a></td></tr>
 </table>
