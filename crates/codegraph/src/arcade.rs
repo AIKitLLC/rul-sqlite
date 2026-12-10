@@ -331,7 +331,7 @@ impl CodeGraph {
 // Deterministic JSON (hand-rolled; no serde in this crate's tree)
 // ---------------------------------------------------------------------------
 
-fn esc(s: &str, out: &mut String) {
+pub(crate) fn esc(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
         match ch {
