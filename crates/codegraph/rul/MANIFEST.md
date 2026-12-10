@@ -96,3 +96,15 @@ single-pass group-by / count-per-group in the kernel — is not
 expressible in Rul today and is recorded as an upstream gap
 (RFC-first, per the Discussion #68 steer), NOT worked around
 in Rust.
+
+## Update 2026-12-10 (#108 P2c): grouped counting path
+
+The count programs above remain the fallback and the semantic
+reference. The default report path (`build_report_rul_fast`)
+first tries ONE grouped pass per count family via rul's CAS
+builtin `std::group_by_bucket_sum_i64` (dense keys, ≤ 65,536
+groups, precondition checked per family): fan-in/out O(E) per
+family, coupling O(E), module counts O(V) — 8 passes and
+7·E + V row-visits total, report bytes identical. Design,
+measurements and the remaining program-level blocker:
+`docs/rfc_group_by_prototype.md`.

@@ -738,6 +738,7 @@ dependencies = [
  "rulite-columns",
  "rulite-index",
  "rulite-rul",
+ "rulite-store",
 ]
 
 [[package]]

@@ -36,7 +36,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rulite_index::{Neighbor, VectorMetric};
-use rulite_rul::{assemble_rul, run_assembled, RulProgram};
+use rulite_rul::{assemble_rul, group_by_bucket_sum_i64, run_assembled, RulProgram};
 
 use crate::arcade::{CouplingEntry, ModuleStats, NodeFan, Report, Summary};
 use crate::{module_of_path, BlastRadius, CodeGraph, EdgeKind, NodeKind, EMBED_DIM};
@@ -132,6 +132,34 @@ impl RulHost {
     /// EMBED_DIM, asserted by the callers.
     fn run_row(&mut self, template: &str, inputs: &[&[f64]]) -> Result<f64, String> {
         self.run(template.to_string(), inputs)
+    }
+
+    /// One grouped count pass (#108 P2c prototype): exact
+    /// per-key counts from the rul CAS intrinsic
+    /// `std::group_by_bucket_sum_i64`, ONE pass over `keys`
+    /// instead of one program run per group. Exactness
+    /// precondition (checked, never assumed): `buckets` must be
+    /// in 1..=65_536 and every key must satisfy
+    /// `0 <= key < buckets`, making the upstream bucket mapping
+    /// the identity. Violations return Err so the caller falls
+    /// back to the per-group program path. Counted in the same
+    /// diagnostics as program runs (1 run, keys.len() visits).
+    fn grouped_count(&mut self, keys: &[i64], buckets: usize) -> Result<Vec<i64>, String> {
+        if buckets == 0 {
+            return Ok(Vec::new());
+        }
+        if buckets > 65_536 {
+            return Err(format!(
+                "grouped path: {buckets} groups over the 65,536 intrinsic cap"
+            ));
+        }
+        if keys.iter().any(|&k| k < 0 || k as usize >= buckets) {
+            return Err("grouped path: key outside dense range".to_string());
+        }
+        self.runs += 1;
+        self.row_visits += keys.len() as u64;
+        let ones = vec![1_i64; keys.len()];
+        Ok(group_by_bucket_sum_i64(keys, &ones, buckets))
     }
 }
 
@@ -312,6 +340,194 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
     })
 }
 
+/// The grouped variant of [`build_report_rul`] (#108 P2c
+/// prototype): identical report, but every count family is ONE
+/// grouped pass of the rul CAS intrinsic over dense keys instead
+/// of one program run per group — fan-in/out O(E) per family,
+/// coupling O(E), module counts O(V). The dense-group
+/// precondition (≤ 65,536 groups per family, keys = dense ids)
+/// is checked per family; the first family that violates it
+/// aborts the whole grouped build with Err and the caller falls
+/// back — a report is never mixed from two paths.
+pub fn build_report_rul_grouped(
+    host: &mut RulHost,
+    g: &CodeGraph,
+) -> Result<Report, String> {
+    let oracle = crate::arcade::build_report(g);
+    let cols = columns_of(g);
+    let v = g.node_count();
+    let e = g.edge_count();
+    let m = cols.module_names.len();
+    const K: usize = 4;
+
+    let keys_of = |col: &[f64]| -> Vec<i64> { col.iter().map(|&x| x as i64).collect() };
+    let packed2 = |a: &[f64], b: &[f64], bk: usize| -> Vec<i64> {
+        a.iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| x as i64 * bk as i64 + y as i64)
+            .collect()
+    };
+
+    // --- edges per kind: one grouped pass over the kind column
+    let mut edges_by_kind = [0usize; K];
+    if e > 0 {
+        let counts = host.grouped_count(&keys_of(&cols.edge_kind), K)?;
+        for (k, slot) in edges_by_kind.iter_mut().enumerate() {
+            *slot = counts[k] as usize;
+        }
+    }
+
+    // --- fan-in / fan-out: totals in one pass each; per-kind in
+    // one packed pass each (key = node * K + kind, buckets V*K).
+    let fan_in_t = if e > 0 {
+        host.grouped_count(&keys_of(&cols.edge_dst), v)?
+    } else {
+        vec![0; v]
+    };
+    let fan_out_t = if e > 0 {
+        host.grouped_count(&keys_of(&cols.edge_src), v)?
+    } else {
+        vec![0; v]
+    };
+    let fan_in_pk = if e > 0 {
+        host.grouped_count(&packed2(&cols.edge_dst, &cols.edge_kind, K), v * K)?
+    } else {
+        vec![0; v * K]
+    };
+    let fan_out_pk = if e > 0 {
+        host.grouped_count(&packed2(&cols.edge_src, &cols.edge_kind, K), v * K)?
+    } else {
+        vec![0; v * K]
+    };
+    let mut node_fans: Vec<NodeFan> = Vec::with_capacity(v);
+    for id in 0..v {
+        let mut by_in = [0usize; K];
+        let mut by_out = [0usize; K];
+        for k in 0..K {
+            by_in[k] = fan_in_pk[id * K + k] as usize;
+            by_out[k] = fan_out_pk[id * K + k] as usize;
+        }
+        node_fans.push(NodeFan {
+            node: id as u32,
+            name: g.name_of(id as u32).to_string(),
+            kind: g.kind_of(id as u32).as_str().to_string(),
+            path: g.path_of(id as u32).to_string(),
+            module: module_of_path(g.path_of(id as u32)),
+            fan_in: fan_in_t[id] as usize,
+            fan_out: fan_out_t[id] as usize,
+            fan_in_by_kind: by_in,
+            fan_out_by_kind: by_out,
+        });
+    }
+
+    // --- coupling: totals in one packed pass (key = smod*M+dmod,
+    // buckets M*M); per-kind in one packed pass (key =
+    // pair*K+kind, buckets M*M*K). Entries keep the oracle's
+    // canonical (from, to) order and zero-total pairs are skipped,
+    // exactly as the per-group path does.
+    let mut coupling: Vec<CouplingEntry> = Vec::new();
+    if e > 0 {
+        let totals = host.grouped_count(&packed2(&cols.edge_smod, &cols.edge_dmod, m), m * m)?;
+        let per_kind = host.grouped_count(
+            &cols
+                .edge_smod
+                .iter()
+                .zip(cols.edge_dmod.iter())
+                .zip(cols.edge_kind.iter())
+                .map(|((&a, &b), &k)| ((a as i64 * m as i64 + b as i64) * K as i64) + k as i64)
+                .collect::<Vec<i64>>(),
+            m * m * K,
+        )?;
+        for a in 0..m {
+            for b in 0..m {
+                if a == b {
+                    continue;
+                }
+                let total = totals[a * m + b] as usize;
+                if total == 0 {
+                    continue;
+                }
+                let mut by_kind = [0usize; K];
+                for (k, slot) in by_kind.iter_mut().enumerate() {
+                    *slot = per_kind[(a * m + b) * K + k] as usize;
+                }
+                if by_kind.iter().sum::<usize>() != total {
+                    return Err(format!(
+                        "internal: coupling {a}->{b} per-kind sum != total ({total})"
+                    ));
+                }
+                coupling.push(CouplingEntry {
+                    from: cols.module_names[a].clone(),
+                    to: cols.module_names[b].clone(),
+                    by_kind,
+                    total,
+                });
+            }
+        }
+    }
+
+    // --- modules: node counts in one grouped pass over the
+    // node-module column; afferent/efferent/instability assembly
+    // identical to the per-group path.
+    let mut afferent: BTreeMap<String, usize> = BTreeMap::new();
+    let mut efferent: BTreeMap<String, usize> = BTreeMap::new();
+    for c in &coupling {
+        *efferent.entry(c.from.clone()).or_insert(0) += c.total;
+        *afferent.entry(c.to.clone()).or_insert(0) += c.total;
+    }
+    let node_counts = if v > 0 {
+        host.grouped_count(&keys_of(&cols.node_module), m)?
+    } else {
+        vec![0; m]
+    };
+    let mut modules: Vec<ModuleStats> = Vec::with_capacity(m);
+    for (i, name) in cols.module_names.iter().enumerate() {
+        let a = afferent.get(name).copied().unwrap_or(0);
+        let ef = efferent.get(name).copied().unwrap_or(0);
+        let instability = if a + ef == 0 {
+            0.0
+        } else {
+            ef as f64 / (a + ef) as f64
+        };
+        modules.push(ModuleStats {
+            module: name.clone(),
+            nodes: node_counts[i] as usize,
+            afferent: a,
+            efferent: ef,
+            instability,
+        });
+    }
+
+    Ok(Report {
+        summary: Summary {
+            nodes: v,
+            edges: e,
+            edges_by_kind,
+            modules: m,
+            scc_count: oracle.summary.scc_count,
+            largest_scc_size: oracle.summary.largest_scc_size,
+            largest_scc_pct: oracle.summary.largest_scc_pct,
+            self_loop_count: oracle.summary.self_loop_count,
+        },
+        node_fans,
+        modules,
+        coupling,
+        sccs: oracle.sccs,
+        self_loops: oracle.self_loops,
+    })
+}
+
+/// The report path callers should use: grouped single-pass
+/// counting where its dense-group precondition holds, the
+/// per-group program path otherwise. Both produce the identical
+/// report (gate-tested); they differ only in cost.
+pub fn build_report_rul_fast(host: &mut RulHost, g: &CodeGraph) -> Result<Report, String> {
+    match build_report_rul_grouped(host, g) {
+        Ok(r) => Ok(r),
+        Err(_) => build_report_rul(host, g),
+    }
+}
+
 /// The full JSON report: the oracle-schema blocks (filled with
 /// Rul-computed values) plus the additive `stats`,
 /// `complexity`, and `provenance` blocks the owner directive
@@ -321,7 +537,7 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
 /// presentation glue; every value in `stats` is aggregated
 /// from Rul-computed report values.
 pub fn report_json_rul(host: &mut RulHost, g: &CodeGraph) -> Result<String, String> {
-    let report = build_report_rul(host, g)?;
+    let report = build_report_rul_fast(host, g)?;
     let base = report.to_json();
     let head = base
         .strip_suffix("}\n")
@@ -382,19 +598,19 @@ fn stats_json(r: &Report) -> String {
 /// V = nodes, E = edges, M = modules, K = edge kinds (4),
 /// D = embedding dim, F = BFS frontier, H = BFS hops.
 const COMPLEXITY_JSON: &str = "{\
-\"fan_in_out\":{\"time\":\"O(V*K*E)\",\"space\":\"O(E)\",\"note\":\"one Rul count program run per (node, kind, direction); each run scans the full edge column\"},\
-\"coupling\":{\"time\":\"O(M^2*K*E)\",\"space\":\"O(M^2)\",\"note\":\"one Rul count run per ordered module pair (per kind for non-zero pairs)\"},\
-\"module_node_counts\":{\"time\":\"O(M*V)\",\"space\":\"O(V)\"},\
+\"fan_in_out\":{\"time\":\"O(E) grouped\",\"space\":\"O(V*K)\",\"note\":\"one grouped pass per family via the rul CAS intrinsic when the dense-group precondition holds (<=65536 groups); fallback O(V*K*E) per-group Rul count programs\"},\
+\"coupling\":{\"time\":\"O(E) grouped\",\"space\":\"O(M^2*K)\",\"note\":\"packed-key grouped passes; fallback one Rul count run per ordered module pair O(M^2*K*E)\"},\
+\"module_node_counts\":{\"time\":\"O(V) grouped\",\"space\":\"O(M)\",\"note\":\"one grouped pass; fallback O(M*V) per-group programs\"},\
 \"nearest\":{\"time\":\"O(V*D)\",\"space\":\"O(V+D)\",\"note\":\"one Rul dot/sumsq/distance program run per candidate row; host sorts\"},\
 \"expand\":{\"time\":\"O(H*F*V*E)\",\"space\":\"O(V)\",\"note\":\"per hop, one Rul count run per (frontier node, candidate) pair\"},\
 \"scc\":{\"time\":\"O(V+E)\",\"space\":\"O(V+E)\",\"note\":\"Rust oracle — GAP: not expressible in Rul today, see ADR\"}}";
 
 /// Which engine produced each block of this report.
 const PROVENANCE_JSON: &str = "{\
-\"summary_counts\":\"rul:count_eq1\",\
-\"fan_in_out\":\"rul:count_eq1+count_eq2\",\
-\"coupling\":\"rul:count_eq2+count_eq3\",\
-\"module_node_counts\":\"rul:count_eq1\",\
+\"summary_counts\":\"rul:group_by_bucket_sum_i64 (grouped) or rul:count_eq1 (fallback)\",\
+\"fan_in_out\":\"rul:group_by_bucket_sum_i64 (grouped) or rul:count_eq1+count_eq2 (fallback)\",\
+\"coupling\":\"rul:group_by_bucket_sum_i64 (grouped) or rul:count_eq2+count_eq3 (fallback)\",\
+\"module_node_counts\":\"rul:group_by_bucket_sum_i64 (grouped) or rul:count_eq1 (fallback)\",\
 \"afferent_efferent\":\"host sums of rul coupling counts\",\
 \"instability\":\"host scalar assembly of rul counts\",\
 \"stats\":\"host aggregation of rul-computed values\",\
@@ -751,9 +967,48 @@ mod tests {
         assert!(json.starts_with(head), "oracle-schema prefix must be byte-identical");
         assert!(json.contains("\"stats\":{\"degree\":{\"fan_in\":{"));
         assert!(json.contains("\"complexity\":{"));
-        assert!(json.contains("\"fan_in_out\":{\"time\":\"O(V*K*E)\""));
+        assert!(json.contains("\"fan_in_out\":{\"time\":\"O(E) grouped\""));
         assert!(json.contains("\"provenance\":{"));
         assert!(json.contains("\"sccs\":\"rust-oracle (gap"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// P2c gate (#108): the grouped single-pass report is
+    /// EXACTLY the per-group program report and the oracle
+    /// report, and its row-visits are ~O(E) per family instead
+    /// of O(V * E).
+    #[test]
+    fn grouped_report_exact_and_cheap() {
+        let dir = write_cycle_fixture("grouped");
+        let g = ingest_dir(&dir).unwrap();
+        let oracle = crate::arcade::build_report(&g);
+
+        let mut h1 = RulHost::new();
+        let per_group = build_report_rul(&mut h1, &g).unwrap();
+        assert_eq!(per_group, oracle);
+
+        let mut h2 = RulHost::new();
+        let grouped = build_report_rul_grouped(&mut h2, &g).unwrap();
+        assert_eq!(grouped, oracle, "grouped report must equal the oracle");
+        assert_eq!(grouped, per_group);
+
+        let e = g.edge_count() as u64;
+        let v = g.node_count() as u64;
+        // 8 grouped passes total: kind counts, fan totals x2,
+        // fan per-kind x2, coupling totals, coupling per-kind,
+        // module counts — 7 over E rows + 1 over V rows.
+        assert!(
+            h2.runs <= 8,
+            "grouped path must be a constant number of passes, got {} runs",
+            h2.runs
+        );
+        assert_eq!(h2.row_visits, 7 * e + v);
+        assert!(
+            h2.row_visits < h1.row_visits,
+            "grouped visits {} must beat per-group visits {}",
+            h2.row_visits,
+            h1.row_visits
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
