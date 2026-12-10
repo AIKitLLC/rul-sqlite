@@ -61,6 +61,7 @@ use rulite_index::{nearest_k, NearestK, Neighbor, VectorMetric};
 
 pub mod arcade;
 pub mod rul_host;
+pub mod store_bridge;
 pub use arcade::{build_report, module_of_path, Report};
 
 /// Embedding dimension for v1 lexical embeddings.

@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 rulite-columns = { path = "../columns" }
 rulite-index = { path = "../index" }
+rulite-store = { path = "../store" }
 # Issue #104: the Rul host runs hand-written .rl programs via
 # the one crate allowed to depend on rul (assemble + CAP_NONE
 # gate + verify + Tier-2 execute). No direct rul dependency
