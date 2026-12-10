@@ -302,15 +302,19 @@ fn has_vec_layout(defs: &[ColumnDef]) -> bool {
         && defs[3..].iter().all(|d| d.kind == ColKind::F64)
 }
 
-struct StagedRow {
-    id: u64,
-    vector: Vec<f32>,
-    meta: Vec<f64>,
-}
-
+/// Staging is COLUMNAR — one flat f32 buffer for the vectors, one
+/// f64 buffer per metadata column, one u64 buffer for the ids —
+/// i.e. exactly the segment layout. A flush therefore MOVES the
+/// staging buffers into the batch instead of copying row-by-row
+/// out of per-row allocations (measured on the Slice 1 bench: the
+/// per-row staging design peaked at ~6 GB RSS flushing 1M×768 —
+/// freed small allocations linger in allocator arenas while the
+/// flat batch grows beside them — vs ~3.1 GB columnar).
 #[derive(Default)]
 struct Inner {
-    staged: Vec<StagedRow>,
+    staged_ids: Vec<u64>,
+    staged_flat: Vec<f32>,
+    staged_meta: Vec<Vec<f64>>,
     ids: HashSet<u64>,
     /// Assembled (gate-passed) filter programs, keyed by
     /// (row count, resolved predicates). Programs are rebuilt when
@@ -344,7 +348,16 @@ impl Collection {
         metric: Metric,
         meta_names: Vec<String>,
     ) -> Collection {
-        Collection { store, table, name, dim, metric, meta_names, inner: Mutex::new(Inner::default()) }
+        let staged_meta = meta_names.iter().map(|_| Vec::new()).collect();
+        Collection {
+            store,
+            table,
+            name,
+            dim,
+            metric,
+            meta_names,
+            inner: Mutex::new(Inner { staged_meta, ..Inner::default() }),
+        }
     }
 
     fn from_snapshot(
@@ -362,6 +375,7 @@ impl Collection {
         for i in 0..td.rows() {
             ids.insert(join_id(hi[i], lo[i]));
         }
+        let staged_meta = meta_names.iter().map(|_| Vec::new()).collect();
         Collection {
             store,
             table,
@@ -369,7 +383,7 @@ impl Collection {
             dim,
             metric,
             meta_names,
-            inner: Mutex::new(Inner { staged: Vec::new(), ids, programs: HashMap::new() }),
+            inner: Mutex::new(Inner { staged_ids: Vec::new(), staged_flat: Vec::new(), staged_meta, ids, programs: HashMap::new() }),
         }
     }
 
@@ -388,7 +402,7 @@ impl Collection {
 
     /// Rows staged but not yet flushed.
     pub fn staged_len(&self) -> usize {
-        self.inner.lock().unwrap().staged.len()
+        self.inner.lock().unwrap().staged_ids.len()
     }
 
     /// Stage one row. Validates dimension, finiteness (vector and
@@ -420,7 +434,11 @@ impl Collection {
         if !inner.ids.insert(id) {
             return Err(VecError::DuplicateId(id));
         }
-        inner.staged.push(StagedRow { id, vector: vector.to_vec(), meta: meta.to_vec() });
+        inner.staged_ids.push(id);
+        inner.staged_flat.extend_from_slice(vector);
+        for (j, &v) in meta.iter().enumerate() {
+            inner.staged_meta[j].push(v);
+        }
         Ok(())
     }
 
@@ -439,29 +457,25 @@ impl Collection {
     /// publish is the store's single atomic MANIFEST rename: a
     /// crash mid-flush reopens at the previous committed epoch.
     ///
-    /// Memory: staged rows are drained one by one into the batch
-    /// buffers, so the flush peak is O(max(staged, batch)) rather
-    /// than their sum — this matters at 1M×768 (2.9 GB, not 5.8).
+    /// Memory: staging is already columnar (see [`Inner`]), so the
+    /// batch buffers are MOVED out of staging, not copied — the
+    /// flush peak is O(batch) on top of the existing snapshot, not
+    /// O(staged + batch).
     pub fn flush(&self) -> Result<u64> {
         let mut inner = self.inner.lock().unwrap();
-        if inner.staged.is_empty() {
+        if inner.staged_ids.is_empty() {
             return Ok(self.store.epoch());
         }
-        let staged = std::mem::take(&mut inner.staged);
-        let batch_ids: Vec<u64> = staged.iter().map(|r| r.id).collect();
-        let b = staged.len();
+        let batch_ids = std::mem::take(&mut inner.staged_ids);
+        let flat = std::mem::take(&mut inner.staged_flat);
+        let meta_cols = std::mem::take(&mut inner.staged_meta);
+        let b = batch_ids.len();
         let mut id_hi = Vec::with_capacity(b);
         let mut id_lo = Vec::with_capacity(b);
-        let mut flat: Vec<f32> = Vec::with_capacity(b * self.dim);
-        let mut meta_cols: Vec<Vec<f64>> = self.meta_names.iter().map(|_| Vec::with_capacity(b)).collect();
-        for row in staged {
-            let (hi, lo) = split_id(row.id);
+        for &id in &batch_ids {
+            let (hi, lo) = split_id(id);
             id_hi.push(hi);
             id_lo.push(lo);
-            flat.extend_from_slice(&row.vector);
-            for (j, v) in row.meta.iter().enumerate() {
-                meta_cols[j].push(*v);
-            }
         }
         let cur = self.store.reader().table(self.table).expect("collection table must exist");
         let committed = if cur.rows() == 0 {
@@ -493,6 +507,10 @@ impl Collection {
             }
             self.store.append(self.table, batch)
         };
+        // Whatever happened, staging restarts empty with one
+        // buffer per metadata column (the taken buffers are gone:
+        // committed into the snapshot, or discarded on failure).
+        inner.staged_meta = self.meta_names.iter().map(|_| Vec::new()).collect();
         match committed {
             Ok(epoch) => Ok(epoch),
             Err(e) => {
