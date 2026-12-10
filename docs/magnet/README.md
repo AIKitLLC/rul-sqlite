@@ -59,6 +59,15 @@ integrations/magnet-iroh/target/release/magnet-rulite publish \
 # and <work-dir>/tiles/* -> seed/tiles/
 ```
 
+## Chrome extension
+
+The same player also ships as an MV3 Chrome extension —
+source in `extensions/magnet-player/`, packaged zip served from this
+directory as `magnet-player-extension.zip` (linked in the player page's
+“Chrome extension” section). It fetches the seed from this site, keeps
+the identical verification flow, and caches verified snapshots in the
+extension's IndexedDB for offline reopening.
+
 ## BLAKE3 in the browser
 
 `blake3.umd.min.js` is vendored from the **hash-wasm** npm package

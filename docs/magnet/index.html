@@ -105,6 +105,21 @@
   verification chain (manifest → tiles → files) applies.</p>
 </div>
 
+<h2>Chrome extension</h2>
+<div class="panel">
+  <p>Prefer the player as a <b>Chrome extension</b> (MV3)? Same verified core as this
+  page — manifest &amp; tile BLAKE3 checks, byte-exact reassembly, WASM queries — plus
+  snapshots cached in the extension's own storage, so reopening a link works
+  <b>offline</b>. Permissions are minimal: the only host permission is this site's
+  origin (the seed). No content scripts, no <code>&lt;all_urls&gt;</code>.</p>
+  <p><a href="./magnet-player-extension.zip"><b>⬇ Download magnet-player-extension.zip</b></a>
+  — then: <b>1.</b> unzip it to a folder you keep, <b>2.</b> open
+  <code>chrome://extensions</code> and enable <i>Developer mode</i>, <b>3.</b> click
+  <i>Load unpacked</i>, select the folder, and use the 🧲 toolbar button.
+  Source &amp; build/verify scripts:
+  <a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/extensions/magnet-player">extensions/magnet-player</a>.</p>
+</div>
+
 <div class="foot">
   Seed snapshot: <code>seed/manifest.json</code> + <code>seed/tiles/&lt;blake3&gt;</code> (13 tiles, 2,402,872 B served).
   BLAKE3 in this page: vendored <a href="./blake3.umd.min.js">hash-wasm</a> build (MIT, WASM inlined — no CDN).
