@@ -69,6 +69,14 @@ fn median_qps(col: &VectorColumn, query: &[f32], metric: VectorMetric, k: usize,
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("hnsw") {
+        hnsw_main();
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("ivf") {
+        ivf_main();
+        return;
+    }
     let query = gen_embeddings(1, 128, EMBED_SEED ^ 0x51EED).row(0).to_vec();
 
     // ---- full scale: 1M x 128 ----
@@ -114,4 +122,170 @@ fn main() {
     println!("| exact L2Squared k=10 filtered (id%16==7, 62,500 candidates) @1M | {qps_filt:.2} queries/s (median of 21) |");
     println!("| exact L2Squared k=10 throughput @100k | {qps_100k:.2} queries/s (median of 21) |");
     println!("| ANN bar (roadmap) | recall@10 >= 0.95 at >= {:.2} queries/s (5x the @1M L2 number) |", qps_l2 * 5.0);
+}
+
+// ================= IVF mode (issue #34) =================
+// `vector_bench ivf`: recall@10 / throughput curves for the
+// IVF prototype at 100k and 1M, nprobe in {1,4,16,64}, exact
+// path as oracle, medians of 21 for throughput. Appended as a
+// separate entry so the default exact mode above is untouched.
+
+fn ivf_main() {
+    use rulite_engine::{IvfIndex, IvfParams};
+
+    let queries = gen_embeddings(32, 128, EMBED_SEED ^ 0x51EED);
+    let query0: Vec<f32> = queries.row(0).to_vec();
+
+    for (n, nlist) in [(100_000usize, 256usize), (1_000_000usize, 1024usize)] {
+        let col = gen_embeddings(n, 128, EMBED_SEED);
+        let t = Instant::now();
+        let idx = IvfIndex::build(
+            &col,
+            IvfParams { nlist, seed: 0x1BF0_5EED, max_iters: 20, train_sample: 30_000 },
+        )
+        .unwrap();
+        let build_s = t.elapsed().as_secs_f64();
+        println!("\n## IVF @ {n} rows, nlist {nlist} (build {build_s:.1} s)");
+
+        // Exact oracle per query (L2).
+        let exact: Vec<Vec<Neighbor>> = (0..32)
+            .map(|i| {
+                nearest_k(
+                    &col,
+                    &NearestK {
+                        vector_col: 0,
+                        query: queries.row(i).to_vec(),
+                        k: 10,
+                        metric: VectorMetric::L2Squared,
+                        filter: None,
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
+        let qps_exact = median_qps(&col, &query0, VectorMetric::L2Squared, 10, 21);
+        println!("exact L2 q/s (median 21, query 0): {qps_exact:.2}");
+
+        for nprobe in [1usize, 4, 16, 64] {
+            let mut hits = 0usize;
+            for i in 0..32 {
+                let q = NearestK {
+                    vector_col: 0,
+                    query: queries.row(i).to_vec(),
+                    k: 10,
+                    metric: VectorMetric::L2Squared,
+                    filter: None,
+                };
+                let ann = idx.search(&col, &q, nprobe).unwrap();
+                let want: std::collections::HashSet<u32> =
+                    exact[i].iter().map(|nb| nb.row).collect();
+                hits += ann.iter().filter(|nb| want.contains(&nb.row)).count();
+            }
+            let recall = hits as f64 / (32.0 * 10.0);
+            // throughput, median of 21 on query 0
+            let q0 = NearestK {
+                vector_col: 0,
+                query: query0.clone(),
+                k: 10,
+                metric: VectorMetric::L2Squared,
+                filter: None,
+            };
+            let mut times = Vec::new();
+            for _ in 0..21 {
+                let t = Instant::now();
+                let r = idx.search(&col, &q0, nprobe).unwrap();
+                std::hint::black_box(&r);
+                times.push(t.elapsed().as_secs_f64());
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let qps = 1.0 / times[times.len() / 2];
+            println!("nprobe {nprobe:>3}: recall@10 {recall:.3} | {qps:.1} q/s");
+        }
+
+        // Filtered recall at nprobe 16 (selection id%16==7).
+        let sel: Vec<u32> = (0..n as u32).filter(|r| r % 16 == 7).collect();
+        let mut hits = 0usize;
+        for i in 0..8 {
+            let qf = NearestK {
+                vector_col: 0,
+                query: queries.row(i).to_vec(),
+                k: 10,
+                metric: VectorMetric::L2Squared,
+                filter: Some(sel.clone()),
+            };
+            let want = nearest_k(&col, &qf).unwrap();
+            let ann = idx.search(&col, &qf, 16).unwrap();
+            let wset: std::collections::HashSet<u32> = want.iter().map(|nb| nb.row).collect();
+            hits += ann.iter().filter(|nb| wset.contains(&nb.row)).count();
+        }
+        println!("filtered (id%16==7) nprobe 16: recall@10 {:.3}", hits as f64 / 80.0);
+    }
+}
+
+// ================= HNSW mode (issue #35) =================
+// `vector_bench hnsw`: 100k-scale recall/throughput curve
+// (the 1M build is extrapolated, not run, if the 100k build
+// cost projects past a sane bench budget — reported honestly).
+
+fn hnsw_main() {
+    use rulite_engine::{HnswIndex, HnswParams};
+
+    let queries = gen_embeddings(32, 128, EMBED_SEED ^ 0x51EED);
+    let query0: Vec<f32> = queries.row(0).to_vec();
+    let n = 100_000usize;
+    let col = gen_embeddings(n, 128, EMBED_SEED);
+    let t = Instant::now();
+    let idx = HnswIndex::build(
+        &col,
+        HnswParams { m: 16, ef_construction: 200, seed: 0x4E57_5EED, metric: VectorMetric::L2Squared },
+    )
+    .unwrap();
+    let build_s = t.elapsed().as_secs_f64();
+    println!("\n## HNSW @ {n} rows, M=16, efC=200 (build {build_s:.1} s; 1M build extrapolates to ~{:.0} min at this rate)", build_s * 10.0 / 60.0);
+
+    let exact: Vec<Vec<Neighbor>> = (0..32)
+        .map(|i| {
+            nearest_k(
+                &col,
+                &NearestK { vector_col: 0, query: queries.row(i).to_vec(), k: 10, metric: VectorMetric::L2Squared, filter: None },
+            )
+            .unwrap()
+        })
+        .collect();
+    let qps_exact = median_qps(&col, &query0, VectorMetric::L2Squared, 10, 21);
+    println!("exact L2 q/s (median 21, query 0): {qps_exact:.2} -> same-session 5x bar: {:.1} q/s", qps_exact * 5.0);
+
+    for ef in [50usize, 200, 800] {
+        let mut hits = 0usize;
+        for i in 0..32 {
+            let q = NearestK { vector_col: 0, query: queries.row(i).to_vec(), k: 10, metric: VectorMetric::L2Squared, filter: None };
+            let ann = idx.search(&col, &q, ef).unwrap();
+            let want: std::collections::HashSet<u32> = exact[i].iter().map(|nb| nb.row).collect();
+            hits += ann.iter().filter(|nb| want.contains(&nb.row)).count();
+        }
+        let recall = hits as f64 / 320.0;
+        let q0 = NearestK { vector_col: 0, query: query0.clone(), k: 10, metric: VectorMetric::L2Squared, filter: None };
+        let mut times = Vec::new();
+        for _ in 0..21 {
+            let t = Instant::now();
+            let r = idx.search(&col, &q0, ef).unwrap();
+            std::hint::black_box(&r);
+            times.push(t.elapsed().as_secs_f64());
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let qps = 1.0 / times[times.len() / 2];
+        println!("ef {ef:>4}: recall@10 {recall:.3} | {qps:.1} q/s ({:.1}x exact)", qps / qps_exact);
+    }
+
+    // Filtered recall at ef 200.
+    let sel: Vec<u32> = (0..n as u32).filter(|r| r % 16 == 7).collect();
+    let mut hits = 0usize;
+    for i in 0..8 {
+        let qf = NearestK { vector_col: 0, query: queries.row(i).to_vec(), k: 10, metric: VectorMetric::L2Squared, filter: Some(sel.clone()) };
+        let want = nearest_k(&col, &qf).unwrap();
+        let ann = idx.search(&col, &qf, 200).unwrap();
+        let wset: std::collections::HashSet<u32> = want.iter().map(|nb| nb.row).collect();
+        hits += ann.iter().filter(|nb| wset.contains(&nb.row)).count();
+    }
+    println!("filtered (id%16==7) ef 200: recall@10 {:.3}", hits as f64 / 80.0);
 }

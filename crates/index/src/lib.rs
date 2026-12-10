@@ -26,6 +26,10 @@
 
 pub mod fts;
 pub use fts::{tokenize, FtsIndex, MatchMode, TextMatch};
+pub mod hnsw;
+pub use hnsw::{HnswIndex, HnswParams};
+pub mod ivf;
+pub use ivf::{IvfIndex, IvfParams};
 pub mod vector;
 pub use vector::{nearest_k, Metric as VectorMetric, NearestK, Neighbor};
 pub mod pruning;

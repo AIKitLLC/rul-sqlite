@@ -1,0 +1,360 @@
+//! IVF (inverted-file) approximate nearest-neighbour index —
+//! issue #34, the ANN prototype half of #9's F2 stage.
+//!
+//! Design:
+//! - Training: k-means++ seeding + Lloyd iterations over a
+//!   deterministic stride sample of the column, all arithmetic
+//!   in f32 with a fixed row order — the same seed always
+//!   produces the same index on any machine (no threads, no
+//!   hash maps, no wall-clock inputs).
+//! - Assignment: every row goes to its nearest centroid by
+//!   squared-L2 (the partitioning metric regardless of the
+//!   query metric; final candidate scoring always uses the
+//!   query's own metric through the exact path's `distance`).
+//! - Search: rank cells by the query metric's distance to
+//!   their centroids, probe the `nprobe` nearest cells, and
+//!   exact-score only their rows with the shared `topk` core —
+//!   so returned distances are always exact-path distances;
+//!   only the candidate SET is approximate. A `filter` on the
+//!   query composes exactly as the exact path composes it:
+//!   selection is applied before distance computation.
+//!
+//! Claim scope (per #34): this is a prototype with measured
+//! recall/throughput. No "ANN support" claim until the #9 bar
+//! (recall@10 ≥ 0.95 at ≥ 49.3 q/s, 1M × 128) is met.
+
+use rulite_columns::VectorColumn;
+
+use crate::vector::{distance, topk, validate, Metric, NearestK, Neighbor};
+use rulite_columns::VectorError;
+
+/// Build parameters. Deterministic given `seed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IvfParams {
+    /// Number of Voronoi cells (partitions).
+    pub nlist: usize,
+    /// Seed for k-means++ initialisation.
+    pub seed: u64,
+    /// Cap on Lloyd iterations (training stops early when the
+    /// sample assignment stops changing).
+    pub max_iters: usize,
+    /// Training sample cap: rows are stride-sampled down to at
+    /// most this many for the k-means fit; ALL rows are then
+    /// assigned.
+    pub train_sample: usize,
+}
+
+impl Default for IvfParams {
+    fn default() -> Self {
+        IvfParams { nlist: 1024, seed: 0x1BF0_5EED, max_iters: 20, train_sample: 30_000 }
+    }
+}
+
+/// A trained IVF index over one immutable column snapshot.
+/// The index is only valid for the column it was built on
+/// (same row order); it stores no row data, only centroids and
+/// per-cell row lists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IvfIndex {
+    dim: usize,
+    /// Flat f32 centroids, `nlist * dim`.
+    centroids: Vec<f32>,
+    /// Row ids per cell, ascending within each cell.
+    cells: Vec<Vec<u32>>,
+    /// Cell id per row (the assignment the determinism gate
+    /// compares byte-for-byte via `cells` + centroid bits).
+    assignments: Vec<u32>,
+}
+
+/// SplitMix64 — the same generator family the column test data
+/// uses; local copy so the index has no extra dependencies.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    /// Uniform in [0, 1) from the top 24 bits (exact in f32).
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / 16_777_216.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % (n.max(1) as u64)) as usize
+    }
+}
+
+/// Squared-L2 in f32 for training/assignment only. Search-time
+/// scoring never uses this — it uses the exact f64 `distance`.
+fn l2sq_f32(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = 0.0f32;
+    for d in 0..a.len() {
+        let diff = a[d] - b[d];
+        acc += diff * diff;
+    }
+    acc
+}
+
+fn nearest_centroid(centroids: &[f32], dim: usize, row: &[f32]) -> usize {
+    let mut best = 0usize;
+    let mut best_d = f32::INFINITY;
+    for c in 0..centroids.len() / dim {
+        let d = l2sq_f32(&centroids[c * dim..(c + 1) * dim], row);
+        if d < best_d {
+            best_d = d;
+            best = c;
+        }
+    }
+    best
+}
+
+impl IvfIndex {
+    /// Train an index over `col`. Big O: training
+    /// O(iters · sample · nlist · dim); assignment
+    /// O(n · nlist · dim) — the build is the expensive part
+    /// and is paid once per snapshot.
+    pub fn build(col: &VectorColumn, params: IvfParams) -> Result<IvfIndex, VectorError> {
+        let n = col.len();
+        let dim = col.dim();
+        if n == 0 {
+            return Ok(IvfIndex { dim, centroids: Vec::new(), cells: Vec::new(), assignments: Vec::new() });
+        }
+        let nlist = params.nlist.max(1).min(n);
+        let mut rng = SplitMix64(params.seed);
+
+        // Deterministic stride sample for training.
+        let sample_rows: Vec<u32> = if n <= params.train_sample {
+            (0..n as u32).collect()
+        } else {
+            let stride = n as f64 / params.train_sample as f64;
+            (0..params.train_sample).map(|i| (i as f64 * stride) as u32).collect()
+        };
+
+        // --- k-means++ seeding over the sample
+        let mut centroids: Vec<f32> = Vec::with_capacity(nlist * dim);
+        let first = sample_rows[rng.below(sample_rows.len())];
+        centroids.extend_from_slice(col.row(first as usize));
+        let mut d2: Vec<f32> = sample_rows
+            .iter()
+            .map(|&r| l2sq_f32(col.row(r as usize), &centroids[0..dim]))
+            .collect();
+        for _ in 1..nlist {
+            let total: f32 = d2.iter().sum();
+            let pick = if total > 0.0 && total.is_finite() {
+                let target = rng.next_f32() * total;
+                let mut acc = 0.0f32;
+                let mut chosen = sample_rows.len() - 1;
+                for (i, &w) in d2.iter().enumerate() {
+                    acc += w;
+                    if acc >= target {
+                        chosen = i;
+                        break;
+                    }
+                }
+                chosen
+            } else {
+                rng.below(sample_rows.len())
+            };
+            let row = col.row(sample_rows[pick] as usize);
+            centroids.extend_from_slice(row);
+            let c = &centroids[(centroids.len() - dim)..];
+            let c_owned: Vec<f32> = c.to_vec();
+            for (i, &r) in sample_rows.iter().enumerate() {
+                let d = l2sq_f32(col.row(r as usize), &c_owned);
+                if d < d2[i] {
+                    d2[i] = d;
+                }
+            }
+        }
+
+        // --- Lloyd iterations on the sample
+        let mut sample_assign: Vec<usize> = vec![0; sample_rows.len()];
+        for _ in 0..params.max_iters.max(1) {
+            let mut changed = false;
+            for (i, &r) in sample_rows.iter().enumerate() {
+                let c = nearest_centroid(&centroids, dim, col.row(r as usize));
+                if c != sample_assign[i] {
+                    sample_assign[i] = c;
+                    changed = true;
+                }
+            }
+            // Recompute centroids as cell means (empty cells keep
+            // their previous centroid).
+            let mut sums = vec![0.0f32; nlist * dim];
+            let mut counts = vec![0usize; nlist];
+            for (i, &r) in sample_rows.iter().enumerate() {
+                let c = sample_assign[i];
+                counts[c] += 1;
+                let row = col.row(r as usize);
+                for d in 0..dim {
+                    sums[c * dim + d] += row[d];
+                }
+            }
+            for c in 0..nlist {
+                if counts[c] > 0 {
+                    let inv = 1.0 / counts[c] as f32;
+                    for d in 0..dim {
+                        centroids[c * dim + d] = sums[c * dim + d] * inv;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // --- assign every row
+        let mut assignments: Vec<u32> = Vec::with_capacity(n);
+        let mut cells: Vec<Vec<u32>> = vec![Vec::new(); nlist];
+        for r in 0..n {
+            let c = nearest_centroid(&centroids, dim, col.row(r));
+            assignments.push(c as u32);
+            cells[c].push(r as u32);
+        }
+
+        Ok(IvfIndex { dim, centroids, cells, assignments })
+    }
+
+    pub fn nlist(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn assignments(&self) -> &[u32] {
+        &self.assignments
+    }
+
+    pub fn centroids(&self) -> &[f32] {
+        &self.centroids
+    }
+
+    pub fn cells(&self) -> &[Vec<u32>] {
+        &self.cells
+    }
+
+    /// Approximate search: probe the `nprobe` cells whose
+    /// centroids are nearest to the query (by the query's own
+    /// metric) and exact-score their rows. Big O:
+    /// O(nlist · dim + (nprobe/nlist) · n · dim) expected —
+    /// the second term is the candidate scoring, with the
+    /// exact path's per-row cost.
+    pub fn search(
+        &self,
+        col: &VectorColumn,
+        q: &NearestK,
+        nprobe: usize,
+    ) -> Result<Vec<Neighbor>, VectorError> {
+        validate(col, q)?;
+        if q.k == 0 || col.is_empty() || self.cells.is_empty() {
+            return Ok(Vec::new());
+        }
+        if col.dim() != self.dim {
+            return Err(VectorError::DimMismatch { expected: self.dim, got: col.dim() });
+        }
+        // Rank cells by centroid distance under the query metric.
+        let mut cell_rank: Vec<(f64, usize)> = (0..self.cells.len())
+            .map(|c| {
+                let cen = &self.centroids[c * self.dim..(c + 1) * self.dim];
+                (distance(q.metric, cen, &q.query), c)
+            })
+            .collect();
+        cell_rank.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let probe = nprobe.max(1).min(self.cells.len());
+
+        // Candidate rows: union of probed cells, filtered BEFORE
+        // scoring when a selection is present (same composition
+        // as the exact path).
+        let mut cand: Vec<u32> = Vec::new();
+        for &(_, c) in cell_rank.iter().take(probe) {
+            cand.extend_from_slice(&self.cells[c]);
+        }
+        cand.sort_unstable();
+        if let Some(f) = &q.filter {
+            let mut sel: Vec<u32> = f.clone();
+            sel.sort_unstable();
+            sel.dedup();
+            cand.retain(|r| sel.binary_search(r).is_ok());
+        }
+        Ok(topk(col, &q.query, q.metric, q.k, cand.into_iter()))
+    }
+}
+
+/// Convenience: the metric type callers already use.
+pub type IvfMetric = Metric;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rulite_columns::{gen_embeddings, EMBED_SEED};
+
+    fn params(nlist: usize) -> IvfParams {
+        IvfParams { nlist, seed: 42, max_iters: 10, train_sample: 5_000 }
+    }
+
+    /// Determinism gate (#34): two builds, same seed → identical
+    /// assignments and centroid bits.
+    #[test]
+    fn build_is_deterministic() {
+        let col = gen_embeddings(10_000, 128, EMBED_SEED);
+        let a = IvfIndex::build(&col, params(64)).unwrap();
+        let b = IvfIndex::build(&col, params(64)).unwrap();
+        assert_eq!(a.assignments(), b.assignments());
+        assert_eq!(a.centroids(), b.centroids());
+        assert_eq!(a.cells(), b.cells());
+        // Every row assigned exactly once across cells.
+        let total: usize = a.cells().iter().map(|c| c.len()).sum();
+        assert_eq!(total, 10_000);
+    }
+
+    /// With nprobe == nlist the IVF search degenerates to the
+    /// exact search — a hard correctness anchor for the
+    /// candidate machinery.
+    #[test]
+    fn full_probe_equals_exact() {
+        let col = gen_embeddings(5_000, 128, EMBED_SEED);
+        let idx = IvfIndex::build(&col, params(32)).unwrap();
+        let query = gen_embeddings(1, 128, EMBED_SEED ^ 0x51EED).row(0).to_vec();
+        for metric in [Metric::L2Squared, Metric::Cosine] {
+            let q = NearestK { vector_col: 0, query: query.clone(), k: 10, metric, filter: None };
+            let exact = crate::vector::nearest_k(&col, &q).unwrap();
+            let ann = idx.search(&col, &q, 32).unwrap();
+            assert_eq!(ann, exact, "full-probe IVF must equal exact ({metric:?})");
+        }
+        // Filtered, full probe: also exact.
+        let sel: Vec<u32> = (0..5_000u32).filter(|r| r % 7 == 3).collect();
+        let q = NearestK {
+            vector_col: 0,
+            query,
+            k: 10,
+            metric: Metric::L2Squared,
+            filter: Some(sel),
+        };
+        let exact = crate::vector::nearest_k(&col, &q).unwrap();
+        let ann = idx.search(&col, &q, 32).unwrap();
+        assert_eq!(ann, exact, "filtered full-probe IVF must equal exact");
+    }
+
+    /// Partial-probe recall on the bench generator is measured
+    /// by the bench binary; here we only assert the search is
+    /// sane: results are sorted, in-range, and distances match
+    /// the exact distance function.
+    #[test]
+    fn partial_probe_results_are_exact_scored() {
+        let col = gen_embeddings(5_000, 128, EMBED_SEED);
+        let idx = IvfIndex::build(&col, params(32)).unwrap();
+        let query = gen_embeddings(1, 128, EMBED_SEED ^ 0x51EED).row(0).to_vec();
+        let q = NearestK { vector_col: 0, query, k: 10, metric: Metric::L2Squared, filter: None };
+        let out = idx.search(&col, &q, 4).unwrap();
+        assert_eq!(out.len(), 10);
+        for w in out.windows(2) {
+            assert!(w[0].distance <= w[1].distance);
+        }
+        for nb in &out {
+            assert!((nb.row as usize) < col.len());
+            let d = distance(Metric::L2Squared, col.row(nb.row as usize), &q.query);
+            assert_eq!(d, nb.distance, "returned distances must be exact-path distances");
+        }
+    }
+}
