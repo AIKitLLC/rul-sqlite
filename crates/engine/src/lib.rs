@@ -41,8 +41,9 @@ pub use rulite_kernels::{
     TDIGEST_MAX_STATE_BYTES,
 };
 pub use rulite_rul::{
-    build_program, build_zone_map, frame_hash, mc_allowed, program_size_bytes, run_scalar,
-    run_scalar_report, run_scalar_zm, verify_program, ArenaZoneMap, PlanCache, PlanKey, RulProgram,
+    assemble_rul, build_program, build_zone_map, check_cap_none, frame_hash, mc_allowed,
+    program_size_bytes, program_to_rls, run_assembled, run_scalar, run_scalar_report,
+    run_scalar_zm, verify_program, ArenaZoneMap, PlanCache, PlanKey, RulProgram,
 };
 
 /// Column slices in the query's arena order (see `rulite_frames::layout`).
@@ -95,6 +96,28 @@ impl Engine {
 
     pub fn dataset(&self) -> &Dataset {
         &self.ds
+    }
+
+    /// The current schema epoch (bumps on every recorded schema
+    /// change; see [`Engine::bump_schema_epoch`]). External readers
+    /// (e.g. the MCP snapshot server) report this as the snapshot
+    /// epoch so a client can tell two generations of a snapshot
+    /// apart.
+    pub fn schema_epoch(&self) -> u64 {
+        self.schema_epoch
+    }
+
+    /// The current dataset version (bumps on every dataset swap;
+    /// see [`Engine::set_dataset`]).
+    pub fn dataset_version(&self) -> u64 {
+        self.dataset_version
+    }
+
+    /// The snapshot epoch: the pair (schema epoch, dataset version)
+    /// packed as schema_epoch * 2^32 + dataset_version. Changes iff
+    /// either counter changes.
+    pub fn epoch(&self) -> u64 {
+        (self.schema_epoch << 32) | self.dataset_version
     }
 
     pub fn pk_index(&self) -> &PkIndex {

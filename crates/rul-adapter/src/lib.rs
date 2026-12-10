@@ -322,6 +322,7 @@ pub fn build_program(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Opti
     }
 }
 
+
 /// Execute a program on the Tier-2 fused engine and return its scalar
 /// output. (rul re-verifies inside every execute — measured in the
 /// perf audit at 1.4–1.9 µs for 1M-row scans.)
@@ -699,6 +700,48 @@ mod tests {
         assert_ne!(frame_hash(&q), frame_hash(&q2));
         cache.invalidate();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn assemble_rul_roundtrip_runs_exactly() {
+        // A frame-built program decompiled to .rls and re-assembled
+        // through the external-program gate runs bit-exactly.
+        let col: Vec<f64> = (1..=1_000).map(|i| i as f64).collect();
+        let q = Query::SumAll { value_col: 2 };
+        let (built, _) = build_program(col.len(), &q, false);
+        let built = built.unwrap();
+        let src = program_to_rls(&built);
+        let prog = assemble_rul(&src).expect("round-tripped .rls must assemble + verify");
+        assert_eq!(prog, built);
+        assert_eq!(run_assembled(&prog, &[&col]), Ok(500_500.0));
+    }
+
+    #[test]
+    fn assemble_rul_rejects_garbage_and_capabilities() {
+        // malformed source: clean Err, no panic
+        assert!(assemble_rul("this is not rls at all $$$").is_err());
+        assert!(assemble_rul("").is_err());
+        // a real program that asks for a capability: the .rls `cap`
+        // directive carries the mask — flip it to CAP_FS_READ (0x10).
+        let col: Vec<f64> = (1..=100).map(|i| i as f64).collect();
+        let q = Query::SumAll { value_col: 2 };
+        let (built, _) = build_program(col.len(), &q, false);
+        let src = program_to_rls(&built.unwrap());
+        assert!(src.contains("cap 0x0"), "built programs are CAP_NONE: {src}");
+        let cap_src = src.replacen("cap 0x0", "cap 0x10", 1);
+        let err = assemble_rul(&cap_src).expect_err("CAP_FS_READ program must be rejected");
+        assert!(err.contains("CAP_NONE"), "gate message: {err}");
+        // FFI meta on an otherwise CAP_NONE program: also rejected,
+        // at both the assemble gate and the run gate.
+        let (built2, _) = build_program(col.len(), &q, false);
+        let mut ffi_prog = built2.unwrap();
+        ffi_prog.ffi_meta = b"RLFF".to_vec();
+        assert!(check_cap_none(&ffi_prog).is_err());
+        assert!(run_assembled(&ffi_prog, &[&col]).is_err());
+        // arena/input mismatch is a clean error too
+        let ok_prog = assemble_rul(&src).unwrap();
+        assert!(run_assembled(&ok_prog, &[]).is_err());
+        assert!(run_assembled(&ok_prog, &[&col[..50]]).is_err());
     }
 
     #[test]
