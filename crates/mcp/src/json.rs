@@ -42,6 +42,13 @@ impl Value {
     }
 }
 
+/// Maximum nesting depth the parser accepts (issue #108 P0 / PR
+/// #105 finding F1). The parser is recursive-descent; without a cap
+/// a crafted line of deeply nested arrays overflows the stack and
+/// aborts the server. 128 is far beyond any legitimate JSON-RPC
+/// request shape and keeps worst-case recursion trivially safe.
+pub const MAX_DEPTH: usize = 128;
+
 pub fn obj(pairs: Vec<(&str, Value)>) -> Value {
     Value::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
@@ -57,7 +64,14 @@ pub fn stringify(v: &Value) -> String {
 }
 
 fn fmt_num(v: f64) -> String {
-    if v.is_finite() && v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
+    // F3: JSON has no NaN/Infinity literal. The parser rejects
+    // non-finite inputs, but a tool RESULT can still be non-finite
+    // (e.g. a rul program dividing by zero) — serialize it as null
+    // rather than emitting invalid JSON.
+    if !v.is_finite() {
+        return "null".to_string();
+    }
+    if v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
         format!("{}", v as i64)
     } else {
         format!("{v}")
@@ -144,6 +158,13 @@ impl<'a> Parser<'a> {
     }
 
     fn value(&mut self) -> Result<Value, String> {
+        self.value_at(0)
+    }
+
+    fn value_at(&mut self, depth: usize) -> Result<Value, String> {
+        if depth > MAX_DEPTH {
+            return Err(format!("nesting deeper than {MAX_DEPTH} levels"));
+        }
         match self.peek().ok_or("unexpected end of input")? {
             b'{' => {
                 self.pos += 1;
@@ -155,7 +176,7 @@ impl<'a> Parser<'a> {
                 }
                 loop {
                     self.ws();
-                    let k = match self.value()? {
+                    let k = match self.value_at(depth + 1)? {
                         Value::Str(s) => s,
                         _ => return Err("object key must be a string".into()),
                     };
@@ -165,7 +186,7 @@ impl<'a> Parser<'a> {
                     }
                     self.pos += 1;
                     self.ws();
-                    let v = self.value()?;
+                    let v = self.value_at(depth + 1)?;
                     m.push((k, v));
                     self.ws();
                     match self.peek() {
@@ -188,7 +209,7 @@ impl<'a> Parser<'a> {
                 }
                 loop {
                     self.ws();
-                    a.push(self.value()?);
+                    a.push(self.value_at(depth + 1)?);
                     self.ws();
                     match self.peek() {
                         Some(b',') => self.pos += 1,
@@ -229,9 +250,14 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad number")?;
-        s.parse::<f64>()
-            .map(Value::Num)
-            .map_err(|_| format!("bad number {s:?}"))
+        let v: f64 = s.parse().map_err(|_| format!("bad number {s:?}"))?;
+        // F3: Rust's f64 parser maps overflow (e.g. 1e400) to inf;
+        // JSON cannot represent non-finite numbers — reject here so
+        // an id or argument can never round-trip as `"id":inf`.
+        if !v.is_finite() {
+            return Err(format!("non-finite number {s:?}"));
+        }
+        Ok(Value::Num(v))
     }
 
     fn string(&mut self) -> Result<String, String> {

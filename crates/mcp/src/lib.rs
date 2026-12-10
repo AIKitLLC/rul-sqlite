@@ -36,6 +36,15 @@ use json::Value;
 pub const COLUMN_NAMES: [&str; 3] = ["id", "category", "amount"];
 pub const TABLE_NAME: &str = "events";
 
+/// Maximum frames accepted in one `run_frame` stream (issue #108
+/// P0 / PR #105 finding F2). A multi-filter stream costs
+/// O(frames × rows) to execute; uncapped, a 20k-frame stream stalls
+/// the single-threaded server for over a minute. 512 frames is far
+/// beyond any legitimate single query (a range pair is 2, a
+/// multi-filter query is one frame per predicate) and bounds the
+/// worst case to ~512 × rows kernel work per call.
+pub const MAX_FRAMES_PER_CALL: usize = 512;
+
 pub struct McpServer {
     engine: Engine,
     rows: usize,
@@ -104,6 +113,13 @@ impl McpServer {
                 bytes.len()
             ));
         }
+        if bytes.len() / 16 > MAX_FRAMES_PER_CALL {
+            return Err(format!(
+                "frame stream has {} frames, over the per-call cap of {MAX_FRAMES_PER_CALL} \
+                 (execution cost is O(frames × rows); split the query)",
+                bytes.len() / 16
+            ));
+        }
         let mut frames = Vec::with_capacity(bytes.len() / 16);
         for chunk in bytes.chunks_exact(16) {
             frames.push(Frame::from_bytes(chunk).ok_or("frame chunk did not parse")?);
@@ -152,6 +168,28 @@ impl McpServer {
                 ])));
             }
         };
+        // F4: a top-level array is a JSON-RPC batch. MCP stdio does
+        // not use batches; answer -32600 instead of silently
+        // swallowing it as a notification.
+        if matches!(req, Value::Arr(_)) {
+            return Some(json::stringify(&json::obj(vec![
+                ("jsonrpc", Value::Str("2.0".into())),
+                ("id", Value::Null),
+                (
+                    "error",
+                    json::obj(vec![
+                        ("code", json::num(-32600.0)),
+                        (
+                            "message",
+                            Value::Str(
+                                "batch requests are not supported (one request per line)"
+                                    .to_string(),
+                            ),
+                        ),
+                    ]),
+                ),
+            ])));
+        }
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         if id.is_none() {
@@ -217,18 +255,27 @@ impl McpServer {
             },
             "rulite.run_rul" => {
                 let source = args.get("source").and_then(Value::as_str);
-                let columns: Vec<String> = args
-                    .get("columns")
-                    .and_then(Value::as_arr)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                match source {
-                    Some(src) => self.run_rul(src, &columns),
-                    None => Err("missing string argument source".to_string()),
+                // F5: validate `columns` strictly — a wrong-typed
+                // value or non-string entry is an explicit argument
+                // error, never a silent default/filter that would
+                // misreport the cause downstream.
+                let columns: Result<Vec<String>, String> = match args.get("columns") {
+                    None => Ok(Vec::new()),
+                    Some(Value::Arr(a)) => a
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .ok_or_else(|| format!("columns[{i}] must be a string"))
+                        })
+                        .collect(),
+                    Some(_) => Err("columns must be an array of strings".to_string()),
+                };
+                match (source, columns) {
+                    (Some(src), Ok(cols)) => self.run_rul(src, &cols),
+                    (None, _) => Err("missing string argument source".to_string()),
+                    (_, Err(e)) => Err(e),
                 }
             }
             other => return Err((-32602.0, format!("unknown tool: {other}"))),
@@ -594,6 +641,89 @@ mod tests {
         assert!(srv.run_rul(&src, &["nope".into()]).is_err());
         // wrong arena count
         assert!(srv.run_rul(&src, &[]).is_err());
+    }
+
+    #[test]
+    fn p0_review_fixes() {
+        let srv = server();
+        let call =
+            |line: &str| json::parse(&srv.handle(line).expect("response")).expect("json response");
+
+        // F1: deeply nested input is a clean parse error, and the
+        // server keeps serving afterwards (was: stack-overflow abort).
+        let deep = format!(
+            "{}{}",
+            "[".repeat(5_000),
+            "]".repeat(5_000)
+        );
+        let r = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"x","arguments":{{"a":{deep}}}}}}}"#
+        ));
+        assert_eq!(
+            r.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_f64),
+            Some(-32700.0),
+            "deep nesting must be a parse error: {r:?}"
+        );
+        assert!(json::parse(&deep).is_err());
+        // nesting within the cap still parses
+        let ok_depth = format!("{}{}", "[".repeat(64), "]".repeat(64));
+        assert!(json::parse(&ok_depth).is_ok());
+        let pong = call(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#);
+        assert!(pong.get("result").is_some(), "server alive after F1 input");
+
+        // F2: a frame stream over the cap is refused before decode.
+        let big = base64::encode(&vec![0u8; (MAX_FRAMES_PER_CALL + 1) * 16]);
+        let err = srv.run_frame(&big).expect_err("over-cap stream refused");
+        assert!(err.contains("cap"), "{err}");
+
+        // F3: non-finite numbers never enter or leave as JSON.
+        assert!(json::parse(r#"{"id":1e400}"#).is_err());
+        let r = call(r#"{"jsonrpc":"2.0","id":1e400,"method":"ping"}"#);
+        assert_eq!(
+            r.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_f64),
+            Some(-32700.0)
+        );
+        assert_eq!(json::stringify(&json::num(f64::INFINITY)), "null");
+        assert_eq!(json::stringify(&json::num(f64::NAN)), "null");
+
+        // F4: a batch array gets -32600, not silence.
+        let r = srv
+            .handle(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#)
+            .expect("batch must be answered");
+        let r = json::parse(&r).unwrap();
+        assert_eq!(
+            r.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_f64),
+            Some(-32600.0)
+        );
+
+        // F5: mistyped `columns` is an explicit argument error.
+        let bad = call(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rulite.run_rul","arguments":{"source":"x","columns":[1,2]}}}"#,
+        );
+        let sc = bad.get("result").unwrap();
+        assert_eq!(sc.get("isError"), Some(&Value::Bool(true)));
+        let text = sc
+            .get("content")
+            .and_then(Value::as_arr)
+            .unwrap()[0]
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        assert!(text.contains("columns[0]"), "{text}");
+        let bad2 = call(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rulite.run_rul","arguments":{"source":"x","columns":"amount"}}}"#,
+        );
+        assert_eq!(
+            bad2.get("result").unwrap().get("isError"),
+            Some(&Value::Bool(true))
+        );
     }
 
     #[test]
