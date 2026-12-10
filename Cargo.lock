@@ -771,6 +771,7 @@ dependencies = [
  "bytes",
  "parquet",
  "rulite-columns",
+ "rulite-kernels",
  "rulite-store",
  "rusqlite",
 ]
