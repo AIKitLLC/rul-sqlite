@@ -1,0 +1,474 @@
+//! rulite-interchange — F7 data interchange (roadmap F7, issue #11).
+//!
+//! Formats:
+//! - **CSV ingest** — header row, numeric + text columns. Type
+//!   inference: a column is `f64` iff every value in it parses as
+//!   f64, otherwise dictionary TEXT (the project's f64 + dictionary
+//!   model). Malformed rows (wrong field count, unparseable numeric
+//!   once a column is numeric in an earlier row is *not* an error —
+//!   inference is whole-column; wrong field count and unterminated
+//!   quotes are) fail with the 1-based file row number (header = 1).
+//! - **JSONL ingest** — one flat JSON object per line, numeric or
+//!   string values only. Keys come from the first line; every later
+//!   line must have exactly the same keys: a **missing field is an
+//!   error** (chosen over a silent default; row/line number in the
+//!   error), as are extra fields, mixed types in a column, booleans
+//!   and nulls.
+//! - **Arrow IPC** — **file format** (not stream format) for both
+//!   export and import, via `arrow-ipc` 57. f64 columns export as
+//!   Float64; TEXT columns export as Dictionary(UInt32, Utf8) built
+//!   from the store dictionary + codes, so a round-trip is bit-exact
+//!   for f64 and exact (values *and* dictionary, which is
+//!   first-appearance ordered on both sides) for TEXT. Import also
+//!   accepts plain Utf8/LargeUtf8 and integer columns (converted to
+//!   f64; exact for |v| < 2^53, the project's exactness premise).
+//! - **Parquet** — import AND export via the `parquet` crate's Arrow
+//!   bridge (57). Import converts each RecordBatch column to f64 or
+//!   dictionary TEXT; export writes the same RecordBatch shape as
+//!   Arrow IPC export (TEXT as plain Utf8 in Parquet — Parquet has
+//!   no dictionary column type; dictionary encoding is a Parquet
+//!   page-level encoding the writer applies itself).
+//!
+//! Every ingest path creates the table and appends through
+//! `rulite_store::Store::{create_table, append}` — the normal
+//! Phase-4 writer path with epoch commits. There is no side door.
+//!
+//! rul-lang gaps: none — this crate is IO glue over the store API;
+//! no rul programs are built or executed here.
+
+use std::io::{Read, Seek, Write};
+use std::sync::Arc;
+
+use arrow_array::{Array, ArrayRef, DictionaryArray, Float64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use rulite_store::{ColKind, Column, ColumnBatch, ColumnDef, Store, TableData};
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub enum IxError {
+    Store(rulite_store::StoreError),
+    Format(String),
+    Arrow(arrow_schema::ArrowError),
+    Parquet(parquet::errors::ParquetError),
+}
+impl std::fmt::Display for IxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IxError::Store(e) => write!(f, "{e}"),
+            IxError::Format(m) => write!(f, "{m}"),
+            IxError::Arrow(e) => write!(f, "arrow: {e}"),
+            IxError::Parquet(e) => write!(f, "parquet: {e}"),
+        }
+    }
+}
+impl std::error::Error for IxError {}
+impl From<rulite_store::StoreError> for IxError { fn from(e: rulite_store::StoreError) -> Self { IxError::Store(e) } }
+impl From<arrow_schema::ArrowError> for IxError { fn from(e: arrow_schema::ArrowError) -> Self { IxError::Arrow(e) } }
+impl From<parquet::errors::ParquetError> for IxError { fn from(e: parquet::errors::ParquetError) -> Self { IxError::Parquet(e) } }
+pub type Result<T> = std::result::Result<T, IxError>;
+
+fn fmt_err(msg: impl Into<String>) -> IxError { IxError::Format(msg.into()) }
+
+// ---------------------------------------------------------------------------
+// Shared: parsed columnar input -> store table via the writer path
+// ---------------------------------------------------------------------------
+
+enum InCol {
+    F64(Vec<f64>),
+    Text(Vec<String>),
+}
+
+struct InTable {
+    defs: Vec<ColumnDef>,
+    cols: Vec<InCol>,
+}
+
+fn land(store: &Store, id: u64, name: &str, t: InTable) -> Result<u64> {
+    store.create_table(id, name, t.defs, vec![])?;
+    if t.cols.first().map(|c| match c { InCol::F64(v) => v.len(), InCol::Text(v) => v.len() }).unwrap_or(0) > 0 {
+        let batch = t.cols.into_iter().map(|c| match c {
+            InCol::F64(v) => ColumnBatch::F64(v),
+            InCol::Text(v) => ColumnBatch::Text(v),
+        }).collect();
+        store.append(id, batch)?;
+    }
+    Ok(store.epoch())
+}
+
+// ---------------------------------------------------------------------------
+// CSV
+// ---------------------------------------------------------------------------
+
+/// Split CSV text into records. Supports quoted fields, `""` escapes,
+/// commas/newlines inside quotes, CRLF. Returns (records, error row).
+fn parse_csv(text: &str) -> Result<Vec<Vec<String>>> {
+    let mut records: Vec<Vec<String>> = Vec::new();
+    let mut field = String::new();
+    let mut record: Vec<String> = Vec::new();
+    let mut in_quotes = false;
+    let mut field_started = false;
+    let mut chars = text.chars().peekable();
+    let mut line = 1usize; // current 1-based line (header = 1)
+    let mut record_start = 1usize;
+    macro_rules! end_field { () => {{ record.push(std::mem::take(&mut field)); field_started = false; }} }
+    macro_rules! end_record { () => {{ end_field!(); records.push(std::mem::take(&mut record)); }} }
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            match c {
+                '"' => {
+                    if chars.peek() == Some(&'"') { chars.next(); field.push('"'); }
+                    else { in_quotes = false; }
+                }
+                '\n' => { line += 1; field.push(c); }
+                _ => field.push(c),
+            }
+        } else {
+            match c {
+                '"' if !field_started => { in_quotes = true; field_started = true; }
+                ',' => { end_field!(); }
+                '\r' => { if chars.peek() == Some(&'\n') { chars.next(); } end_record!(); line += 1; record_start = line; }
+                '\n' => { end_record!(); line += 1; record_start = line; }
+                _ => { field.push(c); field_started = true; }
+            }
+        }
+    }
+    if in_quotes {
+        return Err(fmt_err(format!("row {record_start}: unterminated quoted field")));
+    }
+    if field_started || !record.is_empty() || !field.is_empty() {
+        end_record!();
+    }
+    // Drop a trailing fully-empty record (file ending with newline
+    // already handled; this covers a blank final line).
+    if let Some(last) = records.last() {
+        if last.len() == 1 && last[0].is_empty() && records.len() > 1 { records.pop(); }
+    }
+    Ok(records)
+}
+
+/// Ingest CSV text into a new store table. Header row = column names.
+pub fn ingest_csv_str(store: &Store, id: u64, name: &str, text: &str) -> Result<u64> {
+    let records = parse_csv(text)?;
+    if records.is_empty() { return Err(fmt_err("row 1: empty CSV (no header row)")); }
+    let header = records[0].clone();
+    if header.iter().any(|h| h.is_empty()) { return Err(fmt_err("row 1: empty column name in header")); }
+    let ncol = header.len();
+    let mut raw: Vec<Vec<String>> = vec![Vec::new(); ncol];
+    for (i, rec) in records.iter().enumerate().skip(1) {
+        let rowno = i + 1; // 1-based file row (header = 1)
+        if rec.len() != ncol {
+            return Err(fmt_err(format!("row {rowno}: expected {ncol} fields, found {}", rec.len())));
+        }
+        for (c, v) in rec.iter().enumerate() { raw[c].push(v.clone()); }
+    }
+    // Whole-column inference: f64 iff every value parses as f64.
+    let mut defs = Vec::new();
+    let mut cols = Vec::new();
+    for (c, colname) in header.iter().enumerate() {
+        let numeric = !raw[c].is_empty() && raw[c].iter().all(|v| !v.is_empty() && v.parse::<f64>().is_ok());
+        if numeric {
+            defs.push(ColumnDef { name: colname.clone(), kind: ColKind::F64 });
+            cols.push(InCol::F64(raw[c].iter().map(|v| v.parse::<f64>().unwrap()).collect()));
+        } else {
+            defs.push(ColumnDef { name: colname.clone(), kind: ColKind::Text });
+            cols.push(InCol::Text(raw[c].clone()));
+        }
+    }
+    land(store, id, name, InTable { defs, cols })
+}
+
+pub fn ingest_csv_file(store: &Store, id: u64, name: &str, path: &std::path::Path) -> Result<u64> {
+    let text = std::fs::read_to_string(path).map_err(|e| fmt_err(format!("csv read: {e}")))?;
+    ingest_csv_str(store, id, name, &text)
+}
+
+// ---------------------------------------------------------------------------
+// JSONL (hand-rolled flat-object parser; no serde dependency)
+// ---------------------------------------------------------------------------
+
+enum JVal { Num(f64), Str(String) }
+
+struct JParser<'a> { b: &'a [u8], i: usize, line: usize }
+impl<'a> JParser<'a> {
+    fn err(&self, m: &str) -> IxError { fmt_err(format!("row {}: {m}", self.line)) }
+    fn ws(&mut self) { while self.i < self.b.len() && (self.b[self.i] as char).is_whitespace() { self.i += 1; } }
+    fn peek(&self) -> Option<u8> { self.b.get(self.i).copied() }
+    fn expect(&mut self, c: u8) -> Result<()> {
+        self.ws();
+        if self.peek() == Some(c) { self.i += 1; Ok(()) } else { Err(self.err(&format!("expected '{}'", c as char))) }
+    }
+    fn string(&mut self) -> Result<String> {
+        self.ws();
+        if self.peek() != Some(b'"') { return Err(self.err("expected string")); }
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            let c = *self.b.get(self.i).ok_or_else(|| self.err("unterminated string"))?;
+            self.i += 1;
+            match c {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let e = *self.b.get(self.i).ok_or_else(|| self.err("bad escape"))?;
+                    self.i += 1;
+                    match e {
+                        b'"' => out.push('"'), b'\\' => out.push('\\'), b'/' => out.push('/'),
+                        b'n' => out.push('\n'), b't' => out.push('\t'), b'r' => out.push('\r'),
+                        b'b' => out.push('\u{8}'), b'f' => out.push('\u{c}'),
+                        b'u' => {
+                            let hex = self.b.get(self.i..self.i + 4).ok_or_else(|| self.err("bad \\u escape"))?;
+                            let cp = u32::from_str_radix(std::str::from_utf8(hex).map_err(|_| self.err("bad \\u escape"))?, 16)
+                                .map_err(|_| self.err("bad \\u escape"))?;
+                            self.i += 4;
+                            out.push(char::from_u32(cp).ok_or_else(|| self.err("bad \\u codepoint"))?);
+                        }
+                        _ => return Err(self.err("bad escape")),
+                    }
+                }
+                _ => {
+                    // Consume one full UTF-8 char.
+                    let start = self.i - 1;
+                    let len = utf8_len(c);
+                    let end = start + len;
+                    let s = std::str::from_utf8(&self.b[start..end.min(self.b.len())]).map_err(|_| self.err("invalid utf8"))?;
+                    out.push_str(s);
+                    self.i = end;
+                }
+            }
+        }
+    }
+    fn value(&mut self) -> Result<JVal> {
+        self.ws();
+        match self.peek() {
+            Some(b'"') => Ok(JVal::Str(self.string()?)),
+            Some(c) if c == b'-' || c.is_ascii_digit() => {
+                let start = self.i;
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.' | b'e' | b'E') { self.i += 1; } else { break; }
+                }
+                let s = std::str::from_utf8(&self.b[start..self.i]).unwrap();
+                s.parse::<f64>().map(JVal::Num).map_err(|_| self.err(&format!("bad number {s:?}")))
+            }
+            _ => Err(self.err("only flat numeric/string values are supported (no bool/null/nested)")),
+        }
+    }
+    fn object(&mut self) -> Result<Vec<(String, JVal)>> {
+        let mut out = Vec::new();
+        self.expect(b'{')?;
+        self.ws();
+        if self.peek() == Some(b'}') { self.i += 1; return Ok(out); }
+        loop {
+            let k = self.string()?;
+            self.expect(b':')?;
+            let v = self.value()?;
+            out.push((k, v));
+            self.ws();
+            match self.peek() {
+                Some(b',') => { self.i += 1; }
+                Some(b'}') => { self.i += 1; return Ok(out); }
+                _ => return Err(self.err("expected ',' or '}'")),
+            }
+        }
+    }
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 { 1 } else if first >> 5 == 0b110 { 2 } else if first >> 4 == 0b1110 { 3 } else { 4 }
+}
+
+/// Ingest JSONL text into a new store table. **Missing field = error**
+/// (documented choice); extra fields, mixed column types, bool/null/
+/// nested values are also errors, each with the 1-based line number.
+pub fn ingest_jsonl_str(store: &Store, id: u64, name: &str, text: &str) -> Result<u64> {
+    let mut keys: Option<Vec<String>> = None;
+    let mut kinds: Vec<Option<ColKind>> = Vec::new();
+    let mut f64cols: Vec<Vec<f64>> = Vec::new();
+    let mut textcols: Vec<Vec<String>> = Vec::new();
+    for (li, line) in text.lines().enumerate() {
+        let lineno = li + 1;
+        if line.trim().is_empty() { continue; }
+        let mut p = JParser { b: line.as_bytes(), i: 0, line: lineno };
+        let obj = p.object()?;
+        p.ws();
+        if p.i != line.len() { return Err(fmt_err(format!("row {lineno}: trailing characters after object"))); }
+        // Preserve first-object key order (do NOT sort keys).
+        let map: Vec<(String, JVal)> = obj;
+        let get = |k: &str| map.iter().find(|(kk, _)| kk == k).map(|(_, v)| v);
+        match &keys {
+            None => {
+                let ks: Vec<String> = map.iter().map(|(k, _)| k.clone()).collect();
+                kinds = vec![None; ks.len()];
+                f64cols = vec![Vec::new(); ks.len()];
+                textcols = vec![Vec::new(); ks.len()];
+                keys = Some(ks);
+            }
+            Some(ks) => {
+                for k in ks {
+                    if get(k).is_none() {
+                        return Err(fmt_err(format!("row {lineno}: missing field {k:?} (missing fields are an error, not a default)")));
+                    }
+                }
+                if map.len() != ks.len() {
+                    return Err(fmt_err(format!("row {lineno}: extra field(s) not in first row's key set")));
+                }
+            }
+        }
+        let ks = keys.as_ref().unwrap();
+        for (ci, k) in ks.iter().enumerate() {
+            match get(k).unwrap() {
+                JVal::Num(v) => {
+                    if kinds[ci] == Some(ColKind::Text) { return Err(fmt_err(format!("row {lineno}: field {k:?} mixes string and numeric values"))); }
+                    kinds[ci] = Some(ColKind::F64);
+                    f64cols[ci].push(*v);
+                }
+                JVal::Str(s) => {
+                    if kinds[ci] == Some(ColKind::F64) { return Err(fmt_err(format!("row {lineno}: field {k:?} mixes numeric and string values"))); }
+                    kinds[ci] = Some(ColKind::Text);
+                    textcols[ci].push(s.clone());
+                }
+            }
+        }
+    }
+    let ks = keys.ok_or_else(|| fmt_err("row 1: empty JSONL (no objects)".to_string()))?;
+    let mut defs = Vec::new();
+    let mut cols = Vec::new();
+    for (ci, k) in ks.iter().enumerate() {
+        match kinds[ci] {
+            Some(ColKind::F64) => { defs.push(ColumnDef { name: k.clone(), kind: ColKind::F64 }); cols.push(InCol::F64(std::mem::take(&mut f64cols[ci]))); }
+            _ => { defs.push(ColumnDef { name: k.clone(), kind: ColKind::Text }); cols.push(InCol::Text(std::mem::take(&mut textcols[ci]))); }
+        }
+    }
+    land(store, id, name, InTable { defs, cols })
+}
+
+pub fn ingest_jsonl_file(store: &Store, id: u64, name: &str, path: &std::path::Path) -> Result<u64> {
+    let text = std::fs::read_to_string(path).map_err(|e| fmt_err(format!("jsonl read: {e}")))?;
+    ingest_jsonl_str(store, id, name, &text)
+}
+
+// ---------------------------------------------------------------------------
+// Table -> RecordBatch (shared by Arrow IPC + Parquet export)
+// ---------------------------------------------------------------------------
+
+/// `dict_text`: TEXT as Dictionary(UInt32, Utf8) (Arrow IPC shape).
+/// Parquet export passes false (plain Utf8; Parquet encodes it).
+pub fn table_to_batch(t: &TableData, dict_text: bool) -> Result<RecordBatch> {
+    let mut fields = Vec::new();
+    let mut arrays: Vec<ArrayRef> = Vec::new();
+    for (def, col) in t.defs.iter().zip(&t.columns) {
+        match col {
+            Column::F64(v) => {
+                fields.push(Field::new(&def.name, DataType::Float64, false));
+                arrays.push(Arc::new(Float64Array::from(v.clone())));
+            }
+            Column::Text(tc) => {
+                if dict_text {
+                    fields.push(Field::new(&def.name, DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)), false));
+                    let keys = arrow_array::UInt32Array::from(tc.codes.iter().map(|&c| c as u32).collect::<Vec<u32>>());
+                    let values = StringArray::from(tc.dict.values().to_vec());
+                    arrays.push(Arc::new(DictionaryArray::new(keys, Arc::new(values))));
+                } else {
+                    fields.push(Field::new(&def.name, DataType::Utf8, false));
+                    arrays.push(Arc::new(StringArray::from(tc.decode_all())));
+                }
+            }
+        }
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?)
+}
+
+/// RecordBatches -> new store table (shared Arrow IPC / Parquet import).
+fn batches_to_table(store: &Store, id: u64, name: &str, batches: &[RecordBatch]) -> Result<u64> {
+    if batches.is_empty() { return Err(fmt_err("no record batches")); }
+    let schema = batches[0].schema();
+    let mut defs = Vec::new();
+    let mut cols: Vec<InCol> = Vec::new();
+    for (ci, field) in schema.fields().iter().enumerate() {
+        let is_text = matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+            || matches!(field.data_type(), DataType::Dictionary(_, v) if matches!(**v, DataType::Utf8 | DataType::LargeUtf8));
+        if is_text {
+            defs.push(ColumnDef { name: field.name().clone(), kind: ColKind::Text });
+            let mut vals = Vec::new();
+            for b in batches {
+                let arr = b.column(ci);
+                if let Some(d) = arr.as_any().downcast_ref::<DictionaryArray<arrow_array::types::UInt32Type>>() {
+                    let dict = d.values().as_any().downcast_ref::<StringArray>().ok_or_else(|| fmt_err("dictionary values not Utf8".to_string()))?;
+                    for k in d.keys() { vals.push(dict.value(k.ok_or_else(|| fmt_err("null dictionary key".to_string()))? as usize).to_string()); }
+                } else if let Some(s) = arr.as_any().downcast_ref::<StringArray>() {
+                    for i in 0..s.len() { vals.push(s.value(i).to_string()); }
+                } else {
+                    return Err(fmt_err(format!("column {}: unsupported text array type {:?}", field.name(), arr.data_type())));
+                }
+            }
+            cols.push(InCol::Text(vals));
+        } else {
+            defs.push(ColumnDef { name: field.name().clone(), kind: ColKind::F64 });
+            let mut vals: Vec<f64> = Vec::new();
+            for b in batches {
+                let arr = b.column(ci);
+                match arr.data_type() {
+                    DataType::Float64 => vals.extend(arr.as_any().downcast_ref::<Float64Array>().unwrap().values().iter().copied()),
+                    DataType::Float32 => vals.extend(arr.as_any().downcast_ref::<arrow_array::Float32Array>().unwrap().values().iter().map(|&v| v as f64)),
+                    DataType::Int64 => vals.extend(arr.as_any().downcast_ref::<arrow_array::Int64Array>().unwrap().values().iter().map(|&v| v as f64)),
+                    DataType::Int32 => vals.extend(arr.as_any().downcast_ref::<arrow_array::Int32Array>().unwrap().values().iter().map(|&v| v as f64)),
+                    DataType::UInt64 => vals.extend(arr.as_any().downcast_ref::<arrow_array::UInt64Array>().unwrap().values().iter().map(|&v| v as f64)),
+                    DataType::UInt32 => vals.extend(arr.as_any().downcast_ref::<arrow_array::UInt32Array>().unwrap().values().iter().map(|&v| v as f64)),
+                    other => return Err(fmt_err(format!("column {}: unsupported numeric type {other:?}", field.name()))),
+                }
+            }
+            cols.push(InCol::F64(vals));
+        }
+    }
+    land(store, id, name, InTable { defs, cols })
+}
+
+// ---------------------------------------------------------------------------
+// Arrow IPC — FILE format
+// ---------------------------------------------------------------------------
+
+/// Export a store table to Arrow IPC **file format**.
+pub fn export_arrow_ipc<W: Write>(t: &TableData, w: W) -> Result<()> {
+    let batch = table_to_batch(t, true)?;
+    let mut writer = arrow_ipc::writer::FileWriter::try_new(w, &batch.schema())?;
+    writer.write(&batch)?;
+    writer.finish()?;
+    Ok(())
+}
+
+/// Import an Arrow IPC **file-format** payload into a new store table.
+pub fn import_arrow_ipc<R: Read + Seek>(store: &Store, id: u64, name: &str, r: R) -> Result<u64> {
+    let reader = arrow_ipc::reader::FileReader::try_new(r, None)?;
+    let mut batches = Vec::new();
+    for b in reader { batches.push(b?); }
+    batches_to_table(store, id, name, &batches)
+}
+
+// ---------------------------------------------------------------------------
+// Parquet
+// ---------------------------------------------------------------------------
+
+/// Export a store table to Parquet (Arrow bridge writer).
+pub fn export_parquet<W: Write + Send>(t: &TableData, w: W) -> Result<()> {
+    let batch = table_to_batch(t, false)?;
+    let props = parquet::file::properties::WriterProperties::builder().build();
+    let mut writer = parquet::arrow::arrow_writer::ArrowWriter::try_new(w, batch.schema(), Some(props))?;
+    writer.write(&batch)?;
+    writer.close()?;
+    Ok(())
+}
+
+/// Import a Parquet file into a new store table. Takes any `Read`:
+/// the payload is buffered in memory because parquet 57's
+/// `ChunkReader` is implemented only for `File` and `Bytes`.
+pub fn import_parquet<R: Read>(store: &Store, id: u64, name: &str, mut r: R) -> Result<u64> {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let mut buf = Vec::new();
+    r.read_to_end(&mut buf).map_err(|e| fmt_err(format!("parquet read: {e}")))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(buf))?;
+    let reader = builder.build()?;
+    let mut batches = Vec::new();
+    for b in reader { batches.push(b?); }
+    batches_to_table(store, id, name, &batches)
+}
