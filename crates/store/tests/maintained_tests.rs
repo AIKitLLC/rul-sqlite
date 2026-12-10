@@ -321,6 +321,13 @@ fn crash_child_writer_f3() {
 fn kill9_mid_commit_maintained_consistency() {
     if std::env::var("RULITE_F3_CRASH_DIR").is_ok() { return; }
     let dir = tmpdir("kill9");
+    // Pre-create table + register all 3 aggregates before SIGKILL rounds so
+    // round 0 tests mid-append crash consistency rather than racing setup fsyncs (#58).
+    {
+        let init = Store::open(&dir).unwrap();
+        init.create_table(1, "events", defs(), vec![]).unwrap();
+        register_all(&init);
+    }
     let exe = std::env::current_exe().unwrap();
     let mut seed = 0xdead_beef_cafe_f00du64;
     let mut next_rand = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
