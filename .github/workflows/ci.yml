@@ -1,0 +1,75 @@
+name: CI
+
+# Minimal PR CI: fmt / clippy / test / wasm-build.
+# This repo is PUBLIC: standard GitHub-hosted runners are free and
+# unlimited for public repos, so minutes below are latency, not cost.
+# Keep it lean anyway — one OS, one pinned toolchain, no matrix.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo fmt --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace -- -D warnings
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+
+  wasm:
+    name: wasm build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wasm
+      # Mirror of wasm/build.sh steps 1-2 (vendor patched rul, then
+      # compile). The bindgen packaging step is not part of CI: the
+      # compile is what catches wasm breakage.
+      - name: Vendor patched rul
+        working-directory: wasm
+        run: |
+          mkdir -p vendor
+          git clone --quiet https://github.com/AIKitLLC/rul vendor/rul-patched
+          git -C vendor/rul-patched checkout --quiet ca578a4deca5d844305157a21fc932b7d67da54b
+          rm -rf vendor/rul-patched/.git
+          patch -d vendor/rul-patched -p1 < ../wasm-spike/rul-wasm.patch
+      - name: Build wasm crate
+        working-directory: wasm
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: cargo build --release --target wasm32-unknown-unknown
