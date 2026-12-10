@@ -1,0 +1,759 @@
+//! Thin Rust host for the hand-written Rul programs in
+//! `crates/codegraph/rul/` (issue #104, owner directive: all
+//! logic in Rul, Rust not priority).
+//!
+//! What this module is allowed to do — and nothing more:
+//!
+//! 1. Build f64 columns from the ingested graph tables (edge
+//!    src/dst/kind, per-edge module ids, per-node module ids,
+//!    embedding rows converted f32 -> f64 exactly as the
+//!    oracle's distance function converts them).
+//! 2. Instantiate program DATA constants (arena length, group
+//!    ids) into the `.rl` templates, assemble them through
+//!    [`rulite_rul::assemble_rul`] (CAP_NONE gate + verifier),
+//!    and run them on the rul engine.
+//! 3. Collect the scalar outputs, sort / top-k, drive the BFS
+//!    iteration (each step is Rul count programs), and assemble
+//!    report values — including the caller-side scalar assembly
+//!    of instability and of the cosine distance from the Rul
+//!    dot / sum-of-squares outputs (the same precedent as the
+//!    frame engine's AVG: sum and count from programs, divided
+//!    by the caller).
+//!
+//! What it must NOT do: compute any metric itself. Every count
+//! and every distance below comes out of a Rul program run.
+//! The two documented exceptions are not metrics but gaps,
+//! recorded in the ADR: SCC / self-loops are carried from the
+//! Rust oracle (not expressible in Rul today), and the lexical
+//! embedding hashing stays in ingest (host glue per issue
+//! #104, gap recorded).
+//!
+//! Big O per metric is in `rul/MANIFEST.md` and in the ADR;
+//! the headline: per-group scalar programs make fan-in/out
+//! O(V * E) — quantified, not hidden, in the ADR's bottleneck
+//! analysis.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use rulite_index::{Neighbor, VectorMetric};
+use rulite_rul::{assemble_rul, run_assembled, RulProgram};
+
+use crate::arcade::{CouplingEntry, ModuleStats, NodeFan, Report, Summary};
+use crate::{module_of_path, BlastRadius, CodeGraph, EdgeKind, NodeKind, EMBED_DIM};
+
+const COUNT_EQ1: &str = include_str!("../rul/count_eq1.rl");
+const COUNT_EQ2: &str = include_str!("../rul/count_eq2.rl");
+const COUNT_EQ3: &str = include_str!("../rul/count_eq3.rl");
+const DOT_ROW: &str = include_str!("../rul/dot_row.rl");
+const SUMSQ_ROW: &str = include_str!("../rul/sumsq_row.rl");
+const DIST_L2_ROW: &str = include_str!("../rul/dist_l2_row.rl");
+
+/// Format an id as an f64 literal for a `.rl` const (`7` ->
+/// `7.0`). Ids are far below 2^53, so this is exact.
+fn id_lit(v: usize) -> String {
+    format!("{v}.0")
+}
+
+/// The host: a cache of assembled programs keyed by their
+/// instantiated source (row programs assemble once and are
+/// reused for every row; count programs are unique per group
+/// and assemble per run — assembly is data-constant
+/// instantiation, not logic).
+#[derive(Default)]
+pub struct RulHost {
+    cache: HashMap<String, RulProgram>,
+    /// Program runs executed (diagnostics / bottleneck data).
+    pub runs: u64,
+    /// Row-visits across all runs: sum of arena lengths fed to
+    /// the engine. This is the number the O(V * E) analysis in
+    /// the ADR is about.
+    pub row_visits: u64,
+}
+
+impl RulHost {
+    pub fn new() -> RulHost {
+        RulHost::default()
+    }
+
+    fn program(&mut self, source: String) -> Result<RulProgram, String> {
+        if let Some(p) = self.cache.get(&source) {
+            return Ok(p.clone());
+        }
+        let p = assemble_rul(&source)?;
+        self.cache.insert(source, p.clone());
+        Ok(p)
+    }
+
+    fn run(&mut self, source: String, inputs: &[&[f64]]) -> Result<f64, String> {
+        let prog = self.program(source)?;
+        self.runs += 1;
+        self.row_visits += inputs.first().map(|c| c.len() as u64).unwrap_or(0);
+        run_assembled(&prog, inputs)
+    }
+
+    /// One `count_eq1` run: rows of `col` equal to `a`.
+    fn count1(&mut self, col: &[f64], a: usize) -> Result<usize, String> {
+        let src = COUNT_EQ1
+            .replace("__N__", &col.len().to_string())
+            .replace("__A__", &id_lit(a));
+        Ok(self.run(src, &[col])? as usize)
+    }
+
+    /// One `count_eq2` run: rows where col0 == a and col1 == b.
+    fn count2(&mut self, c0: &[f64], c1: &[f64], a: usize, b: usize) -> Result<usize, String> {
+        let src = COUNT_EQ2
+            .replace("__N__", &c0.len().to_string())
+            .replace("__A__", &id_lit(a))
+            .replace("__B__", &id_lit(b));
+        Ok(self.run(src, &[c0, c1])? as usize)
+    }
+
+    /// One `count_eq3` run: rows where col0 == a, col1 == b,
+    /// col2 == c.
+    fn count3(
+        &mut self,
+        c0: &[f64],
+        c1: &[f64],
+        c2: &[f64],
+        a: usize,
+        b: usize,
+        c: usize,
+    ) -> Result<usize, String> {
+        let src = COUNT_EQ3
+            .replace("__N__", &c0.len().to_string())
+            .replace("__A__", &id_lit(a))
+            .replace("__B__", &id_lit(b))
+            .replace("__C__", &id_lit(c));
+        Ok(self.run(src, &[c0, c1, c2])? as usize)
+    }
+
+    /// One row-program run (dot / sumsq / L2 distance): the
+    /// source has no placeholders; the arena length is
+    /// EMBED_DIM, asserted by the callers.
+    fn run_row(&mut self, template: &str, inputs: &[&[f64]]) -> Result<f64, String> {
+        self.run(template.to_string(), inputs)
+    }
+}
+
+/// The f64 columns the count programs run over, extracted from
+/// a graph's tables. Module ids are assigned in sorted module
+/// -name order (so coupling entries come out in the oracle's
+/// canonical (from, to) order).
+struct Columns {
+    module_names: Vec<String>,
+    node_module: Vec<f64>,
+    edge_src: Vec<f64>,
+    edge_dst: Vec<f64>,
+    edge_kind: Vec<f64>,
+    edge_smod: Vec<f64>,
+    edge_dmod: Vec<f64>,
+}
+
+fn columns_of(g: &CodeGraph) -> Columns {
+    let names: BTreeSet<String> = (0..g.node_count() as u32)
+        .map(|n| module_of_path(g.path_of(n)))
+        .collect();
+    let module_names: Vec<String> = names.into_iter().collect();
+    let mid: HashMap<&str, usize> = module_names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let node_module: Vec<f64> = (0..g.node_count() as u32)
+        .map(|n| mid[module_of_path(g.path_of(n)).as_str()] as f64)
+        .collect();
+    let mut c = Columns {
+        module_names,
+        node_module,
+        edge_src: Vec::with_capacity(g.edge_count()),
+        edge_dst: Vec::with_capacity(g.edge_count()),
+        edge_kind: Vec::with_capacity(g.edge_count()),
+        edge_smod: Vec::with_capacity(g.edge_count()),
+        edge_dmod: Vec::with_capacity(g.edge_count()),
+    };
+    for e in &g.edges {
+        c.edge_src.push(e.src as f64);
+        c.edge_dst.push(e.dst as f64);
+        c.edge_kind.push(e.kind as f64);
+        c.edge_smod.push(c.node_module[e.src as usize]);
+        c.edge_dmod.push(c.node_module[e.dst as usize]);
+    }
+    c
+}
+
+/// Build the ARCADE report with every count computed by Rul
+/// programs. SCC / self-loop fields are carried from the Rust
+/// oracle — a recorded gap, not a silent shortcut (see the
+/// ADR audit table). All other fields are Rul-computed, and
+/// the gate tests assert the resulting report is EXACTLY equal
+/// to the oracle's [`crate::arcade::build_report`].
+pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, String> {
+    let oracle = crate::arcade::build_report(g);
+    let cols = columns_of(g);
+    let v = g.node_count();
+    let e = g.edge_count();
+    let m = cols.module_names.len();
+
+    // --- edges per kind: K count_eq1 runs over the kind column
+    let mut edges_by_kind = [0usize; 4];
+    if e > 0 {
+        for (k, slot) in edges_by_kind.iter_mut().enumerate() {
+            *slot = host.count1(&cols.edge_kind, k)?;
+        }
+    }
+
+    // --- fan-in / fan-out per node: totals via count_eq1,
+    // per-kind via count_eq2. O(V * E) + O(V * K * E).
+    let mut node_fans: Vec<NodeFan> = Vec::with_capacity(v);
+    for id in 0..v as u32 {
+        let mut fan = NodeFan {
+            node: id,
+            name: g.name_of(id).to_string(),
+            kind: g.kind_of(id).as_str().to_string(),
+            path: g.path_of(id).to_string(),
+            module: module_of_path(g.path_of(id)),
+            fan_in: 0,
+            fan_out: 0,
+            fan_in_by_kind: [0; 4],
+            fan_out_by_kind: [0; 4],
+        };
+        if e > 0 {
+            fan.fan_in = host.count1(&cols.edge_dst, id as usize)?;
+            fan.fan_out = host.count1(&cols.edge_src, id as usize)?;
+            for k in 0..4 {
+                fan.fan_in_by_kind[k] =
+                    host.count2(&cols.edge_dst, &cols.edge_kind, id as usize, k)?;
+                fan.fan_out_by_kind[k] =
+                    host.count2(&cols.edge_src, &cols.edge_kind, id as usize, k)?;
+            }
+        }
+        node_fans.push(fan);
+    }
+
+    // --- coupling: totals per ordered pair via count_eq2 over
+    // the module columns; per-kind via count_eq3, only for
+    // pairs with total > 0. O(M^2 * E) + O(M^2 * K * E) worst.
+    let mut coupling: Vec<CouplingEntry> = Vec::new();
+    if e > 0 {
+        for a in 0..m {
+            for b in 0..m {
+                if a == b {
+                    continue;
+                }
+                let total = host.count2(&cols.edge_smod, &cols.edge_dmod, a, b)?;
+                if total == 0 {
+                    continue;
+                }
+                let mut by_kind = [0usize; 4];
+                for (k, slot) in by_kind.iter_mut().enumerate() {
+                    *slot = host.count3(&cols.edge_smod, &cols.edge_dmod, &cols.edge_kind, a, b, k)?;
+                }
+                if by_kind.iter().sum::<usize>() != total {
+                    return Err(format!(
+                        "internal: coupling {a}->{b} per-kind sum != total ({total})"
+                    ));
+                }
+                coupling.push(CouplingEntry {
+                    from: cols.module_names[a].clone(),
+                    to: cols.module_names[b].clone(),
+                    by_kind,
+                    total,
+                });
+            }
+        }
+    }
+
+    // --- modules: node counts via count_eq1 over the node
+    // module column; afferent/efferent are host sums of the
+    // Rul coupling counts; instability is the caller-side
+    // scalar assembly (oracle formula).
+    let mut afferent: BTreeMap<String, usize> = BTreeMap::new();
+    let mut efferent: BTreeMap<String, usize> = BTreeMap::new();
+    for c in &coupling {
+        *efferent.entry(c.from.clone()).or_insert(0) += c.total;
+        *afferent.entry(c.to.clone()).or_insert(0) += c.total;
+    }
+    let mut modules: Vec<ModuleStats> = Vec::with_capacity(m);
+    for (i, name) in cols.module_names.iter().enumerate() {
+        let nodes = if v > 0 { host.count1(&cols.node_module, i)? } else { 0 };
+        let a = afferent.get(name).copied().unwrap_or(0);
+        let ef = efferent.get(name).copied().unwrap_or(0);
+        let instability = if a + ef == 0 {
+            0.0
+        } else {
+            ef as f64 / (a + ef) as f64
+        };
+        modules.push(ModuleStats {
+            module: name.clone(),
+            nodes,
+            afferent: a,
+            efferent: ef,
+            instability,
+        });
+    }
+
+    Ok(Report {
+        summary: Summary {
+            nodes: v,
+            edges: e,
+            edges_by_kind,
+            modules: m,
+            // GAP-carried oracle fields (ADR, issue #104):
+            scc_count: oracle.summary.scc_count,
+            largest_scc_size: oracle.summary.largest_scc_size,
+            largest_scc_pct: oracle.summary.largest_scc_pct,
+            self_loop_count: oracle.summary.self_loop_count,
+        },
+        node_fans,
+        modules,
+        coupling,
+        sccs: oracle.sccs,
+        self_loops: oracle.self_loops,
+    })
+}
+
+/// The full JSON report: the oracle-schema blocks (filled with
+/// Rul-computed values) plus the additive `stats`,
+/// `complexity`, and `provenance` blocks the owner directive
+/// of 2026-12-10 requires (per-node/edge statistics and the
+/// Big O cost model, visible to ARCADE consumers alongside the
+/// numbers). The additive blocks are appended by the host as
+/// presentation glue; every value in `stats` is aggregated
+/// from Rul-computed report values.
+pub fn report_json_rul(host: &mut RulHost, g: &CodeGraph) -> Result<String, String> {
+    let report = build_report_rul(host, g)?;
+    let base = report.to_json();
+    let head = base
+        .strip_suffix("}\n")
+        .ok_or("oracle JSON shape changed; additive-block splice failed")?;
+    let mut out = String::with_capacity(base.len() + 1024);
+    out.push_str(head);
+    out.push_str(",\n\"stats\":");
+    out.push_str(&stats_json(&report));
+    out.push_str(",\n\"complexity\":");
+    out.push_str(COMPLEXITY_JSON);
+    out.push_str(",\n\"provenance\":");
+    out.push_str(PROVENANCE_JSON);
+    out.push_str("\n}\n");
+    Ok(out)
+}
+
+/// Distribution statistics over the Rul-computed report:
+/// degree min/max/mean (fan-in, fan-out, total) and the
+/// directed graph density E / (V * (V - 1)).
+fn stats_json(r: &Report) -> String {
+    let v = r.node_fans.len();
+    let (mut fi_min, mut fi_max, mut fi_sum) = (usize::MAX, 0usize, 0usize);
+    let (mut fo_min, mut fo_max, mut fo_sum) = (usize::MAX, 0usize, 0usize);
+    let (mut t_min, mut t_max, mut t_sum) = (usize::MAX, 0usize, 0usize);
+    for f in &r.node_fans {
+        fi_min = fi_min.min(f.fan_in);
+        fi_max = fi_max.max(f.fan_in);
+        fi_sum += f.fan_in;
+        fo_min = fo_min.min(f.fan_out);
+        fo_max = fo_max.max(f.fan_out);
+        fo_sum += f.fan_out;
+        let t = f.fan_in + f.fan_out;
+        t_min = t_min.min(t);
+        t_max = t_max.max(t);
+        t_sum += t;
+    }
+    if v == 0 {
+        fi_min = 0;
+        fo_min = 0;
+        t_min = 0;
+    }
+    let mean = |s: usize| if v == 0 { 0.0 } else { s as f64 / v as f64 };
+    let density = if v < 2 {
+        0.0
+    } else {
+        r.summary.edges as f64 / (v as f64 * (v - 1) as f64)
+    };
+    format!(
+        "{{\"degree\":{{\"fan_in\":{{\"min\":{fi_min},\"max\":{fi_max},\"mean\":{:.4}}},\"fan_out\":{{\"min\":{fo_min},\"max\":{fo_max},\"mean\":{:.4}}},\"total\":{{\"min\":{t_min},\"max\":{t_max},\"mean\":{:.4}}}}},\"density\":{density:.6}}}",
+        mean(fi_sum),
+        mean(fo_sum),
+        mean(t_sum),
+    )
+}
+
+/// The Big O cost model of every block in this report, as
+/// data, so ARCADE consumers see the cost next to the numbers.
+/// V = nodes, E = edges, M = modules, K = edge kinds (4),
+/// D = embedding dim, F = BFS frontier, H = BFS hops.
+const COMPLEXITY_JSON: &str = "{\
+\"fan_in_out\":{\"time\":\"O(V*K*E)\",\"space\":\"O(E)\",\"note\":\"one Rul count program run per (node, kind, direction); each run scans the full edge column\"},\
+\"coupling\":{\"time\":\"O(M^2*K*E)\",\"space\":\"O(M^2)\",\"note\":\"one Rul count run per ordered module pair (per kind for non-zero pairs)\"},\
+\"module_node_counts\":{\"time\":\"O(M*V)\",\"space\":\"O(V)\"},\
+\"nearest\":{\"time\":\"O(V*D)\",\"space\":\"O(V+D)\",\"note\":\"one Rul dot/sumsq/distance program run per candidate row; host sorts\"},\
+\"expand\":{\"time\":\"O(H*F*V*E)\",\"space\":\"O(V)\",\"note\":\"per hop, one Rul count run per (frontier node, candidate) pair\"},\
+\"scc\":{\"time\":\"O(V+E)\",\"space\":\"O(V+E)\",\"note\":\"Rust oracle — GAP: not expressible in Rul today, see ADR\"}}";
+
+/// Which engine produced each block of this report.
+const PROVENANCE_JSON: &str = "{\
+\"summary_counts\":\"rul:count_eq1\",\
+\"fan_in_out\":\"rul:count_eq1+count_eq2\",\
+\"coupling\":\"rul:count_eq2+count_eq3\",\
+\"module_node_counts\":\"rul:count_eq1\",\
+\"afferent_efferent\":\"host sums of rul coupling counts\",\
+\"instability\":\"host scalar assembly of rul counts\",\
+\"stats\":\"host aggregation of rul-computed values\",\
+\"sccs\":\"rust-oracle (gap — see docs/codegraph_arcade_adr.md)\",\
+\"self_loops\":\"rust-oracle (gap — see docs/codegraph_arcade_adr.md)\"}";
+
+fn check_dim(g: &CodeGraph) -> Result<(), String> {
+    if g.embeddings.dim() != EMBED_DIM {
+        return Err(format!(
+            "embedding dim {} != EMBED_DIM {EMBED_DIM} baked into the .rl row programs",
+            g.embeddings.dim()
+        ));
+    }
+    Ok(())
+}
+
+fn row_f64(g: &CodeGraph, row: u32) -> Vec<f64> {
+    g.embedding_of(row).iter().map(|&x| x as f64).collect()
+}
+
+/// Nearest neighbours computed by Rul programs — the Rul port
+/// of [`CodeGraph::nearest_with_metric`]. Distances come from
+/// `dot_row` / `sumsq_row` (cosine) or `dist_l2_row` (L2²)
+/// program runs, one per candidate row; the host only selects
+/// the candidate rows (the kind filter, exactly the oracle's
+/// row selection), combines the cosine scalars (oracle formula,
+/// caller-side assembly), sorts by (distance, row) and takes
+/// the top k. Gate tests assert the top-k ROWS are exactly
+/// the oracle's; distances are bit-identical on the fixture
+/// and on most dogfood rows, but NOT guaranteed bit-identical
+/// in general — the Tier-2 ReduceSum association differs from
+/// the oracle's sequential loop (reduction-order gap, measured
+/// in the ADR). The counts/report gate has no such caveat:
+/// integer counts are exact.
+pub fn nearest_rul(
+    host: &mut RulHost,
+    g: &CodeGraph,
+    query: &[f32],
+    k: usize,
+    kind_filter: Option<&[NodeKind]>,
+    metric: VectorMetric,
+) -> Result<Vec<Neighbor>, String> {
+    check_dim(g)?;
+    if query.len() != EMBED_DIM {
+        return Err(format!(
+            "query dim {} != EMBED_DIM {EMBED_DIM}",
+            query.len()
+        ));
+    }
+    let q64: Vec<f64> = query.iter().map(|&x| x as f64).collect();
+    let nb = match metric {
+        VectorMetric::Cosine => host.run_row(SUMSQ_ROW, &[&q64])?,
+        VectorMetric::L2Squared => 0.0,
+    };
+    let mut out: Vec<Neighbor> = Vec::new();
+    for row in 0..g.node_count() as u32 {
+        if let Some(kinds) = kind_filter {
+            if !kinds.contains(&g.kind_of(row)) {
+                continue;
+            }
+        }
+        let e64 = row_f64(g, row);
+        let distance = match metric {
+            VectorMetric::Cosine => {
+                let dot = host.run_row(DOT_ROW, &[&e64, &q64])?;
+                let na = host.run_row(SUMSQ_ROW, &[&e64])?;
+                if na == 0.0 || nb == 0.0 {
+                    1.0
+                } else {
+                    1.0 - dot / (na.sqrt() * nb.sqrt())
+                }
+            }
+            VectorMetric::L2Squared => host.run_row(DIST_L2_ROW, &[&e64, &q64])?,
+        };
+        out.push(Neighbor { row, distance });
+    }
+    out.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
+    out.truncate(k);
+    Ok(out)
+}
+
+/// BFS expansion computed by Rul count programs — the Rul port
+/// of [`CodeGraph::expand`]. The host drives the level
+/// iteration and the seen-set (host step per issue #104); each
+/// reachability question "(f, v) adjacent?" is answered by
+/// `count_eq2` runs over the edge columns (src==f ∧ dst==v, or
+/// src==v ∧ dst==f), or by `count_eq3` runs summed over the
+/// allowed kinds when a kind filter is set. Cost per hop is
+/// O(F * V) program runs of O(E) each — quadratic, recorded
+/// in the ADR, not hidden.
+pub fn expand_rul(
+    host: &mut RulHost,
+    g: &CodeGraph,
+    seeds: &[u32],
+    hops: usize,
+    edge_kinds: Option<&[EdgeKind]>,
+) -> Result<Vec<u32>, String> {
+    let cols = columns_of(g);
+    let mut seen: HashSet<u32> = seeds.iter().copied().collect();
+    let mut frontier: Vec<u32> = seeds.to_vec();
+    for _ in 0..hops {
+        if frontier.is_empty() || g.edge_count() == 0 {
+            break;
+        }
+        let mut next: Vec<u32> = Vec::new();
+        for v in 0..g.node_count() as u32 {
+            if seen.contains(&v) {
+                continue;
+            }
+            let mut reached = false;
+            for &f in &frontier {
+                let hits = match edge_kinds {
+                    None => {
+                        host.count2(&cols.edge_src, &cols.edge_dst, f as usize, v as usize)?
+                            + host.count2(&cols.edge_src, &cols.edge_dst, v as usize, f as usize)?
+                    }
+                    Some(kinds) => {
+                        let mut h = 0usize;
+                        for kind in kinds {
+                            let k = *kind as usize;
+                            h += host.count3(
+                                &cols.edge_src,
+                                &cols.edge_dst,
+                                &cols.edge_kind,
+                                f as usize,
+                                v as usize,
+                                k,
+                            )?;
+                            h += host.count3(
+                                &cols.edge_src,
+                                &cols.edge_dst,
+                                &cols.edge_kind,
+                                v as usize,
+                                f as usize,
+                                k,
+                            )?;
+                        }
+                        h
+                    }
+                };
+                if hits > 0 {
+                    reached = true;
+                    break;
+                }
+            }
+            if reached {
+                seen.insert(v);
+                next.push(v);
+            }
+        }
+        frontier = next;
+    }
+    let mut out: Vec<u32> = seen.into_iter().collect();
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// `nearest_rul` → `expand_rul`, one call: the Rul port of
+/// [`CodeGraph::semantic_blast_radius`].
+pub fn semantic_blast_radius_rul(
+    host: &mut RulHost,
+    g: &CodeGraph,
+    query: &[f32],
+    k: usize,
+    hops: usize,
+) -> Result<BlastRadius, String> {
+    let seeds = nearest_rul(host, g, query, k, None, VectorMetric::Cosine)?;
+    let seed_ids: Vec<u32> = seeds.iter().map(|n| n.row).collect();
+    let nodes = expand_rul(host, g, &seed_ids, hops, None)?;
+    Ok(BlastRadius { seeds, nodes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ingest_dir, NodeKind};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn write_cycle_fixture(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rulite-codegraph-rulhost-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("crates/aa/src")).unwrap();
+        fs::create_dir_all(dir.join("crates/bb/src")).unwrap();
+        fs::write(
+            dir.join("crates/aa/src/lib.rs"),
+            "\npub fn ping_cycle() {\n    pong_cycle();\n}\n\npub fn pong_cycle() {\n    ping_cycle();\n}\n\npub fn entry_point() {\n    ping_cycle();\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("crates/bb/src/lib.rs"),
+            "\nuse crate::aa::ping_cycle;\n\npub fn call_into_aa() {\n    ping_cycle();\n}\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    fn find(g: &CodeGraph, kind: NodeKind, name: &str) -> u32 {
+        (0..g.node_count() as u32)
+            .find(|&n| g.kind_of(n) == kind && g.name_of(n) == name)
+            .unwrap_or_else(|| panic!("node {kind:?} {name} not found"))
+    }
+
+    /// GATE (fixture): the Rul-computed report is EXACTLY the
+    /// oracle report — every fan count, every coupling entry,
+    /// every module stat, bit for bit.
+    #[test]
+    fn rul_report_exact_vs_oracle_fixture() {
+        let dir = write_cycle_fixture("gate");
+        let g = ingest_dir(&dir).unwrap();
+        let mut host = RulHost::new();
+        let rul = build_report_rul(&mut host, &g).unwrap();
+        let oracle = crate::arcade::build_report(&g);
+        assert_eq!(rul, oracle);
+        assert!(host.runs > 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// GATE (fixture): Rul nearest (both metrics, with and
+    /// without the kind filter) is exactly the oracle nearest —
+    /// same rows, bit-identical f64 distances.
+    #[test]
+    fn rul_nearest_exact_vs_oracle_fixture() {
+        let dir = write_cycle_fixture("nearest");
+        let g = ingest_dir(&dir).unwrap();
+        let q = CodeGraph::embed_text("ping cycle call entry");
+        let mut host = RulHost::new();
+        for metric in [VectorMetric::Cosine, VectorMetric::L2Squared] {
+            let got = nearest_rul(&mut host, &g, &q, 4, None, metric).unwrap();
+            let want = g.nearest_with_metric(&q, 4, None, metric).unwrap();
+            assert_eq!(got, want, "metric {metric:?}");
+            let got_f = nearest_rul(
+                &mut host,
+                &g,
+                &q,
+                3,
+                Some(&[NodeKind::Function]),
+                metric,
+            )
+            .unwrap();
+            let want_f = g
+                .nearest_with_metric(&q, 3, Some(&[NodeKind::Function]), metric)
+                .unwrap();
+            assert_eq!(got_f, want_f, "metric {metric:?} filtered");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// GATE (fixture): Rul BFS expansion equals oracle expand
+    /// for hops 0..=2, with and without a kind filter.
+    #[test]
+    fn rul_expand_exact_vs_oracle_fixture() {
+        let dir = write_cycle_fixture("expand");
+        let g = ingest_dir(&dir).unwrap();
+        let entry = find(&g, NodeKind::Function, "entry_point");
+        let mut host = RulHost::new();
+        for hops in 0..=2usize {
+            assert_eq!(
+                expand_rul(&mut host, &g, &[entry], hops, None).unwrap(),
+                g.expand(&[entry], hops, None),
+                "hops {hops}"
+            );
+            assert_eq!(
+                expand_rul(&mut host, &g, &[entry], hops, Some(&[EdgeKind::Calls])).unwrap(),
+                g.expand(&[entry], hops, Some(&[EdgeKind::Calls])),
+                "hops {hops} calls-only"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// GATE (dogfood): the Rul report over THIS REPO is exactly
+    /// the oracle report — this is the issue-#104 hard gate; a
+    /// mismatch here blocks, no rounding. Rul nearest on the
+    /// standard query must return exactly the oracle's top-k
+    /// rows; its distances carry the documented reduction-order
+    /// caveat (see the assertions below and the ADR).
+    #[test]
+    fn rul_report_and_nearest_exact_vs_oracle_dogfood() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let g = ingest_dir(&root).unwrap();
+        assert!(g.node_count() > 100, "dogfood graph too small: {}", g.node_count());
+        let mut host = RulHost::new();
+        let rul = build_report_rul(&mut host, &g).unwrap();
+        let oracle = crate::arcade::build_report(&g);
+        assert_eq!(rul.node_fans, oracle.node_fans, "fan-in/out mismatch");
+        assert_eq!(rul.coupling, oracle.coupling, "coupling mismatch");
+        assert_eq!(rul.modules, oracle.modules, "module stats mismatch");
+        assert_eq!(rul, oracle, "full report mismatch");
+        eprintln!(
+            "dogfood rul report: {} program runs, {} row-visits",
+            host.runs, host.row_visits
+        );
+
+        // Nearest on the dogfood graph: the ROWS (top-k set and
+        // order) must be exactly the oracle's. The DISTANCES are
+        // Rul-computed but are NOT bit-exact against the oracle
+        // in general: the Tier-2 ReduceSum association differs
+        // from the oracle's sequential f64 loop, so squared-norm
+        // sums diverge on ~1/3 of rows and final distances by
+        // ~1 ulp on a few percent of rows (measured and recorded
+        // as a reduction-order gap in the ADR — NOT rounded
+        // away). The bound asserted here is 1e-12 relative, far
+        // above the observed 1-ulp deltas and far below any
+        // ranking-relevant gap on this data.
+        let q = CodeGraph::embed_text("exact nearest neighbour vector search distance");
+        for metric in [VectorMetric::Cosine, VectorMetric::L2Squared] {
+            let got = nearest_rul(&mut host, &g, &q, 5, None, metric).unwrap();
+            let want = g.nearest_with_metric(&q, 5, None, metric).unwrap();
+            assert_eq!(
+                got.iter().map(|n| n.row).collect::<Vec<_>>(),
+                want.iter().map(|n| n.row).collect::<Vec<_>>(),
+                "dogfood {metric:?} top-k rows mismatch"
+            );
+            let mut exact = 0usize;
+            for (a, b) in got.iter().zip(&want) {
+                if a.distance == b.distance {
+                    exact += 1;
+                }
+                assert!(
+                    (a.distance - b.distance).abs() <= 1e-12 * b.distance.abs().max(1.0),
+                    "dogfood {metric:?} distance delta too large: {} vs {}",
+                    a.distance,
+                    b.distance
+                );
+            }
+            eprintln!("dogfood {metric:?}: {exact}/{} distances bit-exact", got.len());
+        }
+
+        // One bounded BFS check on the dogfood graph: a single
+        // seed, one hop (the full O(F*V*E) cost is in the ADR).
+        let seed = g.nearest(&q, 1, None).unwrap()[0].row;
+        assert_eq!(
+            expand_rul(&mut host, &g, &[seed], 1, None).unwrap(),
+            g.expand(&[seed], 1, None),
+            "dogfood expand mismatch"
+        );
+    }
+
+    /// The additive JSON blocks exist, and the oracle-schema
+    /// part of the Rul JSON is byte-identical to the oracle
+    /// JSON (same report, same deterministic writer).
+    #[test]
+    fn rul_json_has_stats_complexity_provenance() {
+        let dir = write_cycle_fixture("json");
+        let g = ingest_dir(&dir).unwrap();
+        let mut host = RulHost::new();
+        let json = report_json_rul(&mut host, &g).unwrap();
+        let oracle_json = crate::arcade::build_report(&g).to_json();
+        let head = oracle_json.strip_suffix("}\n").unwrap();
+        assert!(json.starts_with(head), "oracle-schema prefix must be byte-identical");
+        assert!(json.contains("\"stats\":{\"degree\":{\"fan_in\":{"));
+        assert!(json.contains("\"complexity\":{"));
+        assert!(json.contains("\"fan_in_out\":{\"time\":\"O(V*K*E)\""));
+        assert!(json.contains("\"provenance\":{"));
+        assert!(json.contains("\"sccs\":\"rust-oracle (gap"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

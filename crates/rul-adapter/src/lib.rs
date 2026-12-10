@@ -344,6 +344,102 @@ pub fn run_scalar_report(prog: &RulProgram, inputs: &[&[f64]]) -> (f64, rul::eng
     }
 }
 
+/// Decompile a program to its canonical `.rls` text (lossless:
+/// `assemble_rls(program_to_rls(p)) == p` upstream). Exposed so
+/// hand-written `.rl` program files can be checked against the
+/// canonical form of builder-made programs, and so tests can
+/// obtain the `.rls` form of a frame-built program.
+pub fn program_to_rls(prog: &RulProgram) -> String {
+    rul::transpiler::program_to_rls(prog)
+}
+
+/// The CAP_NONE gate for externally supplied (hand-written)
+/// programs: a program may run on a rulite snapshot ONLY if it
+/// declares no capability at all (`capability_mask == CAP_NONE`)
+/// and carries no FFI import table and no C-ABI export table.
+/// Anything else is rejected before verification and before
+/// execution — a snapshot is data, and a program that can touch
+/// the host is not a query.
+pub fn check_cap_none(prog: &RulProgram) -> Result<(), String> {
+    if prog.capability_mask != CAP_NONE {
+        return Err(format!(
+            "rejected: capability_mask {:#x} != CAP_NONE ({:#x}); only CAP_NONE programs may run on a snapshot",
+            prog.capability_mask, CAP_NONE
+        ));
+    }
+    if !prog.ffi_meta.is_empty() {
+        return Err("rejected: program carries an FFI import table (ffi_meta); FFI is not CAP_NONE".to_string());
+    }
+    if !prog.export_meta.is_empty() {
+        return Err("rejected: program carries a C-ABI export table (export_meta); exports are not CAP_NONE".to_string());
+    }
+    Ok(())
+}
+
+/// Assemble hand-written `.rls` source into a program that is
+/// allowed to run on a snapshot: assemble → CAP_NONE gate →
+/// [`verify_program`]. Every failure is a clean `Err` (never a
+/// panic): malformed source, a non-CAP_NONE request, or a program
+/// the verifier refuses. This is the entry point for the
+/// owner-directive Rul ports (issue #104): logic authored as
+/// `.rl` source files, executed by the rul engine, with Rust as
+/// a thin host only.
+pub fn assemble_rul(source: &str) -> Result<RulProgram, String> {
+    let prog = rul::transpiler::assemble_rls(source).map_err(|e| format!("assemble failed: {e}"))?;
+    check_cap_none(&prog)?;
+    verify_program(&prog)?;
+    Ok(prog)
+}
+
+/// Execute a program obtained from [`assemble_rul`] against
+/// explicit column inputs (one slice per declared arena, in
+/// arena order) and return the full runtime value (scalar OR
+/// column — a program whose output node is a vector yields
+/// `RuntimeValue::ColumnF64`). Re-checks the CAP_NONE gate,
+/// checks arena lengths against the inputs, and converts any
+/// engine panic into a clean `Err`.
+pub fn run_assembled_value(
+    prog: &RulProgram,
+    inputs: &[&[f64]],
+) -> Result<rul::engine::RuntimeValue, String> {
+    check_cap_none(prog)?;
+    if inputs.len() != prog.arenas.len() {
+        return Err(format!(
+            "input count {} does not match program arena count {}",
+            inputs.len(),
+            prog.arenas.len()
+        ));
+    }
+    for (i, (arena, col)) in prog.arenas.iter().zip(inputs.iter()).enumerate() {
+        if arena.element_count as usize != col.len() {
+            return Err(format!(
+                "arena {i} expects {} rows, input column has {}",
+                arena.element_count,
+                col.len()
+            ));
+        }
+    }
+    let inputs_owned: Vec<&[f64]> = inputs.to_vec();
+    let prog_ref = prog;
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rul::engine::execute_tier2_fused(prog_ref, &inputs_owned)
+    }));
+    match out {
+        Ok(Ok(rep)) => Ok(rep.output),
+        Ok(Err(e)) => Err(format!("rul execution failed: {e}")),
+        Err(_) => Err("rul execution panicked (caught at the host boundary)".to_string()),
+    }
+}
+
+/// Scalar form of [`run_assembled_value`]: the program's output
+/// must be a scalar, anything else is a clean `Err`.
+pub fn run_assembled(prog: &RulProgram, inputs: &[&[f64]]) -> Result<f64, String> {
+    match run_assembled_value(prog, inputs)? {
+        rul::engine::RuntimeValue::Scalar(v) => Ok(v),
+        other => Err(format!("expected scalar output, got {other:?}")),
+    }
+}
+
 /// Execute with a zone map (tile skipping) over the arena-0 column.
 pub fn run_scalar_zm(prog: &RulProgram, inputs: &[&[f64]], zm: &ArenaZoneMap) -> f64 {
     let rep = rul::engine::execute_tier2_with_zonemap(prog, inputs, Some(zm)).expect("rul tier2+zonemap");
