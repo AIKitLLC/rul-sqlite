@@ -46,7 +46,6 @@ pub mod vector;
 pub use sql::{build_snapshot_sqldb, sql_result_json};
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use rulite_codegraph::rul_host::RulHost;
 use rulite_codegraph::{CodeGraph, EdgeKind, NodeKind, EMBED_DIM};
@@ -229,7 +228,7 @@ mod tests {
     use rulite_codegraph::ingest_dir;
     use rulite_codegraph::rul_host::{expand_rul, report_json_rul, semantic_blast_radius_rul};
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const N: usize = 100_000;
 
@@ -590,7 +589,6 @@ mod lookup_tests {
     use super::tests::*;
     use super::*;
     use crate::McpServer;
-    use rulite_codegraph::rul_host::report_json_rul;
     use rulite_codegraph::{build_report, ingest_dir};
 
     #[test]

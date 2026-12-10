@@ -438,10 +438,8 @@ fn check_type(key: &str, schema: &Value, v: &Value) -> Result<(), String> {
                 _ => return Err(format!("argument {key} must be an array")),
             }
         }
-        Some("object") => {
-            if !matches!(v, Value::Obj(_)) {
-                return Err(format!("argument {key} must be an object"));
-            }
+        Some("object") if !matches!(v, Value::Obj(_)) => {
+            return Err(format!("argument {key} must be an object"));
         }
         _ => {}
     }

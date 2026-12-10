@@ -40,7 +40,7 @@ fn bench_us<F: FnMut()>(iters: usize, mut f: F) -> f64 {
 }
 
 fn main() {
-    let mut engine = Engine::new(gen_dataset(1_000_000));
+    let engine = Engine::new(gen_dataset(1_000_000));
     let (s, e) = engine.range_bounds(500_000.0, 501_000.0);
     let slice: Vec<f64> = engine.pk_index().amounts[s..e].to_vec();
     let slice_sum: f64 = slice.iter().sum();

@@ -147,7 +147,7 @@ impl McpServer {
             ));
         }
         let mut frames = Vec::with_capacity(bytes.len() / 16);
-        for chunk in bytes.chunks_exact(16) {
+        for chunk in bytes.as_chunks::<16>().0 {
             frames.push(Frame::from_bytes(chunk).ok_or("frame chunk did not parse")?);
         }
         let q = Query::decode(&frames).ok_or("frame stream does not decode to a known query")?;
@@ -218,10 +218,8 @@ impl McpServer {
         }
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        if id.is_none() {
-            return None; // notification
-        }
-        let id = id.unwrap();
+        // No id = a notification: no response is sent.
+        let id = id?;
         let result = match method {
             "initialize" => Ok(json::obj(vec![
                 ("protocolVersion", Value::Str("2024-11-05".into())),

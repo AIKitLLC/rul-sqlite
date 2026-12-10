@@ -23,7 +23,7 @@
 //! semantics), count always, sum when --sum is given. Aggregates over
 //! an empty table follow SQLite semantics: count=0, the rest NULL.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rulite_interchange::ingest_csv_file;
 use rulite_kernels::{filter_agg_multi, group_by_codes, group_by_multi};
@@ -109,7 +109,7 @@ fn run() -> Result<(), String> {
     result
 }
 
-fn run_inner(args: &Args, dir: &PathBuf) -> Result<(), String> {
+fn run_inner(args: &Args, dir: &Path) -> Result<(), String> {
     let store = Store::open(dir).map_err(|e| format!("store: {e}"))?;
     // F7 ingest: row-numbered errors propagate verbatim; nothing is
     // printed before every requested aggregate has been computed, so

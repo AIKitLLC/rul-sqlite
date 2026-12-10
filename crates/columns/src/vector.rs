@@ -91,7 +91,7 @@ impl VectorColumn {
         if dim == 0 {
             return Err(VectorError::ZeroDim);
         }
-        if data.len() % dim != 0 {
+        if !data.len().is_multiple_of(dim) {
             return Err(VectorError::DimMismatch { expected: dim, got: data.len() });
         }
         check_finite(&data)?;
@@ -123,7 +123,7 @@ impl VectorColumn {
     /// Append a flat row-major batch (validated like
     /// [`VectorColumn::from_flat`]).
     pub fn extend_flat(&mut self, data: &[f32]) -> Result<(), VectorError> {
-        if data.len() % self.dim != 0 {
+        if !data.len().is_multiple_of(self.dim) {
             return Err(VectorError::DimMismatch { expected: self.dim, got: data.len() });
         }
         check_finite(data)?;

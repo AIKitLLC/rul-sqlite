@@ -19,6 +19,7 @@
 //!   row-major data; vector columns are never F1-compressed in v1,
 //!   so their `enc` flag is always 0).
 //!   (u32 count, then per string u32 byte-len + UTF-8 bytes).
+//!
 //! Column files are never overwritten: each commit writes new files
 //! for the tables it changes; unchanged tables keep referencing the
 //! files of the epoch that produced them.
@@ -33,6 +34,7 @@
 //!    `MANIFEST.tmp-<pid>-<epoch>`, fsync that file.
 //! 5. `rename(MANIFEST.tmp-…, MANIFEST)` — the single atomic publish
 //!    point — then fsync the directory again.
+//!
 //! A crash before step 5 leaves the old MANIFEST in place (the new
 //! column files are orphans, ignored on open). A crash after step 5
 //! leaves the new MANIFEST pointing only at files already fsynced in

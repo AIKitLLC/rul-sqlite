@@ -168,7 +168,7 @@ fn ivf_main() {
 
         for nprobe in [1usize, 4, 16, 64] {
             let mut hits = 0usize;
-            for i in 0..32 {
+            for (i, exact_q) in exact.iter().enumerate().take(32) {
                 let q = NearestK {
                     vector_col: 0,
                     query: queries.row(i).to_vec(),
@@ -178,7 +178,7 @@ fn ivf_main() {
                 };
                 let ann = idx.search(&col, &q, nprobe).unwrap();
                 let want: std::collections::HashSet<u32> =
-                    exact[i].iter().map(|nb| nb.row).collect();
+                    exact_q.iter().map(|nb| nb.row).collect();
                 hits += ann.iter().filter(|nb| want.contains(&nb.row)).count();
             }
             let recall = hits as f64 / (32.0 * 10.0);
@@ -257,10 +257,10 @@ fn hnsw_main() {
 
     for ef in [50usize, 200, 800] {
         let mut hits = 0usize;
-        for i in 0..32 {
+        for (i, exact_q) in exact.iter().enumerate().take(32) {
             let q = NearestK { vector_col: 0, query: queries.row(i).to_vec(), k: 10, metric: VectorMetric::L2Squared, filter: None };
             let ann = idx.search(&col, &q, ef).unwrap();
-            let want: std::collections::HashSet<u32> = exact[i].iter().map(|nb| nb.row).collect();
+            let want: std::collections::HashSet<u32> = exact_q.iter().map(|nb| nb.row).collect();
             hits += ann.iter().filter(|nb| want.contains(&nb.row)).count();
         }
         let recall = hits as f64 / 320.0;

@@ -267,7 +267,7 @@ pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
             if let Some(key) = declared.clone() {
                 ensure(&mut raw, key.clone());
                 if let Some(node) = raw.get_mut(&key) {
-                    node.tokens.extend(pending_doc.drain(..));
+                    node.tokens.append(&mut pending_doc);
                     node.tokens.extend(tokenize(&key.2));
                 }
                 if opens > closes {

@@ -149,7 +149,7 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
     out.push_str(&format!("],\n\"fan_movers_total\":{mover_total}"));
 
     // --- coupling changes
-    fn cmap<'a>(r: &'a Report) -> BTreeMap<(String, String), &'a CouplingEntry> {
+    fn cmap(r: &Report) -> BTreeMap<(String, String), &CouplingEntry> {
         r.coupling.iter().map(|c| ((c.from.clone(), c.to.clone()), c)).collect()
     }
     let (bc, hc) = (cmap(base), cmap(head));
@@ -175,7 +175,7 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
     out.push(']');
 
     // --- module changes
-    fn mmap<'a>(r: &'a Report) -> BTreeMap<String, &'a ModuleStats> {
+    fn mmap(r: &Report) -> BTreeMap<String, &ModuleStats> {
         r.modules.iter().map(|m| (m.module.clone(), m)).collect()
     }
     let (bm, hm) = (mmap(base), mmap(head));

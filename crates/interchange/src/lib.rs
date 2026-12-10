@@ -139,7 +139,11 @@ fn parse_csv(text: &str) -> Result<Vec<Vec<String>>> {
         return Err(fmt_err(format!("row {record_start}: unterminated quoted field")));
     }
     if field_started || !record.is_empty() || !field.is_empty() {
-        end_record!();
+        // Final flush, inlined rather than end_record!(): the
+        // macro's `field_started = false` reset would be a dead
+        // assignment here, as nothing reads it after the loop.
+        record.push(std::mem::take(&mut field));
+        records.push(std::mem::take(&mut record));
     }
     // Drop a trailing fully-empty record (file ending with newline
     // already handled; this covers a blank final line).

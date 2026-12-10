@@ -597,7 +597,7 @@ fn stats_json(r: &Report) -> String {
 /// data, so ARCADE consumers see the cost next to the numbers.
 /// V = nodes, E = edges, M = modules, K = edge kinds (4),
 /// D = embedding dim, F = BFS frontier, H = BFS hops.
-
+///
 /// Summary-mode report JSON (#108 P5): the full report's
 /// headline blocks (summary / modules / coupling / stats /
 /// complexity / provenance) plus only the TOP 50 nodes by

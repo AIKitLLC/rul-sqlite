@@ -170,7 +170,7 @@ pub(crate) fn validate(col: &VectorColumn, q: &NearestK) -> Result<(), VectorErr
 /// Top-k over an explicit candidate row iterator (single pass,
 /// bounded heap). The shared core of the unfiltered, filtered and
 /// chunked paths.
-pub(crate) fn topk<'a>(col: &VectorColumn, query: &[f32], metric: Metric, k: usize, rows: impl Iterator<Item = u32>) -> Vec<Neighbor> {
+pub(crate) fn topk(col: &VectorColumn, query: &[f32], metric: Metric, k: usize, rows: impl Iterator<Item = u32>) -> Vec<Neighbor> {
     if k == 0 {
         return Vec::new();
     }

@@ -562,7 +562,7 @@ mod tests {
 
     /// Only 16 distinct values, uniform.
     fn dist_16_distinct(n: usize) -> Vec<f64> {
-        let mut rng = Rng(0x16D1_57_0000_0001);
+        let mut rng = Rng(0x0016_D157_0000_0001);
         (0..n).map(|_| (rng.next() % 16) as f64).collect()
     }
 
@@ -684,7 +684,7 @@ mod tests {
         assert_eq!(h.state_bytes(), 16_384);
         assert_eq!(h.to_bytes().len(), 16_384);
         assert_eq!(HyperLogLog::from_bytes(h.to_bytes()).unwrap(), h);
-        assert!(TDIGEST_MAX_STATE_BYTES <= 16_384, "quantile worst case {TDIGEST_MAX_STATE_BYTES}");
+        const { assert!(TDIGEST_MAX_STATE_BYTES <= 16_384, "quantile worst case exceeds 16 KiB") };
         let mut sk = QuantileSketch::from_column(&dist_all_distinct(200_000));
         assert!(sk.state_bytes() <= TDIGEST_MAX_STATE_BYTES);
         let bytes = sk.to_bytes();

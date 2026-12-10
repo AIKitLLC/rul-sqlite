@@ -201,7 +201,7 @@ fn main() {
     };
     let cl = ds.clustered();
 
-    let mut engine = Engine::new(ds);
+    let engine = Engine::new(ds);
     let ds = engine.dataset();
     let pk_index = engine.pk_index();
     println!("v2 PK index built in {:?} (one-time, sorted SoA, {} rows)", pk_index.build_time, pk_index.ids.len());
@@ -1075,7 +1075,7 @@ fn main() {
             std::hint::black_box(exists_via_bloom(&ds.amount, &bloom_amt, 4242.5));
         }));
         add("Q23-diag bloom existence, missing key", "rul-sqlite full scan (reference)", median_time(21, || {
-            std::hint::black_box(ds.amount.iter().any(|&v| v == 4242.5));
+            std::hint::black_box(ds.amount.contains(&4242.5));
         }));
     }
 

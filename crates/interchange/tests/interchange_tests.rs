@@ -93,8 +93,11 @@ fn arrow_ipc_round_trip_1m_exact() {
 }
 
 // (b) -----------------------------------------------------------------
+/// Rows of one logical dataset: (id, category, amount, city).
+type LogicalRows = Vec<(i64, i64, i64, String)>;
+
 /// One logical dataset as CSV text, JSONL text and rusqlite rows.
-fn logical_dataset(n: usize) -> (String, String, Vec<(i64, i64, i64, String)>) {
+fn logical_dataset(n: usize) -> (String, String, LogicalRows) {
     let mut csv = String::from("id,category,amount,city\n");
     let mut jsonl = String::new();
     let mut rows = Vec::new();
@@ -192,7 +195,7 @@ fn parquet_fixture_aggregate_exact_and_export_round_trip() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch("CREATE TABLE e (amount INTEGER);").unwrap();
     let mut stmt = conn.prepare("INSERT INTO e VALUES (?1)").unwrap();
-    for i in 0..n { stmt.execute(rusqlite::params![ds.base.amount[i] as i64]).unwrap(); }
+    for amount in &ds.base.amount { stmt.execute(rusqlite::params![*amount as i64]).unwrap(); }
     drop(stmt);
     let (scnt, ssum): (i64, i64) = conn.query_row("SELECT COUNT(*), SUM(amount) FROM e", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     let (cnt, sum, _, _) = agg(&t, 2);

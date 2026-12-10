@@ -27,10 +27,11 @@
 //!     relative error at 1M rows). It is not part of the exact
 //!     parity suite and never substitutes for COUNT(DISTINCT ...):
 //!     the two names route to different kernels by construction.
-//!   - WHERE: AND-composition of comparisons (=, !=, <>, <, <=, >,
-//!     >=) between a column and a literal, `col IN (literals)`,
-//!     `col BETWEEN a AND b` — on numeric and TEXT columns (TEXT
-//!     equality/IN via dictionary codes, L1 semantics);
+//!   - WHERE: AND-composition of comparisons between a column
+//!     and a literal (=, !=, <>, <, <=, >, >=), `col IN
+//!     (literals)`, and `col BETWEEN a AND b` — on numeric and
+//!     TEXT columns (TEXT equality/IN via dictionary codes, L1
+//!     semantics);
 //!   - GROUP BY over one or more numeric or TEXT columns;
 //!   - ORDER BY (column refs / output aliases, ASC/DESC) and
 //!     LIMIT/OFFSET over the grouped/aggregated/row output;
@@ -124,6 +125,10 @@ impl std::fmt::Display for SqlError {
 }
 impl std::error::Error for SqlError {}
 pub type Result<T> = std::result::Result<T, SqlError>;
+
+/// One GROUP BY group: the group's key values plus the logical
+/// row refs `(scope slot, row index)` that belong to it.
+type GroupRows = (Vec<Value>, Vec<(usize, usize)>);
 
 fn unsupported<T>(what: impl Into<String>) -> Result<T> {
     Err(SqlError::Unsupported(what.into()))
@@ -1274,7 +1279,7 @@ impl SqlDb {
                 return unsupported("SELECT * with GROUP BY");
             }
         }
-        let mut groups: Vec<(Vec<Value>, Vec<(usize, usize)>)> = Vec::new();
+        let mut groups: Vec<GroupRows> = Vec::new();
         let mut index: HashMap<Vec<Key>, usize> = HashMap::new();
         for &lr in selected {
             let key_vals: Vec<Value> = group_cols.iter().map(|&c| scope.value_at(c, lr)).collect();

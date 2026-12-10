@@ -43,7 +43,7 @@ fn val(b: u8) -> Option<u32> {
 
 pub fn decode(s: &str) -> Result<Vec<u8>, String> {
     let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return Err(format!("invalid base64 length {}", bytes.len()));
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
