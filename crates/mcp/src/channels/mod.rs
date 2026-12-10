@@ -32,21 +32,24 @@
 //! arcade_report inherits the metrics cost model in its own
 //! `complexity` block.
 
-use std::cell::RefMut;
+// Module layout (owner rule 2026-12-10 — separate modules,
+// clearly bounded): one submodule per channel; channels never
+// import each other; everything shared lives here or in the
+// core crates.
+pub mod graph;
+pub mod sql;
+pub mod vector;
+
+pub use sql::{build_snapshot_sqldb, sql_result_json};
+
 use std::collections::HashMap;
 use std::path::Path;
 
-use rulite_codegraph::rul_host::{
-    expand_rul, report_json_rul, semantic_blast_radius_rul, RulHost,
-};
-use rulite_codegraph::{ingest_dir, CodeGraph, EdgeKind, NodeKind, EMBED_DIM};
-use rulite_engine::Dataset;
-use rulite_index::VectorMetric;
-use rulite_sql::{ExecResult, SqlDb};
+use rulite_codegraph::rul_host::RulHost;
+use rulite_codegraph::{CodeGraph, EdgeKind, NodeKind, EMBED_DIM};
 
 use crate::json;
 use crate::json::Value;
-use crate::McpServer;
 
 /// One registered graph: the graph, its Rul host (program cache
 /// lives with the graph it serves), where it came from, and the
@@ -72,357 +75,6 @@ pub struct GraphRegistry {
 /// server (same discipline as P0's frame cap).
 pub const MAX_K: usize = 100;
 pub const MAX_HOPS: usize = 16;
-
-impl McpServer {
-    // -------------------------------------------------------------
-    // SQL channel
-    // -------------------------------------------------------------
-
-    fn sql_db(&self) -> RefMut<'_, SqlDb> {
-        let mut slot = self.sqldb.borrow_mut();
-        if slot.is_none() {
-            // The bridge build cannot fail on the generated
-            // snapshot (fixed schema, finite integer-valued data);
-            // if it ever did, surface it as an empty-db error at
-            // execute time instead of panicking at first use.
-            *slot = Some(build_snapshot_sqldb(self.engine.dataset()));
-        }
-        RefMut::map(slot, |o| o.as_mut().expect("sqldb built above"))
-    }
-
-    /// `rulite.sql_query` — run one SQL statement (the L3 subset)
-    /// over the snapshot's SQL bridge. Statements execute against
-    /// the bridge copy only; the frame snapshot is never mutated.
-    pub fn sql_query(&self, sql: &str) -> Result<Value, String> {
-        let res = self
-            .sql_db()
-            .execute(sql)
-            .map_err(|e| format!("sql: {e}"))?;
-        Ok(sql_result_json(&res))
-    }
-
-    // -------------------------------------------------------------
-    // Graph channel: registry
-    // -------------------------------------------------------------
-
-    /// `rulite.graph_ingest` — ingest a Rust repo directory into a
-    /// code graph and register it under a fresh handle.
-    pub fn graph_ingest(&self, path: &str) -> Result<Value, String> {
-        let graph =
-            ingest_dir(Path::new(path)).map_err(|e| format!("ingest {path:?}: {e}"))?;
-        let nodes = graph.node_count();
-        let edges = graph.edge_count();
-        let by_kind: Vec<Value> = [
-            NodeKind::File,
-            NodeKind::Module,
-            NodeKind::Function,
-            NodeKind::Type,
-            NodeKind::Trait,
-        ]
-        .iter()
-        .map(|k| {
-            json::obj(vec![
-                ("kind", Value::Str(k.as_str().to_string())),
-                ("count", json::num(graph.count_kind(*k) as f64)),
-            ])
-        })
-        .collect();
-        let mut reg = self.graphs.borrow_mut();
-        reg.next_id += 1;
-        reg.epoch += 1;
-        let handle = format!("g{}", reg.next_id);
-        let epoch = reg.epoch;
-        reg.entries.insert(
-            handle.clone(),
-            GraphEntry {
-                graph,
-                host: RulHost::new(),
-                root: path.to_string(),
-                epoch,
-            },
-        );
-        Ok(json::obj(vec![
-            ("handle", Value::Str(handle)),
-            ("root", Value::Str(path.to_string())),
-            ("graph_epoch", json::num(epoch as f64)),
-            ("nodes", json::num(nodes as f64)),
-            ("edges", json::num(edges as f64)),
-            ("nodes_by_kind", Value::Arr(by_kind)),
-        ]))
-    }
-
-    fn with_graph<R>(
-        &self,
-        handle: &str,
-        f: impl FnOnce(&mut GraphEntry) -> Result<R, String>,
-    ) -> Result<R, String> {
-        let mut reg = self.graphs.borrow_mut();
-        let entry = reg
-            .entries
-            .get_mut(handle)
-            .ok_or_else(|| format!("unknown graph handle {handle:?} (ingest first)"))?;
-        f(entry)
-    }
-
-    // -------------------------------------------------------------
-    // Vector channel
-    // -------------------------------------------------------------
-
-    /// `rulite.vector_search` — exact nearest neighbours over the
-    /// graph's embedding column (native exact path, the F2 oracle),
-    /// optionally filtered to node kinds (filter-then-search).
-    pub fn vector_search(
-        &self,
-        handle: &str,
-        query: &[f32],
-        k: usize,
-        kinds: Option<&[NodeKind]>,
-        metric: VectorMetric,
-    ) -> Result<Value, String> {
-        self.with_graph(handle, |e| {
-            let hits = e
-                .graph
-                .nearest_with_metric(query, k, kinds, metric)
-                .map_err(|err| format!("vector_search: {err:?}"))?;
-            Ok(json::obj(vec![
-                ("handle", Value::Str(handle.to_string())),
-                ("graph_epoch", json::num(e.epoch as f64)),
-                (
-                    "neighbors",
-                    Value::Arr(
-                        hits.iter()
-                            .map(|n| neighbor_json(&e.graph, n.row, n.distance))
-                            .collect(),
-                    ),
-                ),
-            ]))
-        })
-    }
-
-    // -------------------------------------------------------------
-    // Graph channel: traversal + hybrid + report
-    // -------------------------------------------------------------
-
-    /// `rulite.graph_expand` — BFS blast-radius expansion via the
-    /// Rul port (`expand_rul`); seeds are validated against the
-    /// graph before any program runs.
-    pub fn graph_expand(
-        &self,
-        handle: &str,
-        seeds: &[u32],
-        hops: usize,
-        edge_kinds: Option<&[EdgeKind]>,
-    ) -> Result<Value, String> {
-        self.with_graph(handle, |e| {
-            for &s in seeds {
-                if (s as usize) >= e.graph.node_count() {
-                    return Err(format!(
-                        "seed node {s} out of range (graph has {} nodes)",
-                        e.graph.node_count()
-                    ));
-                }
-            }
-            let nodes = expand_rul(&mut e.host, &e.graph, seeds, hops, edge_kinds)?;
-            Ok(json::obj(vec![
-                ("handle", Value::Str(handle.to_string())),
-                ("graph_epoch", json::num(e.epoch as f64)),
-                ("node_count", json::num(nodes.len() as f64)),
-                (
-                    "nodes",
-                    Value::Arr(nodes.iter().map(|&id| node_json(&e.graph, id)).collect()),
-                ),
-            ]))
-        })
-    }
-
-    /// `rulite.graph_blast_radius` — text query → semantic seeds
-    /// (Rul nearest) → Rul BFS expansion, one call, one epoch.
-    pub fn graph_blast_radius(
-        &self,
-        handle: &str,
-        query_text: &str,
-        k: usize,
-        hops: usize,
-    ) -> Result<Value, String> {
-        self.with_graph(handle, |e| {
-            let query = CodeGraph::embed_text(query_text);
-            let br = semantic_blast_radius_rul(&mut e.host, &e.graph, &query, k, hops)?;
-            Ok(json::obj(vec![
-                ("handle", Value::Str(handle.to_string())),
-                ("graph_epoch", json::num(e.epoch as f64)),
-                (
-                    "seeds",
-                    Value::Arr(
-                        br.seeds
-                            .iter()
-                            .map(|n| neighbor_json(&e.graph, n.row, n.distance))
-                            .collect(),
-                    ),
-                ),
-                (
-                    "nodes",
-                    Value::Arr(br.nodes.iter().map(|&id| json::num(id as f64)).collect()),
-                ),
-                ("node_count", json::num(br.nodes.len() as f64)),
-            ]))
-        })
-    }
-
-    /// `rulite.arcade_report` — the ARCADE metrics report via the
-    /// Rul port (`report_json_rul`), returned as the raw JSON
-    /// string so callers get the byte-canonical form.
-    pub fn arcade_report(&self, handle: &str) -> Result<String, String> {
-        self.with_graph(handle, |e| report_json_rul(&mut e.host, &e.graph))
-    }
-
-    /// `rulite.graph_lookup` — find nodes by id, by exact name, or
-    /// by partial name (case-insensitive substring), each with a
-    /// kind/path/fan summary. Name search is O(V) over the node
-    /// table; results are in ascending id order and capped at
-    /// MAX_K entries (the response says when it truncated).
-    pub fn graph_lookup(
-        &self,
-        handle: &str,
-        name: Option<&str>,
-        exact: bool,
-        id: Option<u32>,
-    ) -> Result<Value, String> {
-        self.with_graph(handle, |e| {
-            let g = &e.graph;
-            let mut ids: Vec<u32> = Vec::new();
-            match (name, id) {
-                (Some(_), Some(_)) => {
-                    return Err("give exactly one of name / id".to_string())
-                }
-                (None, None) => {
-                    return Err("missing argument: name or id".to_string())
-                }
-                (None, Some(i)) => {
-                    if (i as usize) >= g.node_count() {
-                        return Err(format!(
-                            "node id {i} out of range (graph has {} nodes)",
-                            g.node_count()
-                        ));
-                    }
-                    ids.push(i);
-                }
-                (Some(n), None) => {
-                    if exact {
-                        ids = (0..g.node_count() as u32)
-                            .filter(|&i| g.name_of(i) == n)
-                            .collect();
-                    } else {
-                        let needle = n.to_lowercase();
-                        ids = (0..g.node_count() as u32)
-                            .filter(|&i| {
-                                g.name_of(i).to_lowercase().contains(&needle)
-                            })
-                            .collect();
-                    }
-                }
-            }
-            let total = ids.len();
-            ids.truncate(MAX_K);
-            Ok(json::obj(vec![
-                ("handle", Value::Str(handle.to_string())),
-                ("graph_epoch", json::num(e.epoch as f64)),
-                ("matches", json::num(total as f64)),
-                (
-                    "truncated",
-                    Value::Bool(total > ids.len()),
-                ),
-                (
-                    "nodes",
-                    Value::Arr(
-                        ids.iter()
-                            .map(|&i| {
-                                let mut v = match node_json(g, i) {
-                                    Value::Obj(m) => m,
-                                    _ => unreachable!(),
-                                };
-                                v.push((
-                                    "fan_in".to_string(),
-                                    json::num(g.fan_in(i) as f64),
-                                ));
-                                v.push((
-                                    "fan_out".to_string(),
-                                    json::num(g.fan_out(i) as f64),
-                                ));
-                                Value::Obj(v)
-                            })
-                            .collect(),
-                    ),
-                ),
-            ]))
-        })
-    }
-}
-
-/// Build the SQL-channel bridge over the generated snapshot:
-/// `events(id, category, amount)` in `rulite-sql`, loaded through
-/// its public SQL surface (CREATE + chunked multi-row INSERT, the
-/// same path the sql crate's parity tests use). Cost is
-/// O(rows) text — paid lazily, once, on the first `sql_query`.
-pub fn build_snapshot_sqldb(ds: &Dataset) -> SqlDb {
-    let mut db = SqlDb::new();
-    db.execute("CREATE TABLE events (id INTEGER, category INTEGER, amount INTEGER)")
-        .expect("bridge CREATE TABLE");
-    const CHUNK: usize = 2_000;
-    let fmt = |v: f64| -> String {
-        if v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
-            format!("{}", v as i64)
-        } else {
-            format!("{v}")
-        }
-    };
-    let mut start = 0;
-    while start < ds.n {
-        let end = (start + CHUNK).min(ds.n);
-        let mut s = String::with_capacity((end - start) * 24);
-        s.push_str("INSERT INTO events VALUES ");
-        for i in start..end {
-            if i > start {
-                s.push(',');
-            }
-            s.push_str(&format!(
-                "({},{},{})",
-                fmt(ds.id[i]),
-                fmt(ds.category[i]),
-                fmt(ds.amount[i])
-            ));
-        }
-        db.execute(&s).expect("bridge INSERT chunk");
-        start = end;
-    }
-    db
-}
-
-/// Convert a `rulite-sql` result into the MCP JSON shape.
-pub fn sql_result_json(res: &ExecResult) -> Value {
-    match res {
-        ExecResult::Rows(rows) => json::obj(vec![
-            (
-                "rows",
-                Value::Arr(
-                    rows.iter()
-                        .map(|r| Value::Arr(r.iter().map(sql_value_json).collect()))
-                        .collect(),
-                ),
-            ),
-            ("row_count", json::num(rows.len() as f64)),
-        ]),
-        ExecResult::Affected(n) => json::obj(vec![("affected", json::num(*n as f64))]),
-        ExecResult::Ok => json::obj(vec![("ok", Value::Bool(true))]),
-    }
-}
-
-fn sql_value_json(v: &rulite_sql::Value) -> Value {
-    match v {
-        rulite_sql::Value::Num(n) => json::num(*n),
-        rulite_sql::Value::Text(s) => Value::Str(s.clone()),
-        rulite_sql::Value::Null => Value::Null,
-    }
-}
 
 /// One graph node as JSON: id + resolved dictionary fields.
 pub fn node_json(g: &CodeGraph, id: u32) -> Value {
@@ -571,7 +223,8 @@ pub fn arg_query_vec(args: &Value, key: &str) -> Result<Vec<f32>, String> {
 mod tests {
     use super::*;
     use crate::McpServer;
-    use rulite_codegraph::rul_host::{expand_rul, semantic_blast_radius_rul};
+    use rulite_codegraph::ingest_dir;
+    use rulite_codegraph::rul_host::{expand_rul, report_json_rul, semantic_blast_radius_rul};
     use std::fs;
     use std::path::PathBuf;
 
@@ -922,7 +575,9 @@ mod tests {
 mod lookup_tests {
     use super::tests::*;
     use super::*;
-    use rulite_codegraph::build_report;
+    use crate::McpServer;
+    use rulite_codegraph::rul_host::report_json_rul;
+    use rulite_codegraph::{build_report, ingest_dir};
 
     #[test]
     fn p1_graph_lookup_exact_vs_direct() {
