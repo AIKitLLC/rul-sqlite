@@ -129,3 +129,78 @@ Per-project integration notes (honest scope):
 
 Results are appended to this document as batch 1 lands, and each
 fork PR carries its own BEFORE/AFTER section.
+
+## Batch 1 results (landed 2026-12-09, all Draft PRs in AIKitLLC forks — no upstream PRs opened)
+
+Machine for all numbers: shared sandbox VM, 1.5 vCPU class, other
+tenants active; medians of 7 runs; exact-equality gate BEFORE
+timing in every case. Snapshot load is excluded from query times
+and reported separately, with break-even stated.
+
+### 1. metrics-sqlite (84 → wait, audit score 82) — https://github.com/AIKitLLC/metrics-sqlite/pull/1
+
+Feature `rulite-snapshot` inside the crate (loads via the crate's
+own diesel connection; no second SQLite binding). Existing lib
+tests with the feature on: 20 passed, 0 failed. 1M rows / 24 keys,
+gate PASS B1–B3 in 3 runs:
+
+| Workload | SQLite | rullite | Speedup |
+|---|---|---|---|
+| B1 summary-by-key | 2502–5796 ms | 99–205 ms | 24.9–28.3× |
+| B2 window avg per key | 202–319 ms | 10–19 ms | 14.5–19.5× |
+| B3 export materialisation | 603–1327 ms | 3–6 ms | 134–452× (adaptive sort on timestamp-monotonic data; low end is the conservative claim) |
+| Snapshot load | — | 887–1307 ms | — |
+
+### 2. agentlytics (84) — https://github.com/AIKitLLC/agentlytics/pull/1
+
+Standalone Rust harness crate + JS adapter behind
+`AGENTLYTICS_RULLITE=1`; dashboard SQL uses substr/date/strftime/
+COALESCE/LIKE (outside rullite's subset), so calendar codes are
+derived by SQLite itself with the project's own expressions
+during snapshot load; NULLs use a reserved dictionary code (the
+kernels' `group_by_codes` saturates a −1.0 sentinel to code 0 —
+recorded as a real pitfall). Gate PASS A1–A7 in 3 runs; A3
+(top-20 folders) needed a tie-aware gate because tie membership
+at a LIMIT cut-off is unspecified in the original SQL — the gate
+caught exactly that. 200k chats + 200k chat_stats:
+
+| Workload | SQLite | rullite | Speedup |
+|---|---|---|---|
+| Full overview set (A1–A7) | 1813–1859 ms | 131–138 ms | 13.3–14.2× |
+| A1 totals / A2 month×source / A3 top folders | | | 2.2–3.8× / 23.5–39.9× / 55.7–81.8× |
+| A4 hour / A5 weekday / A6 token join / A7 filtered count | | | 91.6–102.9× / 88.6–95.2× / 2.7–3.0× / 12.5–21.1× |
+| Snapshot load | — | 1589–1766 ms | break-even ≈ 1 full dashboard refresh |
+
+### 3. fim (70) — https://github.com/AIKitLLC/fim/pull/1
+
+Standalone `rulite-scan/` adapter crate (daemon untouched —
+building the full daemon in the sandbox was not attempted; the
+crate matches FIM's rusqlite 0.37 and its `files` schema).
+Sorted-path dictionary codes turn `LIKE 'root%'` into a
+code-range predicate. 200k files, gate PASS W1–W4 (incl.
+hash-byte checksum over W1's match set), 2 runs:
+
+| Workload | SQLite | rullite | Speedup |
+|---|---|---|---|
+| W1 prefix inventory | 86–97 ms | 4.9–14.2 ms | 6.9–17.6× |
+| W2 table stats | 96–98 ms | 1.6–1.7 ms | 58–60× |
+| W3 per-dept group-by | 394–403 ms | 3.8–6.0 ms | 66–106× |
+| W4 point lookup (control) | 0.015–0.021 ms | <0.001 ms | no claim — timer resolution |
+| Snapshot load | — | 1177–1317 ms | — |
+
+### Honest failures / caveats from batch 1
+
+- agentlytics A3's original SQL has unspecified tie behaviour at
+  LIMIT 20; a naive exact gate FAILS on tie membership even with
+  identical counts — gate redesigned tie-aware, documented in the
+  PR. This is a property of the workload, not of either engine.
+- fim's daemon itself was not built (heavy reqwest/tokio tree in
+  a contended sandbox); integration is a standalone crate, and
+  the PR says so. Daemon wiring is follow-up work.
+- Snapshot load costs (~0.9–1.8 s at 200k–1M rows) mean rullite
+  only pays when the same snapshot serves repeated queries —
+  stated in every PR; no one-shot-query win is claimed anywhere.
+- Point lookups (fim W4) show no win and none is claimed.
+- Both agentlytics and fim first commits accidentally included
+  cargo `target/` artifacts; removed in follow-up commits before
+  this report (PR file lists verified clean).
