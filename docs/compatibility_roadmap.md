@@ -1,5 +1,15 @@
 # Compatibility roadmap — full SQLite compatibility, frame-first
 
+Upstream (rul-lang) field reports: the original downstream plan is
+[Discussion #68](https://github.com/rul-lang/rul/discussions/68); the
+post-roadmap addendum (2026-12-09) — new language-level gaps A–G found
+while shipping L1–L4 + F1–F9 (general `Select`, `CmpGe`/`CmpLe` +
+column `MaskNot`, set-membership node, pair-emitting hash join,
+codec-aware arena decode hook, mergeable-state approx reductions,
+distance/dot-product reduction) plus refinements to the verify-once
+and zone-map items — is
+[comment #20279520](https://github.com/rul-lang/rul/discussions/68#discussioncomment-20279520).
+
 Decision (Tony, 2026-12-09): **full compatibility is still required, but
 the frame path for agents is always the preferred path.**
 
