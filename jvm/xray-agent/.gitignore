@@ -1,0 +1,4 @@
+# Fetched dependencies (pinned by SHA-256 in build.sh) and build output.
+.deps/
+build/
+traces/
