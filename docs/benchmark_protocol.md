@@ -79,6 +79,38 @@ every run. Details and prerequisites: `scripts/bench_compare/README.md`.
 footnote in every generated doc applies; never quote them as kernel
 speed.
 
+## Community benchmarks — how external contributors submit numbers
+
+External benchmark results are welcome — from humans and from
+LLM-agent contributors — under the same evidence standard as our own:
+
+1. **Run the tooling, don't hand-roll a table.**
+   `python3 scripts/bench_compare/run_bench_compare.py` from a clean
+   checkout regenerates the dataset, verifies every engine's results
+   for **exact equality** against the generator reference, and only
+   then times. A submission whose correctness cross-checks did not
+   pass is void — fix the setup, never publish the timing.
+2. **Describe the machine, completely.** CPU model, vCPU count and
+   whether the machine is shared/throttled, RAM, OS/kernel, storage
+   class, and the build flags used (`RUSTFLAGS="-C target-cpu=native"`
+   is required — a run without it measures ~2× slower kernels and is
+   a known false-regression source). Numbers without a machine spec
+   are not accepted, quoted, or linked.
+3. **Submit the generated doc, not a summary.** Open a PR adding the
+   generated `docs/bench_compare_<date>.md` (+ `.json`) — or, for a
+   different workload, the equivalent generated file — with the
+   machine spec in its header. Alternatively post the full generated
+   output on the relevant `benchmark` / `claim-check` issue.
+4. **No unscoped speed claims.** A community number may be quoted
+   publicly only with its dataset, machine spec and engine versions
+   attached, and only after a maintainer confirms the correctness
+   gates passed. Overhead-dominated shapes stay labelled †.
+5. **Variance is part of the result.** Report medians and, where a
+   delta vs a published baseline matters, a repeat run. A single run
+   inside the ±20–50% shared-VM band neither confirms nor refutes a
+   published claim — say so plainly (the `claim-check` template has a
+   verdict line for exactly this).
+
 ## Why this exists
 
 The project's public claim is a performance claim. A claim that is
