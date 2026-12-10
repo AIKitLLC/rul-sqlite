@@ -511,6 +511,89 @@ pub fn run_assembled(prog: &RulProgram, inputs: &[&[f64]]) -> Result<f64, String
     }
 }
 
+/// Build a program whose output is the AND of all predicate masks
+/// over the given columns — the filter half of a filter-then-search
+/// composition (issue #102, rulite-vec Slice 1). Same construction
+/// as [`build_masked_reduce`] minus the reduction tail: the program
+/// finishes AT the mask node, so execution returns
+/// `RuntimeValue::ColumnMask` (one bool per row).
+///
+/// `layout_cols` are the column ids loaded as arenas, in arena
+/// order; every predicate's column must appear in it. Inputs to
+/// [`run_assembled_mask`] are the layout columns' data, in the same
+/// order. At least one predicate is required — an empty filter is
+/// the caller's "no filter" case and builds no program.
+///
+/// Complexity: the program is O(N · P) row work for P predicates
+/// (one comparison pass per predicate plus the AND chain), O(N)
+/// mask output; the program itself is O(P) nodes.
+pub fn build_filter_mask_program(n: usize, layout_cols: &[usize], preds: &[(usize, Pred, f64)]) -> RulProgram {
+    assert!(!preds.is_empty(), "mask program needs at least one predicate");
+    for &(col, _, _) in preds {
+        assert!(layout_cols.contains(&col), "predicate column {col} not in layout {layout_cols:?}");
+    }
+    let (mut b, s) = builder(n as u32, layout_cols.len(), false);
+    let sym = |col: usize| format!("$in{col}");
+    for (arena, &col) in layout_cols.iter().enumerate() {
+        input(&mut b, &sym(col), arena as u32, s);
+    }
+    let mut mask: Option<String> = None;
+    for (i, &(col, pred, thr)) in preds.iter().enumerate() {
+        let t = format!("$t{i}");
+        b.emit_const_f64(&t, thr, s).expect("thr const");
+        let m = format!("$m{i}");
+        emit_cmp(&mut b, &m, pred, &sym(col), &t, s);
+        mask = Some(match mask {
+            None => m,
+            Some(prev) => {
+                let a = format!("$mand{i}");
+                b.emit_binary_op(&a, Opcode::MaskAnd, TypeLane::MASKX8, &prev, &m, s).expect("mask and");
+                a
+            }
+        });
+    }
+    let m = mask.expect("at least one predicate");
+    b.finish(&m).expect("finish mask program")
+}
+
+/// Execute a program obtained from [`assemble_rul`] whose output
+/// is a column mask (see [`build_filter_mask_program`]) and return
+/// the mask, one bool per input row. The mask twin of
+/// [`run_assembled`]: same CAP_NONE re-check, same arena-length
+/// checks, same panic-to-`Err` conversion — an external program
+/// must never take the host down with it.
+pub fn run_assembled_mask(prog: &RulProgram, inputs: &[&[f64]]) -> Result<Vec<bool>, String> {
+    check_cap_none(prog)?;
+    if inputs.len() != prog.arenas.len() {
+        return Err(format!(
+            "input count {} does not match program arena count {}",
+            inputs.len(),
+            prog.arenas.len()
+        ));
+    }
+    for (i, (arena, col)) in prog.arenas.iter().zip(inputs.iter()).enumerate() {
+        if arena.element_count as usize != col.len() {
+            return Err(format!(
+                "arena {i} expects {} rows, input column has {}",
+                arena.element_count,
+                col.len()
+            ));
+        }
+    }
+    let inputs_owned: Vec<&[f64]> = inputs.to_vec();
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rul::engine::execute_tier2_fused(prog, &inputs_owned)
+    }));
+    match out {
+        Ok(Ok(rep)) => match rep.output {
+            rul::engine::RuntimeValue::ColumnMask(m) => Ok(m),
+            other => Err(format!("expected column-mask output, got {other:?}")),
+        },
+        Ok(Err(e)) => Err(format!("rul execution failed: {e:?}")),
+        Err(_) => Err("rul execution panicked; program rejected".to_string()),
+    }
+}
+
 /// The rul CAS builtin `std::group_by_bucket_sum_i64` (issue #108
 /// P2c prototype): sums `vals` into `bucket_count` buckets indexed
 /// by `key.rem_euclid(bucket_count)`, in ONE pass over the input.
@@ -900,5 +983,41 @@ mod tests {
         assert!(!mc_allowed(0));
         assert!(!mc_allowed(1_000_000));
         assert!(!mc_allowed(3_999_999));
+    }
+
+    #[test]
+    fn filter_mask_program_matches_naive_predicates() {
+        // Issue #102: the filter half of filter-then-search as a rul
+        // program. Two predicate columns (ids 3 and 5, deliberately
+        // not the frame demo layout), AND of Gt + Le, checked
+        // against a naive per-row evaluation; the program must also
+        // survive the external-program gate: decompile to .rls,
+        // re-assemble via assemble_rul, run via run_assembled_mask.
+        let n = 5_000usize;
+        let col_a: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
+        let col_b: Vec<f64> = (0..n).map(|i| ((i * 31) % 89) as f64).collect();
+        let layout = vec![3usize, 5usize];
+        let preds = vec![(3usize, Pred::Gt, 50.0), (5usize, Pred::Le, 20.0)];
+        let built = build_filter_mask_program(n, &layout, &preds);
+        verify_program(&built).expect("mask program must verify");
+        let src = program_to_rls(&built);
+        let prog = assemble_rul(&src).expect("round-tripped mask .rls must assemble + verify");
+        assert_eq!(prog, built);
+        let mask = run_assembled_mask(&prog, &[&col_a, &col_b]).expect("mask run");
+        assert_eq!(mask.len(), n);
+        for i in 0..n {
+            let want = col_a[i] > 50.0 && col_b[i] <= 20.0;
+            assert_eq!(mask[i], want, "row {i}");
+        }
+        // Ge composition (MaskOr(CmpGt, CmpEq)) through the same path.
+        let preds_ge = vec![(3usize, Pred::Ge, 50.0)];
+        let built_ge = build_filter_mask_program(n, &layout, &preds_ge);
+        let mask_ge = run_assembled_mask(&built_ge, &[&col_a, &col_b]).expect("ge mask run");
+        for i in 0..n {
+            assert_eq!(mask_ge[i], col_a[i] >= 50.0, "ge row {i}");
+        }
+        // wrong-arena inputs are a clean error, never a panic
+        assert!(run_assembled_mask(&prog, &[&col_a]).is_err());
+        assert!(run_assembled_mask(&prog, &[&col_a, &col_b[..100]]).is_err());
     }
 }
