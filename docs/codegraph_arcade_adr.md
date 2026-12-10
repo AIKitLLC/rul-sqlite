@@ -145,3 +145,159 @@ change when that lands.
   matching); call resolution is by name with a documented
   same-file preference. These are v1 limits, stated here rather
   than discovered later.
+
+---
+
+## Issue #104 — Port to hand-written Rul programs (owner directive)
+
+Status: Slice 1 implemented (branch `feat/codegraph-rul`).
+Date: 2026-12-10.
+
+Owner directive (Tony, 2026-12-10): *"MÌNH CHỈ VIẾT TOÀN BỘ =
+RUL thôi nhé — rust ko ưu tiên"* — all logic authored in the
+Rul language and run by the rul engine; Rust is a thin host
+(IO, column extraction, program assembly, scalar collection,
+sort/top-k, driving iterations whose steps are Rul programs).
+The Rust implementation above is now the **exact-equality
+oracle**, not the destination. A second directive the same day
+requires Big O annotation and per-node/edge statistics for
+every operation — covered by the bottleneck analysis below
+and by the report's new `stats` / `complexity` blocks.
+
+The assemble-from-source path this port needs did not exist
+on this branch (it was built for #93 in a separate, unmerged
+clone); it is added here to `rulite-rul` on the same design:
+`assemble_rul` (assemble → CAP_NONE gate → `verify_program`),
+`run_assembled` / `run_assembled_value` (arena-checked,
+panic-caught Tier-2 execution), `program_to_rls`. The pinned
+`rul` crate already exports `rul::transpiler::assemble_rls`;
+no dependency on the unmerged branch.
+
+### Feasibility audit (every piece actually assembled and run)
+
+| Piece | Verdict | Evidence / program shape |
+|---|---|---|
+| Fan-in / fan-out counts | **Expressible — ported** | `count_eq1.rl` (one equality mask + `SelectZero` + `ReduceSum`) for totals; `count_eq2.rl` (two masks, `MaskAnd`) per edge kind. Same shape as the frame engine's `GroupAgg` program. |
+| Module coupling counts | **Expressible — ported** | `count_eq2.rl` over per-edge module-id columns (pair totals), `count_eq3.rl` (three masks) per kind. The join degenerates to equality on precomputed per-edge module ids — no relational join node is needed for counting. |
+| Module node counts, edges-per-kind | **Expressible — ported** | `count_eq1.rl` over the node-module / edge-kind columns. |
+| NearestK distance | **Expressible — ported, with a precision caveat** | Per candidate row: `dot_row.rl` + `sumsq_row.rl` (cosine; host combines into `1 − dot/(|a||b|)`, the frame engine's caller-side AVG precedent) and `dist_l2_row.rl` (L2², whole distance inside the program). A whole-graph vector-output variant also works — a program whose output node is the f64x8 distance vector returns `RuntimeValue::ColumnF64` (verified on a 3-dim prototype: `[0.0, 25.0]`) — but it needs one arena per dimension with per-query constants substituted, so the per-row scalar shape was ported in this slice. Precision caveat: see gap G3 below. |
+| BFS expand step | **Expressible — ported** | One step = host-driven `count_eq2` runs per (frontier node, candidate) pair (`count_eq3` summed over allowed kinds when filtered); result > 0 means adjacent. The host drives levels and the seen-set; every reachability answer is a Rul program output. Cost is the problem, not expressibility: O(F·V) runs of O(E) per hop. |
+| SCC | **GAP — not ported** | Kosaraju/Tarjan needs a sequential DFS with mutable visited/finishing-order state. The Tier-2 columnar kernel is a DAG of whole-column ops: no per-element stateful traversal, no stack, no data-dependent iteration. SCC is *derivable* from the ported BFS reachability primitive (u, v in one SCC iff reach(u,v) ∧ reach(v,u)) only at O(V) full BFS sweeps × O(F·V·E) per sweep — not a serious port. The report carries SCC from the Rust oracle, labelled in the `provenance` block. Wanted upstream: a reachability/transitive-closure or traversal primitive (gap G2). |
+| Lexical embedding hashing (FNV-1a + splitmix64) | **GAP — not ported** | Concrete failing program (one FNV step, i64 lanes): assembly succeeds, the verifier rejects node 2 (`BitXor`) with `ShapeMismatch { left: Column(1), right: Scalar }` — arena inputs are columns, the scalar i64 ops (`BitXor`/`Shl`/`ShrU`/…) need scalar operands, and there is no scalar element load from a column arena on the Tier-2 path. Two further blockers behind that one: the recurrence is sequential per byte (u64 wrapping multiply — the columnar `Mul` is f64), and the input bytes never exist in the snapshot at all (tokens live only as dictionary ids; ingest tokenisation is host glue per issue #104). Embeddings stay host-computed at ingest; the gap is recorded, not worked around in the query path. |
+
+### What now runs as Rul programs
+
+Six hand-written programs in `crates/codegraph/rul/` (mapping
+and Big O per program in `rul/MANIFEST.md`), executed by the
+thin host in `src/rul_host.rs`:
+
+- ARCADE report: fan-in/out (totals + per kind), coupling
+  (totals + per kind), module node counts, edges-per-kind —
+  **exact-equal to the Rust oracle on the fixture and on the
+  dogfood graph** (full `Report` equality asserted in tests,
+  including module instability, which is host scalar assembly
+  of Rul counts by the oracle formula).
+- Nearest: cosine and L2² top-k with exactly the oracle's
+  top-k rows on fixture and dogfood; distances bit-identical
+  on the fixture and on most dogfood rows — see G3 for the
+  measured exception.
+- BFS expand / semantic blast radius: exact-equal to the
+  oracle on the fixture (hops 0–2, filtered and unfiltered)
+  and on a bounded dogfood check (one seed, one hop).
+
+The JSON report gains three additive blocks (the original
+blocks are oracle-matched; the gate test asserts the
+oracle-schema prefix is byte-identical):
+
+- `stats` — degree distribution (fan-in / fan-out / total:
+  min, max, mean) and directed density E / (V·(V−1)),
+  aggregated by the host from Rul-computed values.
+- `complexity` — the Big O cost model (time + space) of every
+  report block, as data, so ARCADE consumers see the cost
+  next to the numbers.
+- `provenance` — which engine produced each block; SCC and
+  self-loops are honestly labelled `rust-oracle (gap)`.
+
+### Bottleneck analysis (the quadratic, quantified)
+
+The kernel's one-scalar-per-program shape means every
+per-group count is a full column scan. Measured on the
+dogfood graph (this repo, release build of
+`examples/arcade_report_rul.rs`, 2026-12-10): V = 925,
+E = 3,059, M = 13 modules.
+
+- The Rul metrics took **420 ms** vs the oracle's **0.99 ms**
+  (~420× slower wall-clock at this size — per-run
+  assemble/verify/execute overhead dominates: rul re-verifies
+  inside every execute, the known F8 finding), across
+  **9,767 program runs** and **29,849,511 row-visits**.
+- Fan block alone: (2 totals + 2·K per-kind) runs per node =
+  10·V runs × E rows ≈ **28.3M row-visits** = 10·V·E. One
+  direction's totals are V·E = 2,829,575 row-visits.
+- Coupling: M·(M−1) = 156 pair runs (+ per-kind runs for
+  non-zero pairs) ≈ 1.5M row-visits here, O(M²·K·E) worst.
+- Where it breaks: at V = 100,000 nodes / E = 1,000,000 edges
+  (a mid-size monorepo), the fan block is 10·V·E = **10¹²
+  row-visits** — hours at the measured ~71M row-visits/s, and
+  ~8 TB of f64 column traffic at the pure-scan floor. The
+  per-group Rul port is correct and gated, but it does NOT
+  scale past small repos; the wall-clock on today's dogfood
+  graph must not be read as evidence otherwise.
+- Nearest is the exception: O(V·D) work, the same as the
+  oracle's brute force (one-time assembly, programs reused).
+- BFS expand is worse than the metrics: O(H·F·V·E) — fine
+  for the fixture and 1-hop dogfood checks, not viable for
+  multi-hop expansion on large graphs.
+
+**The proper fix is a language gap, not a host optimisation:**
+a single-pass group-by / count-per-group primitive (one scan
+producing a vector of per-group counts) would make fan-in/out
+O(E + V) and coupling O(E + M²). It is not expressible today —
+the kernel has no group-by node, which is exactly why
+`rulite-rul` already classifies `GroupMulti` / `CountDistinct`
+/ `TextGroupBy` frame shapes as glue-only. Per the upstream
+steer (Tymon, rul-lang/rul Discussion #68: language
+extensions go RFC-first), this goes upstream as an RFC, not
+as a silent Rust workaround:
+https://github.com/rul-lang/rul/discussions/68
+
+### Gap list (upstream, concrete)
+
+- **G1 — group-by / count-per-group.** Wanted: one program
+  that scans (group, value) columns once and outputs the
+  per-group count vector (a `ColumnF64` output shape already
+  exists). Today: O(V·E) per-group scalar runs. RFC-first per
+  Discussion #68.
+- **G2 — graph traversal / transitive closure.** Wanted: a
+  reachability primitive so SCC (and multi-hop expansion
+  without the O(F·V·E) blow-up) can be Rul programs. Today:
+  SCC is oracle-carried; expansion is host-driven count
+  programs.
+- **G3 — reduction-order determinism.** The Tier-2
+  `ReduceSum` association is not the sequential order and is
+  not documented: measured on a ~930-node dogfood probe,
+  dot products matched the oracle's sequential f64 sum on
+  every row, but squared-norm sums diverged on ~1/3 of rows
+  and final cosine distances on ~2% of rows (observed deltas
+  ≤ 1 ulp; top-k rows and order unaffected on the standard
+  query: cosine top-5 distances 4/5 bit-exact, L2² top-5
+  5/5). Integer counts are unaffected (exact in f64). Wanted:
+  a documented reduction order, or a sequential-association
+  reduce mode, so bit-exact parity with a sequential
+  reference is a guarantee rather than data-dependent luck.
+- **G4 — scalar element access / integer scalar compute on
+  the columnar path.** The FNV-1a failure above: no way to
+  load one element of a column arena as a scalar, or to run
+  the scalar i64 op family over arena data, on Tier-2. This
+  blocks hashing (and any per-element integer recurrence)
+  from being a Rul program over snapshot data.
+
+### What remains host glue, and why (unchanged from #104)
+
+Ingest text parsing and tokenisation (IO), the module-of-path
+string rule (shared with the oracle), column extraction,
+program assembly, scalar collection, sort/top-k, BFS level
+driving, the instability/cosine scalar assembly, and JSON
+presentation. Embeddings are computed at ingest by the host
+(gap G4); SCC is computed by the oracle (gap G2) and labelled
+as such in every report.

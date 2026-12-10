@@ -60,6 +60,7 @@ use rulite_columns::{VectorColumn, VectorError};
 use rulite_index::{nearest_k, NearestK, Neighbor, VectorMetric};
 
 pub mod arcade;
+pub mod rul_host;
 pub use arcade::{build_report, module_of_path, Report};
 
 /// Embedding dimension for v1 lexical embeddings.
