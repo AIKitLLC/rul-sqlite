@@ -1,0 +1,15 @@
+[package]
+name = "rulite-codegraph"
+version = "0.1.0"
+edition = "2021"
+description = "Code graph on rulite: nodes/edges as frame/SoA tables with f32 vector embeddings, exact hybrid vector+graph query for ARCADE (issue #92)."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rulite-columns = { path = "../columns" }
+rulite-index = { path = "../index" }
+# Issue #104: the Rul host runs hand-written .rl programs via
+# the one crate allowed to depend on rul (assemble + CAP_NONE
+# gate + verify + Tier-2 execute). No direct rul dependency
+# here, by the workspace's own layering rule.
+rulite-rul = { path = "../rul-adapter" }
