@@ -29,10 +29,10 @@
 //!            (calls | imports | uses | inherits)
 //!
 //! Dictionary encoding reuses the L1 idea (strings stored once,
-//! rows carry small integer ids). The dictionaries live in THIS
-//! crate because rulite-columns exposes dictionary TEXT columns
-//! only through the store/engine frame paths, not as a standalone
-//! reusable type — see the gap note in the ADR.
+//! rows carry small integer ids). The dictionaries ARE the shared
+//! [`rulite_columns::Dictionary`] type — since #108 P2 the graph
+//! no longer keeps private string tables (the #92-era gap note in
+//! the ADR is closed by that migration).
 //!
 //! ## Determinism
 //!
@@ -56,7 +56,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use rulite_columns::{VectorColumn, VectorError};
+use rulite_columns::{Dictionary, VectorColumn, VectorError};
 use rulite_index::{nearest_k, NearestK, Neighbor, VectorMetric};
 
 pub mod arcade;
@@ -139,10 +139,10 @@ pub struct Edge {
 /// ingest epoch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodeGraph {
-    pub kind_dict: Vec<String>,
-    pub name_dict: Vec<String>,
-    pub path_dict: Vec<String>,
-    pub edge_kind_dict: Vec<String>,
+    pub kind_dict: Dictionary,
+    pub name_dict: Dictionary,
+    pub path_dict: Dictionary,
+    pub edge_kind_dict: Dictionary,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub embeddings: VectorColumn,
@@ -164,7 +164,11 @@ impl CodeGraph {
     }
 
     pub fn kind_of(&self, node: u32) -> NodeKind {
-        match self.kind_dict[self.nodes[node as usize].kind as usize].as_str() {
+        match self
+            .kind_dict
+            .value(self.nodes[node as usize].kind)
+            .expect("node kind id in dictionary")
+        {
             "file" => NodeKind::File,
             "module" => NodeKind::Module,
             "function" => NodeKind::Function,
@@ -174,11 +178,15 @@ impl CodeGraph {
     }
 
     pub fn name_of(&self, node: u32) -> &str {
-        &self.name_dict[self.nodes[node as usize].name as usize]
+        self.name_dict
+            .value(self.nodes[node as usize].name)
+            .expect("node name id in dictionary")
     }
 
     pub fn path_of(&self, node: u32) -> &str {
-        &self.path_dict[self.nodes[node as usize].path as usize]
+        self.path_dict
+            .value(self.nodes[node as usize].path)
+            .expect("node path id in dictionary")
     }
 
     pub fn embedding_of(&self, node: u32) -> &[f32] {
@@ -264,7 +272,7 @@ impl CodeGraph {
             None => true,
             Some(ks) => ks
                 .iter()
-                .any(|k| self.edge_kind_dict[kid as usize] == k.as_str()),
+                .any(|k| self.edge_kind_dict.value(kid) == Some(k.as_str())),
         };
         let mut seen: HashSet<u32> = seeds.iter().copied().collect();
         let mut frontier: VecDeque<(u32, usize)> = seeds.iter().map(|&s| (s, 0)).collect();
@@ -696,35 +704,26 @@ pub fn ingest_dir(root: &Path) -> std::io::Result<CodeGraph> {
         .enumerate()
         .map(|(i, k)| (k.clone(), i as u32))
         .collect();
-    let mut name_dict: Vec<String> = Vec::new();
-    let mut path_dict: Vec<String> = Vec::new();
-    let mut name_ids: HashMap<String, u32> = HashMap::new();
-    let mut path_ids: HashMap<String, u32> = HashMap::new();
-    let intern = |s: &str, dict: &mut Vec<String>, ids: &mut HashMap<String, u32>| -> u32 {
-        if let Some(&id) = ids.get(s) {
-            return id;
-        }
-        let id = dict.len() as u32;
-        dict.push(s.to_string());
-        ids.insert(s.to_string(), id);
-        id
-    };
-    let kind_dict: Vec<String> = ["file", "module", "function", "type", "trait"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let edge_kind_dict: Vec<String> = ["calls", "imports", "uses", "inherits"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    // Shared dictionary type (#108 P2): interning in key order
+    // reproduces the exact code assignment the private tables had.
+    let mut name_dict = Dictionary::new();
+    let mut path_dict = Dictionary::new();
+    let mut kind_dict = Dictionary::new();
+    for k in ["file", "module", "function", "type", "trait"] {
+        kind_dict.intern(k);
+    }
+    let mut edge_kind_dict = Dictionary::new();
+    for k in ["calls", "imports", "uses", "inherits"] {
+        edge_kind_dict.intern(k);
+    }
     let kind_id = |k: NodeKind| k as u32;
     let edge_kind_id = |k: EdgeKind| k as u32;
 
     let mut nodes: Vec<Node> = Vec::with_capacity(keys.len());
     let mut embeddings = VectorColumn::new(EMBED_DIM).expect("EMBED_DIM >= 1");
     for key in &keys {
-        let name = intern(&key.2, &mut name_dict, &mut name_ids);
-        let path = intern(&key.0, &mut path_dict, &mut path_ids);
+        let name = name_dict.intern(&key.2);
+        let path = path_dict.intern(&key.0);
         nodes.push(Node {
             kind: kind_id(key.1),
             name,
@@ -954,7 +953,7 @@ impl Speak for Robot {}
         assert!(
             g.count_kind(NodeKind::File) == 2,
             "files: {:?}",
-            g.name_dict
+            g.name_dict.values()
         );
         assert!(g.count_kind(NodeKind::Function) >= 3);
         assert!(g.count_kind(NodeKind::Type) >= 2);

@@ -126,12 +126,15 @@ change when that lands.
 
 ## Gaps found in the existing APIs (recorded, not worked around silently)
 
-- `rulite-columns` has no standalone reusable dictionary-column
+- ~~`rulite-columns` has no standalone reusable dictionary-column
   type usable outside the store/engine frame paths, so
-  `rulite-codegraph` keeps its own small dictionaries
-  (`kind_dict` / `name_dict` / `path_dict`) following the L1
-  dictionary idea. If a shared dictionary type is extracted later,
-  this crate should adopt it.
+  `rulite-codegraph` keeps its own small dictionaries~~ —
+  **CLOSED by #108 P2**: `rulite_columns::Dictionary` already
+  existed as the shared type; `rulite-codegraph` now uses it for
+  all four dictionaries (`kind_dict` / `name_dict` / `path_dict` /
+  `edge_kind_dict`). Migration oracle: on a fixed external tree,
+  the ARCADE report (Rust path and Rul path) is byte-identical
+  before and after the migration.
 - `nearest_k` is otherwise sufficient as-is: the kind filter maps
   directly onto its `filter` row selection, and its (distance,
   row) total order is what makes the hybrid result canonical.
