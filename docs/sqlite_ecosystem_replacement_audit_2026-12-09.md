@@ -137,7 +137,7 @@ tenants active; medians of 7 runs; exact-equality gate BEFORE
 timing in every case. Snapshot load is excluded from query times
 and reported separately, with break-even stated.
 
-### 1. metrics-sqlite (84 → wait, audit score 82) — https://github.com/AIKitLLC/metrics-sqlite/pull/1
+### 1. metrics-sqlite (audit score 82) — https://github.com/AIKitLLC/metrics-sqlite/pull/1
 
 Feature `rulite-snapshot` inside the crate (loads via the crate's
 own diesel connection; no second SQLite binding). Existing lib
