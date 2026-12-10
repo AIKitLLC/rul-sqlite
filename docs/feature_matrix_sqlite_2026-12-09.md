@@ -1,4 +1,4 @@
-# rulite vs SQLite — feature matrix (2026-12-09; updated same day for Phase 1, Phase 2/L1, Phase 3/L2, Phase 4/L4, Phase 5/L3 and Phase 6/F7)
+# rulite vs SQLite — feature matrix (2026-12-09; updated same day for Phase 1, Phase 2/L1, Phase 3/L2, Phase 4/L4, Phase 5/L3, Phase 6/F7 and Phase 6/F5)
 
 Status key: ✅ shipped & measured · 🟡 partial / by composition · 📐 designed, not built · ❌ absent.
 Roadmap refs: L1 TEXT-dict, L2 hash JOIN, L3 SQL frontend, L4 persistence/transactions
@@ -13,7 +13,7 @@ F4 approx aggregates, F5 pruning/bloom, F7 ingest/Arrow, F8 plan cache, F9 FTS.
 | Transactions / rollback | ✅ full ACID | 🟡 Phase 4 (L4): atomic epoch commits (single- and multi-table, one epoch published after all swaps); no rollback/abort API beyond failed-commit-no-publish (incl. FK-check aborts) |
 | WAL / crash recovery | ✅ | 🟡 Phase 4 (L4): no WAL by design — immutable epoch files + atomic manifest rename; recovery = open latest manifest, checksums verified on open; kill -9 tested 20/20 |
 | Data types | ✅ INTEGER/REAL/TEXT/BLOB/NULL + type affinity | 🟡 f64 + TEXT: Phase 2 (L1) dictionary-encoded TEXT (unique strings once + f64 code column, SoA/SIMD layout preserved); BLOB/NULL ❌, vectors → F2 |
-| Indexes | ✅ B-tree, unique, partial, expression, multi-column | 🟡 one sorted-PK array index per table + zone maps (arena-0) → F5 generalises |
+| Indexes | ✅ B-tree, unique, partial, expression, multi-column | ✅ Phase 6 (F5): one sorted-PK array index per table + generalised per-tile zone maps on ANY column (glue scan path, harness Q21) + sparse PK index (per-tile min/max over sorted PK, Q22) + per-tile bloom filters for equality membership (≥99% of missing-key checks at 1M rows answer with 0 column bytes read, Q23); the rul arena-0 zonemap fast path remains for its single-column DAG case |
 | Constraints (PK/FK/UNIQUE/CHECK/NOT NULL) | ✅ enforced | 🟡 Phase 4 (L4): cross-table FK existence checked at commit against the commit epoch, violation aborts the commit unpublished; PK/UNIQUE/CHECK/NOT NULL still ❌ (PK ordering only, by index construction) |
 | Compression | ❌ (page-level via extensions) | ❌ → F1 (codecs per tile) |
 | Backup / vacuum / incremental blob IO | ✅ | ❌ |
