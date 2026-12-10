@@ -1,0 +1,10 @@
+RULITE-MANIFEST 4
+epoch 2
+table 1 events 100000
+def 1 id f64
+def 1 category f64
+def 1 amount f64
+col 1 0 f64 t1_c0_e2.col - 100000 3555055887692958736 0
+col 1 1 f64 t1_c1_e2.col - 100000 5739988788936946306 0
+col 1 2 f64 t1_c2_e2.col - 100000 5259341509520042832 0
+end

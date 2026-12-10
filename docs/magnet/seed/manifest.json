@@ -1,0 +1,91 @@
+{
+  "format": "rulite-magnet/1",
+  "snapshot_epoch": 2,
+  "table_id": 1,
+  "table_name": "events",
+  "rows": 100000,
+  "tile_bytes": 262144,
+  "total_bytes": 2400293,
+  "files": [
+    {
+      "name": "MANIFEST",
+      "size": 269,
+      "blake3": "45bb4e52fda62390b2441024162e0ac425b93b86a578faad17b1a77b2394fdda",
+      "tiles": [
+        {
+          "hash": "45bb4e52fda62390b2441024162e0ac425b93b86a578faad17b1a77b2394fdda",
+          "size": 269
+        }
+      ]
+    },
+    {
+      "name": "t1_c0_e2.col",
+      "size": 800008,
+      "blake3": "a2136ad0ecb0429b84fd613054fb050d418197cbe2b1cce7f076f88aeee44023",
+      "tiles": [
+        {
+          "hash": "85b0d09b95a0be134a3065b5a079ff1df1b8ffe1fd451b4216b3b6a2a508bdf6",
+          "size": 262144
+        },
+        {
+          "hash": "a37d5d53d12e84ab98820b6ebf956697f9ae67dde19369b94c476c5386f30801",
+          "size": 262144
+        },
+        {
+          "hash": "5deea2d98c92b3a62bff66ed93cca331b8f3134514ec2775be1456af855243db",
+          "size": 262144
+        },
+        {
+          "hash": "5b30f9e77d0ce93060af60409208ddbf3ce3808687369e852cb96d9a2eae5e42",
+          "size": 13576
+        }
+      ]
+    },
+    {
+      "name": "t1_c1_e2.col",
+      "size": 800008,
+      "blake3": "eb0b34bf54d3f9db068128a1e3e95c3290f91da7a166b126e7894779c9d637f4",
+      "tiles": [
+        {
+          "hash": "a16e7a1d7cc9dd06aa95d1c5d3c3f52403e6c78be06c36a5ea973dc969ef2be6",
+          "size": 262144
+        },
+        {
+          "hash": "339c3c4f79ff0c71dd3680fd7354c5d2d6f0dd6996ada5b3dbe819963090c0b2",
+          "size": 262144
+        },
+        {
+          "hash": "b949d1ab501053ea9c39c704e10154aff603f88aeb4ea6938af0396761f4648f",
+          "size": 262144
+        },
+        {
+          "hash": "e277d963e8b1c6e2b6e87a997df3385fc6395fc7221351b355b61fe0cfca9932",
+          "size": 13576
+        }
+      ]
+    },
+    {
+      "name": "t1_c2_e2.col",
+      "size": 800008,
+      "blake3": "af46ae1a25b75e7c087cf3ea7d3a8fa0402a5d9fb3b0493a24e4121b20863d05",
+      "tiles": [
+        {
+          "hash": "ccd0ff412776b920b19acad0754ee717d5c0e0e0239aec2a484014a55b2bbc5a",
+          "size": 262144
+        },
+        {
+          "hash": "3b9fca1f8092c02b1845ecbd441cb2714aa6f1e1df38520871aef3d44f45770e",
+          "size": 262144
+        },
+        {
+          "hash": "61197951d3e681519fc8f429a7bdf4903d62863d4b6799cf2a915650769904b4",
+          "size": 262144
+        },
+        {
+          "hash": "f1297cee6b058bc914c1cbbe8fb69ad5a4064c2de8c9f54d878e932fd5b90971",
+          "size": 13576
+        }
+      ]
+    }
+  ]
+}
