@@ -32,6 +32,10 @@ pub use rulite_kernels::{
     agg_over_indices, avg as kernel_avg, count_distinct, filter_agg_in, filter_agg_multi,
     gather_f64, group_by_codes, group_by_multi, hash_join_pairs, min_max, AggSet, JoinPairs,
 };
+pub use rulite_kernels::{
+    approx_count_distinct, approx_quantile, HyperLogLog, QuantileSketch, HLL_STATE_BYTES,
+    TDIGEST_MAX_STATE_BYTES,
+};
 pub use rulite_rul::{
     build_program, build_zone_map, frame_hash, mc_allowed, program_size_bytes, run_scalar,
     run_scalar_report, run_scalar_zm, verify_program, ArenaZoneMap, PlanCache, PlanKey, RulProgram,
@@ -209,6 +213,40 @@ impl Engine {
     /// Exact COUNT DISTINCT over a dataset column (glue kernel).
     pub fn count_distinct(&self, col: usize) -> i64 {
         count_distinct(self.column(col))
+    }
+
+    // -- F4 approximate aggregates (issue #6) -------------------------
+    // APPROXIMATE by design: these return HyperLogLog / t-digest-style
+    // estimates with measured error bounds (see rulite_kernels::approx
+    // for the acceptance measurements). They are the execution path
+    // for Query::ApproxCountDistinct / Query::ApproxQuantile ONLY —
+    // no exact method calls them, and their results must never be
+    // compared with exact equality.
+
+    /// The HyperLogLog sketch over a dataset column (mergeable
+    /// partial state, exactly 16,384 bytes serialised).
+    pub fn approx_count_distinct_sketch(&self, col: usize) -> HyperLogLog {
+        HyperLogLog::from_column(self.column(col))
+    }
+
+    /// APPROXIMATE distinct count over a dataset column (HyperLogLog
+    /// estimate; for the exact count use [`Engine::count_distinct`]).
+    pub fn approx_count_distinct(&self, col: usize) -> f64 {
+        self.approx_count_distinct_sketch(col).estimate()
+    }
+
+    /// The quantile sketch over a dataset column (mergeable partial
+    /// state, at most 16,016 bytes serialised).
+    pub fn approx_quantile_sketch(&self, col: usize) -> QuantileSketch {
+        QuantileSketch::from_column(self.column(col))
+    }
+
+    /// APPROXIMATE quantile `q` over a dataset column (t-digest-style
+    /// sketch estimate; `None` iff the dataset is empty or q is
+    /// outside [0, 1]). There is no exact quantile method — exact
+    /// quantiles require sorting the column.
+    pub fn approx_quantile(&self, col: usize, q: f64) -> Option<f64> {
+        self.approx_quantile_sketch(col).quantile(q)
     }
 
     /// Multi-column GROUP BY over dataset columns (glue kernel,
@@ -654,6 +692,38 @@ mod tests {
         engine.set_dataset(gen_dataset(100));
         assert_eq!(engine.plan_cache_stats().3, 0);
         assert_eq!(engine.dataset().n, 100);
+    }
+
+    #[test]
+    fn f4_approx_engine_methods_are_estimates_within_bounds() {
+        let engine = Engine::new(gen_dataset(100_000));
+        // category: exactly 16 distinct; amount: 10,000 distinct.
+        assert_eq!(engine.count_distinct(1), 16);
+        let est_cat = engine.approx_count_distinct(1);
+        assert!((est_cat - 16.0).abs() / 16.0 < 0.02, "category approx {est_cat}");
+        let exact_amt = engine.count_distinct(2) as f64;
+        let est_amt = engine.approx_count_distinct(2);
+        assert!((est_amt - exact_amt).abs() / exact_amt < 0.02, "amount approx {est_amt} vs exact {exact_amt}");
+        // quantile estimates land on real column values near the
+        // sorted reference's median / p99 (rank-interval check).
+        let mut sorted = engine.dataset().amount.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        for q in [0.5, 0.99] {
+            let e = engine.approx_quantile(2, q).unwrap();
+            let lo = sorted.partition_point(|&x| x < e) as f64;
+            let hi = sorted.partition_point(|&x| x <= e) as f64;
+            let target = q * sorted.len() as f64;
+            let dist = if target < lo { lo - target } else if target > hi { target - hi } else { 0.0 };
+            assert!(dist / sorted.len() as f64 <= 0.01, "q={q} rank err {}", dist / sorted.len() as f64);
+        }
+        // sketch state sizes are the F4 budget numbers.
+        assert_eq!(engine.approx_count_distinct_sketch(2).state_bytes(), HLL_STATE_BYTES);
+        assert!(engine.approx_quantile_sketch(2).state_bytes() <= TDIGEST_MAX_STATE_BYTES);
+        // the frame shapes build no rul program (glue-only) and the
+        // exact shape stays a different query.
+        let (p, _) = engine.prepare(&Query::ApproxCountDistinct { col: 2 }, false);
+        assert!(p.is_none(), "approx shapes must not build rul programs");
+        assert_ne!(Query::ApproxCountDistinct { col: 2 }, Query::CountDistinct { col: 2 });
     }
 
     fn small_text_engine() -> TextEngine {
