@@ -91,8 +91,8 @@ jobs:
           restore-keys: |
             cargo-${{ runner.os }}-
 
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
+      - name: Run workspace tests (release, matches CONTRIBUTING.md)
+        run: cargo test --workspace --release --locked
 
       - name: Run exact-equality harness smoke (N=10000)
         run: |
@@ -152,14 +152,14 @@ jobs:
           if [ -n "$EXISTING_ID" ]; then
             gh api -X PATCH "repos/${{ github.repository }}/issues/comments/${EXISTING_ID}" -f body="$BODY" >/dev/null
           else
-            gh pr comment "$PR_NUMBER" --body "$BODY"
+            gh pr comment "$PR_NUMBER" -R "${{ github.repository }}" --body "$BODY"
           fi
 
           # Sync triage labels cleanly (best-effort if label not created yet)
           if [ "$HAS_BA" = "false" ]; then
-            gh pr edit "$PR_NUMBER" --add-label "needs-before-after" --remove-label "pr-ready" 2>/dev/null || true
+            gh pr edit "$PR_NUMBER" -R "${{ github.repository }}" --add-label "needs-before-after" --remove-label "pr-ready" 2>/dev/null || true
           elif [ "$GUARDS_RESULT" = "success" ] && { [ "$RUST_RESULT" = "success" ] || [ "$RUST_RESULT" = "skipped" ]; }; then
-            gh pr edit "$PR_NUMBER" --add-label "pr-ready" --remove-label "needs-before-after" 2>/dev/null || true
+            gh pr edit "$PR_NUMBER" -R "${{ github.repository }}" --add-label "pr-ready" --remove-label "needs-before-after" 2>/dev/null || true
           else
-            gh pr edit "$PR_NUMBER" --remove-label "pr-ready" 2>/dev/null || true
+            gh pr edit "$PR_NUMBER" -R "${{ github.repository }}" --remove-label "pr-ready" 2>/dev/null || true
           fi
