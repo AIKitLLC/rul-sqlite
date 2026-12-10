@@ -43,7 +43,7 @@ F4 approx aggregates, F5 pruning/bloom, F7 ingest/Arrow, F8 plan cache, F9 FTS.
 | Full-text search | ✅ FTS5 | ❌ → F9 (after L1) |
 | JSON functions | ✅ | ❌ (JSON is an ingest format via F7, not a query type) |
 | Vector search | ❌ (extension: sqlite-vec) | ❌ → F2 (NearestK frame) |
-| Triggers / views | ✅ | ❌ → F3 covers maintained aggregates only |
+| Triggers / views | ✅ | ❌ triggers/views proper; 🟡 F3 maintained aggregates ✅ (Phase 6, 2026-12-09): store-level registry (whole-table COUNT+SUM, GROUP BY count/sum, F4 HLL approx-count-distinct) maintained incrementally on append and committed in the same epoch + same atomic manifest publish as the data; state versioned per epoch (pinned readers see their epoch's state), persisted in the manifest (v3) and per-epoch `.agg` state files; readers answer in O(groups) — measured 0.028 µs @100k rows / 0.043 µs @1M rows (bound <10 µs); maintained state after 1M appends == from-scratch exactly (incl. HLL register bytes); per-row incremental cost 13.3 ns ≤ scan cost 15.1–15.6 ns; kill-9 with aggregates registered 12/12 consistent; UPDATE/DELETE commits rebuild state from scratch (documented v1 behaviour); engine/store API only, no SQL surface |
 | Intra-query parallelism | ❌ (single-thread per query) | ✅ measured: MultiCore ≥4M rows, threaded group-by ~2.95× @16M |
 | Multi-client read throughput | 🟡 degrades at 8 clients (measured) | ✅ measured ~4M point ops/s flat |
 

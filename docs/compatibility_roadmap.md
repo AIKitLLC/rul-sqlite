@@ -408,6 +408,31 @@ Acceptance: maintained Q5 group-by state after 1M appends equals the
 from-scratch single-pass result exactly; query latency for the
 maintained aggregate <10 µs regardless of table size; incremental
 update cost per appended row ≤ the per-row scan cost.
+**Phase 6 status (2026-12-09): SHIPPED** — maintained-aggregate
+registry in `rulite-store`: `Store::register_aggregate` with
+`AggSpec::{CountSum, GroupBy, ApproxDistinct}` (the last reuses the
+F4 HyperLogLog, merge-on-append). Registrations persist in the
+manifest (v3; v1/v2 still parse); each commit writes the updated
+states to immutable per-epoch `.agg` files (fsynced, checksummed)
+referenced by the SAME atomic manifest publish as the data, so no
+published epoch pairs new data with stale aggregates. States live
+in the snapshot (`TableData`), hence are versioned by epoch exactly
+like the data: a pinned reader sees its epoch's state. Appends fold
+only the appended tail, per row in row order, so maintained sums
+are bit-identical to a from-scratch single pass. UPDATE/DELETE
+snapshot-rebuild commits REBUILD the state from scratch for that
+commit (documented v1 behaviour; incremental applies to appends).
+Acceptance (store tests, release, this VM): exactness after 1M
+appends in mixed batches == from-scratch exactly for GROUP BY
+(16 groups, cross-checked against an independent in-test scan),
+COUNT/SUM and HLL (register-byte equality); maintained-query
+latency 0.028 µs at 100k rows and 0.043 µs at 1M rows (bound
+<10 µs, size-independent); per-row incremental cost 13.3 ns/row vs
+15.1–15.6 ns/row from-scratch scan (ratio 0.85–0.96 across runs,
+bound ≤); kill-9 mid-commit with aggregates registered 12/12
+rounds recovered with state == from-scratch of recovered data;
+reopen persistence exact. Engine/store API only — no SQL surface
+added, SQL parity suite untouched.
 
 **F7 — Data interchange: ingest/export + Arrow IPC** (DuckDB
 Parquet/CSV/JSON; Polars/DataFusion Arrow) — I5 E3 F4, score 6.
@@ -520,5 +545,6 @@ epoch (test asserts).
 | F1 column compression | done (Phase 6, 2026-12-09) | Per-tile codecs ✅ (Delta/DoubleDelta FOR lanes, Gorilla/XOR, LZ4 fallback, Raw; smallest-per-tile selection): 1M-row events storage id 0.27% / amount 25.24% of raw (bound ≤50%), clustered amount 1.64%; Q1 1.00× / Q2 1.06× vs uncompressed same-session (bound ≤1.10×); compressed store round-trip bit-exact; codec unit tests incl. NaN/±0.0 bit-exactness |
 | F4 approximate aggregates | done (Phase 6, 2026-12-09) | HyperLogLog approx-count-distinct ✅ (p=14, state exactly 16,384 B; rel error ≤0.800% across 5 distributions at 1M rows vs exact kernel/SQLite, bound <2%; merged sketch byte-identical to union sketch) + t-digest-style quantile sketch ✅ (≤1,000 centroids, state ≤16,016 B; p50/p99 rank error ≤0.171%/0.012% single-pass, ≤0.368% merged, bound ≤1%; harness Q24/Q25); SQL `APPROX_COUNT_DISTINCT` ✅ explicitly-named, separate from the 228-statement exact parity suite |
 | F5 pruning & membership | done (Phase 6, 2026-12-09) | Generalised zone maps on any column ✅ (harness Q21: clustered-by-category 915/977 tiles skipped, 1.167 ms → 82 µs glue), sparse PK index ✅ (Q22: bounds identical to binary-search bounds, exact vs SQLite), per-tile bloom filters ✅ (Q23: 2000/2000 missing keys at 1M rows answered with 0 column bytes read, 100% ≥ 99% target; no false negatives); pruned == unpruned == SQLite on all gates + adversarial crate tests |
+| F3 maintained aggregates | done (Phase 6, 2026-12-09) | Store-level registry ✅ (COUNT+SUM, GROUP BY count/sum, F4 HLL approx-count-distinct) maintained incrementally on append, committed in the same epoch + same manifest publish as the data; per-epoch state files + manifest v3 registrations survive reopen; pinned-epoch readers see their epoch's state; 1M-append state == from-scratch exactly; query 0.028 µs @100k / 0.043 µs @1M (bound <10 µs); incremental 13.3 ns/row ≤ scan 15.1–15.6 ns/row; kill-9 12/12 consistent; U/D commits rebuild from scratch (documented v1) |
 | F7 data interchange | done (Phase 6, 2026-12-09) | CSV/JSONL ingest ✅ (row-numbered errors; JSONL missing field = error), Arrow IPC file-format import/export ✅ 1M-row round-trip bit-exact incl. TEXT dictionaries, Parquet import+export ✅ fixture aggregate exact vs SQLite; ingest via normal store writer path only |
 | L4 persistence/transactions | done (Phase 4, 2026-12-09) (file-format compat = separate Tony decision, still not implied) | Persistence ✅ (manifest + crash-safe epoch commits, kill -9 20/20), transactions 🟡 atomic epoch commits (no rollback API), CRUD C ✅ (DDL + batch append), U/D ✅ via snapshot-rebuild commits exact vs SQLite (harness Q18–Q20 + bench-crate scripted tests); FK existence checked at commit |
