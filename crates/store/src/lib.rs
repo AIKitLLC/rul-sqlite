@@ -11,7 +11,7 @@
 //!   — or, in a compression-enabled store (F1, [`Store::open_compressed`]),
 //!   `t<table>_c<col>_e<epoch>.ccol` sidecar files holding per-tile
 //!   codec ids + payloads (`rulite_columns::codec`); the manifest
-//!   (v2; v1 still parses) records a per-column `enc` flag selecting
+//!   (v3 since F3; v1/v2 still parse) records a per-column `enc` flag selecting
 //!   the format, and checksums are always over the decoded values —
 //!   and dictionary files `t<table>_c<col>_e<epoch>.dict`
 //!   (u32 count, then per string u32 byte-len + UTF-8 bytes).
@@ -62,6 +62,28 @@
 //! (existing frame predicate shapes: column, `Pred`, threshold; AND
 //! of several) selects rows, a new column set is built, and it is
 //! committed atomically as a new epoch. Snapshots stay immutable.
+//!
+//! # F3 — maintained aggregates (roadmap F3, issue #10)
+//! A table may register maintained aggregates ([`AggSpec`]) via
+//! [`Store::register_aggregate`]. Registrations are persisted in the
+//! manifest (v3; v1/v2 still parse) and survive reopen. On the append
+//! path the writer updates each registered state for the appended
+//! rows ONLY (per-row accumulation in row order, so an incrementally
+//! maintained sum is bit-identical to a from-scratch single pass over
+//! the same rows), and the updated state is written to its own
+//! immutable file (`t<table>_a<agg>_e<epoch>.agg`, fsynced before the
+//! manifest rename) and referenced by the SAME manifest publish as
+//! the data — there is no epoch at which data and aggregate state
+//! disagree. States live inside [`TableData`], so they are versioned
+//! by epoch exactly like snapshots: a reader pinned to an old epoch
+//! sees that epoch's aggregate state (session history; on disk only
+//! the latest epoch's state files are referenced, as with columns).
+//! UPDATE / DELETE commits REBUILD each registered state from
+//! scratch over the rebuilt snapshot (documented v1 behaviour:
+//! incremental maintenance applies to appends only). Readers answer
+//! a maintained aggregate in O(groups) — O(1) for COUNT/SUM and the
+//! HLL estimate — by reading the precomputed state, never by
+//! scanning rows.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -71,6 +93,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use rulite_columns::codec::{CodecId, CompressedColumn, Tile, TILE};
 use rulite_columns::{Dictionary, TextColumn};
 use rulite_frames::Pred;
+use rulite_kernels::HyperLogLog;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -120,6 +143,169 @@ pub struct ForeignKey {
     pub ref_column: usize,
 }
 
+/// F3: a maintained-aggregate registration (the spec; the state is
+/// [`AggState`]). Column indices refer to the owning table's defs.
+/// `value_col` (COUNT/SUM and GROUP BY) must be an f64 column;
+/// a GROUP BY key column may be f64 or TEXT (TEXT groups by its
+/// dictionary code, stable within a table's snapshots because
+/// appends only ever extend the dictionary).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggSpec {
+    /// Whole-table COUNT + SUM over one f64 column.
+    CountSum { value_col: usize },
+    /// Per-group COUNT + SUM: one key column → per-group state.
+    GroupBy { key_col: usize, value_col: usize },
+    /// F4 HyperLogLog approx-count-distinct state, merge-on-append.
+    ApproxDistinct { col: usize },
+}
+
+/// F3: the precomputed state of one maintained aggregate at one
+/// epoch. Group keys are the f64 bit patterns of the key column's
+/// numeric view (dictionary codes for TEXT keys).
+#[derive(Clone, Debug, PartialEq)]
+pub enum AggState {
+    CountSum { count: i64, sum: f64 },
+    GroupBy(HashMap<u64, (i64, f64)>),
+    ApproxDistinct(HyperLogLog),
+}
+
+impl AggState {
+    pub fn empty(spec: &AggSpec) -> AggState {
+        match spec {
+            AggSpec::CountSum { .. } => AggState::CountSum { count: 0, sum: 0.0 },
+            AggSpec::GroupBy { .. } => AggState::GroupBy(HashMap::new()),
+            AggSpec::ApproxDistinct { .. } => AggState::ApproxDistinct(HyperLogLog::new()),
+        }
+    }
+
+    /// Fold rows `start..len` of `columns` into the state, per row,
+    /// in row order. Used incrementally on the append path with
+    /// `start` = the row count before the append (only the appended
+    /// tail is touched) and by [`compute_agg_state`] with `start=0`.
+    pub fn apply_appended(&mut self, spec: &AggSpec, columns: &[Column], start: usize) {
+        match (spec, self) {
+            (AggSpec::CountSum { value_col }, AggState::CountSum { count, sum }) => {
+                let v = columns[*value_col].as_f64();
+                for &x in &v[start..] {
+                    *count += 1;
+                    *sum += x;
+                }
+            }
+            (AggSpec::GroupBy { key_col, value_col }, AggState::GroupBy(groups)) => {
+                let keys = columns[*key_col].as_f64();
+                let vals = columns[*value_col].as_f64();
+                for i in start..keys.len() {
+                    let e = groups.entry(keys[i].to_bits()).or_insert((0, 0.0));
+                    e.0 += 1;
+                    e.1 += vals[i];
+                }
+            }
+            (AggSpec::ApproxDistinct { col }, AggState::ApproxDistinct(hll)) => {
+                hll.add_all(&columns[*col].as_f64()[start..]);
+            }
+            _ => unreachable!("state kind must match spec kind"),
+        }
+    }
+
+    /// (count, sum) for a CountSum state; `None` for other kinds.
+    pub fn count_sum(&self) -> Option<(i64, f64)> {
+        match self { AggState::CountSum { count, sum } => Some((*count, *sum)), _ => None }
+    }
+    /// Per-group (key bits, count, sum) for a GroupBy state.
+    pub fn groups(&self) -> Option<&HashMap<u64, (i64, f64)>> {
+        match self { AggState::GroupBy(g) => Some(g), _ => None }
+    }
+    /// Approximate distinct count for an ApproxDistinct state.
+    pub fn distinct_estimate(&self) -> Option<f64> {
+        match self { AggState::ApproxDistinct(h) => Some(h.estimate()), _ => None }
+    }
+
+    /// Serialised form persisted in the per-epoch `.agg` file:
+    /// kind byte, then CountSum: i64 count + f64 sum bits;
+    /// GroupBy: u64 group count + per group (sorted by key bits for
+    /// determinism) u64 key bits + i64 count + f64 sum bits;
+    /// ApproxDistinct: the raw HLL register bytes.
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        match self {
+            AggState::CountSum { count, sum } => {
+                buf.push(0u8);
+                buf.extend_from_slice(&count.to_le_bytes());
+                buf.extend_from_slice(&sum.to_bits().to_le_bytes());
+            }
+            AggState::GroupBy(groups) => {
+                buf.push(1u8);
+                buf.extend_from_slice(&(groups.len() as u64).to_le_bytes());
+                let mut keys: Vec<u64> = groups.keys().copied().collect();
+                keys.sort_unstable();
+                for k in keys {
+                    let (c, s) = groups[&k];
+                    buf.extend_from_slice(&k.to_le_bytes());
+                    buf.extend_from_slice(&c.to_le_bytes());
+                    buf.extend_from_slice(&s.to_bits().to_le_bytes());
+                }
+            }
+            AggState::ApproxDistinct(hll) => {
+                buf.push(2u8);
+                buf.extend_from_slice(hll.to_bytes());
+            }
+        }
+        buf
+    }
+
+    fn from_bytes(spec: &AggSpec, bytes: &[u8]) -> Result<AggState> {
+        let corrupt = |m: &str| StoreError::Corrupt(format!("agg state: {m}"));
+        match (spec, bytes.first()) {
+            (AggSpec::CountSum { .. }, Some(0)) => {
+                if bytes.len() != 17 { return Err(corrupt("countsum length")); }
+                Ok(AggState::CountSum {
+                    count: i64::from_le_bytes(bytes[1..9].try_into().unwrap()),
+                    sum: f64::from_bits(u64::from_le_bytes(bytes[9..17].try_into().unwrap())),
+                })
+            }
+            (AggSpec::GroupBy { .. }, Some(1)) => {
+                if bytes.len() < 9 { return Err(corrupt("groupby length")); }
+                let n = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
+                if bytes.len() != 9 + n * 24 { return Err(corrupt("groupby length")); }
+                let mut groups = HashMap::with_capacity(n);
+                let mut off = 9;
+                for _ in 0..n {
+                    let k = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                    let c = i64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+                    let s = f64::from_bits(u64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap()));
+                    groups.insert(k, (c, s));
+                    off += 24;
+                }
+                Ok(AggState::GroupBy(groups))
+            }
+            (AggSpec::ApproxDistinct { .. }, Some(2)) => {
+                let h = HyperLogLog::from_bytes(&bytes[1..]).ok_or_else(|| corrupt("hll length"))?;
+                Ok(AggState::ApproxDistinct(h))
+            }
+            _ => Err(corrupt("kind byte does not match spec")),
+        }
+    }
+}
+
+/// F3: one registered maintained aggregate: name + spec + the
+/// precomputed state at the owning snapshot's epoch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaintainedAgg {
+    pub name: String,
+    pub spec: AggSpec,
+    pub state: AggState,
+}
+
+/// From-scratch single-pass computation of an aggregate state over
+/// a full column set — the reference the incremental path must
+/// equal exactly, and the rebuild used by registration and by
+/// UPDATE/DELETE commits.
+pub fn compute_agg_state(spec: &AggSpec, columns: &[Column]) -> AggState {
+    let mut s = AggState::empty(spec);
+    s.apply_appended(spec, columns, 0);
+    s
+}
+
 #[derive(Clone, Debug)]
 pub struct TableData {
     pub id: u64,
@@ -127,6 +313,9 @@ pub struct TableData {
     pub defs: Vec<ColumnDef>,
     pub fks: Vec<ForeignKey>,
     pub columns: Vec<Column>,
+    /// F3 maintained aggregates, maintained alongside `columns` at
+    /// every commit (incrementally on append, rebuilt on U/D).
+    pub aggs: Vec<MaintainedAgg>,
 }
 
 impl TableData {
@@ -224,6 +413,17 @@ struct ColMeta {
     /// DECODED values, so verification is identical either way.
     enc: u8,
 }
+/// F3 per-aggregate manifest metadata: the registration (name +
+/// spec) plus the immutable state file the current epoch references
+/// and the FNV-1a checksum over its serialised bytes.
+#[derive(Clone, Debug)]
+struct AggMeta {
+    name: String,
+    spec: AggSpec,
+    file: String,
+    checksum: u64,
+}
+
 #[derive(Clone, Debug)]
 struct TableMeta {
     id: u64,
@@ -232,6 +432,7 @@ struct TableMeta {
     defs: Vec<ColumnDef>,
     fks: Vec<ForeignKey>,
     cols: Vec<ColMeta>,
+    aggs: Vec<AggMeta>,
 }
 #[derive(Clone, Debug)]
 struct Manifest {
@@ -426,7 +627,17 @@ impl Store {
                     }
                     columns.push(col);
                 }
-                let td = TableData { id: tm.id, name: tm.name.clone(), defs: tm.defs.clone(), fks: tm.fks.clone(), columns };
+                let mut aggs = Vec::new();
+                for am in &tm.aggs {
+                    let bytes = std::fs::read(dir.join(&am.file))?;
+                    let mut h = Fnv::new();
+                    h.write(&bytes);
+                    if h.0 != am.checksum {
+                        return Err(StoreError::Corrupt(format!("table {} agg {}: checksum mismatch", tm.id, am.name)));
+                    }
+                    aggs.push(MaintainedAgg { name: am.name.clone(), spec: am.spec, state: AggState::from_bytes(&am.spec, &bytes)? });
+                }
+                let td = TableData { id: tm.id, name: tm.name.clone(), defs: tm.defs.clone(), fks: tm.fks.clone(), columns, aggs };
                 if td.rows() != tm.rows { return Err(StoreError::Corrupt(format!("table {} row count mismatch", tm.id))); }
                 tables.insert(tm.id, Arc::new(td));
             }
@@ -486,8 +697,49 @@ impl Store {
             ColKind::F64 => Column::F64(Vec::new()),
             ColKind::Text => Column::Text(TextColumn::from_strs(&[])),
         }).collect();
-        let td = TableData { id, name: name.to_string(), defs, fks, columns };
+        let td = TableData { id, name: name.to_string(), defs, fks, columns, aggs: Vec::new() };
         self.commit(vec![td])
+    }
+
+    /// F3: register a maintained aggregate on a table. The initial
+    /// state is built from scratch over the table's current snapshot
+    /// and committed in its own epoch; the registration is persisted
+    /// in the manifest, so it survives reopen. From then on appends
+    /// maintain the state incrementally (see the module docs).
+    pub fn register_aggregate(&self, table: u64, name: &str, spec: AggSpec) -> Result<u64> {
+        let lock = self.lock_for(table);
+        let _g = lock.lock().unwrap();
+        let cur = self.snapshot(table)?;
+        if !valid_name(name) {
+            return Err(StoreError::Schema("aggregate names must be [A-Za-z0-9_-]+".into()));
+        }
+        if cur.aggs.iter().any(|a| a.name == name) {
+            return Err(StoreError::Schema(format!("aggregate {name} already registered on table {table}")));
+        }
+        let need_f64 = |ci: usize, what: &str| -> Result<()> {
+            match cur.defs.get(ci) {
+                Some(d) if d.kind == ColKind::F64 => Ok(()),
+                Some(_) => Err(StoreError::Schema(format!("{what} column {ci} must be f64"))),
+                None => Err(StoreError::Schema(format!("{what} column {ci} out of range"))),
+            }
+        };
+        let need_col = |ci: usize, what: &str| -> Result<()> {
+            if ci < cur.defs.len() { Ok(()) } else { Err(StoreError::Schema(format!("{what} column {ci} out of range"))) }
+        };
+        match spec {
+            AggSpec::CountSum { value_col } => need_f64(value_col, "value")?,
+            AggSpec::GroupBy { key_col, value_col } => { need_col(key_col, "key")?; need_f64(value_col, "value")?; }
+            AggSpec::ApproxDistinct { col } => need_col(col, "distinct")?,
+        }
+        let mut new = (*cur).clone();
+        new.aggs.push(MaintainedAgg { name: name.to_string(), spec, state: compute_agg_state(&spec, &cur.columns) });
+        self.commit_locked(vec![new])
+    }
+
+    /// F3: the maintained aggregates registered on a table at the
+    /// current epoch (empty if none / no such table).
+    pub fn maintained_aggs(&self, table: u64) -> Vec<MaintainedAgg> {
+        self.state.read().unwrap().tables.get(&table).map(|t| t.aggs.clone()).unwrap_or_default()
     }
 
     // -- Write path -------------------------------------------------------
@@ -590,7 +842,24 @@ impl Store {
                 };
                 cols.push(ColMeta { kind: col.kind(), file: fname, dict_file, rows: col.len(), checksum: col_checksum(col), enc });
             }
-            metas.insert(t.id, TableMeta { id: t.id, name: t.name.clone(), rows: t.rows(), defs: t.defs.clone(), fks: t.fks.clone(), cols });
+            // F3: write each maintained-aggregate state file with
+            // the same temp→fsync→rename ordering, BEFORE the
+            // manifest publish below — so the published epoch's
+            // manifest references data and aggregate state that are
+            // both already durable, and no published epoch can pair
+            // new data with a stale aggregate (or vice versa).
+            let mut agg_metas = Vec::new();
+            for (ai, agg) in t.aggs.iter().enumerate() {
+                let bytes = agg.state.to_bytes();
+                let fname = format!("t{}_a{}_e{}.agg", t.id, ai, new_epoch);
+                let tmp = self.dir.join(format!("{}.tmp-{}-{}", fname, std::process::id(), new_epoch));
+                write_fsynced(&tmp, &bytes)?;
+                std::fs::rename(&tmp, self.dir.join(&fname))?;
+                let mut h = Fnv::new();
+                h.write(&bytes);
+                agg_metas.push(AggMeta { name: agg.name.clone(), spec: agg.spec, file: fname, checksum: h.0 });
+            }
+            metas.insert(t.id, TableMeta { id: t.id, name: t.name.clone(), rows: t.rows(), defs: t.defs.clone(), fks: t.fks.clone(), cols, aggs: agg_metas });
         }
         fsync_dir(&self.dir)?;
         // Steps 4–5: manifest tmp + fsync, atomic rename, dir fsync.
@@ -647,7 +916,15 @@ fn build_append(cur: &TableData, batch: Vec<ColumnBatch>) -> Result<TableData> {
             _ => return Err(StoreError::Schema("batch kind does not match column kind".into())),
         });
     }
-    Ok(TableData { id: cur.id, name: cur.name.clone(), defs: cur.defs.clone(), fks: cur.fks.clone(), columns })
+    // F3 incremental maintenance: fold ONLY the appended tail
+    // (rows cur.rows()..) of the new columns into each registered
+    // state. Per-row accumulation in row order keeps maintained
+    // sums bit-identical to a from-scratch single pass.
+    let mut aggs = cur.aggs.clone();
+    for agg in &mut aggs {
+        agg.state.apply_appended(&agg.spec, &columns, cur.rows());
+    }
+    Ok(TableData { id: cur.id, name: cur.name.clone(), defs: cur.defs.clone(), fks: cur.fks.clone(), columns, aggs })
 }
 
 fn build_update(cur: &TableData, preds: &Predicates, assignments: &[(usize, f64)]) -> Result<TableData> {
@@ -662,16 +939,25 @@ fn build_update(cur: &TableData, preds: &Predicates, assignments: &[(usize, f64)
             }
         }
     }
-    Ok(TableData { id: cur.id, name: cur.name.clone(), defs: cur.defs.clone(), fks: cur.fks.clone(), columns })
+    let aggs = rebuild_aggs(cur, &columns);
+    Ok(TableData { id: cur.id, name: cur.name.clone(), defs: cur.defs.clone(), fks: cur.fks.clone(), columns, aggs })
+}
+
+/// F3 v1 behaviour, stated honestly: UPDATE/DELETE snapshot-rebuild
+/// commits REBUILD every registered state from scratch over the
+/// rebuilt snapshot (incremental maintenance applies to appends).
+fn rebuild_aggs(cur: &TableData, columns: &[Column]) -> Vec<MaintainedAgg> {
+    cur.aggs.iter().map(|a| MaintainedAgg { name: a.name.clone(), spec: a.spec, state: compute_agg_state(&a.spec, columns) }).collect()
 }
 
 fn build_filter(cur: &TableData, preds: &Predicates, keep_matches: bool) -> Result<TableData> {
     let keep: Vec<usize> = (0..cur.rows()).filter(|&r| row_matches(&cur.columns, preds, r) == keep_matches).collect();
-    let columns = cur.columns.iter().map(|c| match c {
+    let columns: Vec<Column> = cur.columns.iter().map(|c| match c {
         Column::F64(v) => Column::F64(keep.iter().map(|&i| v[i]).collect()),
         Column::Text(t) => Column::Text(TextColumn { dict: t.dict.clone(), codes: keep.iter().map(|&i| t.codes[i]).collect() }),
     }).collect();
-    Ok(TableData { id: cur.id, name: cur.name.clone(), defs: cur.defs.clone(), fks: cur.fks.clone(), columns })
+    let aggs = rebuild_aggs(cur, &columns);
+    Ok(TableData { id: cur.id, name: cur.name.clone(), defs: cur.defs.clone(), fks: cur.fks.clone(), columns, aggs })
 }
 
 // ---------------------------------------------------------------------------
@@ -687,6 +973,16 @@ impl Reader {
     pub fn epoch(&self) -> u64 { self.epoch }
     pub fn table(&self, id: u64) -> Option<Arc<TableData>> { self.tables.get(&id).cloned() }
     pub fn rows(&self, id: u64) -> Option<usize> { self.tables.get(&id).map(|t| t.rows()) }
+    /// F3: the maintained aggregate `name` on table `id` AT THIS
+    /// READER'S PINNED EPOCH — the precomputed state, read in
+    /// O(groups) (O(1) for COUNT/SUM / HLL), never a row scan.
+    pub fn maintained_agg(&self, id: u64, name: &str) -> Option<&MaintainedAgg> {
+        self.tables.get(&id)?.aggs.iter().find(|a| a.name == name)
+    }
+    /// F3: all maintained aggregates on a table at the pinned epoch.
+    pub fn maintained_aggs(&self, id: u64) -> Option<&[MaintainedAgg]> {
+        self.tables.get(&id).map(|t| t.aggs.as_slice())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -695,7 +991,7 @@ impl Reader {
 
 fn render_manifest(m: &Manifest) -> String {
     let mut s = String::new();
-    s.push_str("RULITE-MANIFEST 2\n");
+    s.push_str("RULITE-MANIFEST 3\n");
     s.push_str(&format!("epoch {}\n", m.epoch));
     for t in &m.tables {
         s.push_str(&format!("table {} {} {}\n", t.id, t.name, t.rows));
@@ -705,8 +1001,18 @@ fn render_manifest(m: &Manifest) -> String {
         for fk in &t.fks {
             s.push_str(&format!("fk {} {} {} {}\n", t.id, fk.column, fk.ref_table, fk.ref_column));
         }
+        for (ai, a) in t.aggs.iter().enumerate() {
+            match a.spec {
+                AggSpec::CountSum { value_col } => s.push_str(&format!("agg {} {} {} cs {}\n", t.id, ai, a.name, value_col)),
+                AggSpec::GroupBy { key_col, value_col } => s.push_str(&format!("agg {} {} {} gb {} {}\n", t.id, ai, a.name, key_col, value_col)),
+                AggSpec::ApproxDistinct { col } => s.push_str(&format!("agg {} {} {} hll {}\n", t.id, ai, a.name, col)),
+            }
+        }
         for (ci, c) in t.cols.iter().enumerate() {
             s.push_str(&format!("col {} {} {} {} {} {} {} {}\n", t.id, ci, if c.kind == ColKind::F64 { "f64" } else { "text" }, c.file, c.dict_file.as_deref().unwrap_or("-"), c.rows, c.checksum, c.enc));
+        }
+        for (ai, a) in t.aggs.iter().enumerate() {
+            s.push_str(&format!("aggstate {} {} {} {}\n", t.id, ai, a.file, a.checksum));
         }
     }
     s.push_str("end\n");
@@ -717,9 +1023,12 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
     let mut lines = text.lines();
     // v1 manifests (pre-F1) have no per-column enc token; they parse
     // with enc = 0 (raw). v2 appends the enc flag to each col line.
+    // v3 (F3) adds per-table `agg` registration lines and
+    // `aggstate` state-file lines; v1/v2 manifests have neither.
     let version = match lines.next() {
         Some("RULITE-MANIFEST 1") => 1,
         Some("RULITE-MANIFEST 2") => 2,
+        Some("RULITE-MANIFEST 3") => 3,
         _ => return Err(StoreError::Corrupt("bad manifest header".into())),
     };
     let mut epoch = None;
@@ -730,7 +1039,7 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
             ["epoch", e] => epoch = Some(e.parse().map_err(|_| StoreError::Corrupt("bad epoch".into()))?),
             ["table", id, name, rows] => {
                 let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad table id".into()))?;
-                tables.insert(id, TableMeta { id, name: name.to_string(), rows: rows.parse().map_err(|_| StoreError::Corrupt("bad rows".into()))?, defs: vec![], fks: vec![], cols: vec![] });
+                tables.insert(id, TableMeta { id, name: name.to_string(), rows: rows.parse().map_err(|_| StoreError::Corrupt("bad rows".into()))?, defs: vec![], fks: vec![], cols: vec![], aggs: vec![] });
             }
             ["def", id, name, kind] => {
                 let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad def id".into()))?;
@@ -747,10 +1056,33 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
                 let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("col before table".into()))?;
                 t.cols.push(ColMeta { kind: if *kind == "f64" { ColKind::F64 } else { ColKind::Text }, file: file.to_string(), dict_file: if *dict == "-" { None } else { Some(dict.to_string()) }, rows: rows.parse().map_err(|_| StoreError::Corrupt("bad col rows".into()))?, checksum: sum.parse().map_err(|_| StoreError::Corrupt("bad checksum".into()))?, enc: 0 });
             }
-            ["col", id, _ci, kind, file, dict, rows, sum, enc] if version == 2 => {
+            ["col", id, _ci, kind, file, dict, rows, sum, enc] if version >= 2 => {
                 let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad col id".into()))?;
                 let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("col before table".into()))?;
                 t.cols.push(ColMeta { kind: if *kind == "f64" { ColKind::F64 } else { ColKind::Text }, file: file.to_string(), dict_file: if *dict == "-" { None } else { Some(dict.to_string()) }, rows: rows.parse().map_err(|_| StoreError::Corrupt("bad col rows".into()))?, checksum: sum.parse().map_err(|_| StoreError::Corrupt("bad checksum".into()))?, enc: enc.parse().map_err(|_| StoreError::Corrupt("bad col enc".into()))? });
+            }
+            ["agg", id, _ai, name, "cs", vcol] if version == 3 => {
+                let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad agg id".into()))?;
+                let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("agg before table".into()))?;
+                t.aggs.push(AggMeta { name: name.to_string(), spec: AggSpec::CountSum { value_col: vcol.parse().map_err(|_| StoreError::Corrupt("bad agg col".into()))? }, file: String::new(), checksum: 0 });
+            }
+            ["agg", id, _ai, name, "gb", kcol, vcol] if version == 3 => {
+                let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad agg id".into()))?;
+                let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("agg before table".into()))?;
+                t.aggs.push(AggMeta { name: name.to_string(), spec: AggSpec::GroupBy { key_col: kcol.parse().map_err(|_| StoreError::Corrupt("bad agg col".into()))?, value_col: vcol.parse().map_err(|_| StoreError::Corrupt("bad agg col".into()))? }, file: String::new(), checksum: 0 });
+            }
+            ["agg", id, _ai, name, "hll", col] if version == 3 => {
+                let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad agg id".into()))?;
+                let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("agg before table".into()))?;
+                t.aggs.push(AggMeta { name: name.to_string(), spec: AggSpec::ApproxDistinct { col: col.parse().map_err(|_| StoreError::Corrupt("bad agg col".into()))? }, file: String::new(), checksum: 0 });
+            }
+            ["aggstate", id, ai, file, sum] if version == 3 => {
+                let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad aggstate id".into()))?;
+                let ai: usize = ai.parse().map_err(|_| StoreError::Corrupt("bad aggstate idx".into()))?;
+                let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("aggstate before table".into()))?;
+                let a = t.aggs.get_mut(ai).ok_or_else(|| StoreError::Corrupt("aggstate before agg".into()))?;
+                a.file = file.to_string();
+                a.checksum = sum.parse().map_err(|_| StoreError::Corrupt("bad aggstate checksum".into()))?;
             }
             ["end"] => break,
             _ => return Err(StoreError::Corrupt(format!("bad manifest line: {line}"))),

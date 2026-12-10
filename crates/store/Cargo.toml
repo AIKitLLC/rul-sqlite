@@ -8,3 +8,4 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 rulite-columns = { path = "../columns" }
 rulite-frames = { path = "../frames" }
+rulite-kernels = { path = "../kernels" }
