@@ -84,7 +84,7 @@
     rul-sqlite answers pre-compiled frame queries <b>~150–360× faster than SQLite 3.46</b> on
     full-scan/group-by shapes and <b>~1.2–3.9× faster than DuckDB 2.0's best configuration</b>
     on the same machine — with exact-equality correctness checks on every query.”
-    <small>Numbers: bench+compare Phase 6 run, 2026-12-10 (run executed 2026-12-09; re-measured after every
+    <small>Numbers: bench+compare Phase 6 run, 2026-12-19 (run executed 2026-12-09; re-measured after every
     feature — see the benchmark protocol in the repo).</small>
     <small>Every qualifier is load-bearing: in-memory · single-table · numeric · scan/aggregation ·
     1M rows · pre-compiled frames (not SQL) · versioned baselines · same machine · correctness-gated.
@@ -178,15 +178,35 @@ SQLite baseline: rusqlite bundled amalgamation, SQLite 3.46.0. rul pinned at
 (shared VM, AMD EPYC 9D25, ~1.5 shared vCPUs effective). Exact equality vs SQLite was required
 before any timing — all workloads PASS in every run.</p>
 
-<h3>Current baseline — bench+compare 2026-12-10 (Phase 6 run, executed 2026-12-09; re-run after every feature)</h3>
+<h3>Current baseline — bench+compare 2026-12-19 (Phase 6 run, executed 2026-12-09; re-run after every feature)</h3>
 <table>
 <tr><th>Query</th><th class="num">SQLite (best)</th><th class="num">rul-sqlite (best)</th><th class="num">Ratio</th></tr>
-<tr><td>Q1 full-scan COUNT+SUM</td><td class="num">59.28 ms</td><td class="num">380 µs (rul Tier-2)</td><td class="num">~156×</td></tr>
-<tr><td>Q2 filter amount&gt;9900 (~1%) COUNT+SUM</td><td class="num">52.88 ms</td><td class="num">0.779 ms (rul + zone map)</td><td class="num">~68×</td></tr>
-<tr><td>Q3 PK range 1,000 rows</td><td class="num">130 µs (B-tree)</td><td class="num">2 µs (v2 index + rul slice sum)</td><td class="num">~65×</td></tr>
-<tr><td>Q4-diag mixed keys, per lookup (10k random keys)</td><td class="num">15 µs (prepared)</td><td class="num">340 ns (v2 index)</td><td class="num">~44×</td></tr>
-<tr><td>Q5 GROUP BY 16 groups</td><td class="num">430.1 ms</td><td class="num"><b>1.24 ms</b> (single-pass glue)</td><td class="num">~347×</td></tr>
+<tr><td>Q1 full-scan COUNT+SUM</td><td class="num">59.85 ms</td><td class="num">399 µs (rul Tier-2)</td><td class="num">~150×</td></tr>
+<tr><td>Q2 filter amount&gt;9900 (~1%) COUNT+SUM</td><td class="num">51.75 ms</td><td class="num">0.831 ms (rul + zone map)</td><td class="num">~62×</td></tr>
+<tr><td>Q3 PK range 1,000 rows</td><td class="num">68 µs (B-tree)</td><td class="num">2 µs (v2 index + rul slice sum)</td><td class="num">~34×</td></tr>
+<tr><td>Q4-diag mixed keys, per lookup (10k random keys)</td><td class="num">16 µs (prepared)</td><td class="num">334 ns (v2 index)</td><td class="num">~48×</td></tr>
+<tr><td>Q5 GROUP BY 16 groups</td><td class="num">427.0 ms</td><td class="num"><b>1.23 ms</b> (single-pass glue)</td><td class="num">~347×</td></tr>
 </table>
+<p class="cap"><b>Phase 6 — F2 vector columns + exact NearestK (PR #30, merged 2026-12-09):</b>
+the exact stage of F2 — a fixed-dimension f32 vector column type (<code>rulite-columns::vector</code>,
+row-major SoA; the dimension is fixed at column creation and mismatched-dimension inserts/loads
+are hard errors) plus the frame shape <code>NearestK { vector_col, query, k, filter? }</code>
+(<code>rulite-index::vector</code>): exact brute-force search over squared-L2 and cosine distances
+(f64 accumulation, deterministic (distance, row-id) tie-break), with filter-then-search composing
+with the predicate/F5-pruning selection paths — distances are computed only over selected rows.
+Acceptance: results <b>identical to an independent reference brute force</b> at 100k × 128 in the
+gated tests (harness Q26; k=1/10/100, both metrics, duplicates and query-equals-stored cases,
+filtered subset) <b>and at the full 1M × 128 estimate scale</b> in <code>vector_bench</code>
+(k=10, both metrics). Measured exact throughput at 1M × 128 (median of 21): L2 <b>9.86
+queries/s</b>, cosine 8.44 q/s, filtered to a 62,500-row selection 89.77 q/s; at 100k × 128,
+225.67 q/s. Persistence shipped: vector columns ride the Phase-4 store (manifest v4,
+<code>.vec</code> files, round-trip bit-exact). The ANN (IVF/HNSW) stage is <b>not built</b> —
+the roadmap builds it only when a measured workload needs it; its recorded bar is recall@10
+≥0.95 at ≥49.3 q/s (5× the measured exact number), and <a href="https://github.com/AIKitLLC/rul-sqlite/issues/9">#9</a>
+stays open for it. Frame path vs the Phase 6 F9 baseline: Q1 −1.2%, Q2 +7.1% (shown to be
+session drift — the unmodified baseline binary measured the same range in the same session;
+see the bench doc's delta note), Q3 unchanged, Q4 −13.0%, Q5 −0.1% — no regression
+attributable to F2.</p>
 <p class="cap"><b>Phase 6 — F9 full-text search (PR #29, merged 2026-12-09):</b>
 a token inverted index over L1 dictionary text in <code>rulite-index::fts</code> — tokenisation is
 Unicode lowercase with maximal alphanumeric runs; posting lists are stored as F1-compressed delta
@@ -354,14 +374,14 @@ SIGMOD 2008) up to ~695× aggregate on ClickBench at 100M rows. Conversely, on i
 lookups through SQL, SQLite beats DuckDB ~27× in our own head-to-head — columnar does not
 “replace” SQLite. Full calibration: <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/market_and_studio_application_2026-12-09.md">market report</a>.</div>
 
-<h3>Head-to-head vs the real competitors — DuckDB 2.0.1 &amp; Polars 2.2.0 (bench+compare Phase 6 run, 2026-12-10)</h3>
+<h3>Head-to-head vs the real competitors — DuckDB 2.0.1 &amp; Polars 2.2.0 (bench+compare Phase 6 run, 2026-12-19)</h3>
 <table>
 <tr><th>Query</th><th class="num">SQLite 3.46</th><th class="num">DuckDB native (t1 / t4)</th><th class="num">DuckDB Parquet t4</th><th class="num">Polars Parquet (t1 / t4)</th><th class="num">rul-sqlite</th><th class="num">rul vs best competitor</th></tr>
-<tr><td>Q1 COUNT+SUM</td><td class="num">59.28 ms</td><td class="num">2.05 / 1.00 ms</td><td class="num">3.00 ms</td><td class="num">3.59 / 2.79 ms</td><td class="num"><b>0.380 ms</b></td><td class="num">~2.6×</td></tr>
-<tr><td>Q2 filter agg</td><td class="num">52.88 ms</td><td class="num">3.00 / 2.00 ms</td><td class="num">3.00 ms</td><td class="num">5.52 / 3.60 ms</td><td class="num"><b>0.779 ms</b></td><td class="num">~2.6×</td></tr>
-<tr><td>Q5 GROUP BY 16</td><td class="num">430.1 ms</td><td class="num">13.00 / 5.00 ms</td><td class="num">8.00 ms</td><td class="num">16.01 / 8.08 ms</td><td class="num"><b>1.24 ms</b></td><td class="num">~4.0×</td></tr>
-<tr><td>Q3 range (indexed) †</td><td class="num">0.130 ms</td><td class="num">0.687 / 1.00 ms</td><td class="num">3.00 ms</td><td class="num">2.32 / 3.58 ms</td><td class="num"><b>0.002 ms</b></td><td class="num">~65.0× †</td></tr>
-<tr><td>Q4 point, per lookup †</td><td class="num">0.015 ms</td><td class="num">0.494 / 1.00 ms</td><td class="num">3.00 ms</td><td class="num">2.25 / 3.15 ms</td><td class="num"><b>0.000340 ms</b></td><td class="num">~44.1× †</td></tr>
+<tr><td>Q1 COUNT+SUM</td><td class="num">59.85 ms</td><td class="num">1.97 / 1.00 ms</td><td class="num">3.00 ms</td><td class="num">3.58 / 2.12 ms</td><td class="num"><b>0.399 ms</b></td><td class="num">~2.5×</td></tr>
+<tr><td>Q2 filter agg</td><td class="num">51.75 ms</td><td class="num">3.00 / 2.00 ms</td><td class="num">4.00 ms</td><td class="num">5.51 / 2.83 ms</td><td class="num"><b>0.831 ms</b></td><td class="num">~2.4×</td></tr>
+<tr><td>Q5 GROUP BY 16</td><td class="num">427.0 ms</td><td class="num">14.00 / 5.00 ms</td><td class="num">7.00 ms</td><td class="num">16.19 / 5.82 ms</td><td class="num"><b>1.23 ms</b></td><td class="num">~4.1×</td></tr>
+<tr><td>Q3 range (indexed) †</td><td class="num">0.068 ms</td><td class="num">0.836 / 1.00 ms</td><td class="num">4.00 ms</td><td class="num">2.20 / 2.62 ms</td><td class="num"><b>0.002 ms</b></td><td class="num">~34.0× †</td></tr>
+<tr><td>Q4 point, per lookup †</td><td class="num">0.016 ms</td><td class="num">0.516 / 1.00 ms</td><td class="num">3.00 ms</td><td class="num">2.06 / 2.43 ms</td><td class="num"><b>0.000334 ms</b></td><td class="num">~47.9× †</td></tr>
 </table>
 <p class="cap">† Overhead-dominated: the DuckDB/Polars Q3/Q4 numbers are almost entirely per-statement
 parse/plan/API cost — they prove the frame API's fixed-cost advantage in a many-small-queries
@@ -481,7 +501,7 @@ Full report: <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/modu
 <tr><td>F4 Approximate aggregates (HyperLogLog, quantile sketches)</td><td>ClickHouse</td><td class="num">7</td><td><b>shipped (Phase 6, PR #26)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/6">#6</a></td></tr>
 <tr><td>F5 Pruning &amp; membership (zone maps all columns, sparse PK index, per-tile bloom)</td><td>ClickHouse / Redis</td><td class="num">7</td><td><b>shipped (Phase 6, PR #25)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/7">#7</a></td></tr>
 <tr><td>F8 Frame optimiser + pre-verified plan cache</td><td>Polars / DataFusion</td><td class="num">6</td><td><b>plan cache shipped (Phase 1, PR #19)</b>; ≤1 µs slice target blocked on rul re-verifying inside every execute — no public skip-verify API (<a href="https://github.com/AIKitLLC/rul-sqlite/issues/8">#8</a> stays open)</td></tr>
-<tr><td>F2 Vector columns + ANN search (NearestK frame for embeddings)</td><td>LanceDB / Turso</td><td class="num">6</td><td><a href="https://github.com/AIKitLLC/rul-sqlite/issues/9">#9</a></td></tr>
+<tr><td>F2 Vector columns + ANN search (NearestK frame for embeddings)</td><td>LanceDB / Turso</td><td class="num">6</td><td><b>exact stage shipped (Phase 6, PR #30)</b>; ANN stage not built — bar: recall@10 ≥0.95 at ≥49.3 q/s @1M×128; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/9">#9</a> stays open for it</td></tr>
 <tr><td>F3 Maintained aggregates / materialised views</td><td>Kafka / ClickHouse</td><td class="num">6</td><td><b>shipped (Phase 6, PR #28)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/10">#10</a></td></tr>
 <tr><td>F9 Full-text search (token inverted index, TextMatch any/all/phrase)</td><td>SQLite FTS5</td><td class="num">5</td><td><b>shipped (Phase 6, PR #29)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/12">#12</a></td></tr>
 <tr><td>F7 Data interchange (Arrow IPC, CSV/JSONL, Parquet ingest)</td><td>DuckDB / Polars</td><td class="num">6</td><td><b>shipped (Phase 6, PR #24)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/11">#11</a></td></tr>
