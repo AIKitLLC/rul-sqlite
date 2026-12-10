@@ -6,6 +6,11 @@ columnar engine built on [rul](https://github.com/AIKitLLC/rul). Every
 rule below protects that one property: if a number is published here, it
 was measured, correctness-gated, and scoped.
 
+New to the vocabulary? [`docs/glossary.md`](docs/glossary.md)
+translates rul terms (arena, frame, epoch, tile, …) into database
+language, and [`docs/concepts.md`](docs/concepts.md) explains how the
+pieces fit together.
+
 ## The issue format (LLM-friendly by design)
 
 Community work is organised in rolling batches of ~10 issues (see the
@@ -90,6 +95,25 @@ After **every** feature, before its issue may close — full protocol in
 - If you find a published claim that is stale or stronger than its
   evidence, open a `claim-check` issue. Fixing one is a valued
   contribution, not an embarrassment.
+
+## Folder rules — where new work goes (do not spam `src/`)
+
+The workspace stays navigable only if every kind of work has exactly
+one home. Engine `src/` trees are for the engine; everything else
+lives outside them.
+
+| Kind of work | Home |
+|---|---|
+| Runnable examples / demos | `examples/` at the workspace root, or `crates/<crate>/examples/` for a crate-specific example |
+| Ecosystem integrations (sqlite-vec, DuckDB-VSS, MCP demos, …) | `integrations/<name>/` |
+| Benchmark runners & comparisons | `benches/` or `scripts/bench_compare/`; measured numbers land as `docs/bench_*.md` / `docs/bench_compare_*.md` |
+| Helper tools & utilities | `tools/` or `scripts/` |
+| Core engine code | `crates/<crate>/src/` — **only** this, with a minimal footprint, in the crate that owns the concept |
+
+Rules of thumb: if it demonstrates, compares or integrates, it is not
+engine code and does not go in a `src/` tree. If it does land in
+`src/`, it belongs to exactly one crate — the one that owns the
+concept (see the layout in `README.md`).
 
 ## Pull requests
 
