@@ -21,7 +21,7 @@ impl McpServer {
     // Graph channel: registry
     // -------------------------------------------------------------
 
-    /// `rulite.graph_ingest` — ingest a Rust repo directory into a
+    /// the `graph_ingest` operation — ingest a Rust repo directory into a
     /// code graph and register it under a fresh handle.
     pub fn graph_ingest(&self, path: &str) -> Result<Value, String> {
         let graph =
@@ -82,7 +82,7 @@ impl McpServer {
     // Graph channel: traversal + hybrid + report
     // -------------------------------------------------------------
 
-    /// `rulite.graph_expand` — BFS blast-radius expansion via the
+    /// the `graph_expand` operation — BFS blast-radius expansion via the
     /// Rul port (`expand_rul`); seeds are validated against the
     /// graph before any program runs.
     pub fn graph_expand(
@@ -114,7 +114,7 @@ impl McpServer {
         })
     }
 
-    /// `rulite.graph_blast_radius` — text query → semantic seeds
+    /// the `graph_blast_radius` operation — text query → semantic seeds
     /// (Rul nearest) → Rul BFS expansion, one call, one epoch.
     pub fn graph_blast_radius(
         &self,
@@ -147,14 +147,14 @@ impl McpServer {
         })
     }
 
-    /// `rulite.arcade_report` — the ARCADE metrics report via the
+    /// the `arcade_report` operation — the ARCADE metrics report via the
     /// Rul port (`report_json_rul`), returned as the raw JSON
     /// string so callers get the byte-canonical form.
     pub fn arcade_report(&self, handle: &str) -> Result<String, String> {
         self.with_graph(handle, |e| report_json_rul(&mut e.host, &e.graph))
     }
 
-    /// `rulite.graph_lookup` — find nodes by id, by exact name, or
+    /// the `graph_lookup` operation — find nodes by id, by exact name, or
     /// by partial name (case-insensitive substring), each with a
     /// kind/path/fan summary. Name search is O(V) over the node
     /// table; results are in ascending id order and capped at

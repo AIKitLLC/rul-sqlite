@@ -97,6 +97,59 @@ Reading these numbers honestly:
   re-run against the bench_compare baselines is the follow-up
   needed before quoting any absolute number from this table.
 
+## Addendum 2026-12-10 — surface refactor: typed tools → search/execute
+
+Owner decision (2026-12-10): one MCP tool shape across AI Kit —
+Studio MCP v2 (`studio_search` / `studio_execute`) and
+rul-mcp-wasm (`functions.search` / `functions.execute`) already
+use the meta-tool form, so rulite-mcp follows. The 10 typed tools
+(`rulite.describe`, `rulite.run_frame`, …) are replaced by exactly
+two:
+
+- `rulite.search {query, channel?, limit?}` — ranked catalog
+  search (exact name → name prefix → name-token prefix →
+  description token overlap; name tiebreak; deterministic). An
+  empty query returns the full catalog.
+- `rulite.execute {op, arguments}` — validates `arguments`
+  against the catalog entry's schema (strict: unknown / missing /
+  mistyped arguments are explicit errors, the F5 discipline), then
+  dispatches to the same channel handler the typed tool called.
+
+The operations are catalog entries in the new module
+`crates/mcp/src/catalog.rs` (name, channel, one-line description,
+argument schema). Channel handlers and their modules
+(`channels/{sql,vector,graph}.rs`, core handlers on `McpServer`)
+are unchanged — only their exposure moved. All P0 caps apply
+unchanged at the meta layer (JSON depth cap, frame/stream cap,
+non-finite rejection); unknown op and unknown tool are clean
+errors. `arcade_report` keeps its verbatim-text wrap (the
+byte-canonical report JSON) through execute.
+
+Gates re-pointed through the new surface and green: every per-op
+exact-equality suite now runs search→execute end-to-end vs the
+direct crate APIs (channels tests + protocol roundtrip);
+`tools/list` returns exactly the 2 meta-tools (asserted in
+`protocol_roundtrip` and visible in the bench server transcript).
+
+Bench spot-check (same session, shared VM — absolutes carry the
+load caveat; the within-run overhead ratio is the signal).
+BEFORE = typed path (head f3fa030), AFTER = execute path:
+
+| Query | typed MCP (ms) | execute MCP (ms) | direct in-run (ms) | overhead typed → execute |
+|---|---:|---:|---:|---|
+| Q1 COUNT+SUM | 6.058 | 2.444 | 5.730 → 2.127 | 1.1x → 1.1x |
+| Q2 filter COUNT+SUM | 6.335 | 2.005 | 2.458 → 1.796 | 2.6x → 1.1x |
+| Q5 32 programs | 312.961 | 88.303 | 322.718 → 93.110 | 1.0x → 0.9x |
+
+The two runs happened under different VM load (the direct column
+moved with it), so absolutes are NOT cross-comparable; in both
+runs the MCP path's within-run overhead vs direct is the same
+~1.0–1.1x band, and the frame path itself is untouched code — no
+regression. Channel bench through execute: sql_query 1.02x,
+vector_search 1.27x (0.05 ms absolute delta, same band as the
+typed path's 1.20x), blast_radius 0.97x, all equality assertions
+passing.
+
 ## Follow-ups (not in Slice 1)
 
 - Persistent / loadable snapshots (store-backed) behind

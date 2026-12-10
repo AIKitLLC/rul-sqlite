@@ -2,19 +2,26 @@
 //! Slice 1).
 //!
 //! A stdio JSON-RPC 2.0 MCP server that exposes ONE rulite snapshot
-//! to external agents. Ten tools in a fixed set:
+//! to external agents. The tool surface is the search/execute
+//! meta-tool pair (owner decision 2026-12-10 — one MCP tool shape
+//! across AI Kit, cf. Studio MCP v2 and rul-mcp-wasm):
 //!
-//! - `rulite.describe` — snapshot schema (table/columns) + epoch.
-//! - `rulite.run_frame` — base64 of the 16-byte frame stream
-//!   (crates/frames codec), decoded to a typed `Query`, executed
-//!   through the existing engine/rul-adapter path.
-//! - `rulite.run_rul` — user-supplied `.rls` source, assembled and
-//!   verified in `rulite-rul` (CAP_NONE-only gate) and run on the
-//!   snapshot columns the caller names.
-//! - The three channels (#108 P1, see [`channels`]): `rulite.sql_query`
-//!   (SQL), `rulite.vector_search` (vector), and `rulite.graph_ingest`
-//!   / `rulite.graph_expand` / `rulite.graph_blast_radius` /
-//!   `rulite.arcade_report` (graph).
+//! - `rulite.search` — ranked search over the operation catalog
+//!   (see [`catalog`]); an empty query returns the full catalog.
+//! - `rulite.execute` — run one catalog operation by name with
+//!   schema-validated arguments.
+//!
+//! The operations themselves are the ones Slice 1 + #108 P1 built:
+//! the core frame engine (`describe`, `run_frame` — base64 of the
+//! 16-byte frame stream, decoded to a typed `Query`, executed
+//! through the existing engine/rul-adapter path — and `run_rul`,
+//! user `.rls` source assembled and verified in `rulite-rul`
+//! under the CAP_NONE-only gate) plus the three channels (SQL
+//! `sql_query`, vector `vector_search`, graph `graph_ingest` /
+//! `graph_lookup` / `graph_expand` / `graph_blast_radius` /
+//! `arcade_report`; see [`channels`]). The catalog in
+//! [`catalog`] is the single place that maps op names to those
+//! handlers.
 //!
 //! The snapshot is the in-process generated demo dataset (the same
 //! deterministic generator the bench uses), clearly labelled as
@@ -29,6 +36,7 @@
 //! columns. Every refusal is a clean error, never a panic.
 
 pub mod base64;
+pub mod catalog;
 pub mod channels;
 pub mod json;
 
@@ -36,7 +44,6 @@ use std::cell::RefCell;
 
 use rulite_engine::{assemble_rul, gen_dataset, run_assembled, run_scalar, Dataset, Engine};
 use rulite_frames::{layout, Frame, Query};
-use rulite_index::VectorMetric;
 use rulite_sql::SqlDb;
 
 use channels::GraphRegistry;
@@ -59,7 +66,7 @@ pub struct McpServer {
     engine: Engine,
     rows: usize,
     /// SQL-channel bridge over the snapshot, built lazily on the
-    /// first `rulite.sql_query` (#108 P1).
+    /// first `sql_query` operation (#108 P1).
     sqldb: RefCell<Option<SqlDb>>,
     /// Graph-channel registry: handle → ingested code graph
     /// (#108 P1). Interior mutability because the JSON-RPC surface
@@ -99,7 +106,7 @@ impl McpServer {
         json::obj(fields)
     }
 
-    /// `rulite.describe` — schema + epoch of the snapshot.
+    /// the `describe` operation — schema + epoch of the snapshot.
     pub fn describe(&self) -> Value {
         let cols: Vec<Value> = COLUMN_NAMES
             .iter()
@@ -120,7 +127,7 @@ impl McpServer {
         ])
     }
 
-    /// `rulite.run_frame` — execute one frame stream. The stream is
+    /// the `run_frame` operation — execute one frame stream. The stream is
     /// the base64 of the concatenated 16-byte frames of ONE query
     /// (a range query is its lo/hi frame pair, a multi-filter query
     /// one frame per predicate — exactly `Query::encode`'s output).
@@ -148,7 +155,7 @@ impl McpServer {
         Ok(self.result_obj(vec![("value", value)]))
     }
 
-    /// `rulite.run_rul` — assemble + verify + run user `.rls` source.
+    /// the `run_rul` operation — assemble + verify + run user `.rls` source.
     /// `columns` names the snapshot columns fed to the program's
     /// arenas, in arena order (one entry per arena).
     pub fn run_rul(&self, source: &str, columns: &[String]) -> Result<Value, String> {
@@ -266,141 +273,45 @@ impl McpServer {
             .get("arguments")
             .cloned()
             .unwrap_or(Value::Obj(vec![]));
-        // arcade_report returns the report JSON verbatim as its
-        // text content (byte-canonical form), so it wraps itself.
-        if name == "rulite.arcade_report" {
-            let handle = channels::arg_str(&args, "handle").map_err(|e| (-32602.0, e))?;
-            return Ok(match self.arcade_report(handle) {
-                Ok(report) => json::obj(vec![
-                    (
-                        "content",
-                        Value::Arr(vec![json::obj(vec![
-                            ("type", Value::Str("text".into())),
-                            ("text", Value::Str(report.clone())),
-                        ])]),
-                    ),
-                    (
-                        "structuredContent",
-                        json::obj(vec![
-                            ("handle", Value::Str(handle.to_string())),
-                            ("report_json", Value::Str(report)),
-                        ]),
-                    ),
-                    ("isError", Value::Bool(false)),
-                ]),
-                Err(msg) => wrap_tool_error(&msg),
-            });
-        }
-        let out: Result<Value, String> = match name {
-            "rulite.describe" => Ok(self.describe()),
-            "rulite.sql_query" => match args.get("sql").and_then(Value::as_str) {
-                Some(sql) => self.sql_query(sql),
-                None => Err("missing string argument sql".to_string()),
-            },
-            "rulite.graph_ingest" => match args.get("path").and_then(Value::as_str) {
-                Some(p) => self.graph_ingest(p),
-                None => Err("missing string argument path".to_string()),
-            },
-            "rulite.vector_search" => (|| {
-                let handle = channels::arg_str(&args, "handle")?;
-                let k = channels::arg_usize(&args, "k", 5, channels::MAX_K)?;
-                let kinds = channels::arg_node_kinds(&args, "kind")?;
-                let metric = match args.get("metric").and_then(Value::as_str) {
-                    None | Some("cosine") => VectorMetric::Cosine,
-                    Some("l2") => VectorMetric::L2Squared,
-                    Some(other) => {
-                        return Err(format!(
-                            "unknown metric {other:?} (cosine|l2)"
-                        ))
-                    }
-                };
-                let query = match (
-                    args.get("query_text").and_then(Value::as_str),
-                    args.get("query_vec"),
-                ) {
-                    (Some(text), None) => {
-                        rulite_codegraph::CodeGraph::embed_text(text)
-                    }
-                    (None, Some(_)) => channels::arg_query_vec(&args, "query_vec")?,
-                    (Some(_), Some(_)) => {
-                        return Err(
-                            "give exactly one of query_text / query_vec".to_string()
-                        )
-                    }
-                    (None, None) => {
-                        return Err(
-                            "missing query_text or query_vec argument".to_string()
-                        )
-                    }
-                };
-                self.vector_search(handle, &query, k, kinds.as_deref(), metric)
-            })(),
-            "rulite.graph_lookup" => (|| {
-                let handle = channels::arg_str(&args, "handle")?;
-                let name = args.get("name").and_then(Value::as_str);
-                let exact = matches!(args.get("exact"), Some(Value::Bool(true)));
-                let id = match args.get("id") {
+        // Exactly two tools exist (see `catalog`): search the
+        // operation catalog, or execute one operation from it.
+        // Everything else is an unknown tool.
+        let out: Result<catalog::Dispatch, String> = match name {
+            "rulite.search" => (|| {
+                let query = channels::arg_str(&args, "query")?;
+                let channel = match args.get("channel") {
                     None => None,
-                    Some(Value::Num(v))
-                        if *v >= 0.0 && v.fract() == 0.0 && *v <= u32::MAX as f64 =>
-                    {
-                        Some(*v as u32)
-                    }
-                    Some(_) => {
-                        return Err(
-                            "argument id must be a non-negative integer".to_string()
-                        )
-                    }
+                    Some(v) => Some(
+                        v.as_str()
+                            .ok_or("argument channel must be a string")?,
+                    ),
                 };
-                self.graph_lookup(handle, name, exact, id)
+                let limit = channels::arg_usize(
+                    &args,
+                    "limit",
+                    catalog::MAX_SEARCH_RESULTS,
+                    catalog::MAX_SEARCH_RESULTS,
+                )?;
+                let results = catalog::search(query, channel, limit)?;
+                let count = results.len();
+                Ok(catalog::Dispatch::Payload(self.result_obj(vec![
+                    ("query", Value::Str(query.to_string())),
+                    ("count", json::num(count as f64)),
+                    ("results", Value::Arr(results)),
+                ])))
             })(),
-            "rulite.graph_expand" => (|| {
-                let handle = channels::arg_str(&args, "handle")?;
-                let seeds = channels::arg_seed_ids(&args, "seeds")?;
-                let hops = channels::arg_usize(&args, "hops", 1, channels::MAX_HOPS)?;
-                let kinds = channels::arg_edge_kinds(&args, "edge_kinds")?;
-                self.graph_expand(handle, &seeds, hops, kinds.as_deref())
+            "rulite.execute" => (|| {
+                let op = channels::arg_str(&args, "op")?;
+                let op_args = args
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or(Value::Obj(vec![]));
+                catalog::execute(self, op, &op_args)
             })(),
-            "rulite.graph_blast_radius" => (|| {
-                let handle = channels::arg_str(&args, "handle")?;
-                let text = channels::arg_str(&args, "query_text")?;
-                let k = channels::arg_usize(&args, "k", 5, channels::MAX_K)?;
-                let hops = channels::arg_usize(&args, "hops", 2, channels::MAX_HOPS)?;
-                self.graph_blast_radius(handle, text, k, hops)
-            })(),
-            "rulite.run_frame" => match args.get("frames_b64").and_then(Value::as_str) {
-                Some(b64) => self.run_frame(b64),
-                None => Err("missing string argument frames_b64".to_string()),
-            },
-            "rulite.run_rul" => {
-                let source = args.get("source").and_then(Value::as_str);
-                // F5: validate `columns` strictly — a wrong-typed
-                // value or non-string entry is an explicit argument
-                // error, never a silent default/filter that would
-                // misreport the cause downstream.
-                let columns: Result<Vec<String>, String> = match args.get("columns") {
-                    None => Ok(Vec::new()),
-                    Some(Value::Arr(a)) => a
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            v.as_str()
-                                .map(str::to_string)
-                                .ok_or_else(|| format!("columns[{i}] must be a string"))
-                        })
-                        .collect(),
-                    Some(_) => Err("columns must be an array of strings".to_string()),
-                };
-                match (source, columns) {
-                    (Some(src), Ok(cols)) => self.run_rul(src, &cols),
-                    (None, _) => Err("missing string argument source".to_string()),
-                    (_, Err(e)) => Err(e),
-                }
-            }
             other => return Err((-32602.0, format!("unknown tool: {other}"))),
         };
         Ok(match out {
-            Ok(v) => json::obj(vec![
+            Ok(catalog::Dispatch::Payload(v)) => json::obj(vec![
                 (
                     "content",
                     Value::Arr(vec![json::obj(vec![
@@ -409,6 +320,19 @@ impl McpServer {
                     ])]),
                 ),
                 ("structuredContent", v),
+                ("isError", Value::Bool(false)),
+            ]),
+            // Verbatim text content (the ARCADE report: its text
+            // form is the byte-canonical report JSON).
+            Ok(catalog::Dispatch::Verbatim { text, structured }) => json::obj(vec![
+                (
+                    "content",
+                    Value::Arr(vec![json::obj(vec![
+                        ("type", Value::Str("text".into())),
+                        ("text", Value::Str(text)),
+                    ])]),
+                ),
+                ("structuredContent", structured),
                 ("isError", Value::Bool(false)),
             ]),
             Err(msg) => wrap_tool_error(&msg),
@@ -431,6 +355,8 @@ fn wrap_tool_error(msg: &str) -> Value {
     ])
 }
 
+/// `tools/list`: exactly the two meta-tools. The operations they
+/// expose live in [`catalog::catalog`].
 fn tool_defs() -> Vec<Value> {
     let tool = |name: &str, desc: &str, props: Vec<(&str, Value)>, required: Vec<&str>| {
         json::obj(vec![
@@ -461,108 +387,31 @@ fn tool_defs() -> Vec<Value> {
             ("description", Value::Str(desc.to_string())),
         ])
     };
-    let str_arr_prop = |desc: &str| {
-        json::obj(vec![
-            ("type", Value::Str("array".into())),
-            ("items", json::obj(vec![("type", Value::Str("string".into()))])),
-            ("description", Value::Str(desc.to_string())),
-        ])
-    };
-    let num_arr_prop = |desc: &str| {
-        json::obj(vec![
-            ("type", Value::Str("array".into())),
-            ("items", json::obj(vec![("type", Value::Str("number".into()))])),
-            ("description", Value::Str(desc.to_string())),
-        ])
-    };
     vec![
-        tool("rulite.describe", "Schema (table/columns) and epoch of the rulite snapshot.", vec![], vec![]),
         tool(
-            "rulite.run_frame",
-            "Run one exact query given as base64 of its 16-byte frame stream (crates/frames codec). Returns the scalar result + epoch.",
-            vec![("frames_b64", str_prop("base64 of the concatenated 16-byte query frames"))],
-            vec!["frames_b64"],
-        ),
-        tool(
-            "rulite.run_rul",
-            "Assemble, verify (CAP_NONE only) and run a rul .rls program on the snapshot. columns names the snapshot columns fed to the program arenas, in arena order.",
+            "rulite.search",
+            "Search the rulite operation catalog (channels: core, sql, vector, graph). Returns ranked operations with one-line descriptions and argument schemas; an empty query returns the full catalog. Run an operation with rulite.execute.",
             vec![
-                ("source", str_prop("rul .rls source text")),
-                ("columns", json::obj(vec![
-                    ("type", Value::Str("array".into())),
-                    ("items", json::obj(vec![("type", Value::Str("string".into()))])),
-                    ("description", Value::Str("snapshot column names, one per program arena".into())),
-                ])),
+                ("query", str_prop("free-text query over operation names and descriptions; empty string = full catalog")),
+                ("channel", str_prop("restrict to one channel: core|sql|vector|graph")),
+                ("limit", num_prop("max results (default 32, cap 32)")),
             ],
-            vec!["source", "columns"],
-        ),
-        // ---- #108 P1: the three channels over the same server ----
-        tool(
-            "rulite.sql_query",
-            "SQL channel: run one statement of the L3 SQL subset over the snapshot table events(id, category, amount) via rulite-sql. Returns rows / affected count.",
-            vec![("sql", str_prop("one SQL statement"))],
-            vec!["sql"],
+            vec!["query"],
         ),
         tool(
-            "rulite.graph_ingest",
-            "Graph channel: ingest a Rust repo directory into a code graph (rulite-codegraph). Returns a handle naming the immutable graph + its ingest epoch.",
-            vec![("path", str_prop("path to a Rust repo directory"))],
-            vec!["path"],
-        ),
-        tool(
-            "rulite.vector_search",
-            "Vector channel: exact nearest neighbours over an ingested graph's embedding column. Give query_text (embedded with the ingest embedding) or query_vec (128-dim). kind filters node kinds (filter-then-search); metric is cosine (default) or l2.",
+            "rulite.execute",
+            "Execute one operation from the rulite catalog by name (see rulite.search). Arguments are validated against the operation's schema before dispatch.",
             vec![
-                ("handle", str_prop("graph handle from rulite.graph_ingest")),
-                ("query_text", str_prop("free-text query (embedded like ingest)")),
-                ("query_vec", num_arr_prop("raw 128-dim query vector")),
-                ("k", num_prop("max neighbours (default 5, cap 100)")),
-                ("kind", str_arr_prop("node kinds to keep: file|module|function|type|trait")),
-                ("metric", str_prop("cosine (default) or l2")),
+                ("op", str_prop("operation name from rulite.search")),
+                (
+                    "arguments",
+                    json::obj(vec![
+                        ("type", Value::Str("object".into())),
+                        ("description", Value::Str("arguments for the operation, per its catalog schema".into())),
+                    ]),
+                ),
             ],
-            vec!["handle"],
-        ),
-        tool(
-            "rulite.graph_lookup",
-            "Graph channel: find nodes by id, exact name, or partial name (case-insensitive substring; exact:true for exact name match). Each match carries kind, path, fan_in and fan_out. At most 100 matches.",
-            vec![
-                ("handle", str_prop("graph handle from rulite.graph_ingest")),
-                ("name", str_prop("node name (exact or partial)")),
-                ("id", num_prop("node id")),
-                ("exact", json::obj(vec![
-                    ("type", Value::Str("boolean".into())),
-                    ("description", Value::Str("true = exact name match (default partial)".into())),
-                ])),
-            ],
-            vec!["handle"],
-        ),
-        tool(
-            "rulite.graph_expand",
-            "Graph channel: BFS expansion from seed node ids over an ingested graph (Rul port), both edge directions, up to hops (default 1, cap 16), optionally restricted to edge_kinds.",
-            vec![
-                ("handle", str_prop("graph handle from rulite.graph_ingest")),
-                ("seeds", num_arr_prop("seed node ids")),
-                ("hops", num_prop("expansion hops (default 1, cap 16)")),
-                ("edge_kinds", str_arr_prop("edge kinds to follow: calls|imports|uses|inherits")),
-            ],
-            vec!["handle", "seeds"],
-        ),
-        tool(
-            "rulite.graph_blast_radius",
-            "Graph channel hybrid: text query -> k semantic seed nodes (Rul nearest) -> BFS expansion hops deep (Rul port), in one call against one graph epoch.",
-            vec![
-                ("handle", str_prop("graph handle from rulite.graph_ingest")),
-                ("query_text", str_prop("free-text semantic query")),
-                ("k", num_prop("seed count (default 5, cap 100)")),
-                ("hops", num_prop("expansion hops (default 2, cap 16)")),
-            ],
-            vec!["handle", "query_text"],
-        ),
-        tool(
-            "rulite.arcade_report",
-            "Graph channel: the ARCADE metrics report (fan-in/out, module coupling, SCC, stats + complexity + provenance blocks) for an ingested graph, computed by the Rul port. Text content is the byte-canonical report JSON.",
-            vec![("handle", str_prop("graph handle from rulite.graph_ingest"))],
-            vec!["handle"],
+            vec!["op"],
         ),
     ]
 }
@@ -588,7 +437,7 @@ pub fn execute_query(engine: &Engine, q: &Query) -> Result<Value, String> {
     match q {
         Query::ApproxCountDistinct { .. } | Query::ApproxQuantile { .. } => {
             return Err(
-                "approximate shapes are not served by rulite.run_frame (exact-only path)"
+                "approximate shapes are not served by the run_frame operation (exact-only path)"
                     .to_string(),
             );
         }
@@ -915,9 +764,11 @@ mod tests {
             Some(-32600.0)
         );
 
-        // F5: mistyped `columns` is an explicit argument error.
+        // F5: mistyped `columns` is an explicit argument error
+        // (now raised by the catalog schema validator on the
+        // execute path, same message shape).
         let bad = call(
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rulite.run_rul","arguments":{"source":"x","columns":[1,2]}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rulite.execute","arguments":{"op":"run_rul","arguments":{"source":"x","columns":[1,2]}}}}"#,
         );
         let sc = bad.get("result").unwrap();
         assert_eq!(sc.get("isError"), Some(&Value::Bool(true)));
@@ -931,7 +782,7 @@ mod tests {
             .to_string();
         assert!(text.contains("columns[0]"), "{text}");
         let bad2 = call(
-            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rulite.run_rul","arguments":{"source":"x","columns":"amount"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rulite.execute","arguments":{"op":"run_rul","arguments":{"source":"x","columns":"amount"}}}}"#,
         );
         assert_eq!(
             bad2.get("result").unwrap().get("isError"),
@@ -962,10 +813,59 @@ mod tests {
             .unwrap()
             .as_arr()
             .unwrap();
-        assert_eq!(tools.len(), 10);
-        // describe over the wire
+        // exactly the two meta-tools, nothing else
+        let tool_names: Vec<&str> = tools
+            .iter()
+            .map(|t| t.get("name").and_then(Value::as_str).unwrap())
+            .collect();
+        assert_eq!(tool_names, ["rulite.search", "rulite.execute"]);
+        // search with an empty query returns the full catalog
+        let s = call(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rulite.search","arguments":{"query":""}}}"#,
+        );
+        let sc = s
+            .get("result")
+            .unwrap()
+            .get("structuredContent")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            sc.get("count").and_then(Value::as_f64),
+            Some(catalog::catalog().len() as f64)
+        );
+        // search ranks an exact op name first
+        let s = call(
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"rulite.search","arguments":{"query":"graph expand"}}}"#,
+        );
+        let first = s
+            .get("result")
+            .unwrap()
+            .get("structuredContent")
+            .unwrap()
+            .get("results")
+            .and_then(Value::as_arr)
+            .unwrap()[0]
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        assert_eq!(first, "graph_expand");
+        // execute with an unknown op is a clean tool error
+        let bad_op = call(
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"rulite.execute","arguments":{"op":"nope","arguments":{}}}}"#,
+        );
+        assert_eq!(
+            bad_op.get("result").unwrap().get("isError"),
+            Some(&Value::Bool(true))
+        );
+        // the old typed tool names are gone: unknown tool error
+        let gone = call(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"rulite.describe","arguments":{}}}"#,
+        );
+        assert!(gone.get("error").is_some());
+        // describe over the wire, via execute
         let d = call(
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rulite.describe","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rulite.execute","arguments":{"op":"describe","arguments":{}}}}"#,
         );
         let sc = d
             .get("result")
@@ -976,7 +876,7 @@ mod tests {
         assert_eq!(sc.get("table").and_then(Value::as_str), Some("events"));
         assert_eq!(sc.get("rows").and_then(Value::as_f64), Some(N as f64));
         assert_eq!(sc.get("epoch").and_then(Value::as_f64), Some(0.0));
-        // run_frame over the wire == oracle
+        // run_frame over the wire (search -> execute) == oracle
         let ds = srv.engine().dataset();
         let (qs, _) = q1();
         let req = json::obj(vec![
@@ -986,10 +886,19 @@ mod tests {
             (
                 "params",
                 json::obj(vec![
-                    ("name", Value::Str("rulite.run_frame".into())),
+                    ("name", Value::Str("rulite.execute".into())),
                     (
                         "arguments",
-                        json::obj(vec![("frames_b64", Value::Str(frames_b64(&qs)))]),
+                        json::obj(vec![
+                            ("op", Value::Str("run_frame".into())),
+                            (
+                                "arguments",
+                                json::obj(vec![(
+                                    "frames_b64",
+                                    Value::Str(frames_b64(&qs)),
+                                )]),
+                            ),
+                        ]),
                     ),
                 ]),
             ),
@@ -1007,7 +916,7 @@ mod tests {
         );
         // a failing tool call comes back isError, not a protocol error
         let bad = call(
-            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rulite.run_frame","arguments":{"frames_b64":"%%%"}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rulite.execute","arguments":{"op":"run_frame","arguments":{"frames_b64":"%%%"}}}}"#,
         );
         assert_eq!(
             bad.get("result").unwrap().get("isError"),

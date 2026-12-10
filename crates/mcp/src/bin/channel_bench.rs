@@ -33,7 +33,11 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
+/// Call one catalog operation through the meta-tool surface
+/// (`rulite.execute`), as an external client now does. `name`
+/// keeps the historical `rulite.<op>` spelling at the call sites.
 fn call(srv: &McpServer, id: f64, name: &str, args: json::Value) -> json::Value {
+    let op = name.strip_prefix("rulite.").unwrap_or(name);
     let req = json::obj(vec![
         ("jsonrpc", json::Value::Str("2.0".into())),
         ("id", json::num(id)),
@@ -41,8 +45,14 @@ fn call(srv: &McpServer, id: f64, name: &str, args: json::Value) -> json::Value 
         (
             "params",
             json::obj(vec![
-                ("name", json::Value::Str(name.to_string())),
-                ("arguments", args),
+                ("name", json::Value::Str("rulite.execute".to_string())),
+                (
+                    "arguments",
+                    json::obj(vec![
+                        ("op", json::Value::Str(op.to_string())),
+                        ("arguments", args),
+                    ]),
+                ),
             ]),
         ),
     ]);

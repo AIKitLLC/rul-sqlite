@@ -1,18 +1,20 @@
-//! Channel tools — master plan #108, phase P1.
+//! Channel operations — master plan #108, phase P1.
 //!
 //! Slice 1 exposed the frame/Rul engine. P1 exposes the three
-//! CHANNELS of the one-core architecture over the same server:
+//! CHANNELS of the one-core architecture over the same server, as
+//! operations in the catalog (see `crate::catalog`; the surface
+//! is the `rulite.search` / `rulite.execute` meta-tool pair):
 //!
-//! - SQL channel — `rulite.sql_query`: the L3 SQL frontend
+//! - SQL channel — `sql_query`: the L3 SQL frontend
 //!   (`rulite-sql`) over a `SqlDb` bridged from the same generated
-//!   snapshot the frame tools serve (built lazily on first use via
-//!   CREATE + chunked multi-row INSERT — the same public-API path
-//!   the sql crate's own parity tests use).
-//! - Vector channel — `rulite.vector_search`: exact nearest
-//!   neighbours (cosine or L2²) over a graph's embedding column,
-//!   with a node-kind metadata filter (filter-then-search).
-//! - Graph channel — `rulite.graph_ingest` / `rulite.graph_expand`
-//!   / `rulite.graph_blast_radius` / `rulite.arcade_report`:
+//!   snapshot the frame operations serve (built lazily on first
+//!   use via CREATE + chunked multi-row INSERT — the same
+//!   public-API path the sql crate's own parity tests use).
+//! - Vector channel — `vector_search`: exact nearest neighbours
+//!   (cosine or L2²) over a graph's embedding column, with a
+//!   node-kind metadata filter (filter-then-search).
+//! - Graph channel — `graph_ingest` / `graph_lookup` /
+//!   `graph_expand` / `graph_blast_radius` / `arcade_report`:
 //!   `rulite-codegraph` behind explicit handles. Where the Rul port
 //!   (#104) exists it is the path taken — expand, blast-radius and
 //!   the ARCADE report run as verified Rul programs via
@@ -22,8 +24,8 @@
 //! State discipline (stateless direction): the server holds NO
 //! session. Graph state lives in a registry keyed by an explicit
 //! handle (`g1`, `g2`, …) plus the ingest epoch that produced it;
-//! every graph call names its handle. `tools/list` is a fixed set
-//! of ten tools regardless of how many graphs are registered.
+//! every graph call names its handle. `tools/list` is the fixed
+//! meta-tool pair regardless of how many graphs are registered.
 //!
 //! Complexity (owner convention — non-trivial only): ingest is
 //! O(total source bytes); vector_search is O(V·D) exact over the
@@ -230,7 +232,12 @@ mod tests {
 
     const N: usize = 100_000;
 
+    /// Call one catalog operation through the meta-tool surface
+    /// (`rulite.execute`), exactly as an external MCP client now
+    /// must. `name` keeps the historical `rulite.<op>` spelling at
+    /// the call sites; the op name is the part after the prefix.
     pub(super) fn call(srv: &McpServer, name: &str, args: Value) -> Value {
+        let op = name.strip_prefix("rulite.").unwrap_or(name);
         let req = json::obj(vec![
             ("jsonrpc", Value::Str("2.0".into())),
             ("id", json::num(1.0)),
@@ -238,8 +245,14 @@ mod tests {
             (
                 "params",
                 json::obj(vec![
-                    ("name", Value::Str(name.to_string())),
-                    ("arguments", args),
+                    ("name", Value::Str("rulite.execute".to_string())),
+                    (
+                        "arguments",
+                        json::obj(vec![
+                            ("op", Value::Str(op.to_string())),
+                            ("arguments", args),
+                        ]),
+                    ),
                 ]),
             ),
         ]);

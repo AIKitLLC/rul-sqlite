@@ -1,4 +1,4 @@
-//! SQL channel — `rulite.sql_query` over `rulite-sql`
+//! SQL channel — the `sql_query` operation over `rulite-sql`
 //! (module boundary: SQL channel; see `super` for the shared
 //! registry/helpers).
 
@@ -28,7 +28,7 @@ impl McpServer {
         RefMut::map(slot, |o| o.as_mut().expect("sqldb built above"))
     }
 
-    /// `rulite.sql_query` — run one SQL statement (the L3 subset)
+    /// the `sql_query` operation — run one SQL statement (the L3 subset)
     /// over the snapshot's SQL bridge. Statements execute against
     /// the bridge copy only; the frame snapshot is never mutated.
     pub fn sql_query(&self, sql: &str) -> Result<Value, String> {

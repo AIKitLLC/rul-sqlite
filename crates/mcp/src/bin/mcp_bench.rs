@@ -1,9 +1,10 @@
 //! mcp_bench — issue #93 BEFORE/AFTER bench.
 //!
 //! BEFORE: direct engine calls (prepare_cached + run_scalar), the
-//! existing frame path. AFTER: the same queries as `rulite.run_frame`
-//! MCP calls over stdio to a spawned `rulite-mcp` server process
-//! (JSON parse + base64 + frame decode + engine + response, per
+//! existing frame path. AFTER: the same queries as `run_frame`
+//! operations through the `rulite.execute` meta-tool, over stdio
+//! to a spawned `rulite-mcp` server process (JSON parse + catalog
+//! dispatch + base64 + frame decode + engine + response, per
 //! call). Identical dataset on both sides (deterministic generator,
 //! 1,000,000 rows — the bench_compare dataset). Every AFTER result
 //! is asserted bit-exact against the BEFORE result before its
@@ -131,10 +132,19 @@ impl Server {
         let resp = self.request(
             "tools/call",
             json::obj(vec![
-                ("name", json::Value::Str("rulite.run_frame".into())),
+                ("name", json::Value::Str("rulite.execute".into())),
                 (
                     "arguments",
-                    json::obj(vec![("frames_b64", json::Value::Str(frames_b64(q)))]),
+                    json::obj(vec![
+                        ("op", json::Value::Str("run_frame".into())),
+                        (
+                            "arguments",
+                            json::obj(vec![(
+                                "frames_b64",
+                                json::Value::Str(frames_b64(q)),
+                            )]),
+                        ),
+                    ]),
                 ),
             ]),
         );

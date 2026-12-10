@@ -1,4 +1,4 @@
-//! Vector channel — `rulite.vector_search`, exact NearestK
+//! Vector channel — the `vector_search` operation, exact NearestK
 //! over a registered graph's embedding column (module
 //! boundary: vector channel; see `super` for the shared
 //! registry/helpers).
@@ -16,7 +16,7 @@ impl McpServer {
     // Vector channel
     // -------------------------------------------------------------
 
-    /// `rulite.vector_search` — exact nearest neighbours over the
+    /// the `vector_search` operation — exact nearest neighbours over the
     /// graph's embedding column (native exact path, the F2 oracle),
     /// optionally filtered to node kinds (filter-then-search).
     pub fn vector_search(
