@@ -779,6 +779,78 @@ fn main() {
         println!("Q20 PASS pinned epoch {} stable while multi-table commit published epoch {}", pinned.epoch(), now.epoch());
     }
 
+    // ================= F5 gates (Q21–Q23) — pruning & membership =================
+    {
+        use rulite_engine::{filter_agg_pruned, ColumnZoneMap, PrunePred, SparsePkIndex, TablePruning, TileBloom};
+        // Layout clustered by CATEGORY (a non-amount, non-arena-0-style
+        // filter column): rows sorted by category, payloads permuted.
+        let mut order: Vec<usize> = (0..ds.n).collect();
+        order.sort_by(|&a, &b| ds.category[a].partial_cmp(&ds.category[b]).unwrap().then(a.cmp(&b)));
+        let pick = |col: &[f64]| order.iter().map(|&i| col[i]).collect::<Vec<f64>>();
+        let (ccat, camt, cid) = (pick(&ds.category), pick(&ds.amount), pick(&ds.id));
+
+        // Q21 generalised zone maps: filter on category (col 1) and on
+        // id-range, clustered + random layouts, pruned == unpruned == SQLite.
+        let (sq21_cnt, sq21_sum) = sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_pk WHERE category = 7", &[]);
+        for (label, fcol, vcol) in [("clustered-by-category", &ccat, &camt), ("random layout", &ds.category, &ds.amount)] {
+            let zm = ColumnZoneMap::build(fcol);
+            let (c_on, s_on, st) = filter_agg_pruned(fcol, vcol, PrunePred::Eq(7.0), Some(&zm), true);
+            let (c_off, s_off, _) = filter_agg_pruned(fcol, vcol, PrunePred::Eq(7.0), None, false);
+            assert_eq!((c_on, s_on), (c_off, s_off), "Q21 pruned != unpruned ({label})");
+            assert_eq!((c_on, s_on), (sq21_cnt, sq21_sum), "Q21 pruned != SQLite ({label})");
+            println!("Q21 PASS ({label}) category=7 count={c_on} sum={s_on} exact; tiles skipped {}/{}", st.tiles_skipped, st.tiles_total);
+            if label.starts_with("clustered") {
+                assert!(st.tiles_skipped as f64 / st.tiles_total as f64 > 0.85, "Q21 clustered must skip most tiles");
+            }
+        }
+        // every column gets a zone map (TableZoneMaps via TablePruning zones)
+        let tp = TablePruning::build(&[&ds.id, &ds.category, &ds.amount]);
+        assert_eq!(tp.columns.len(), 3);
+        let (sq21b_cnt, sq21b_sum) = sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_pk WHERE id >= 100000 AND id < 200000", &[]);
+        let (c21b, s21b, _) = filter_agg_pruned(&ds.id, &ds.amount, PrunePred::Range(100_000.0, 200_000.0), Some(&tp.columns[0].zone), true);
+        assert_eq!((c21b, s21b), (sq21b_cnt, sq21b_sum), "Q21 id-range pruned != SQLite");
+        println!("Q21 PASS id-range [100000,200000) via zone map on column 0 of 3-column TablePruning: count={c21b} sum={s21b}");
+        let _ = cid;
+
+        // Q22 sparse PK index: tile bounds == PkIndex binary-search bounds.
+        let sp = SparsePkIndex::build(&pk_index.ids);
+        for (lo, hi) in [(0.0, n as f64), (500_000.0, 501_000.0), (731_947.0, 731_948.0), (999_999.0, 5_000_000.0), (0.5, 999.5), (400_000.0, 400_000.0)] {
+            assert_eq!(sp.range_bounds(&pk_index.ids, lo, hi), pk_index.range_bounds(lo, hi), "Q22 range {lo}..{hi}");
+        }
+        let (sq22_cnt, sq22_sum) = sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_pk WHERE id >= 500000 AND id < 501000", &[]);
+        let (s22, e22) = sp.range_bounds(&pk_index.ids, 500_000.0, 501_000.0);
+        let sum22: f64 = pk_index.amounts[s22..e22].iter().sum();
+        assert_eq!(((e22 - s22) as i64, sum22), (sq22_cnt, sq22_sum), "Q22 sparse-PK slice != SQLite");
+        println!("Q22 PASS sparse PK index: bounds == binary-search bounds on 6 ranges; slice count={sq22_cnt} sum={sq22_sum} exact vs SQLite (tiles for range: {:?})", sp.tile_bounds(500_000.0, 501_000.0));
+
+        // Q23 bloom membership at 1M rows: present keys always found;
+        // missing keys (in-domain non-integers, certainly absent)
+        // answered from bloom alone (0 column bytes) in >=99% of cases.
+        let t_bloom = Instant::now();
+        let bloom_amt = TileBloom::build(&ds.amount);
+        println!("F5 bloom over amount: {} tiles, {} bytes, built in {:?}", bloom_amt.tiles(), bloom_amt.memory_bytes(), t_bloom.elapsed());
+        for i in (0..ds.n).step_by(9_973) {
+            let r = tp.exists(2, &ds.amount, ds.amount[i]);
+            assert!(r.present, "Q23 false negative for present amount {}", ds.amount[i]);
+        }
+        let mut rng = SplitMix64(0xB100_0000_0001);
+        let trials = 2_000usize;
+        let mut zero_byte = 0usize;
+        let mut fp_tiles = 0usize;
+        for _ in 0..trials {
+            let missing = (1 + rng.next_u64() % 10_000) as f64 + 0.5;
+            let sq: i64 = conn.query_row("SELECT COUNT(*) FROM events_pk WHERE amount = ?1", params![missing], |r| r.get(0)).expect("sqlite missing check");
+            assert_eq!(sq, 0, "Q23 trial key must be missing in SQLite too");
+            let r = rulite_engine::exists_via_bloom(&ds.amount, &bloom_amt, missing);
+            assert!(!r.present, "Q23 bloom path must never invent a row");
+            fp_tiles += r.bloom_positive_tiles;
+            if r.column_bytes_read == 0 { zero_byte += 1; }
+        }
+        let rate = zero_byte as f64 / trials as f64;
+        println!("Q23 PASS bloom existence at 1M rows: {zero_byte}/{trials} missing keys answered with 0 column bytes read ({:.2}%), false-positive tiles total={fp_tiles}", 100.0 * rate);
+        assert!(rate >= 0.99, "Q23 acceptance: >=99% bloom-only negatives, got {rate}");
+    }
+
     // ======================= timing =======================
     println!("\n## timings (median; warmup 3; rul includes per-run verify)");
 
@@ -849,6 +921,38 @@ fn main() {
     add("Q2c-diag SUM only, clustered", "rul Tier2 single-core + zonemap", median_time(21, || {
         std::hint::black_box(run_scalar_zm(&p2s, &inp2c, &zm_amount_clustered));
     }));
+
+    // F5 diagnostics: generalised zone map on a NON-amount filter
+    // column (category), layout clustered by category — the case the
+    // arena-0 rul zonemap cannot express. Plus bloom existence.
+    {
+        use rulite_engine::{exists_via_bloom, filter_agg_pruned, ColumnZoneMap, PrunePred, TileBloom};
+        let mut order: Vec<usize> = (0..ds.n).collect();
+        order.sort_by(|&a, &b| ds.category[a].partial_cmp(&ds.category[b]).unwrap().then(a.cmp(&b)));
+        let ccat: Vec<f64> = order.iter().map(|&i| ds.category[i]).collect();
+        let camt: Vec<f64> = order.iter().map(|&i| ds.amount[i]).collect();
+        let zm_cat = ColumnZoneMap::build(&ccat);
+        let zm_cat_random = ColumnZoneMap::build(&ds.category);
+        let bloom_amt = TileBloom::build(&ds.amount);
+        add("Q21-diag filter cat=7 clustered-by-category", "rul-sqlite glue scan (no pruning)", median_time(21, || {
+            std::hint::black_box(filter_agg_pruned(&ccat, &camt, PrunePred::Eq(7.0), None, false));
+        }));
+        add("Q21-diag filter cat=7 clustered-by-category", "rul-sqlite glue + generalised zone map (any column)", median_time(21, || {
+            std::hint::black_box(filter_agg_pruned(&ccat, &camt, PrunePred::Eq(7.0), Some(&zm_cat), true));
+        }));
+        add("Q21-diag filter cat=7 random layout", "rul-sqlite glue scan (no pruning)", median_time(21, || {
+            std::hint::black_box(filter_agg_pruned(&ds.category, &ds.amount, PrunePred::Eq(7.0), None, false));
+        }));
+        add("Q21-diag filter cat=7 random layout", "rul-sqlite glue + generalised zone map (any column)", median_time(21, || {
+            std::hint::black_box(filter_agg_pruned(&ds.category, &ds.amount, PrunePred::Eq(7.0), Some(&zm_cat_random), true));
+        }));
+        add("Q23-diag bloom existence, missing key", "rul-sqlite bloom only (0 column bytes)", median_time(51, || {
+            std::hint::black_box(exists_via_bloom(&ds.amount, &bloom_amt, 4242.5));
+        }));
+        add("Q23-diag bloom existence, missing key", "rul-sqlite full scan (reference)", median_time(21, || {
+            std::hint::black_box(ds.amount.iter().any(|&v| v == 4242.5));
+        }));
+    }
 
     add("Q3 PK range 1000 rows", "SQLite (B-tree index)", median_time(51, || {
         std::hint::black_box(sqlite_count_sum(&conn, "SELECT COUNT(*), SUM(amount) FROM events_pk WHERE id >= ?1 AND id < ?2", &[&(range_lo as i64), &(range_hi as i64)]));

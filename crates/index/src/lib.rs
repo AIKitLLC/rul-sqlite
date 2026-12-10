@@ -24,6 +24,12 @@
 //! 16 MB per 1M rows, plus the sort permutation. Read-only, PK-only,
 //! RAM-resident; category is not indexed.
 
+pub mod pruning;
+pub use pruning::{
+    exists_via_bloom, filter_agg_pruned, ColumnPruning, ColumnZoneMap, ExistenceResult, PrunePred,
+    PruneStats, SparsePkIndex, TablePruning, TableZoneMaps, TileBloom, BLOOM_BITS, BLOOM_K, TILE,
+};
+
 use std::time::Duration;
 
 use rulite_columns::Dataset;

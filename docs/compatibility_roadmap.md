@@ -225,6 +225,44 @@ Acceptance: Q2c-style clustered filter ≥ the current zonemap numbers
 on non-arena-0 columns too; point-existence check on a missing key
 answers from bloom filters alone (0 column bytes read) in ≥99% of
 negative cases at 1M rows.
+**Phase 6 status (2026-12-09): SHIPPED** — `pruning` module in
+rulite-index, re-exported via rulite-engine: (a) `ColumnZoneMap` /
+`TableZoneMaps` — per-tile (1024-row) min/max for EVERY column, used
+by the glue filter-agg scan (`filter_agg_pruned`) regardless of arena
+position; (b) `SparsePkIndex` — per-tile min/max over the sorted PK,
+tile bounds by binary search over tile extrema, row bounds by binary
+search inside edge tiles only; measured honestly: `PkIndex` binary
+search still dominates it for point/range on the sorted array itself
+(Q3-v2/Q4-v2 unchanged) — the sparse index's value is tile-granular
+skipping for scan-shaped paths over PK-sorted data; (c) `TileBloom`
+— per-tile bloom filters (65,536 bits/tile, k=7 double hashing,
+~8 MiB per 1M rows) with `exists_via_bloom` returning an
+`ExistenceResult` whose `column_bytes_read` counter ASSERTS the
+0-bytes property. Acceptance measured at 1M rows (harness Q21–Q23):
+(a) clustered-by-category filter (category = the filtered column,
+NOT amount/arena-0): 915/977 tiles skipped, glue scan 1.167 ms →
+82 µs (14.2×) same-session; the rul arena-0 zonemap diag remains
+faster in absolute terms (213 µs → 4 µs) because it is a predicated
+rul kernel over a ~1%-selective filter, while the glue path scans
+the 62 surviving tiles row-by-row — skip behaviour generalises,
+kernel speed is rul's; (c) 2,000/2,000 missing keys (in-domain
+non-integers, verified absent in SQLite) answered with 0 column
+bytes read = 100.00% ≥ 99% target, 0 false-positive tiles observed;
+present keys never missed (no false negatives, by construction +
+gate). Correctness: pruned == unpruned == SQLite in Q21/Q22/Q23,
+plus crate-level adversarial tests (tile-boundary values, all-equal
+tiles, single-row tiles, empty column, clustered + random layouts)
+asserting metadata never changes results. Metadata is in-RAM,
+built at load time by the caller (`TablePruning::build` over a
+dataset's or snapshot's columns); persisting it in the L4 manifest
+is NOT part of this phase. Upstream gap note: rul-lang #68 item 4
+(zone-map generality) is CONFIRMED and extended — what the engine
+would need to expose for the rul-kernel path to prune on any column
+is per-column (not arena-0-only) tile min/max inputs to
+`execute_tier2_with_zonemap`, i.e. a zone map keyed by arena index
+plus a predicate-to-arena binding, so masked-reduce programs over
+non-arena-0 filter columns can skip tiles inside rul itself; until
+then generalised pruning lives in glue, as here.
 
 **F8 — Frame optimiser: pushdown + pre-verified plan cache**
 (Polars/DataFusion predicate & projection pushdown; Postgres planner,
@@ -389,5 +427,6 @@ epoch (test asserts).
 | L1 dictionary TEXT | done (Phase 2, 2026-12-09) | TEXT equality/IN/GROUP BY/point ✅ exact vs SQLite on 1M rows (harness Q11–Q14) + bench-crate edge tests (empty string, unicode, duplicate-heavy, missing values); LIKE/substring/collation/case-insensitive = typed UNSUPPORTED; sqllogictest statement counting deferred to L3 (no SQL frontend yet) |
 | L2 hash JOIN | done (Phase 3, 2026-12-09) | Inner equi-join (one key pair) ✅ exact vs SQLite on 1M rows (harness Q15–Q17) + bench-crate edge tests (cross-product pair multiset, one-side-only keys, empty sides); aggregates COUNT/SUM/MIN/MAX/AVG + GROUP BY over joined rows from either side ✅; outer/cross/multi-way/non-equality = out of scope by design |
 | L3 SQL parser subset | done (Phase 5, 2026-12-09) | SQL subset ✅ exact vs SQLite: self-built suite 228/228 positive statements (aggregates, numeric+TEXT filters, GROUP BY numeric/TEXT/multi-column, inner equi-join incl. fan-out, ORDER BY/LIMIT, DISTINCT, empty-table/empty-selection edges) + 24/24 out-of-subset statements returning typed UNSUPPORTED; sqllogictest corpus run still separately gated on Tony's confirmation (subset-applicable counting discharged: 228 applicable / 228 passed) |
+| F5 pruning & membership | done (Phase 6, 2026-12-09) | Generalised zone maps on any column ✅ (harness Q21: clustered-by-category 915/977 tiles skipped, 1.167 ms → 82 µs glue), sparse PK index ✅ (Q22: bounds identical to binary-search bounds, exact vs SQLite), per-tile bloom filters ✅ (Q23: 2000/2000 missing keys at 1M rows answered with 0 column bytes read, 100% ≥ 99% target; no false negatives); pruned == unpruned == SQLite on all gates + adversarial crate tests |
 | F7 data interchange | done (Phase 6, 2026-12-09) | CSV/JSONL ingest ✅ (row-numbered errors; JSONL missing field = error), Arrow IPC file-format import/export ✅ 1M-row round-trip bit-exact incl. TEXT dictionaries, Parquet import+export ✅ fixture aggregate exact vs SQLite; ingest via normal store writer path only |
 | L4 persistence/transactions | done (Phase 4, 2026-12-09) (file-format compat = separate Tony decision, still not implied) | Persistence ✅ (manifest + crash-safe epoch commits, kill -9 20/20), transactions 🟡 atomic epoch commits (no rollback API), CRUD C ✅ (DDL + batch append), U/D ✅ via snapshot-rebuild commits exact vs SQLite (harness Q18–Q20 + bench-crate scripted tests); FK existence checked at commit |
