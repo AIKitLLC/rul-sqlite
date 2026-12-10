@@ -597,6 +597,107 @@ fn stats_json(r: &Report) -> String {
 /// data, so ARCADE consumers see the cost next to the numbers.
 /// V = nodes, E = edges, M = modules, K = edge kinds (4),
 /// D = embedding dim, F = BFS frontier, H = BFS hops.
+
+/// Summary-mode report JSON (#108 P5): the full report's
+/// headline blocks (summary / modules / coupling / stats /
+/// complexity / provenance) plus only the TOP 50 nodes by
+/// total degree, instead of the full per-node fan table and
+/// SCC membership lists. At 100k nodes the full report is
+/// tens of MB — past what an MCP text payload should carry;
+/// the summary stays in the tens-of-KB range while keeping
+/// every number it does carry identical to the full report's.
+/// Deterministic: top-fans ordered by (total degree desc,
+/// node id asc), the report's own canonical orders elsewhere.
+pub fn report_summary_json_rul(host: &mut RulHost, g: &CodeGraph) -> Result<String, String> {
+    use crate::arcade::{by_kind_json, esc};
+    let report = build_report_rul_fast(host, g)?;
+    let sm = &report.summary;
+    let mut out = String::with_capacity(16_384);
+    out.push_str("{\n\"mode\":\"summary\",\n\"summary\":{");
+    out.push_str(&format!(
+        "\"nodes\":{},\"edges\":{},\"edges_by_kind\":",
+        sm.nodes, sm.edges
+    ));
+    by_kind_json(&sm.edges_by_kind, &mut out);
+    out.push_str(&format!(
+        ",\"modules\":{},\"scc_count\":{},\"largest_scc_size\":{},\"largest_scc_pct\":{:.2},\"self_loop_count\":{}}}",
+        sm.modules, sm.scc_count, sm.largest_scc_size, sm.largest_scc_pct, sm.self_loop_count
+    ));
+    out.push_str(",\n\"modules\":[");
+    for (i, m) in report.modules.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"module\":");
+        esc(&m.module, &mut out);
+        out.push_str(&format!(
+            ",\"nodes\":{},\"afferent\":{},\"efferent\":{},\"instability\":{:.4}}}",
+            m.nodes, m.afferent, m.efferent, m.instability
+        ));
+    }
+    out.push_str("],\n\"coupling\":[");
+    for (i, c) in report.coupling.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"from\":");
+        esc(&c.from, &mut out);
+        out.push_str(",\"to\":");
+        esc(&c.to, &mut out);
+        out.push_str(",\"by_kind\":");
+        by_kind_json(&c.by_kind, &mut out);
+        out.push_str(&format!(",\"total\":{}}}", c.total));
+    }
+    // top-50 fans by total degree
+    let mut fans: Vec<&crate::arcade::NodeFan> = report.node_fans.iter().collect();
+    fans.sort_by(|a, b| {
+        (b.fan_in + b.fan_out)
+            .cmp(&(a.fan_in + a.fan_out))
+            .then(a.node.cmp(&b.node))
+    });
+    fans.truncate(50);
+    out.push_str("],\n\"top_fans\":[");
+    for (i, f) in fans.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("{{\"node\":{},\"name\":", f.node));
+        esc(&f.name, &mut out);
+        out.push_str(",\"kind\":");
+        esc(&f.kind, &mut out);
+        out.push_str(",\"path\":");
+        esc(&f.path, &mut out);
+        out.push_str(",\"module\":");
+        esc(&f.module, &mut out);
+        out.push_str(&format!(
+            ",\"fan_in\":{},\"fan_out\":{},\"fan_in_by_kind\":",
+            f.fan_in, f.fan_out
+        ));
+        by_kind_json(&f.fan_in_by_kind, &mut out);
+        out.push_str(",\"fan_out_by_kind\":");
+        by_kind_json(&f.fan_out_by_kind, &mut out);
+        out.push('}');
+    }
+    out.push_str(&format!("],\n\"node_fans_total\":{}", report.node_fans.len()));
+    let mut sizes: Vec<usize> = report.sccs.iter().map(|c| c.nodes.len()).collect();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    out.push_str(",\n\"scc_sizes\":[");
+    for (i, sz) in sizes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&sz.to_string());
+    }
+    out.push_str("],\n\"stats\":");
+    out.push_str(&stats_json(&report));
+    out.push_str(",\n\"complexity\":");
+    out.push_str(COMPLEXITY_JSON);
+    out.push_str(",\n\"provenance\":");
+    out.push_str(PROVENANCE_JSON);
+    out.push_str("\n}\n");
+    Ok(out)
+}
+
 const COMPLEXITY_JSON: &str = "{\
 \"fan_in_out\":{\"time\":\"O(E) grouped\",\"space\":\"O(V*K)\",\"note\":\"one grouped pass per family via the rul CAS intrinsic when the dense-group precondition holds (<=65536 groups); fallback O(V*K*E) per-group Rul count programs\"},\
 \"coupling\":{\"time\":\"O(E) grouped\",\"space\":\"O(M^2*K)\",\"note\":\"packed-key grouped passes; fallback one Rul count run per ordered module pair O(M^2*K*E)\"},\

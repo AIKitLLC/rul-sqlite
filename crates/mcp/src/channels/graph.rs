@@ -162,6 +162,16 @@ impl McpServer {
         self.with_graph(handle, |e| report_json_rul(&mut e.host, &e.graph))
     }
 
+    /// the `arcade_report` operation with `mode="summary"`
+    /// (#108 P5): headline blocks + top-50 fans only — the full
+    /// report's per-node table is tens of MB at 100k nodes, past
+    /// what an MCP text payload should carry.
+    pub fn arcade_report_summary(&self, handle: &str) -> Result<String, String> {
+        self.with_graph(handle, |e| {
+            rulite_codegraph::rul_host::report_summary_json_rul(&mut e.host, &e.graph)
+        })
+    }
+
     /// the `arcade_delta` operation — the ARCADE delta between
     /// two ingested graphs (base/head handles): only the changed
     /// metrics (summary counters, added/removed nodes, fan

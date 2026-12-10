@@ -242,8 +242,14 @@ pub fn catalog() -> Vec<OpDef> {
         OpDef {
             name: "arcade_report",
             channel: "graph",
-            description: "Graph channel: the ARCADE metrics report (fan-in/out, module coupling, SCC, stats + complexity + provenance blocks) for an ingested graph, computed by the Rul port. Text content is the byte-canonical report JSON.",
-            properties: vec![("handle", str_prop("graph handle from the graph_ingest operation"))],
+            description: "Graph channel: the ARCADE metrics report (fan-in/out, module coupling, SCC, stats + complexity + provenance blocks) for an ingested graph, computed by the Rul port. mode=summary returns headline blocks + top-50 fans only (the full per-node table is tens of MB at 100k nodes). Text content is the byte-canonical report JSON.",
+            properties: vec![
+                ("handle", str_prop("graph handle from the graph_ingest operation")),
+                (
+                    "mode",
+                    str_prop("full (default, byte-canonical) or summary (headline blocks + top-50 fans)"),
+                ),
+            ],
             required: &["handle"],
         },
         OpDef {
@@ -547,7 +553,13 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
         }
         "arcade_report" => {
             let handle = channels::arg_str(args, "handle")?;
-            let report = server.arcade_report(handle)?;
+            let summary_mode =
+                args.get("mode").and_then(Value::as_str) == Some("summary");
+            let report = if summary_mode {
+                server.arcade_report_summary(handle)?
+            } else {
+                server.arcade_report(handle)?
+            };
             Dispatch::Verbatim {
                 structured: json::obj(vec![
                     ("handle", Value::Str(handle.to_string())),
