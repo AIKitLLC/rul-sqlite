@@ -25,7 +25,7 @@ pub use rulite_frames::{Agg, Frame, Pred, Query, COL_CITY, COL_STATUS};
 pub use rulite_index::{build_code_index, build_pk_index, CodeIndex};
 pub use rulite_index::{tokenize as fts_tokenize, FtsIndex, MatchMode, TextMatch};
 pub use rulite_columns::{VectorColumn, VectorError};
-pub use rulite_index::{nearest_k, NearestK, Neighbor, VectorMetric};
+pub use rulite_index::{nearest_k, HnswIndex, HnswParams, IvfIndex, IvfParams, NearestK, Neighbor, VectorMetric};
 pub use rulite_index::{
     exists_via_bloom, filter_agg_pruned, ColumnPruning, ColumnZoneMap, ExistenceResult, PrunePred,
     PruneStats, SparsePkIndex, TablePruning, TableZoneMaps, TileBloom,

@@ -117,7 +117,7 @@ impl Ord for Cand {
 
 /// Distance between one stored row and the query, per the
 /// normative definitions in the module docs.
-fn distance(metric: Metric, row: &[f32], query: &[f32]) -> f64 {
+pub(crate) fn distance(metric: Metric, row: &[f32], query: &[f32]) -> f64 {
     match metric {
         Metric::L2Squared => {
             let mut acc = 0.0f64;
@@ -145,7 +145,7 @@ fn distance(metric: Metric, row: &[f32], query: &[f32]) -> f64 {
     }
 }
 
-fn validate(col: &VectorColumn, q: &NearestK) -> Result<(), VectorError> {
+pub(crate) fn validate(col: &VectorColumn, q: &NearestK) -> Result<(), VectorError> {
     if q.query.len() != col.dim() {
         return Err(VectorError::DimMismatch { expected: col.dim(), got: q.query.len() });
     }
@@ -170,7 +170,7 @@ fn validate(col: &VectorColumn, q: &NearestK) -> Result<(), VectorError> {
 /// Top-k over an explicit candidate row iterator (single pass,
 /// bounded heap). The shared core of the unfiltered, filtered and
 /// chunked paths.
-fn topk<'a>(col: &VectorColumn, query: &[f32], metric: Metric, k: usize, rows: impl Iterator<Item = u32>) -> Vec<Neighbor> {
+pub(crate) fn topk<'a>(col: &VectorColumn, query: &[f32], metric: Metric, k: usize, rows: impl Iterator<Item = u32>) -> Vec<Neighbor> {
     if k == 0 {
         return Vec::new();
     }
