@@ -23,9 +23,17 @@ impl McpServer {
 
     /// the `graph_ingest` operation — ingest a Rust repo directory into a
     /// code graph and register it under a fresh handle.
-    pub fn graph_ingest(&self, path: &str) -> Result<Value, String> {
-        let graph =
-            ingest_dir(Path::new(path)).map_err(|e| format!("ingest {path:?}: {e}"))?;
+    pub fn graph_ingest(&self, path: &str, lang: &str) -> Result<Value, String> {
+        let graph = match lang {
+            "rust" => ingest_dir(Path::new(path)),
+            "ts" => rulite_codegraph::ingest_ts::ingest_ts_dir(Path::new(path)),
+            other => {
+                return Err(format!(
+                    "graph_ingest: unknown lang {other:?} (expected \"rust\" or \"ts\")"
+                ))
+            }
+        }
+        .map_err(|e| format!("ingest {path:?}: {e}"))?;
         let nodes = graph.node_count();
         let edges = graph.edge_count();
         let by_kind: Vec<Value> = [
@@ -152,6 +160,24 @@ impl McpServer {
     /// string so callers get the byte-canonical form.
     pub fn arcade_report(&self, handle: &str) -> Result<String, String> {
         self.with_graph(handle, |e| report_json_rul(&mut e.host, &e.graph))
+    }
+
+    /// the `arcade_delta` operation — the ARCADE delta between
+    /// two ingested graphs (base/head handles): only the changed
+    /// metrics (summary counters, added/removed nodes, fan
+    /// movers, coupling and module changes, added/removed
+    /// SCCs). Reports are built through the same Rul path as
+    /// `arcade_report`; the delta itself is
+    /// `rulite_codegraph::delta` (identity by path::name, so
+    /// id shifts between ingests do not leak into the result).
+    pub fn arcade_delta(&self, base: &str, head: &str) -> Result<String, String> {
+        let base_report = self.with_graph(base, |e| {
+            rulite_codegraph::rul_host::build_report_rul_fast(&mut e.host, &e.graph)
+        })?;
+        let head_report = self.with_graph(head, |e| {
+            rulite_codegraph::rul_host::build_report_rul_fast(&mut e.host, &e.graph)
+        })?;
+        Ok(rulite_codegraph::delta::delta_json(&base_report, &head_report))
     }
 
     /// the `graph_lookup` operation — find nodes by id, by exact name, or

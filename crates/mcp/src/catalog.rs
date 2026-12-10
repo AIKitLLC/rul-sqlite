@@ -190,8 +190,11 @@ pub fn catalog() -> Vec<OpDef> {
         OpDef {
             name: "graph_ingest",
             channel: "graph",
-            description: "Graph channel: ingest a Rust repo directory into a code graph (rulite-codegraph). Returns a handle naming the immutable graph + its ingest epoch.",
-            properties: vec![("path", str_prop("path to a Rust repo directory"))],
+            description: "Graph channel: ingest a repo directory into a code graph (rulite-codegraph). lang selects the frontend: rust (default, .rs) or ts (.ts/.tsx, name-based resolution). Returns a handle naming the immutable graph + its ingest epoch.",
+            properties: vec![
+                ("path", str_prop("path to a repo directory")),
+                ("lang", str_prop("ingest frontend: rust | ts (default rust)")),
+            ],
             required: &["path"],
         },
         OpDef {
@@ -242,6 +245,16 @@ pub fn catalog() -> Vec<OpDef> {
             description: "Graph channel: the ARCADE metrics report (fan-in/out, module coupling, SCC, stats + complexity + provenance blocks) for an ingested graph, computed by the Rul port. Text content is the byte-canonical report JSON.",
             properties: vec![("handle", str_prop("graph handle from the graph_ingest operation"))],
             required: &["handle"],
+        },
+        OpDef {
+            name: "arcade_delta",
+            channel: "graph",
+            description: "Graph channel: the ARCADE delta between two ingested graphs (base/head handles) — only changed metrics: summary counters, added/removed nodes, fan movers, coupling/module changes, added/removed SCCs. Text content is the delta JSON.",
+            properties: vec![
+                ("base", str_prop("base graph handle from the graph_ingest operation")),
+                ("head", str_prop("head graph handle from the graph_ingest operation")),
+            ],
+            required: &["base", "head"],
         },
     ]
 }
@@ -471,7 +484,9 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
         }
         "sql_query" => payload(server.sql_query(channels::arg_str(args, "sql")?)?),
         "graph_ingest" => {
-            payload(server.graph_ingest(channels::arg_str(args, "path")?)?)
+            let path = channels::arg_str(args, "path")?;
+            let lang = args.get("lang").and_then(Value::as_str).unwrap_or("rust");
+            payload(server.graph_ingest(path, lang)?)
         }
         "vector_search" => {
             let handle = channels::arg_str(args, "handle")?;
@@ -541,6 +556,19 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
                 text: report,
             }
         }
+        "arcade_delta" => {
+            let base = channels::arg_str(args, "base")?;
+            let head = channels::arg_str(args, "head")?;
+            let delta = server.arcade_delta(base, head)?;
+            Dispatch::Verbatim {
+                structured: json::obj(vec![
+                    ("base", Value::Str(base.to_string())),
+                    ("head", Value::Str(head.to_string())),
+                    ("delta_json", Value::Str(delta.clone())),
+                ]),
+                text: delta,
+            }
+        }
         other => unreachable!("catalog op {other} has no dispatch arm"),
     })
 }
@@ -589,6 +617,7 @@ mod tests {
                 "graph_expand",
                 "graph_ingest",
                 "graph_lookup",
+                "arcade_delta",
                 "arcade_report",
                 "vector_search"
             ]
@@ -616,7 +645,7 @@ mod tests {
         assert!(r.iter().all(|e| {
             e.get("channel").and_then(Value::as_str) == Some("graph")
         }));
-        assert_eq!(r.len(), 5);
+        assert_eq!(r.len(), 6);
         let r = search("", Some("core"), MAX_SEARCH_RESULTS).unwrap();
         assert_eq!(r.len(), 3);
         // unknown channel is a clean error
