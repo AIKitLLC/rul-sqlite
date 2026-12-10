@@ -297,7 +297,13 @@ pub fn build_program(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Opti
         // no set-membership, group-by or index node) — executed by
         // rulite-kernels / rulite-index.
         Query::CountDistinct { .. } | Query::GroupMulti { .. } | Query::TextInAgg { .. }
-        | Query::TextGroupBy { .. } | Query::TextPoint { .. } => (None, None),
+        | Query::TextGroupBy { .. } | Query::TextPoint { .. }
+        // F4: approximate shapes are pure glue sketches (rul has no
+        // sketch/approx-reduction opcodes — upstream gap, see the F4
+        // PR); they build NO rul program, exactly like the other
+        // glue shapes above, and are executed by the engine's
+        // approx_* methods, never by run_scalar.
+        | Query::ApproxCountDistinct { .. } | Query::ApproxQuantile { .. } => (None, None),
         Query::MultiFilterAgg { .. } => unreachable!("handled before the match"),
         Query::PointLookup { target_id } => {
             // rul's columnar engine has NO index. This is a full scan whose

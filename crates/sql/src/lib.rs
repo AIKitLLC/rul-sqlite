@@ -22,6 +22,11 @@
 //!   - projection: column refs, `*`, and aggregates COUNT(*),
 //!     COUNT(col), COUNT(DISTINCT col), SUM/MIN/MAX/AVG(col),
 //!     with optional aliases;
+//!   - F4: `APPROX_COUNT_DISTINCT(col)` — an explicitly-named
+//!     APPROXIMATE aggregate (HyperLogLog estimate, measured <2%
+//!     relative error at 1M rows). It is not part of the exact
+//!     parity suite and never substitutes for COUNT(DISTINCT ...):
+//!     the two names route to different kernels by construction.
 //!   - WHERE: AND-composition of comparisons (=, !=, <>, <, <=, >,
 //!     >=) between a column and a literal, `col IN (literals)`,
 //!     `col BETWEEN a AND b` — on numeric and TEXT columns (TEXT
@@ -57,8 +62,8 @@ use std::collections::{HashMap, HashSet};
 use rulite_columns::TextColumn;
 use rulite_frames::Pred;
 use rulite_kernels::{
-    agg_over_indices, count_distinct, filter_agg_in, filter_agg_multi, gather_f64,
-    hash_join_pairs, AggSet, PredSpec,
+    agg_over_indices, approx_count_distinct, count_distinct, filter_agg_in, filter_agg_multi,
+    gather_f64, hash_join_pairs, AggSet, PredSpec,
 };
 use sqlparser::ast::*;
 use sqlparser::dialect::SQLiteDialect;
@@ -498,6 +503,11 @@ enum AggFn {
     Min,
     Max,
     Avg,
+    /// F4: APPROX_COUNT_DISTINCT(col) — the HyperLogLog ESTIMATE.
+    /// Deliberately a separate variant from Count+distinct: the
+    /// exact `COUNT(DISTINCT col)` path (`count_distinct`) never
+    /// routes here and this variant never routes there.
+    ApproxCountDistinct,
 }
 
 #[derive(Clone, Debug)]
@@ -540,7 +550,11 @@ fn parse_proj_expr(e: &Expr, scope: &Scope) -> Result<Proj> {
                 "MIN" => AggFn::Min,
                 "MAX" => AggFn::Max,
                 "AVG" => AggFn::Avg,
-                _ => return unsupported(format!("function {fname}() (only COUNT/SUM/MIN/MAX/AVG aggregates are in the subset)")),
+                // F4: explicitly-named APPROXIMATE aggregate. The
+                // name itself carries the approximation — there is
+                // no spelling of this that looks exact.
+                "APPROX_COUNT_DISTINCT" => AggFn::ApproxCountDistinct,
+                _ => return unsupported(format!("function {fname}() (only COUNT/SUM/MIN/MAX/AVG and APPROX_COUNT_DISTINCT are in the subset)")),
             };
             if f.over.is_some() {
                 return unsupported(format!("window function {fname}() OVER (...) (window functions are deferred post-L3)"));
@@ -588,7 +602,11 @@ fn parse_proj_expr(e: &Expr, scope: &Scope) -> Result<Proj> {
             if distinct && func != AggFn::Count {
                 return unsupported(format!("{fname}(DISTINCT ...) (only COUNT DISTINCT maps to the Phase-1 kernel)"));
             }
-            if func != AggFn::Count && func != AggFn::Min && func != AggFn::Max && scope.ty(arg) == ColTy::Text {
+            // APPROX_COUNT_DISTINCT over TEXT counts distinct
+            // dictionary codes = distinct strings (the same trick
+            // exact COUNT DISTINCT uses), so it is allowed on TEXT;
+            // SUM/AVG remain numeric-only.
+            if func != AggFn::Count && func != AggFn::Min && func != AggFn::Max && func != AggFn::ApproxCountDistinct && scope.ty(arg) == ColTy::Text {
                 return Err(SqlError::Type(format!("{fname} over a TEXT column (SUM/AVG are numeric-only)")));
             }
             Ok(Proj::Agg { func, arg: Some(arg), distinct })
@@ -635,6 +653,14 @@ fn aggset_value(func: AggFn, set: &AggSet) -> Value {
         AggFn::Min => set.min.map(Value::Num).unwrap_or(Value::Null),
         AggFn::Max => set.max.map(Value::Num).unwrap_or(Value::Null),
         AggFn::Avg => set.avg().map(Value::Num).unwrap_or(Value::Null),
+        // An AggSet carries no sketch state; the approximate path is
+        // handled in agg_for_rows before any AggSet is consulted.
+        // Reaching this arm would mean an approximate result was
+        // about to be fabricated from exact aggregates — refuse
+        // loudly instead (exactness firewall).
+        AggFn::ApproxCountDistinct => {
+            unreachable!("APPROX_COUNT_DISTINCT is computed by the HyperLogLog path in agg_for_rows")
+        }
     }
 }
 
@@ -1182,6 +1208,15 @@ impl SqlDb {
             None => return Ok(Value::Num(rows.len() as f64)), // COUNT(*)
             Some(a) => a,
         };
+        if func == AggFn::ApproxCountDistinct {
+            // F4 exactness firewall: the APPROXIMATE estimate is
+            // computed here, from the gathered values (dictionary
+            // codes for TEXT columns), by the HyperLogLog kernel —
+            // before and instead of every exact path below. It can
+            // never fall through to count_distinct or an AggSet.
+            let values: Vec<f64> = rows.iter().map(|&lr| scope.f64_at(a, lr)).collect();
+            return Ok(Value::Num(approx_count_distinct(&values)));
+        }
         if !distinct {
             if let Some(set) = aggsets.get(&a.col).filter(|_| a.table == 0) {
                 return Ok(aggset_value(func, set));

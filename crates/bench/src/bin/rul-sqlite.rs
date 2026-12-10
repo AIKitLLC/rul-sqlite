@@ -851,6 +851,64 @@ fn main() {
         assert!(rate >= 0.99, "Q23 acceptance: >=99% bloom-only negatives, got {rate}");
     }
 
+    // ================= F4 gates (Q24–Q25) — approximate aggregates =================
+    // APPROXIMATE gates, by design unlike every gate above: the
+    // assertions are the roadmap F4 error BOUNDS (<2% / ≤1%), never
+    // exact equality, and the exact references are SQLite (Q24) and
+    // the exactly sorted column (Q25). Approx results never feed an
+    // exact gate.
+    {
+        // Q24 approx COUNT DISTINCT (HyperLogLog) on amount + category.
+        let sq24_amt: i64 = conn.query_row("SELECT COUNT(DISTINCT amount) FROM events_pk", [], |r| r.get(0)).expect("sqlite q24 amount");
+        let sq24_cat: i64 = conn.query_row("SELECT COUNT(DISTINCT category) FROM events_pk", [], |r| r.get(0)).expect("sqlite q24 category");
+        for (label, col, exact) in [("amount", 2usize, sq24_amt), ("category", 1usize, sq24_cat)] {
+            let est = engine.approx_count_distinct(col);
+            let rel = (est - exact as f64).abs() / exact as f64;
+            println!("Q24 approx-count-distinct {label}: exact={exact} hll_est={est:.1} rel_err={:.4}% (bound <2%)", rel * 100.0);
+            assert!(rel < 0.02, "Q24 {label} rel error {rel} >= 2%");
+        }
+        assert_eq!(engine.approx_count_distinct_sketch(2).state_bytes(), 16_384, "Q24 HLL state must be exactly 16 KiB");
+        println!("Q24 PASS approx-count-distinct within 2% of SQLite exact on amount+category at 1M rows (HLL state 16384 B)");
+
+        // Q25 approx quantiles (t-digest-style) on amount: rank error
+        // vs the exactly sorted column (rank-interval definition —
+        // see rulite_kernels::approx test docs), single-pass AND
+        // merged-halves sketches.
+        let mut sorted_amt = ds.amount.clone();
+        sorted_amt.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let rank_err = |est: f64, q: f64| -> f64 {
+            let lo = sorted_amt.partition_point(|&x| x < est) as f64;
+            let hi = sorted_amt.partition_point(|&x| x <= est) as f64;
+            let target = q * n as f64;
+            let dist = if target < lo { lo - target } else if target > hi { target - hi } else { 0.0 };
+            dist / n as f64
+        };
+        let mut sk = engine.approx_quantile_sketch(2);
+        let mut merged = rulite_engine::QuantileSketch::from_column(&ds.amount[..n / 2]);
+        merged.merge(&rulite_engine::QuantileSketch::from_column(&ds.amount[n / 2..]));
+        for q in [0.5, 0.9, 0.99] {
+            let e1 = sk.quantile(q).unwrap();
+            let err1 = rank_err(e1, q);
+            let e2 = merged.quantile(q).unwrap();
+            let err2 = rank_err(e2, q);
+            println!("Q25 approx-quantile p{}: est={e1:.1} rank_err={:.4}% | merged est={e2:.1} rank_err={:.4}% (bound <=1%)", (q * 100.0) as i64, err1 * 100.0, err2 * 100.0);
+            assert!(err1 <= 0.01, "Q25 p{} rank error {err1} > 1%", q * 100.0);
+            assert!(err2 <= 0.01, "Q25 merged p{} rank error {err2} > 1%", q * 100.0);
+        }
+        let qstate = sk.state_bytes();
+        assert!(qstate <= 16_384, "Q25 sketch state {qstate} > 16 KiB");
+        println!("Q25 PASS approx-quantile p50/p90/p99 rank error <=1% at 1M rows, single-pass and merged (sketch state {qstate} B, {} centroids)", sk.centroid_count());
+
+        // Informational timing (not gated): sketch build over 1M rows.
+        let t_hll = median_time(11, || {
+            std::hint::black_box(engine.approx_count_distinct(2));
+        });
+        let t_q = median_time(11, || {
+            std::hint::black_box(engine.approx_quantile_sketch(2));
+        });
+        println!("F4 sketch build over 1M rows (median): HLL {} | quantile sketch {}", fmt_ms(t_hll), fmt_ms(t_q));
+    }
+
     // ======================= timing =======================
     println!("\n## timings (median; warmup 3; rul includes per-run verify)");
 

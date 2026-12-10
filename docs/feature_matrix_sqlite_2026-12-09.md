@@ -1,4 +1,4 @@
-# rulite vs SQLite — feature matrix (2026-12-09; updated same day for Phase 1, Phase 2/L1, Phase 3/L2, Phase 4/L4, Phase 5/L3, Phase 6/F7 and Phase 6/F5)
+# rulite vs SQLite — feature matrix (2026-12-09; updated same day for Phase 1, Phase 2/L1, Phase 3/L2, Phase 4/L4, Phase 5/L3, Phase 6/F7, Phase 6/F5 and Phase 6/F4)
 
 Status key: ✅ shipped & measured · 🟡 partial / by composition · 📐 designed, not built · ❌ absent.
 Roadmap refs: L1 TEXT-dict, L2 hash JOIN, L3 SQL frontend, L4 persistence/transactions
@@ -36,7 +36,8 @@ F4 approx aggregates, F5 pruning/bloom, F7 ingest/Arrow, F8 plan cache, F9 FTS.
 | JOIN | ✅ all types | ✅ Phase 3 (L2): inner equi-join on one key column pair — glue hash join (build on the smaller side, joined row-index pairs, frame aggregates over gathered columns), exact vs SQLite on 1M rows incl. fan-out with duplicate keys on both sides and one-side-only keys dropped (harness Q15–Q17); outer/cross/multi-way/non-equality joins ❌ (out of L2 scope) |
 | Subqueries / CTE / set ops | ✅ | ❌ → post-L3 |
 | ORDER BY / LIMIT on rows | ✅ | 🟡 Phase 5 (L3): ORDER BY (cols/aliases/ordinals, ASC/DESC) + LIMIT/OFFSET over row, grouped and aggregate SQL output; frame-API group arrays still caller-sorted |
-| DISTINCT | ✅ | ✅ Phase 1: exact COUNT DISTINCT, hash-set glue kernel, exact vs SQLite on category and amount (harness Q8); approx distinct → F4 |
+| DISTINCT | ✅ | ✅ Phase 1: exact COUNT DISTINCT, hash-set glue kernel, exact vs SQLite on category and amount (harness Q8); Phase 6 (F4): APPROXIMATE distinct via HyperLogLog as a separate, explicitly-named shape/function (see next row) — the exact path is unchanged |
+| Approximate aggregates (distinct / quantiles) | ❌ (not in core SQLite) | ✅ Phase 6 (F4): frame shapes `ApproxCountDistinct` (HyperLogLog, p=14, state exactly 16,384 B, merge = register max = union sketch byte-for-byte) and `ApproxQuantile` (t-digest-style centroid sketch, ≤1,000 centroids, state ≤16,016 B, mergeable), plus SQL `APPROX_COUNT_DISTINCT` (separate test, NOT in the 228-statement exact parity suite). Measured at 1M rows (harness Q24/Q25 + kernels tests over 5 distributions): count-distinct rel error ≤0.800% (bound <2%), quantile rank error p50 ≤0.171% / p99 ≤0.012% single-pass and ≤0.368% merged (bound ≤1%). Approximate results are type/name-firewalled from every exact gate |
 | Window functions | ✅ | ❌ deferred post-L3 |
 | Scalar/date/string functions | ✅ large library | ❌ (TEXT equality/IN/GROUP BY/point only via L1 dictionary codes; no string function library) |
 | Full-text search | ✅ FTS5 | ❌ → F9 (after L1) |

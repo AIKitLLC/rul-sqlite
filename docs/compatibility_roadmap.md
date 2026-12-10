@@ -211,6 +211,43 @@ Depends on: nothing (pure glue kernels).
 Acceptance: count-distinct relative error <2% at 1M rows vs the exact
 gate; p50/p99 within 1% rank error on the benchmark dataset; sketch
 state ≤16 KB per column.
+**Phase 6 status (2026-12-09): SHIPPED** — `approx` module in
+rulite-kernels (pure glue, no dependencies), re-exported via
+rulite-engine, with frame shapes `ApproxCountDistinct` /
+`ApproxQuantile` (frame kinds 16/17 — deliberately distinct from the
+exact KIND_COUNT_DISTINCT) and an explicitly-named SQL function
+`APPROX_COUNT_DISTINCT` (kept OUT of the 228-statement exact parity
+suite; separate test). (a) `HyperLogLog`: p = 14, 16,384 one-byte
+registers, serialised state **exactly 16,384 bytes**; splitmix64 over
+canonical f64 bits (same `-0.0` canonicalisation as the exact
+kernel), linear-counting small-range correction; merging is
+register-wise max, so a merged sketch is byte-identical to the
+sketch of the union. (b) `QuantileSketch`: t-digest-style centroid
+sketch, at most 1,000 centroids, scale limit `4n/δ · q(1−q)`
+(δ = 300, retried smaller until the cap fits), serialised state at
+most **16,016 bytes** (9,696 B / 605 centroids on the benchmark
+amount column); merging concatenates centroids and re-runs the
+compression sweep. Acceptance measured at 1M rows (kernels tests +
+harness Q24/Q25), deterministic (fixed hash): HLL relative error vs
+the exact kernel/SQLite — benchmark amount 0.722%, all-distinct 1M
+0.800%, only-16-distinct 0.049%, skewed (90% one value) 0.732%,
+sorted runs 0.761% — all < 2%; quantile rank error (rank-interval
+definition, see the module docs: a duplicated value occupies a rank
+interval, and the error is the distance from q·n to that interval —
+on duplicate-free data this is exactly |rank − q·n|/n) — worst
+single-pass p50 0.171%, p99 0.012% across the five distributions;
+merged-halves sketches meet the same bounds (worst merged p50
+0.368%, all-distinct). Exactness firewall: approximate results are
+produced only by `Approx*`-named types/functions/frame shapes, never
+flow into the exact gates, and the SQL `AggSet` path refuses the
+approx variant outright. Sketch build at 1M rows (harness,
+informational): HLL 3.24 ms, quantile sketch 101.7 ms. Upstream gap
+note: rul has no sketch/approx-reduction opcodes — an upstream
+approx-reduction would look like a pair of mergeable-state
+reductions (a fixed-size state arena per program, a per-element
+update op and a state-merge op), so sketches could run inside
+Tier-2 tiles and compose with masked/filtered programs; until then
+approximate aggregates live in glue, as here.
 
 **F5 — Pruning & membership structures** (ClickHouse partition pruning
 + sparse indexes; Redis-style bloom filters) — I4 E2 F5, score 7.
@@ -427,6 +464,7 @@ epoch (test asserts).
 | L1 dictionary TEXT | done (Phase 2, 2026-12-09) | TEXT equality/IN/GROUP BY/point ✅ exact vs SQLite on 1M rows (harness Q11–Q14) + bench-crate edge tests (empty string, unicode, duplicate-heavy, missing values); LIKE/substring/collation/case-insensitive = typed UNSUPPORTED; sqllogictest statement counting deferred to L3 (no SQL frontend yet) |
 | L2 hash JOIN | done (Phase 3, 2026-12-09) | Inner equi-join (one key pair) ✅ exact vs SQLite on 1M rows (harness Q15–Q17) + bench-crate edge tests (cross-product pair multiset, one-side-only keys, empty sides); aggregates COUNT/SUM/MIN/MAX/AVG + GROUP BY over joined rows from either side ✅; outer/cross/multi-way/non-equality = out of scope by design |
 | L3 SQL parser subset | done (Phase 5, 2026-12-09) | SQL subset ✅ exact vs SQLite: self-built suite 228/228 positive statements (aggregates, numeric+TEXT filters, GROUP BY numeric/TEXT/multi-column, inner equi-join incl. fan-out, ORDER BY/LIMIT, DISTINCT, empty-table/empty-selection edges) + 24/24 out-of-subset statements returning typed UNSUPPORTED; sqllogictest corpus run still separately gated on Tony's confirmation (subset-applicable counting discharged: 228 applicable / 228 passed) |
+| F4 approximate aggregates | done (Phase 6, 2026-12-09) | HyperLogLog approx-count-distinct ✅ (p=14, state exactly 16,384 B; rel error ≤0.800% across 5 distributions at 1M rows vs exact kernel/SQLite, bound <2%; merged sketch byte-identical to union sketch) + t-digest-style quantile sketch ✅ (≤1,000 centroids, state ≤16,016 B; p50/p99 rank error ≤0.171%/0.012% single-pass, ≤0.368% merged, bound ≤1%; harness Q24/Q25); SQL `APPROX_COUNT_DISTINCT` ✅ explicitly-named, separate from the 228-statement exact parity suite |
 | F5 pruning & membership | done (Phase 6, 2026-12-09) | Generalised zone maps on any column ✅ (harness Q21: clustered-by-category 915/977 tiles skipped, 1.167 ms → 82 µs glue), sparse PK index ✅ (Q22: bounds identical to binary-search bounds, exact vs SQLite), per-tile bloom filters ✅ (Q23: 2000/2000 missing keys at 1M rows answered with 0 column bytes read, 100% ≥ 99% target; no false negatives); pruned == unpruned == SQLite on all gates + adversarial crate tests |
 | F7 data interchange | done (Phase 6, 2026-12-09) | CSV/JSONL ingest ✅ (row-numbered errors; JSONL missing field = error), Arrow IPC file-format import/export ✅ 1M-row round-trip bit-exact incl. TEXT dictionaries, Parquet import+export ✅ fixture aggregate exact vs SQLite; ingest via normal store writer path only |
 | L4 persistence/transactions | done (Phase 4, 2026-12-09) (file-format compat = separate Tony decision, still not implied) | Persistence ✅ (manifest + crash-safe epoch commits, kill -9 20/20), transactions 🟡 atomic epoch commits (no rollback API), CRUD C ✅ (DDL + batch append), U/D ✅ via snapshot-rebuild commits exact vs SQLite (harness Q18–Q20 + bench-crate scripted tests); FK existence checked at commit |

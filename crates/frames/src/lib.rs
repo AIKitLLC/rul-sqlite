@@ -60,6 +60,15 @@ pub const KIND_TEXT_GROUP: u8 = 14;
 /// L1: point lookup by text key (filter_col = the text column,
 /// threshold = the resolved dictionary code; code-index lookup).
 pub const KIND_TEXT_POINT: u8 = 15;
+/// F4: APPROXIMATE count distinct over one column (HyperLogLog glue
+/// kernel). The result is an ESTIMATE — this kind is deliberately
+/// distinct from KIND_COUNT_DISTINCT (exact) so an approximate
+/// result can never be mistaken for, or returned as, an exact one.
+pub const KIND_APPROX_COUNT_DISTINCT: u8 = 16;
+/// F4: APPROXIMATE quantile over one column (t-digest-style glue
+/// sketch; threshold = the quantile q in [0, 1]). Approximate only,
+/// like KIND_APPROX_COUNT_DISTINCT.
+pub const KIND_APPROX_QUANTILE: u8 = 17;
 
 /// Dataset column indices used by the frame conventions. The benchmark
 /// dataset has exactly three columns; filter/group shapes always take
@@ -200,6 +209,15 @@ pub enum Query {
     /// L1: point lookup by text key: the rows carrying `code` on
     /// `text_col`, via the code index (no scan).
     TextPoint { text_col: usize, code: f64 },
+    /// F4: APPROXIMATE COUNT DISTINCT over one column (HyperLogLog
+    /// glue kernel in rulite-kernels::approx). The result is an
+    /// estimate with a measured error bound — it is NOT the exact
+    /// [`Query::CountDistinct`] and must never be fed into an
+    /// exact-equality check.
+    ApproxCountDistinct { col: usize },
+    /// F4: APPROXIMATE quantile `q` (in [0, 1]) over one column
+    /// (t-digest-style glue sketch). Estimate only, as above.
+    ApproxQuantile { col: usize, q: f64 },
 }
 
 /// One 16-byte query frame. See the crate docs for the byte layout.
@@ -404,6 +422,22 @@ impl Query {
                 threshold: *code,
                 aux: 0.0,
             }],
+            Query::ApproxCountDistinct { col } => vec![Frame {
+                kind: KIND_APPROX_COUNT_DISTINCT,
+                value_col: *col as u8,
+                filter_col: 0,
+                pred: Pred::Eq.code(),
+                threshold: 0.0,
+                aux: 0.0,
+            }],
+            Query::ApproxQuantile { col, q } => vec![Frame {
+                kind: KIND_APPROX_QUANTILE,
+                value_col: *col as u8,
+                filter_col: 0,
+                pred: Pred::Eq.code(),
+                threshold: *q,
+                aux: 0.0,
+            }],
         }
     }
 
@@ -493,6 +527,16 @@ impl Query {
                 text_col: f.filter_col as usize,
                 code: f.threshold,
             }),
+            KIND_APPROX_COUNT_DISTINCT if frames.len() == 1 => {
+                Some(Query::ApproxCountDistinct { col: f.value_col as usize })
+            }
+            KIND_APPROX_QUANTILE if frames.len() == 1 => {
+                // q outside [0, 1] is malformed, never a query.
+                if !(0.0..=1.0).contains(&f.threshold) {
+                    return None;
+                }
+                Some(Query::ApproxQuantile { col: f.value_col as usize, q: f.threshold })
+            }
             _ => None,
         }
     }
@@ -546,6 +590,9 @@ pub fn layout(q: &Query) -> Vec<usize> {
         | Query::TextPoint { text_col, .. } => {
             if *text_col == COL_AMOUNT { vec![COL_AMOUNT] } else { vec![*text_col, COL_AMOUNT] }
         }
+        // F4 approximate shapes read exactly one column (glue only;
+        // there is no rul program for them — see rul-adapter).
+        Query::ApproxCountDistinct { col } | Query::ApproxQuantile { col, .. } => vec![*col],
     }
 }
 
@@ -597,6 +644,25 @@ mod tests {
         roundtrip(Query::TextInAgg { text_col: COL_CITY, codes: vec![], agg: Agg::Count });
         roundtrip(Query::TextGroupBy { text_col: COL_CITY });
         roundtrip(Query::TextPoint { text_col: COL_STATUS, code: 7.0 });
+        // F4 approximate shapes (kind codes distinct from the exact ones)
+        roundtrip(Query::ApproxCountDistinct { col: 2 });
+        roundtrip(Query::ApproxQuantile { col: 2, q: 0.99 });
+        roundtrip(Query::ApproxQuantile { col: 0, q: 0.5 });
+    }
+
+    #[test]
+    fn f4_approx_frames_are_not_exact_frames() {
+        // The exactness firewall at the wire level: approximate kinds
+        // differ from KIND_COUNT_DISTINCT, and a malformed quantile
+        // (q outside [0,1]) does not decode.
+        let approx = Query::ApproxCountDistinct { col: 2 }.encode();
+        assert_eq!(approx[0].kind, KIND_APPROX_COUNT_DISTINCT);
+        assert_ne!(approx[0].kind, KIND_COUNT_DISTINCT);
+        let mut bad = Query::ApproxQuantile { col: 2, q: 0.5 }.encode();
+        bad[0].threshold = 1.5;
+        assert_eq!(Query::decode(&bad), None);
+        assert_eq!(layout(&Query::ApproxQuantile { col: 2, q: 0.99 }), vec![2]);
+        assert_eq!(layout(&Query::ApproxCountDistinct { col: 1 }), vec![1]);
     }
 
     #[test]

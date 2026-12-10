@@ -11,6 +11,16 @@
 //! the result. That is what makes the threaded variant below exact,
 //! not approximate.
 
+/// F4 approximate aggregates (HyperLogLog + t-digest-style quantile
+/// sketch). Everything in this module is APPROXIMATE by design and
+/// firewalled from the exact kernels below — see `approx` module docs.
+pub mod approx;
+
+pub use approx::{
+    approx_count_distinct, approx_quantile, HyperLogLog, QuantileSketch, HLL_PRECISION,
+    HLL_REGISTERS, HLL_STATE_BYTES, TDIGEST_MAX_CENTROIDS, TDIGEST_MAX_STATE_BYTES,
+};
+
 /// The group-by category column as u8 codes, built once by the caller
 /// (outside timing). Group keys must be integer-valued in 0..16.
 pub fn categories_u8(category: &[f64]) -> Vec<u8> {
