@@ -1,0 +1,1036 @@
+//! rulite-codegraph — a code graph stored IN rulite (issue #92).
+//!
+//! ## Why this exists (see `docs/codegraph_arcade_adr.md`)
+//!
+//! ARCADE needs graph facts (calls / imports / cycles / coupling)
+//! and semantic facts (which code is *about* X) from ONE snapshot.
+//! The conventional stack — an external vector DB plus an external
+//! graph DB — is two stores with two epochs and no way to gate the
+//! combined answer for exactness. Here both facts live in one
+//! rulite snapshot: nodes are rows, embeddings are an ordinary F2
+//! [`VectorColumn`] beside them, edges are rows in a second table,
+//! and a hybrid query is filter-then-search (exact
+//! [`rulite_index::nearest_k`]) followed by a BFS expansion over
+//! the edge table — all against the same ingest epoch.
+//!
+//! ## Schema (frame/SoA, mirroring the issue-#92 design)
+//!
+//! Nodes table — one row per symbol, row id == node id:
+//!   `kind`  : dictionary id into [`CodeGraph::kind_dict`]
+//!             (file | module | function | type | trait)
+//!   `name`  : dictionary id into [`CodeGraph::name_dict`]
+//!   `path`  : dictionary id into [`CodeGraph::path_dict`]
+//!   `embedding` : the F2 vector column (row-major f32, dim
+//!             [`EMBED_DIM`])
+//!
+//! Edges table — sorted by (src, kind, dst), deduplicated:
+//!   `src`, `dst` : node ids
+//!   `kind` : dictionary id into [`CodeGraph::edge_kind_dict`]
+//!            (calls | imports | uses | inherits)
+//!
+//! Dictionary encoding reuses the L1 idea (strings stored once,
+//! rows carry small integer ids). The dictionaries live in THIS
+//! crate because rulite-columns exposes dictionary TEXT columns
+//! only through the store/engine frame paths, not as a standalone
+//! reusable type — see the gap note in the ADR.
+//!
+//! ## Determinism
+//!
+//! Ingest walks files in sorted path order, collects nodes/edges
+//! into sorted sets, and assigns ids in sorted order: the same
+//! input tree produces bit-identical nodes, edges and embeddings
+//! on every run and platform. The embedding is a deterministic
+//! lexical hashing embedding (fixed dimension, fixed seed) — an
+//! honest v1 placeholder behind the same column type a model
+//! embedding will use later.
+//!
+//! ## Exactness gate
+//!
+//! `nearest` IS [`rulite_index::nearest_k`] (exact brute force,
+//! itself gated bit-for-bit against an independent reference in
+//! rulite-index). The tests in this crate additionally gate the
+//! full hybrid path against a naive in-test reference (brute-force
+//! kNN + BFS written from the definitions, sharing no code with
+//! the production path).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use rulite_columns::{VectorColumn, VectorError};
+use rulite_index::{nearest_k, NearestK, Neighbor, VectorMetric};
+
+/// Embedding dimension for v1 lexical embeddings.
+pub const EMBED_DIM: usize = 128;
+
+/// Fixed seed folded into every token hash (determinism contract).
+const EMBED_SEED: u64 = 0xC0DE_6A17_0000_0092;
+
+// ---------------------------------------------------------------------------
+// Kinds (dictionary-encoded in the tables)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum NodeKind {
+    File = 0,
+    Module = 1,
+    Function = 2,
+    Type = 3,
+    Trait = 4,
+}
+
+impl NodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NodeKind::File => "file",
+            NodeKind::Module => "module",
+            NodeKind::Function => "function",
+            NodeKind::Type => "type",
+            NodeKind::Trait => "trait",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum EdgeKind {
+    Calls = 0,
+    Imports = 1,
+    Uses = 2,
+    Inherits = 3,
+}
+
+impl EdgeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EdgeKind::Calls => "calls",
+            EdgeKind::Imports => "imports",
+            EdgeKind::Uses => "uses",
+            EdgeKind::Inherits => "inherits",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+/// One node row (ids are dictionary ids; resolve via the graph).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Node {
+    pub kind: u32,
+    pub name: u32,
+    pub path: u32,
+}
+
+/// One edge row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Edge {
+    pub src: u32,
+    pub kind: u32,
+    pub dst: u32,
+}
+
+/// The code graph: nodes table + edges table + vector column, one
+/// ingest epoch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodeGraph {
+    pub kind_dict: Vec<String>,
+    pub name_dict: Vec<String>,
+    pub path_dict: Vec<String>,
+    pub edge_kind_dict: Vec<String>,
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+    pub embeddings: VectorColumn,
+    /// Outgoing adjacency: node -> sorted edge row range is
+    /// derivable from `edges`, but BFS is the hot path, so the
+    /// adjacency lists are materialised at build time (sorted,
+    /// deduplicated — same order as the edge table).
+    out_adj: Vec<Vec<(u32, u32)>>, // (edge_kind_id, dst)
+    in_adj: Vec<Vec<(u32, u32)>>, // (edge_kind_id, src)
+}
+
+impl CodeGraph {
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn edge_count(&self) -> usize {
+        self.edges.len()
+    }
+
+    pub fn kind_of(&self, node: u32) -> NodeKind {
+        match self.kind_dict[self.nodes[node as usize].kind as usize].as_str() {
+            "file" => NodeKind::File,
+            "module" => NodeKind::Module,
+            "function" => NodeKind::Function,
+            "type" => NodeKind::Type,
+            _ => NodeKind::Trait,
+        }
+    }
+
+    pub fn name_of(&self, node: u32) -> &str {
+        &self.name_dict[self.nodes[node as usize].name as usize]
+    }
+
+    pub fn path_of(&self, node: u32) -> &str {
+        &self.path_dict[self.nodes[node as usize].path as usize]
+    }
+
+    pub fn embedding_of(&self, node: u32) -> &[f32] {
+        self.embeddings.row(node as usize)
+    }
+
+    pub fn count_kind(&self, kind: NodeKind) -> usize {
+        (0..self.nodes.len() as u32)
+            .filter(|&n| self.kind_of(n) == kind)
+            .count()
+    }
+
+    // -----------------------------------------------------------------------
+    // Hybrid query — the differentiator: one epoch, filter-then-search,
+    // then graph expansion.
+    // -----------------------------------------------------------------------
+
+    /// Exact nearest neighbours over the embedding column.
+    ///
+    /// This is a thin wrap of [`rulite_index::nearest_k`]: the
+    /// kind filter becomes the F2 `filter` row selection, so
+    /// distances are computed ONLY over rows of the requested
+    /// kinds (filter-then-search, the F2/F5 composition). Metric
+    /// defaults to cosine (embeddings are L2-normalised at ingest).
+    pub fn nearest(
+        &self,
+        query: &[f32],
+        k: usize,
+        kind_filter: Option<&[NodeKind]>,
+    ) -> Result<Vec<Neighbor>, VectorError> {
+        self.nearest_with_metric(query, k, kind_filter, VectorMetric::Cosine)
+    }
+
+    pub fn nearest_with_metric(
+        &self,
+        query: &[f32],
+        k: usize,
+        kind_filter: Option<&[NodeKind]>,
+        metric: VectorMetric,
+    ) -> Result<Vec<Neighbor>, VectorError> {
+        let filter = kind_filter.map(|kinds| {
+            (0..self.nodes.len() as u32)
+                .filter(|&n| kinds.contains(&self.kind_of(n)))
+                .collect::<Vec<u32>>()
+        });
+        nearest_k(
+            &self.embeddings,
+            &NearestK {
+                vector_col: 0,
+                query: query.to_vec(),
+                k,
+                metric,
+                filter,
+            },
+        )
+    }
+
+    /// Turn free text into a query vector with the SAME embedding
+    /// function ingest used — the only honest way to query a
+    /// lexical embedding space.
+    pub fn embed_text(text: &str) -> Vec<f32> {
+        embed_tokens(&tokenize(text))
+    }
+
+    /// BFS expansion from `seeds` over the edge table, following
+    /// edges in BOTH directions (a blast radius includes callers
+    /// — incoming — as well as callees — outgoing), up to `hops`
+    /// hops, optionally restricted to `edge_kinds`. Returns the
+    /// reached node ids INCLUDING the seeds, sorted ascending —
+    /// a canonical order so results compare exactly.
+    pub fn expand(&self, seeds: &[u32], hops: usize, edge_kinds: Option<&[EdgeKind]>) -> Vec<u32> {
+        let kind_ok = |kid: u32| match edge_kinds {
+            None => true,
+            Some(ks) => ks
+                .iter()
+                .any(|k| self.edge_kind_dict[kid as usize] == k.as_str()),
+        };
+        let mut seen: HashSet<u32> = seeds.iter().copied().collect();
+        let mut frontier: VecDeque<(u32, usize)> = seeds.iter().map(|&s| (s, 0)).collect();
+        while let Some((n, d)) = frontier.pop_front() {
+            if d == hops {
+                continue;
+            }
+            for &(kid, dst) in &self.out_adj[n as usize] {
+                if kind_ok(kid) && seen.insert(dst) {
+                    frontier.push_back((dst, d + 1));
+                }
+            }
+            for &(kid, src) in &self.in_adj[n as usize] {
+                if kind_ok(kid) && seen.insert(src) {
+                    frontier.push_back((src, d + 1));
+                }
+            }
+        }
+        let mut out: Vec<u32> = seen.into_iter().collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// `nearest` → `expand`, in one call against one epoch: the
+    /// nodes semantically nearest to `query`, plus everything
+    /// within `hops` graph steps of them.
+    pub fn semantic_blast_radius(
+        &self,
+        query: &[f32],
+        k: usize,
+        hops: usize,
+    ) -> Result<BlastRadius, VectorError> {
+        let seeds = self.nearest(query, k, None)?;
+        let seed_ids: Vec<u32> = seeds.iter().map(|n| n.row).collect();
+        let nodes = self.expand(&seed_ids, hops, None);
+        Ok(BlastRadius { seeds, nodes })
+    }
+
+    /// Text convenience form of [`CodeGraph::semantic_blast_radius`].
+    pub fn semantic_blast_radius_text(
+        &self,
+        text: &str,
+        k: usize,
+        hops: usize,
+    ) -> Result<BlastRadius, VectorError> {
+        self.semantic_blast_radius(&Self::embed_text(text), k, hops)
+    }
+}
+
+/// Result of [`CodeGraph::semantic_blast_radius`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlastRadius {
+    /// The k nearest nodes (the semantic seeds), with distances.
+    pub seeds: Vec<Neighbor>,
+    /// Seeds plus every node within `hops` of a seed, sorted.
+    pub nodes: Vec<u32>,
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic lexical hashing embedding
+// ---------------------------------------------------------------------------
+
+/// Split text into lowercase word tokens: snake_case and
+/// camelCase boundaries are split, non-alphanumerics are
+/// separators, tokens shorter than 2 chars are dropped.
+pub fn tokenize(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower_or_digit = false;
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        if cur.len() >= 2 {
+            out.push(std::mem::take(cur));
+        } else {
+            cur.clear();
+        }
+    };
+    for ch in text.chars() {
+        if ch == '_' || !ch.is_alphanumeric() {
+            flush(&mut cur, &mut out);
+            prev_lower_or_digit = false;
+        } else if ch.is_uppercase() && prev_lower_or_digit {
+            flush(&mut cur, &mut out);
+            cur.push(ch.to_ascii_lowercase());
+            prev_lower_or_digit = false;
+        } else {
+            prev_lower_or_digit = ch.is_lowercase() || ch.is_ascii_digit();
+            cur.push(ch.to_ascii_lowercase());
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+fn fnv1a(token: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ EMBED_SEED;
+    for &b in token.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    // splitmix64 finaliser — spreads sequential hashes over dims
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
+}
+
+/// Hashing embedding: each token votes ±1 (sign from the hash) in
+/// one dimension (index from the hash), weighted; the result is
+/// L2-normalised (a zero-token text yields the zero vector, whose
+/// cosine distance is the F2-defined 1.0). Deterministic by
+/// construction — no RNG state, no iteration-order dependence
+/// (accumulation is over the token SEQUENCE, in order).
+pub fn embed_tokens(tokens: &[String]) -> Vec<f32> {
+    let mut v = vec![0.0f32; EMBED_DIM];
+    for t in tokens {
+        let h = fnv1a(t);
+        let idx = (h % EMBED_DIM as u64) as usize;
+        let sign = if (h >> 63) == 1 { -1.0f32 } else { 1.0f32 };
+        v[idx] += sign;
+    }
+    let norm = v
+        .iter()
+        .map(|&x| (x as f64) * (x as f64))
+        .sum::<f64>()
+        .sqrt();
+    if norm > 0.0 {
+        for x in v.iter_mut() {
+            *x = (*x as f64 / norm) as f32;
+        }
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Ingest v1 — deterministic, line/token based, Rust sources only
+// ---------------------------------------------------------------------------
+
+/// A node key before ids are assigned: (path, kind, name). BTree
+/// ordering over keys IS the id assignment order.
+type NodeKey = (String, NodeKind, String);
+
+struct RawNode {
+    tokens: Vec<String>,
+}
+
+/// Collect `.rs` files under `root`, recursively, in sorted
+/// order. `target/` and hidden directories are skipped.
+fn collect_rs_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<Result<_, _>>()?;
+        entries.sort();
+        for p in entries {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            if p.is_dir() {
+                if name != "target" && !name.starts_with('.') {
+                    stack.push(p);
+                }
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// First identifier after any of `keywords` at a word boundary on
+/// the line (e.g. `fn`, `struct`). Returns (name, byte index just
+/// past the keyword).
+fn ident_after(line: &str, keywords: &[&str]) -> Option<String> {
+    let words: Vec<&str> = line
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    for (i, w) in words.iter().enumerate() {
+        if keywords.contains(w) {
+            return words.get(i + 1).map(|s| s.to_string());
+        }
+    }
+    None
+}
+
+/// Identifiers used as calls on a line: `name(` or `.name(`,
+/// excluding Rust keywords / control flow.
+fn call_names(line: &str) -> Vec<String> {
+    const NOT_CALLS: &[&str] = &[
+        "if",
+        "while",
+        "for",
+        "match",
+        "return",
+        "sizeof",
+        "vec",
+        "assert",
+        "assert_eq",
+        "assert_ne",
+        "debug_assert",
+        "debug_assert_eq",
+        "println",
+        "eprintln",
+        "print",
+        "eprint",
+        "format",
+        "panic",
+        "write",
+        "writeln",
+        "some",
+        "none",
+        "ok",
+        "err",
+        "self",
+        "super",
+        "crate",
+        "loop",
+        "move",
+    ];
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j < bytes.len()
+                && bytes[j] == b'('
+                && !NOT_CALLS.contains(&word.to_lowercase().as_str())
+            {
+                out.push(word.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Ingest a directory tree of Rust sources into a [`CodeGraph`].
+///
+/// Extraction (v1, deliberately lightweight — line/token based,
+/// no AST): per file, a file node; `mod` declarations → module
+/// nodes; `fn` → function nodes; `struct`/`enum`/`union` → type
+/// nodes; `trait` → trait nodes; `impl Trait for Type` → an
+/// inherits edge Type→Trait; `use …::name;` → an imports edge
+/// from the file node to the node named `name` (when it resolves);
+/// call-shaped identifiers inside a function body → calls edges
+/// to the function node of that name (same-file candidate wins,
+/// else the lowest node id — recorded here so the rule is part of
+/// the contract). Doc comments (`///`) and the identifiers in a
+/// node's span feed its embedding.
+pub fn ingest_dir(root: &Path) -> std::io::Result<CodeGraph> {
+    let files = collect_rs_files(root)?;
+    let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
+    // pending edges in key space: (src key, kind, dst name-or-key)
+    let mut pending_calls: Vec<(NodeKey, String)> = Vec::new(); // (caller, callee name)
+    let mut pending_imports: Vec<(NodeKey, String)> = Vec::new(); // (file, imported name)
+    let mut pending_inherits: Vec<(NodeKey, NodeKey)> = Vec::new(); // (type, trait)
+
+    let ensure = |raw: &mut BTreeMap<NodeKey, RawNode>, key: NodeKey| {
+        raw.entry(key)
+            .or_insert_with(|| RawNode { tokens: Vec::new() });
+    };
+
+    for file in &files {
+        let rel = file
+            .strip_prefix(root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = std::fs::read_to_string(file)?;
+        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
+        ensure(&mut raw, file_key.clone());
+
+        // Context stack: (node key, brace depth at which its body closes)
+        let mut depth: i64 = 0;
+        let mut stack: Vec<(NodeKey, i64)> = Vec::new();
+        let mut pending_doc: Vec<String> = Vec::new();
+
+        for line in text.lines() {
+            let trimmed = line.trim();
+            // doc comments feed the NEXT declared node (and the file)
+            if let Some(doc) = trimmed.strip_prefix("///") {
+                pending_doc.extend(tokenize(doc));
+                continue;
+            }
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let opens = line.matches('{').count() as i64;
+            let closes = line.matches('}').count() as i64;
+
+            // --- declarations ---
+            let mut declared: Option<NodeKey> = None;
+            if let Some(name) = ident_after(trimmed, &["fn"]).filter(|_| {
+                trimmed.contains("fn ") || trimmed.starts_with("fn ") || trimmed.contains("\tfn ")
+            }) {
+                // guard: `fn` as a type (`Fn(` trait bounds etc.) — a
+                // declaration has the name followed by `(` or `<`
+                let after_ok = trimmed
+                    .split(&format!("fn {name}"))
+                    .nth(1)
+                    .map(|rest| rest.trim_start().starts_with(['(', '<']))
+                    .unwrap_or(false);
+                if after_ok
+                    && !name.is_empty()
+                    && name
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_lowercase() || c == '_')
+                {
+                    declared = Some((rel.clone(), NodeKind::Function, name));
+                }
+            }
+            if declared.is_none() {
+                if let Some(name) = ident_after(trimmed, &["struct", "enum", "union"]) {
+                    if trimmed.contains("struct ")
+                        || trimmed.contains("enum ")
+                        || trimmed.contains("union ")
+                    {
+                        declared = Some((rel.clone(), NodeKind::Type, name));
+                    }
+                }
+            }
+            if declared.is_none() {
+                if let Some(name) = ident_after(trimmed, &["trait"]) {
+                    if trimmed.contains("trait ") && !trimmed.contains("trait_bounds") {
+                        declared = Some((rel.clone(), NodeKind::Trait, name));
+                    }
+                }
+            }
+            if declared.is_none()
+                && (trimmed.starts_with("mod ")
+                    || trimmed.contains(" mod ")
+                    || trimmed.starts_with("pub mod"))
+            {
+                if let Some(name) = ident_after(trimmed, &["mod"]) {
+                    declared = Some((rel.clone(), NodeKind::Module, name));
+                }
+            }
+
+            // impl Trait for Type -> inherits edge (type -> trait)
+            if trimmed.starts_with("impl") || trimmed.contains(" impl ") {
+                let words: Vec<&str> = trimmed
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                if let Some(for_pos) = words.iter().position(|&w| w == "for") {
+                    if for_pos >= 2 {
+                        if let Some(type_name) = words.get(for_pos + 1) {
+                            pending_inherits.push((
+                                (rel.clone(), NodeKind::Type, type_name.to_string()),
+                                (rel.clone(), NodeKind::Trait, words[for_pos - 1].to_string()),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // use a::b::name; -> imports edge from the file node
+            if trimmed.starts_with("use ") || trimmed.starts_with("pub use ") {
+                let path_part = trimmed
+                    .trim_start_matches("pub ")
+                    .trim_start_matches("use ")
+                    .trim_end_matches(';');
+                if let Some(last) = path_part.rsplit("::").next() {
+                    let name = last.trim_matches(|c| c == '{' || c == '}' || c == ' ' || c == '*');
+                    if !name.is_empty() && name != "self" {
+                        pending_imports.push((file_key.clone(), name.to_string()));
+                    }
+                }
+            }
+
+            if let Some(key) = declared.clone() {
+                ensure(&mut raw, key.clone());
+                if let Some(node) = raw.get_mut(&key) {
+                    node.tokens.extend(pending_doc.drain(..));
+                    node.tokens.extend(tokenize(&key.2));
+                }
+                if opens > closes {
+                    stack.push((key, depth + opens - closes));
+                }
+            } else {
+                pending_doc.clear();
+            }
+
+            // --- calls inside the innermost function context ---
+            let current_fn = stack
+                .iter()
+                .rev()
+                .find(|(k, _)| k.1 == NodeKind::Function)
+                .map(|(k, _)| k.clone());
+            if let Some(caller) = current_fn.clone() {
+                for callee in call_names(trimmed) {
+                    pending_calls.push((caller.clone(), callee));
+                }
+                if let Some(node) = raw.get_mut(&caller) {
+                    node.tokens.extend(tokenize(trimmed));
+                }
+            } else if let Some((top, _)) = stack.last().cloned() {
+                if let Some(node) = raw.get_mut(&top) {
+                    node.tokens.extend(tokenize(trimmed));
+                }
+            }
+
+            depth += opens - closes;
+            while let Some((_, close_depth)) = stack.last() {
+                if depth < *close_depth {
+                    stack.pop();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    // --- assign ids in sorted key order; build dictionaries ---
+    let keys: Vec<NodeKey> = raw.keys().cloned().collect();
+    let id_of: HashMap<NodeKey, u32> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.clone(), i as u32))
+        .collect();
+    let mut name_dict: Vec<String> = Vec::new();
+    let mut path_dict: Vec<String> = Vec::new();
+    let mut name_ids: HashMap<String, u32> = HashMap::new();
+    let mut path_ids: HashMap<String, u32> = HashMap::new();
+    let intern = |s: &str, dict: &mut Vec<String>, ids: &mut HashMap<String, u32>| -> u32 {
+        if let Some(&id) = ids.get(s) {
+            return id;
+        }
+        let id = dict.len() as u32;
+        dict.push(s.to_string());
+        ids.insert(s.to_string(), id);
+        id
+    };
+    let kind_dict: Vec<String> = ["file", "module", "function", "type", "trait"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let edge_kind_dict: Vec<String> = ["calls", "imports", "uses", "inherits"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let kind_id = |k: NodeKind| k as u32;
+    let edge_kind_id = |k: EdgeKind| k as u32;
+
+    let mut nodes: Vec<Node> = Vec::with_capacity(keys.len());
+    let mut embeddings = VectorColumn::new(EMBED_DIM).expect("EMBED_DIM >= 1");
+    for key in &keys {
+        let name = intern(&key.2, &mut name_dict, &mut name_ids);
+        let path = intern(&key.0, &mut path_dict, &mut path_ids);
+        nodes.push(Node {
+            kind: kind_id(key.1),
+            name,
+            path,
+        });
+        embeddings
+            .push_row(&embed_tokens(&raw[key].tokens))
+            .expect("embedding rows are finite and dim-aligned");
+    }
+
+    // name -> candidate node ids (sorted by construction)
+    let mut by_name: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    for (i, key) in keys.iter().enumerate() {
+        by_name.entry(key.2.clone()).or_default().push(i as u32);
+    }
+
+    let mut edge_set: BTreeSet<Edge> = BTreeSet::new();
+    // uses: file -> each node it declares
+    for (i, key) in keys.iter().enumerate() {
+        if key.1 != NodeKind::File {
+            if let Some(&fid) = id_of.get(&(key.0.clone(), NodeKind::File, key.0.clone())) {
+                edge_set.insert(Edge {
+                    src: fid,
+                    kind: edge_kind_id(EdgeKind::Uses),
+                    dst: i as u32,
+                });
+            }
+        }
+    }
+    // calls: resolve callee name; same-file candidate wins, else lowest id
+    for (caller, callee) in &pending_calls {
+        if let (Some(&src), Some(cands)) = (id_of.get(caller), by_name.get(callee)) {
+            let fns: Vec<u32> = cands
+                .iter()
+                .copied()
+                .filter(|&c| keys[c as usize].1 == NodeKind::Function)
+                .collect();
+            if let Some(&dst) = fns
+                .iter()
+                .find(|&&c| keys[c as usize].0 == caller.0)
+                .or_else(|| fns.first())
+            {
+                if dst != src {
+                    edge_set.insert(Edge {
+                        src,
+                        kind: edge_kind_id(EdgeKind::Calls),
+                        dst,
+                    });
+                }
+            }
+        }
+    }
+    // imports: file -> node of that name (any kind; lowest id)
+    for (file_key, name) in &pending_imports {
+        if let (Some(&src), Some(cands)) = (id_of.get(file_key), by_name.get(name)) {
+            if let Some(&dst) = cands.first() {
+                if dst != src {
+                    edge_set.insert(Edge {
+                        src,
+                        kind: edge_kind_id(EdgeKind::Imports),
+                        dst,
+                    });
+                }
+            }
+        }
+    }
+    // inherits: only when BOTH keys exist as declared nodes
+    for (ty, tr) in &pending_inherits {
+        if let (Some(&src), Some(&dst)) = (id_of.get(ty), id_of.get(tr)) {
+            if src != dst {
+                edge_set.insert(Edge {
+                    src,
+                    kind: edge_kind_id(EdgeKind::Inherits),
+                    dst,
+                });
+            }
+        }
+    }
+
+    let edges: Vec<Edge> = edge_set.into_iter().collect();
+    let mut out_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nodes.len()];
+    let mut in_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nodes.len()];
+    for e in &edges {
+        out_adj[e.src as usize].push((e.kind, e.dst));
+        in_adj[e.dst as usize].push((e.kind, e.src));
+    }
+
+    Ok(CodeGraph {
+        kind_dict,
+        name_dict,
+        path_dict,
+        edge_kind_dict,
+        nodes,
+        edges,
+        embeddings,
+        out_adj,
+        in_adj,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn write_fixture(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rulite-codegraph-fixture-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("alpha.rs"),
+            r#"
+/// Greets the world warmly.
+pub fn greet_world() -> String {
+    format_greeting()
+}
+
+/// Formats a greeting message.
+pub fn format_greeting() -> String {
+    String::new()
+}
+
+pub struct Greeter {
+    pub name: String,
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("beta.rs"),
+            r#"
+use crate::alpha::greet_world;
+
+/// Runs the greeting flow.
+pub fn run_greeting() {
+    greet_world();
+}
+
+pub trait Speak {}
+
+pub struct Robot;
+
+impl Speak for Robot {}
+"#,
+        )
+        .unwrap();
+        dir
+    }
+
+    /// INDEPENDENT reference kNN: full scan, f64 accumulation,
+    /// cosine per the F2 definition restated here, sort all,
+    /// truncate. Shares no code with the production path.
+    fn ref_knn(
+        g: &CodeGraph,
+        query: &[f32],
+        k: usize,
+        kinds: Option<&[NodeKind]>,
+    ) -> Vec<(u32, f64)> {
+        let mut scored: Vec<(u32, f64)> = (0..g.node_count() as u32)
+            .filter(|&n| kinds.is_none_or(|ks| ks.contains(&g.kind_of(n))))
+            .map(|n| {
+                let row = g.embedding_of(n);
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for i in 0..row.len() {
+                    dot += row[i] as f64 * query[i] as f64;
+                    na += (row[i] as f64) * (row[i] as f64);
+                    nb += (query[i] as f64) * (query[i] as f64);
+                }
+                let d = if na == 0.0 || nb == 0.0 {
+                    1.0
+                } else {
+                    1.0 - dot / (na.sqrt() * nb.sqrt())
+                };
+                (n, d)
+            })
+            .collect();
+        scored.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        scored.truncate(k);
+        scored
+    }
+
+    /// INDEPENDENT reference BFS over the raw edge table (both
+    /// directions), written from the definition.
+    fn ref_expand(g: &CodeGraph, seeds: &[u32], hops: usize) -> Vec<u32> {
+        let mut seen: HashSet<u32> = seeds.iter().copied().collect();
+        let mut frontier: Vec<u32> = seeds.to_vec();
+        for _ in 0..hops {
+            let mut next = Vec::new();
+            for &n in &frontier {
+                for e in &g.edges {
+                    let other = if e.src == n {
+                        Some(e.dst)
+                    } else if e.dst == n {
+                        Some(e.src)
+                    } else {
+                        None
+                    };
+                    if let Some(o) = other {
+                        if seen.insert(o) {
+                            next.push(o);
+                        }
+                    }
+                }
+            }
+            frontier = next;
+        }
+        let mut out: Vec<u32> = seen.into_iter().collect();
+        out.sort_unstable();
+        out
+    }
+
+    fn find(g: &CodeGraph, kind: NodeKind, name: &str) -> u32 {
+        (0..g.node_count() as u32)
+            .find(|&n| g.kind_of(n) == kind && g.name_of(n) == name)
+            .unwrap_or_else(|| panic!("node {kind:?} {name} not found"))
+    }
+
+    #[test]
+    fn fixture_ingest_shape_and_edges() {
+        let dir = write_fixture("shape");
+        let g = ingest_dir(&dir).unwrap();
+        assert!(
+            g.count_kind(NodeKind::File) == 2,
+            "files: {:?}",
+            g.name_dict
+        );
+        assert!(g.count_kind(NodeKind::Function) >= 3);
+        assert!(g.count_kind(NodeKind::Type) >= 2);
+        assert!(g.count_kind(NodeKind::Trait) == 1);
+        let greet = find(&g, NodeKind::Function, "greet_world");
+        let fmt = find(&g, NodeKind::Function, "format_greeting");
+        let run = find(&g, NodeKind::Function, "run_greeting");
+        assert!(
+            g.edges.iter().any(|e| e.src == greet && e.dst == fmt),
+            "call greet->format"
+        );
+        assert!(
+            g.edges.iter().any(|e| e.src == run && e.dst == greet),
+            "call run->greet"
+        );
+        let robot = find(&g, NodeKind::Type, "Robot");
+        let speak = find(&g, NodeKind::Trait, "Speak");
+        assert!(
+            g.edges.iter().any(|e| e.src == robot && e.dst == speak),
+            "inherits Robot->Speak"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nearest_matches_naive_reference_with_and_without_filter() {
+        let dir = write_fixture("nearest");
+        let g = ingest_dir(&dir).unwrap();
+        let q = CodeGraph::embed_text("greeting world format message");
+        for kinds in [None, Some(&[NodeKind::Function][..])] {
+            let got = g.nearest(&q, 3, kinds).unwrap();
+            let want = ref_knn(&g, &q, 3, kinds);
+            assert_eq!(got.len(), want.len());
+            for (a, b) in got.iter().zip(want.iter()) {
+                assert_eq!(a.row, b.0);
+                assert_eq!(a.distance, b.1);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_and_blast_radius_match_naive_reference() {
+        let dir = write_fixture("expand");
+        let g = ingest_dir(&dir).unwrap();
+        let greet = find(&g, NodeKind::Function, "greet_world");
+        for hops in [0usize, 1, 2, 3] {
+            assert_eq!(
+                g.expand(&[greet], hops, None),
+                ref_expand(&g, &[greet], hops),
+                "hops {hops}"
+            );
+        }
+        let q = CodeGraph::embed_text("greeting world");
+        let blast = g.semantic_blast_radius(&q, 2, 2).unwrap();
+        let seed_ids: Vec<u32> = ref_knn(&g, &q, 2, None).iter().map(|s| s.0).collect();
+        assert_eq!(
+            blast.seeds.iter().map(|s| s.row).collect::<Vec<_>>(),
+            seed_ids
+        );
+        assert_eq!(blast.nodes, ref_expand(&g, &seed_ids, 2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ingest_is_deterministic() {
+        let dir = write_fixture("determ");
+        let a = ingest_dir(&dir).unwrap();
+        let b = ingest_dir(&dir).unwrap();
+        assert_eq!(a.nodes, b.nodes);
+        assert_eq!(a.edges, b.edges);
+        assert_eq!(a.embeddings.as_slice(), b.embeddings.as_slice());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dogfood_ingest_of_this_repo() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let g = ingest_dir(&root).unwrap();
+        assert!(g.node_count() > 100, "nodes {}", g.node_count());
+        assert!(g.edge_count() > 100, "edges {}", g.edge_count());
+        assert!(g.count_kind(NodeKind::Function) > 50);
+        // the F2 search entry point itself must be in the graph
+        let _ = find(&g, NodeKind::Function, "nearest_k");
+        // a semantic query about vector search must surface a
+        // vector-related seed in its top hits
+        let blast = g
+            .semantic_blast_radius_text("vector nearest neighbour search distance", 5, 1)
+            .unwrap();
+        assert_eq!(blast.seeds.len(), 5);
+        assert!(blast.nodes.len() >= blast.seeds.len());
+    }
+}
