@@ -76,16 +76,18 @@
   <a href="https://github.com/AIKitLLC/rul">rul</a> binary language: typed 16-byte query
   <b>frames</b> are translated into verified rul programs and executed by rul's Tier-2 fused
   SIMD engine over structure-of-arrays <code>f64</code> columns — no SQL parsing, no query
-  planner, no per-query front door. SQL, when it lands, is only a frontend that compiles
-  down to the same frames.</p>
+  planner, no per-query front door. A SQL subset frontend (L3, shipped) compiles down to
+  the same frames — frames stay the canonical interface.</p>
 
   <div class="claim">
     “On in-memory, single-table numeric scan and aggregation workloads over 1M rows,
-    rul-sqlite answers pre-compiled frame queries <b>~150–360× faster than SQLite 3.46</b> on
-    full-scan/group-by shapes and <b>~1.2–3.9× faster than DuckDB 2.0's best configuration</b>
-    on the same machine — with exact-equality correctness checks on every query.”
+    rul-sqlite answers pre-compiled frame queries <b>~150× (full-scan COUNT+SUM) to ~347×
+    (GROUP BY) faster than SQLite 3.46</b> and <b>~2.4–4.1× faster than DuckDB 2.0.1's best
+    configuration</b> on the scan/aggregate shapes (Q1/Q2/Q5) on the same machine — with
+    exact-equality correctness checks on every query.”
     <small>Numbers: bench+compare Phase 6 run, 2026-12-19 (run executed 2026-12-09; re-measured after every
-    feature — see the benchmark protocol in the repo).</small>
+    feature — see the benchmark protocol in the repo). Evidence:
+    <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/bench_compare_2026-12-19.md">docs/bench_compare_2026-12-19.md</a>.</small>
     <small>Every qualifier is load-bearing: in-memory · single-table · numeric · scan/aggregation ·
     1M rows · pre-compiled frames (not SQL) · versioned baselines · same machine · correctness-gated.
     Unscoped versions of this claim would be misleading — see the caveats under each table.</small>
@@ -165,8 +167,9 @@ machine — expect them to differ from the server-VM numbers in the tables below
   </div>
   <p class="cap">Honest notes: the JS baseline is a straightforward single-pass loop over the same
   in-memory arrays — a fair same-device comparison for Q1/Q5, not a tuned competitor. The WASM
-  engine rebuilds + re-verifies its rul programs on each call in this build (plan caching is
-  roadmap item F8), so first-call latency is much higher than warm latency; the warmup run absorbs it.
+  engine rebuilds + re-verifies its rul programs on each call in this build (the native
+  engine's pre-verified plan cache shipped with Phase 1 / F8; this WASM build does not use
+  it yet), so first-call latency is much higher than warm latency; the warmup run absorbs it.
   Q3/Q4 use the v2 PK sorted-array index, built once when data is loaded into the engine.</p>
 </div>
 
