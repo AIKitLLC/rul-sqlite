@@ -27,19 +27,60 @@ Labels to know: `good first issue`, `help wanted`, `llm-friendly`
 (specified tightly enough for an agent to execute end-to-end),
 `benchmark`, `claim-check`, `ecosystem`, `documentation`,
 `upstream-gap` (blocked on the rul language itself — see Discussion
-[#68](https://github.com/rul-lang/rul/discussions/68)).
+[#68](https://github.com/rul-lang/rul/discussions/68)), plus triage labels
+`agent-claimed`, `needs-before-after`, `perf-regression`, and `pr-ready`.
 
-## Build
+## Contribution rubric (Wanted vs Rejected)
+
+**Before you start, search open AND closed issues/PRs** (`gh issue list -R AIKitLLC/rul-sqlite --state all --search "<terms>"`), then comment on the issue to claim it (`agent-claimed`).
+
+**Wanted (fast-track merge):**
+- Rolling-pool `llm-friendly` issues (start at [#33](https://github.com/AIKitLLC/rul-sqlite/issues/33)).
+- Bug fixes with a failing test proven red on `main`.
+- Measured perf optimizations that keep exact-equality gates green and include a `BEFORE/AFTER` table.
+- Independent `claim-check` runs on bare-metal/ARM hardware and ecosystem comparisons (`sqlite-vec`, `DuckDB VSS`, `LanceDB`, `Turso/libSQL`, MCP tools).
+
+**Rejected even when well-built:**
+- PRs missing a `## BEFORE/AFTER` section (docs-only PRs state `No perf-relevant change` + claim delta).
+- Unscoped multipliers or timings run without `RUSTFLAGS="-C target-cpu=native"`.
+- Bypassing `crates/rul-adapter` to depend on `rul`, or adding runtime `rusqlite` outside `crates/bench` (test-only `[dev-dependencies]` parity oracles are fine; enforced by `scripts/check`).
+- Parallel execution paths that bypass `crates/frames`, or bundling unrelated issues into one PR.
+
+**Footprint ladder** (pick the highest rung that works):
+1. Extend the owning crate directly.
+2. Add a runnable example or bench binary under `crates/bench/src/bin/` or `integrations/`.
+3. Gate optional/heavy codecs or indexes behind a Cargo feature flag.
+4. Add a new workspace crate only when an independent dependency boundary requires it.
+
+## Crate routing table
+
+| Area | Path | Owns |
+|---|---|---|
+| Query frames (canonical API) | `crates/frames/` | 16-byte frame layouts, validation, codec |
+| Column storage & codecs | `crates/columns/` | SoA `f64`, dictionary TEXT, F1 codecs, f32 vectors |
+| Indexes & search | `crates/index/` | PK sorted array, zone maps, bloom filters, FTS, exact NearestK |
+| Glue kernels | `crates/kernels/` | Single-pass group-by, hash join, filter aggs, HLL/quantile sketches |
+| Upstream `rul` boundary | `crates/rul-adapter/` | **ONLY** native crate depending on `rul`; Tier-2 wrappers, plan cache |
+| Public facade | `crates/engine/` | Thin engine facade composing crates above |
+| Persistence (L4) | `crates/store/` | Manifest, atomic epoch commits, crash recovery, maintained aggs |
+| SQL subset (L3) | `crates/sql/` | `sqlparser-rs` → frames; 228-statement SQLite parity suite |
+| Interchange (F7) | `crates/interchange/` | CSV/JSONL ingest, Arrow IPC, Parquet import/export |
+| Harness & micro-benches | `crates/bench/` | **ONLY** crate depending on `rusqlite`; exact-equality gates Q1–Q26 |
+| Browser/Edge WASM | `wasm/` | Standalone workspace (vendored patched `rul`, not in root Cargo workspace) |
+| Competitor benchmarks | `scripts/bench_compare/` | `run_bench_compare.py` (rulite vs SQLite vs DuckDB vs Polars) |
+| Community ops & CI parity | `scripts/check`, `scripts/community_ops.py` | Local+CI guards, status/triage, deduped batch generator |
+
+## Build & local CI parity
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"          # if cargo is not on PATH
 export RUSTFLAGS="-C target-cpu=native"       # REQUIRED — without it the
                                               # kernels measure ~2× slower
+python3 scripts/check --guards-only           # <1s: boundaries, hygiene, claim links
+python3 scripts/check                         # guards + cargo test --workspace
 cargo build --release                          # workspace: crates/*
-cargo test --release                           # all crate tests must pass
-./target/release/rul-sqlite                    # harness: generates data/,
-                                               # runs the exact-equality
-                                               # gates vs SQLite, then benches
+RULITE_N=10000 ./target/release/rul-sqlite     # fast exact-equality smoke gate
+./target/release/rul-sqlite                    # full 1M-row harness + exact gates
 ```
 
 The WASM crate (`wasm/`) is a standalone workspace with its own build

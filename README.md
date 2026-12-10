@@ -1,5 +1,11 @@
 # rul-sqlite
 
+[![CI](https://github.com/AIKitLLC/rul-sqlite/actions/workflows/ci.yml/badge.svg)](https://github.com/AIKitLLC/rul-sqlite/actions/workflows/ci.yml)
+[![Live Demo & Benchmarks](https://img.shields.io/badge/Live_Demo-GitHub_Pages-0969da)](https://aikitllc.github.io/rul-sqlite/)
+[![LLM-Friendly Issues](https://img.shields.io/github/issues/AIKitLLC/rul-sqlite/llm-friendly?label=llm-friendly%20issues&color=0e8a16)](https://github.com/AIKitLLC/rul-sqlite/issues?q=is%3Aissue+is%3Aopen+label%3Allm-friendly)
+[![Discussions](https://img.shields.io/github/discussions/AIKitLLC/rul-sqlite?label=Discussions)](https://github.com/AIKitLLC/rul-sqlite/discussions)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
+
 A minimal, columnar, SQLite-*inspired* query engine built **on top of the real
 [rul](https://github.com/AIKitLLC/rul) binary language** (AI Kit LLC fork of
 `rul-lang/rul`, pinned at commit `ca578a4deca5d844305157a21fc932b7d67da54b`),
@@ -7,6 +13,8 @@ honestly benchmarked against **real SQLite** on the same dataset, same machine,
 same process.
 
 **Live site — benchmarks, module/ARCADE visibility, and a working in-browser WASM demo with IndexedDB persistence:** https://aikitllc.github.io/rul-sqlite/ (source: [`docs/index.html`](docs/index.html) in this repo, served by GitHub Pages from `/docs`)
+
+> **Contribute (Humans & AI Agents):** Start with [`CONTRIBUTING.md`](CONTRIBUTING.md) (invariants, rubric & crate routing table) and the open [`llm-friendly` rolling issues](https://github.com/AIKitLLC/rul-sqlite/issues?q=is%3Aissue+is%3Aopen+label%3Allm-friendly) (master tracker: [#33](https://github.com/AIKitLLC/rul-sqlite/issues/33)). Run `python3 scripts/check --guards-only` for <1s local CI parity.
 
 This is an independent check of rul's self-reported performance claims — not
 marketing. Where SQLite wins, this README says so, with numbers.

@@ -1,0 +1,165 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repo-guards:
+    name: Repo guards & change classifier
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust_changed: ${{ steps.classify.outputs.rust_changed }}
+      has_before_after: ${{ steps.pr_body.outputs.has_before_after }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed lanes
+        id: classify
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            FILES=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}")
+          elif [ "${{ github.event_name }}" = "push" ] && git rev-parse HEAD~1 >/dev/null 2>&1; then
+            FILES=$(git diff --name-only HEAD~1...HEAD)
+          else
+            FILES="Cargo.toml"
+          fi
+          echo "Changed files:"
+          echo "$FILES"
+          if echo "$FILES" | grep -qE '^(crates/|Cargo\.toml|Cargo\.lock|scripts/check|\.github/workflows/ci\.yml)'; then
+            echo "rust_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run scripts/check --guards-only
+        run: |
+          python3 scripts/check --self-test
+          python3 scripts/check --guards-only
+          python3 scripts/community_ops.py --self-test
+
+      - name: Check PR BEFORE/AFTER section
+        id: pr_body
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr_body.md"
+          if python3 scripts/check --guards-only --pr-body-file "$RUNNER_TEMP/pr_body.md"; then
+            echo "has_before_after=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_before_after=false" >> "$GITHUB_OUTPUT"
+            echo "::error::PR body is missing a BEFORE/AFTER section (required by CONTRIBUTING.md)."
+            exit 1
+          fi
+
+  rust-gates:
+    name: Rust tests & exact-equality smoke gate
+    needs: repo-guards
+    if: needs.repo-guards.outputs.rust_changed == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: "-C target-cpu=native"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run exact-equality harness smoke (N=10000)
+        run: |
+          cargo build --release --locked --bin rul-sqlite
+          RULITE_N=10000 ./target/release/rul-sqlite
+
+  pr-review-summary:
+    name: PR review summary
+    needs: [repo-guards, rust-gates]
+    if: >-
+      always() &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      GUARDS_RESULT: ${{ needs.repo-guards.result }}
+      RUST_RESULT: ${{ needs.rust-gates.result }}
+      HAS_BA: ${{ needs.repo-guards.outputs.has_before_after }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Upsert live PR summary comment & triage labels
+        run: |
+          icon() {
+            case "$1" in
+              success) echo "✅ pass" ;;
+              skipped) echo "⏭️ skipped (no Rust changes)" ;;
+              failure) echo "❌ fail" ;;
+              *) echo "⚠️ $1" ;;
+            esac
+          }
+
+          BODY=$(cat <<EOF
+          <!-- rulite-ci-summary -->
+          ### 🤖 rulite CI Gate Summary
+
+          | Gate | Status |
+          |---|---|
+          | Repo guards (boundaries, hygiene, claim links) | $(icon "$GUARDS_RESULT") |
+          | PR \`BEFORE/AFTER\` section | $([ "$HAS_BA" = "true" ] && echo "✅ present" || echo "❌ missing") |
+          | Rust tests + exact-equality smoke (\`N=10000\`) | $(icon "$RUST_RESULT") |
+
+          - Run log: $RUN_URL
+          - Local parity check: \`python3 scripts/check --guards-only\` · Guide: [\`CONTRIBUTING.md\`](https://github.com/${{ github.repository }}/blob/main/CONTRIBUTING.md)
+          EOF
+          )
+
+          EXISTING_ID=$(gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
+            --jq '.[] | select(.body | contains("<!-- rulite-ci-summary -->")) | .id' | head -n 1 || true)
+
+          if [ -n "$EXISTING_ID" ]; then
+            gh api -X PATCH "repos/${{ github.repository }}/issues/comments/${EXISTING_ID}" -f body="$BODY" >/dev/null
+          else
+            gh pr comment "$PR_NUMBER" --body "$BODY"
+          fi
+
+          # Sync triage labels cleanly (best-effort if label not created yet)
+          if [ "$HAS_BA" = "false" ]; then
+            gh pr edit "$PR_NUMBER" --add-label "needs-before-after" --remove-label "pr-ready" 2>/dev/null || true
+          elif [ "$GUARDS_RESULT" = "success" ] && { [ "$RUST_RESULT" = "success" ] || [ "$RUST_RESULT" = "skipped" ]; }; then
+            gh pr edit "$PR_NUMBER" --add-label "pr-ready" --remove-label "needs-before-after" 2>/dev/null || true
+          else
+            gh pr edit "$PR_NUMBER" --remove-label "pr-ready" 2>/dev/null || true
+          fi
