@@ -909,6 +909,73 @@ fn main() {
         println!("F4 sketch build over 1M rows (median): HLL {} | quantile sketch {}", fmt_ms(t_hll), fmt_ms(t_q));
     }
 
+    // ================= F2 gate (Q26) — exact vector search =================
+    // EXACT gate (unlike Q24/Q25): NearestK results must be
+    // IDENTICAL to an independent reference brute force (full
+    // distance vec + full sort by (distance, row), written here in
+    // the harness) — no SQLite involvement (SQLite has no vector
+    // search). Gated scale is 100k x 128; the roadmap's full
+    // 1M x 128 estimate scale runs once in vector_bench (see the
+    // F2 PR body for both, plus the measured throughput).
+    {
+        use rulite_columns::{gen_embeddings, EMBED_SEED};
+        use rulite_engine::{nearest_k, NearestK, Neighbor, VectorEngine, VectorMetric};
+        let vcol = gen_embeddings(100_000, 128, EMBED_SEED);
+        let vquery = gen_embeddings(1, 128, EMBED_SEED ^ 0x51EED).row(0).to_vec();
+        let reference = |col: &rulite_columns::VectorColumn, query: &[f32], metric: VectorMetric, k: usize, filter: Option<&[u32]>| -> Vec<Neighbor> {
+            let rows: Vec<u32> = match filter {
+                Some(f) => { let mut v = f.to_vec(); v.sort_unstable(); v.dedup(); v }
+                None => (0..col.len() as u32).collect(),
+            };
+            let mut scored: Vec<Neighbor> = rows.iter().map(|&r| {
+                let row = col.row(r as usize);
+                let d = match metric {
+                    VectorMetric::L2Squared => row.iter().zip(query.iter()).map(|(&a, &b)| { let df = a as f64 - b as f64; df * df }).sum(),
+                    VectorMetric::Cosine => {
+                        let mut dot = 0.0f64; let mut na = 0.0f64; let mut nb = 0.0f64;
+                        for i in 0..row.len() { dot += row[i] as f64 * query[i] as f64; na += (row[i] as f64) * (row[i] as f64); nb += (query[i] as f64) * (query[i] as f64); }
+                        if na == 0.0 || nb == 0.0 { 1.0 } else { 1.0 - dot / (na.sqrt() * nb.sqrt()) }
+                    }
+                };
+                Neighbor { row: r, distance: d }
+            }).collect();
+            scored.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
+            scored.truncate(k);
+            scored
+        };
+        let ve = VectorEngine::new(vcol.clone());
+        for metric in [VectorMetric::L2Squared, VectorMetric::Cosine] {
+            for k in [1usize, 10, 100] {
+                let frame = NearestK { vector_col: 0, query: vquery.clone(), k, metric, filter: None };
+                assert_eq!(ve.nearest_k(&frame).unwrap(), reference(&vcol, &vquery, metric, k, None), "Q26 {metric:?} k={k}");
+            }
+        }
+        println!("Q26 PASS exact NearestK == reference brute force at 100k x 128 (L2Squared + Cosine, k=1/10/100)");
+        // duplicates + query equal to a stored vector: distance-0
+        // ties resolve by ascending row id.
+        let a: &[f32] = &[1.0, 0.0, 0.0];
+        let dup = rulite_columns::VectorColumn::from_rows(3, &[a, a, &[0.0, 1.0, 0.0], a]).unwrap();
+        let got = nearest_k(&dup, &NearestK { vector_col: 0, query: a.to_vec(), k: 3, metric: VectorMetric::L2Squared, filter: None }).unwrap();
+        assert_eq!(got.iter().map(|x| x.row).collect::<Vec<_>>(), vec![0, 1, 3], "Q26 tie-break");
+        println!("Q26 PASS duplicate vectors + query == stored vector: ties by row id (0,1,3)");
+        // filtered: predicate selection over a companion column
+        // (category = row % 16; select category == 7 via the kernels
+        // predicate path), search must equal the reference over
+        // exactly that subset.
+        let category: Vec<f64> = (0..100_000).map(|i| (i % 16) as f64).collect();
+        let spec = rulite_engine::PredSpec { col: &category, cmp: rulite_engine::cmp_eq, thr: 7.0 };
+        let sel = rulite_engine::select_indices(&[spec], 100_000);
+        let got = ve.nearest_k_filtered(&[spec], vquery.clone(), 10, VectorMetric::L2Squared).unwrap();
+        assert_eq!(got, reference(&vcol, &vquery, VectorMetric::L2Squared, 10, Some(&sel)), "Q26 filtered");
+        assert!(got.iter().all(|x| x.row % 16 == 7));
+        println!("Q26 PASS filtered NearestK (category==7 selection, {} rows) == reference over the subset", sel.len());
+        // informational throughput at the gated scale (the 1M
+        // number lives in vector_bench).
+        let frame = NearestK { vector_col: 0, query: vquery.clone(), k: 10, metric: VectorMetric::L2Squared, filter: None };
+        let t = median_time(21, || { std::hint::black_box(ve.nearest_k(&frame).unwrap()); });
+        println!("F2 exact NearestK k=10 at 100k x 128 (median of 21): {} ({:.2} queries/s)", fmt_ms(t), 1.0 / t.as_secs_f64());
+    }
+
     // ======================= timing =======================
     println!("\n## timings (median; warmup 3; rul includes per-run verify)");
 

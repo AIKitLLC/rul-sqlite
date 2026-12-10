@@ -363,6 +363,11 @@ pub fn table_to_batch(t: &TableData, dict_text: bool) -> Result<RecordBatch> {
                 fields.push(Field::new(&def.name, DataType::Float64, false));
                 arrays.push(Arc::new(Float64Array::from(v.clone())));
             }
+            Column::Vector(_) => {
+                // F2 v1: vector columns have no Arrow shape in this
+                // crate yet — a hard error, never a silent drop.
+                return Err(fmt_err("vector columns are not exportable via Arrow/Parquet in F2 v1"));
+            }
             Column::Text(tc) => {
                 if dict_text {
                     fields.push(Field::new(&def.name, DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)), false));

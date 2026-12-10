@@ -394,6 +394,62 @@ depends on L4 snapshots.
 Acceptance: exact k-NN (k=10, 1M × 128-dim, ESTIMATE dataset) returns
 results identical to a reference brute force; ANN stage (when built)
 recall@10 ≥0.95 at ≥5× the brute-force throughput.
+**Phase 6 status (2026-12-09): EXACT STAGE SHIPPED; ANN STAGE NOT
+BUILT (issue #9 stays open for it)** — `vector` module in
+rulite-columns (`VectorColumn`: fixed-dimension f32, dimension set
+at column creation, mismatched-dimension inserts/loads and
+non-finite components are hard errors) + `vector` module in
+rulite-index (the `NearestK { vector_col, query, k, filter? }`
+frame and the exact search), composed by `VectorEngine` in
+rulite-engine. Storage layout: ROW-major (one row's dim f32
+components contiguous) — the distance scan computes a full
+distance per row before moving on, so row-contiguous storage is
+the unit-stride layout; dimension-major would stride every per-row
+read and only helps single-dimension queries NearestK never
+issues. Metrics shipped: squared-L2 (the L2 neighbour order) AND
+cosine (1 − cos similarity; zero-norm vectors defined as distance
+1.0), both accumulated in f64 in dimension order — the normative
+definition the reference implements. Ordering contract: results
+sorted by (distance, row id); ties (duplicate vectors, query equal
+to a stored vector) resolve to ascending row id in both the search
+and the reference. Search method: one pass with a bounded top-k
+heap (chunked over ≤4 threads when unfiltered and ≥16,384 rows;
+chunk merge is exact by the total order, so threaded ==
+single-pass bit-for-bit). Filter-then-search: `NearestK.filter`
+carries a row selection from the existing predicate/pruning paths
+(new glue helper `select_indices` exposes the multi-predicate
+selection; F5 pruning produces the same kind of selection) and
+distances are computed only over selected rows. Persistence:
+SHIPPED — the Phase-4 store carries vector columns through
+manifest v4 (v1–v3 still parse) as `.vec` files ("RULV1" + u64
+rows + u32 dim + f32 LE row-major) under the same
+temp→fsync→rename commit ordering, checksums over dim + f32 bits;
+round-trip is bit-exact and a reopened snapshot searches
+identically; DELETE snapshot-rebuilds keep vectors aligned with
+their rows; vector columns are never F1-compressed in v1 and have
+no f64 view (aggregates/predicates/FK over them are schema
+errors, Arrow/Parquet export of a vector column is a hard error
+in the interchange crate). Acceptance measured: exactness vs an
+independent reference brute force (full distance vec + full sort,
+written separately in the tests/harness/bench) — gated tests at
+100k × 128 (k=1/10/100, both metrics, duplicates + query-equal
+cases, filtered == reference over the subset; harness gate Q26)
+and the FULL 1M × 128 estimate scale run once in `vector_bench`:
+k=10 results IDENTICAL to the reference for both metrics.
+Throughput (median of 21, this VM, informational — the number the
+ANN stage must beat): exact L2Squared k=10 at 1M × 128 = 9.86
+queries/s (~101 ms/query), Cosine 8.44 q/s, filtered to a
+62,500-row selection 89.77 q/s, at 100k × 128 = 225.67 q/s; the
+ANN bar derived from the roadmap rule is therefore recall@10
+≥ 0.95 at ≥ 49.3 q/s at 1M × 128. ANN NOT built: the roadmap
+builds it "when a measured workload needs it" — no workload
+measurement demands it yet, and the exact stage's throughput is
+now the recorded baseline. Upstream gap note: rul lanes are f64 —
+f32 vector storage and distance reductions are glue here; a
+dot-product / squared-distance reduction opcode (f32 lanes in,
+f64 accumulation, masked variant for filter composition) would
+let NearestK run inside Tier-2 tiles like the other frames;
+until then exact search lives in glue, as here.
 
 **F3 — Maintained aggregates & materialised views** (Kafka streaming
 aggregation; ClickHouse materialised views) — I4 E3 F5, score 6.
@@ -546,6 +602,7 @@ epoch (test asserts).
 | F4 approximate aggregates | done (Phase 6, 2026-12-09) | HyperLogLog approx-count-distinct ✅ (p=14, state exactly 16,384 B; rel error ≤0.800% across 5 distributions at 1M rows vs exact kernel/SQLite, bound <2%; merged sketch byte-identical to union sketch) + t-digest-style quantile sketch ✅ (≤1,000 centroids, state ≤16,016 B; p50/p99 rank error ≤0.171%/0.012% single-pass, ≤0.368% merged, bound ≤1%; harness Q24/Q25); SQL `APPROX_COUNT_DISTINCT` ✅ explicitly-named, separate from the 228-statement exact parity suite |
 | F5 pruning & membership | done (Phase 6, 2026-12-09) | Generalised zone maps on any column ✅ (harness Q21: clustered-by-category 915/977 tiles skipped, 1.167 ms → 82 µs glue), sparse PK index ✅ (Q22: bounds identical to binary-search bounds, exact vs SQLite), per-tile bloom filters ✅ (Q23: 2000/2000 missing keys at 1M rows answered with 0 column bytes read, 100% ≥ 99% target; no false negatives); pruned == unpruned == SQLite on all gates + adversarial crate tests |
 | F9 full-text search | done (Phase 6, 2026-12-09) | Token inverted index over L1 dictionary text ✅ (tokenisation: Unicode lowercase, maximal `is_alphanumeric` runs); posting lists stored as F1-compressed delta series; `TextMatch { text_col, terms, mode: any|all|phrase }` returns sorted row ids composing with `agg_over_indices` (search-then-sum/count exact vs brute force over raw text); acceptance: 1M-doc synthetic corpus posting sets == reference exactly (rare/common/absent + unicode terms), phrase/ANY/ALL == brute-force scan on 10k docs; measured at 1M docs (bench corpus, 512-token vocab, ~20 tokens/doc): build 3.78 s, index 112.3 MB vs 99.0 MB raw text (113.4%; F1 posting payload 28.2 MB, rest = flat per-doc token-id sequences for phrase positions), term lookup median 1.1 µs (df 242) / 282 µs (df 73,810, decode-bound); lifecycle v1: build-at-load in-RAM over an immutable snapshot, not persisted in store snapshots (follow-up) |
+| F2 vector columns + exact NearestK | exact stage done (Phase 6, 2026-12-09); ANN stage NOT built — issue #9 stays open for it | Fixed-dim f32 vector column ✅ (row-major SoA, dim fixed at creation, mismatched inserts/loads + non-finite = hard errors); NearestK frame ✅ exact brute force (squared-L2 + cosine, f64 accumulation, (distance, row-id) tie-break, bounded top-k heap, chunked threads with exact merge); filter-then-search ✅ (row selection from predicate/pruning paths, distances only over selected rows); exactness == independent reference brute force at 100k × 128 gated (harness Q26, k=1/10/100, both metrics, duplicates/query-equal, filtered subset) AND at the full 1M × 128 estimate scale in `vector_bench` (k=10 identical, both metrics); throughput @1M × 128: L2 9.86 q/s, cosine 8.44 q/s, filtered (62.5k candidates) 89.77 q/s — the ANN bar is recall@10 ≥0.95 at ≥49.3 q/s; persistence ✅ store manifest v4 `.vec` files, round-trip bit-exact, reopened snapshot searches identically |
 | F3 maintained aggregates | done (Phase 6, 2026-12-09) | Store-level registry ✅ (COUNT+SUM, GROUP BY count/sum, F4 HLL approx-count-distinct) maintained incrementally on append, committed in the same epoch + same manifest publish as the data; per-epoch state files + manifest v3 registrations survive reopen; pinned-epoch readers see their epoch's state; 1M-append state == from-scratch exactly; query 0.028 µs @100k / 0.043 µs @1M (bound <10 µs); incremental 13.3 ns/row ≤ scan 15.1–15.6 ns/row; kill-9 12/12 consistent; U/D commits rebuild from scratch (documented v1) |
 | F7 data interchange | done (Phase 6, 2026-12-09) | CSV/JSONL ingest ✅ (row-numbered errors; JSONL missing field = error), Arrow IPC file-format import/export ✅ 1M-row round-trip bit-exact incl. TEXT dictionaries, Parquet import+export ✅ fixture aggregate exact vs SQLite; ingest via normal store writer path only |
 | L4 persistence/transactions | done (Phase 4, 2026-12-09) (file-format compat = separate Tony decision, still not implied) | Persistence ✅ (manifest + crash-safe epoch commits, kill -9 20/20), transactions 🟡 atomic epoch commits (no rollback API), CRUD C ✅ (DDL + batch append), U/D ✅ via snapshot-rebuild commits exact vs SQLite (harness Q18–Q20 + bench-crate scripted tests); FK existence checked at commit |

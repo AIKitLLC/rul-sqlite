@@ -153,6 +153,25 @@ pub fn filter_agg_multi(preds: &[PredSpec], value: &[f64]) -> AggSet {
     out
 }
 
+/// F2 composition helper: the row indices selected by a
+/// multi-predicate AND filter, ascending — the selection half of
+/// [`filter_agg_multi`], exposed so a selection can feed OTHER
+/// frame shapes (NearestK filter-then-search is the first
+/// consumer: distances are computed only over these rows). This is
+/// the predicate/pruning selection path F2 composes with; an F5
+/// zone-map-pruned scan that produces the same selection set
+/// composes identically, because the search consumes row ids, not
+/// the mechanism that produced them.
+pub fn select_indices(preds: &[PredSpec], n: usize) -> Vec<u32> {
+    let mut out = Vec::new();
+    for i in 0..n {
+        if preds.iter().all(|p| (p.cmp)(p.col[i], p.thr)) {
+            out.push(i as u32);
+        }
+    }
+    out
+}
+
 /// MIN/MAX over a whole column; `None` on empty (SQLite NULL).
 pub fn min_max(col: &[f64]) -> Option<(f64, f64)> {
     let mut it = col.iter();

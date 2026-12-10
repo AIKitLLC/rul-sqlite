@@ -1,0 +1,416 @@
+//! F2 — exact NearestK search over vector columns (roadmap F2,
+//! issue #9). This is the EXACT stage of F2, shipped per the
+//! roadmap's own staging: brute force first (exact, honest); the
+//! IVF/HNSW-style ANN stage comes only "when a measured workload
+//! needs it" and is NOT built here — issue #9 stays open for it,
+//! with this stage's measured throughput as the number an ANN must
+//! beat (acceptance: recall@10 ≥ 0.95 at ≥ 5× this throughput).
+//!
+//! ## Distance definitions (normative — the reference brute force
+//! in the tests implements exactly these, in a separate naive
+//! implementation, and the results must agree bit-for-bit)
+//!
+//! Components are f32; accumulation is f64, in dimension order:
+//!
+//! - `L2Squared`: `Σ_d (a_d − b_d)²`, differences and squares in
+//!   f64. (Squared L2: monotone in L2, so the neighbour ORDER is
+//!   the L2 order; skipping the sqrt is the standard exact-search
+//!   convention and is stated in the result type's name.)
+//! - `Cosine`: `1 − dot / (|a| · |b|)` with dot and both squared
+//!   norms accumulated in f64 in dimension order. If either norm
+//!   is zero the similarity is defined as 0, so the distance is
+//!   exactly 1.0 (a zero vector has no direction; this rule keeps
+//!   the result total and deterministic instead of NaN).
+//!
+//! ## Ordering / tie rule (normative)
+//!
+//! Results are sorted by (distance ascending, row id ascending).
+//! The tie-break is part of the contract: duplicate vectors and a
+//! query equal to a stored vector produce distance-0 ties that
+//! resolve to the lowest row ids first, in both this search and
+//! the reference. Distances are compared as f64 bit-exact values
+//! (total order via `f64::total_cmp`), never with an epsilon.
+//!
+//! ## Filter-then-search
+//!
+//! [`NearestK::filter`] is an optional pre-computed row selection
+//! (row ids, any order, duplicates ignored): distances are
+//! computed ONLY over selected rows. The selection is produced by
+//! the existing predicate/pruning paths (e.g.
+//! `rulite_kernels::select_indices` over companion f64 columns, a
+//! code-index row set, a PK range) — the search consumes row ids,
+//! so it composes with F5 pruning unchanged: pruning decides
+//! WHICH rows, this module decides which of them are nearest.
+//!
+//! ## Method
+//!
+//! One pass over the candidate rows maintaining a bounded max-heap
+//! of the k best (distance, row) pairs seen so far: O(candidates ·
+//! dim) distance work, O(k) extra memory beyond the output. The
+//! heap's eviction rule uses the same (distance, row) order, so
+//! the result is independent of visit order — which is what makes
+//! the chunked multi-thread path below exact: each thread keeps
+//! its chunk's top-k, the merge keeps the global top-k, and the
+//! merged result equals the single-pass result bit-for-bit.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+use rulite_columns::{VectorColumn, VectorError};
+
+/// Distance metric for [`NearestK`]. See the module docs for the
+/// normative definitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Metric {
+    /// Squared Euclidean distance (the L2 neighbour order).
+    L2Squared,
+    /// Cosine distance, `1 − cos similarity`, in [0, 2].
+    Cosine,
+}
+
+/// The F2 frame shape: `NearestK { vector_col, query, k, filter? }`
+/// (roadmap wording). `vector_col` names the column the search
+/// runs over (carried for frame-shape fidelity; the column itself
+/// is passed to the search, like F9's `TextMatch` + index pairing).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NearestK {
+    pub vector_col: usize,
+    pub query: Vec<f32>,
+    pub k: usize,
+    pub metric: Metric,
+    /// Optional pre-filter: a row selection from the predicate /
+    /// pruning paths. `None` searches every row.
+    pub filter: Option<Vec<u32>>,
+}
+
+/// One search result: a row id and its distance to the query
+/// (metric per [`NearestK::metric`]). Results are returned sorted
+/// by (distance, row) — see the module docs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Neighbor {
+    pub row: u32,
+    pub distance: f64,
+}
+
+/// (distance, row) with the total order the contract specifies:
+/// distance by `total_cmp`, then row ascending. The heap stores
+/// the REVERSE sense via `BinaryHeap`'s max-first pop: `Ord` here
+/// makes the WORST kept candidate (largest distance, then largest
+/// row) the heap maximum, so it is the one evicted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cand {
+    dist: f64,
+    row: u32,
+}
+
+impl Eq for Cand {}
+impl PartialOrd for Cand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Cand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.dist.total_cmp(&other.dist).then(self.row.cmp(&other.row))
+    }
+}
+
+/// Distance between one stored row and the query, per the
+/// normative definitions in the module docs.
+fn distance(metric: Metric, row: &[f32], query: &[f32]) -> f64 {
+    match metric {
+        Metric::L2Squared => {
+            let mut acc = 0.0f64;
+            for d in 0..row.len() {
+                let diff = row[d] as f64 - query[d] as f64;
+                acc += diff * diff;
+            }
+            acc
+        }
+        Metric::Cosine => {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for d in 0..row.len() {
+                let (a, b) = (row[d] as f64, query[d] as f64);
+                dot += a * b;
+                na += a * a;
+                nb += b * b;
+            }
+            if na == 0.0 || nb == 0.0 {
+                return 1.0;
+            }
+            1.0 - dot / (na.sqrt() * nb.sqrt())
+        }
+    }
+}
+
+fn validate(col: &VectorColumn, q: &NearestK) -> Result<(), VectorError> {
+    if q.query.len() != col.dim() {
+        return Err(VectorError::DimMismatch { expected: col.dim(), got: q.query.len() });
+    }
+    for (i, &v) in q.query.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(VectorError::NonFinite { index: i });
+        }
+    }
+    if let Some(f) = &q.filter {
+        for &r in f {
+            if (r as usize) >= col.len() {
+                return Err(VectorError::DimMismatch {
+                    expected: col.len(),
+                    got: r as usize,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Top-k over an explicit candidate row iterator (single pass,
+/// bounded heap). The shared core of the unfiltered, filtered and
+/// chunked paths.
+fn topk<'a>(col: &VectorColumn, query: &[f32], metric: Metric, k: usize, rows: impl Iterator<Item = u32>) -> Vec<Neighbor> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut heap: BinaryHeap<Cand> = BinaryHeap::with_capacity(k + 1);
+    for r in rows {
+        let d = distance(metric, col.row(r as usize), query);
+        let cand = Cand { dist: d, row: r };
+        if heap.len() < k {
+            heap.push(cand);
+        } else if cand < *heap.peek().expect("heap non-empty when full") {
+            heap.pop();
+            heap.push(cand);
+        }
+    }
+    let mut out: Vec<Neighbor> = heap.into_iter().map(|c| Neighbor { row: c.row, distance: c.dist }).collect();
+    out.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
+    out
+}
+
+/// Merge per-chunk top-k lists into the global top-k. Exact by the
+/// (distance, row) total order: a row outside its chunk's top-k
+/// has k chunk-mates at least as good, so it cannot be in the
+/// global top-k.
+fn merge_topk(parts: Vec<Vec<Neighbor>>, k: usize) -> Vec<Neighbor> {
+    let mut all: Vec<Neighbor> = parts.into_iter().flatten().collect();
+    all.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
+    all.truncate(k);
+    all
+}
+
+/// Execute an exact [`NearestK`] search over `col`.
+///
+/// Errors (hard, never a partial answer): query dimension !=
+/// column dimension, a non-finite query component, or a filter row
+/// id out of range. `k == 0` or an empty candidate set returns an
+/// empty vec; `k` larger than the candidate count returns every
+/// candidate, sorted.
+///
+/// Uses up to 4 scoped threads over contiguous row chunks when the
+/// unfiltered candidate count is large (≥ 16,384 rows); the result
+/// is identical to the single-pass result (see module docs). The
+/// filtered path is single-pass (selections are usually small and
+/// always irregular).
+pub fn nearest_k(col: &VectorColumn, q: &NearestK) -> Result<Vec<Neighbor>, VectorError> {
+    validate(col, q)?;
+    if q.k == 0 || col.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(f) = &q.filter {
+        let mut rows: Vec<u32> = f.clone();
+        rows.sort_unstable();
+        rows.dedup();
+        return Ok(topk(col, &q.query, q.metric, q.k, rows.into_iter()));
+    }
+    let n = col.len();
+    let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1).min(4);
+    if threads <= 1 || n < 16_384 {
+        return Ok(topk(col, &q.query, q.metric, q.k, 0..n as u32));
+    }
+    let chunk = n.div_ceil(threads);
+    let parts: Vec<Vec<Neighbor>> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        let mut lo = 0usize;
+        while lo < n {
+            let hi = (lo + chunk).min(n);
+            let (c, query, metric, k) = (col, &q.query, q.metric, q.k);
+            handles.push(s.spawn(move || topk(c, query, metric, k, lo as u32..hi as u32)));
+            lo = hi;
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    Ok(merge_topk(parts, q.k))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rulite_columns::{gen_embeddings, EMBED_SEED};
+
+    /// INDEPENDENT reference brute force: computes EVERY distance
+    /// into a full vec, sorts all of them by (distance, row), and
+    /// truncates. No heap, no chunking, no shared code with the
+    /// production path beyond the normative distance definitions
+    /// restated below from the module docs.
+    fn reference(col: &VectorColumn, query: &[f32], metric: Metric, k: usize, filter: Option<&[u32]>) -> Vec<Neighbor> {
+        let rows: Vec<u32> = match filter {
+            Some(f) => {
+                let mut v = f.to_vec();
+                v.sort_unstable();
+                v.dedup();
+                v
+            }
+            None => (0..col.len() as u32).collect(),
+        };
+        let mut scored: Vec<Neighbor> = rows
+            .iter()
+            .map(|&r| {
+                let row = col.row(r as usize);
+                let d = match metric {
+                    Metric::L2Squared => row
+                        .iter()
+                        .zip(query.iter())
+                        .map(|(&a, &b)| {
+                            let diff = a as f64 - b as f64;
+                            diff * diff
+                        })
+                        .sum(),
+                    Metric::Cosine => {
+                        let mut dot = 0.0f64;
+                        let mut na = 0.0f64;
+                        let mut nb = 0.0f64;
+                        for i in 0..row.len() {
+                            dot += row[i] as f64 * query[i] as f64;
+                            na += (row[i] as f64) * (row[i] as f64);
+                            nb += (query[i] as f64) * (query[i] as f64);
+                        }
+                        if na == 0.0 || nb == 0.0 { 1.0 } else { 1.0 - dot / (na.sqrt() * nb.sqrt()) }
+                    }
+                };
+                Neighbor { row: r, distance: d }
+            })
+            .collect();
+        scored.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
+        scored.truncate(k);
+        scored
+    }
+
+    fn q(query: Vec<f32>, k: usize, metric: Metric) -> NearestK {
+        NearestK { vector_col: 0, query, k, metric, filter: None }
+    }
+
+    #[test]
+    fn exact_vs_reference_both_metrics_many_k() {
+        let col = gen_embeddings(20_000, 128, EMBED_SEED);
+        let query = gen_embeddings(1, 128, EMBED_SEED ^ 0x51EED).row(0).to_vec();
+        for metric in [Metric::L2Squared, Metric::Cosine] {
+            for k in [1usize, 10, 100] {
+                let got = nearest_k(&col, &q(query.clone(), k, metric)).unwrap();
+                let want = reference(&col, &query, metric, k, None);
+                assert_eq!(got, want, "metric {metric:?} k {k}");
+                assert_eq!(got.len(), k);
+            }
+        }
+    }
+
+    #[test]
+    fn duplicates_and_query_equal_to_stored_vector() {
+        // rows: A A B A C — query == A: three distance-0 ties must
+        // resolve to rows 0, 1, 3 (ascending row id).
+        let a: &[f32] = &[1.0, 0.0, 0.0];
+        let b: &[f32] = &[0.0, 1.0, 0.0];
+        let c: &[f32] = &[0.0, 0.0, 1.0];
+        let col = VectorColumn::from_rows(3, &[a, a, b, a, c]).unwrap();
+        for metric in [Metric::L2Squared, Metric::Cosine] {
+            let got = nearest_k(&col, &q(a.to_vec(), 3, metric)).unwrap();
+            assert_eq!(got.iter().map(|n| n.row).collect::<Vec<_>>(), vec![0, 1, 3], "{metric:?}");
+            assert!(got.iter().all(|n| n.distance == 0.0), "{metric:?} distances {got:?}");
+            let got5 = nearest_k(&col, &q(a.to_vec(), 5, metric)).unwrap();
+            assert_eq!(got5, reference(&col, a, metric, 5, None));
+            // k > n returns all rows, sorted; k = 0 returns none.
+            let got9 = nearest_k(&col, &q(a.to_vec(), 9, metric)).unwrap();
+            assert_eq!(got9.len(), 5);
+            assert_eq!(got9, reference(&col, a, metric, 9, None));
+            assert!(nearest_k(&col, &q(a.to_vec(), 0, metric)).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn filtered_search_equals_reference_over_subset() {
+        let col = gen_embeddings(5_000, 32, EMBED_SEED);
+        let query = gen_embeddings(1, 32, EMBED_SEED ^ 0xF17E2).row(0).to_vec();
+        // a "predicate selection": every 7th row, plus a shuffled
+        // duplicate-containing variant (filter order/dupes must not
+        // change the result).
+        let sel: Vec<u32> = (0..5_000u32).step_by(7).collect();
+        let mut messy = sel.clone();
+        messy.reverse();
+        messy.extend_from_slice(&sel[..50]);
+        for metric in [Metric::L2Squared, Metric::Cosine] {
+            for f in [sel.clone(), messy.clone()] {
+                let mut nq = q(query.clone(), 10, metric);
+                nq.filter = Some(f.clone());
+                let got = nearest_k(&col, &nq).unwrap();
+                assert_eq!(got, reference(&col, &query, metric, 10, Some(&f)), "{metric:?}");
+                assert!(got.iter().all(|n| n.row % 7 == 0), "results must come from the selection only");
+            }
+        }
+        // empty filter = empty result, not an error
+        let mut nq = q(query.clone(), 10, Metric::L2Squared);
+        nq.filter = Some(Vec::new());
+        assert!(nearest_k(&col, &nq).unwrap().is_empty());
+    }
+
+    #[test]
+    fn errors_are_hard_and_specific() {
+        let col = gen_embeddings(100, 8, EMBED_SEED);
+        // query dimension mismatch
+        assert_eq!(
+            nearest_k(&col, &q(vec![0.0; 7], 10, Metric::L2Squared)),
+            Err(VectorError::DimMismatch { expected: 8, got: 7 })
+        );
+        // non-finite query component
+        let mut bad = vec![0.0f32; 8];
+        bad[3] = f32::NAN;
+        assert_eq!(nearest_k(&col, &q(bad, 10, Metric::L2Squared)), Err(VectorError::NonFinite { index: 3 }));
+        // filter row out of range
+        let mut nq = q(vec![0.0; 8], 10, Metric::L2Squared);
+        nq.filter = Some(vec![0, 100]);
+        assert!(matches!(nearest_k(&col, &nq), Err(VectorError::DimMismatch { .. })));
+    }
+
+    #[test]
+    fn zero_vectors_have_defined_cosine_distance() {
+        let col = VectorColumn::from_rows(2, &[&[0.0, 0.0], &[1.0, 0.0], &[0.0, 0.0]]).unwrap();
+        let got = nearest_k(&col, &q(vec![1.0, 0.0], 3, Metric::Cosine)).unwrap();
+        assert_eq!(got[0], Neighbor { row: 1, distance: 0.0 });
+        assert_eq!(got[1..], [Neighbor { row: 0, distance: 1.0 }, Neighbor { row: 2, distance: 1.0 }]);
+        // zero query: every distance is the defined 1.0, order by row
+        let got = nearest_k(&col, &q(vec![0.0, 0.0], 3, Metric::Cosine)).unwrap();
+        assert_eq!(got.iter().map(|n| n.row).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert!(got.iter().all(|n| n.distance == 1.0));
+    }
+
+    #[test]
+    fn gated_scale_100k_x_128_exact_vs_reference() {
+        // The gated acceptance scale (the 1M × 128 full scale runs
+        // once in vector_bench — see the PR body for both numbers).
+        let col = gen_embeddings(100_000, 128, EMBED_SEED);
+        let query = gen_embeddings(1, 128, EMBED_SEED ^ 0x51EED).row(0).to_vec();
+        for metric in [Metric::L2Squared, Metric::Cosine] {
+            for k in [1usize, 10, 100] {
+                let got = nearest_k(&col, &q(query.clone(), k, metric)).unwrap();
+                let want = reference(&col, &query, metric, k, None);
+                assert_eq!(got, want, "100k metric {metric:?} k {k}");
+            }
+        }
+        // filtered at gated scale: predicate-style selection (id % 16 == 7)
+        let sel: Vec<u32> = (0..100_000u32).filter(|r| r % 16 == 7).collect();
+        let mut nq = q(query.clone(), 10, Metric::L2Squared);
+        nq.filter = Some(sel.clone());
+        assert_eq!(nearest_k(&col, &nq).unwrap(), reference(&col, &query, Metric::L2Squared, 10, Some(&sel)));
+    }
+}

@@ -9,3 +9,6 @@ license = "MIT OR Apache-2.0"
 rulite-columns = { path = "../columns" }
 rulite-frames = { path = "../frames" }
 rulite-kernels = { path = "../kernels" }
+
+[dev-dependencies]
+rulite-index = { path = "../index" }
