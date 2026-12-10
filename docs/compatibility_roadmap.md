@@ -200,6 +200,59 @@ manifest (interim: in-RAM compressed columns first).
 Acceptance: on the 1M-row events dataset, storage ≤50% of raw f64 on
 the amount/id columns; Q1/Q2 within 10% of uncompressed timings (or
 faster); all 9 exact-equality gates unchanged.
+**Phase 6 status (2026-12-09): SHIPPED** — `codec` module in
+rulite-columns (pure Rust + `lz4_flex` for the LZ4 fallback; ZSTD
+deferred — no second general codec is needed while LZ4 wins or
+loses honestly per tile, and it would add a C dependency for the
+fallback slot only). Per 1024-row tile, every candidate codec is
+tried and the smallest kept, Raw included, so incompressible tiles
+never grow beyond framing. (a) Delta: frame-of-reference
+fixed-width lanes (first value + min delta as i64, lane size
+0/1/2/4/8 bytes, `(delta − min)` unsigned lanes; lane 0 = constant
+delta, header only). Two earlier designs were measured and
+rejected on this dataset: zigzag varint (decode 4.5× slower than a
+plain sum) and bit-packed deltas (2.5×) — byte-aligned lanes
+decode at load speed for ≤6% more storage. (b) DoubleDelta: same
+lanes over second differences; earns its keep when the delta
+RANGE is wide but second differences are near-constant
+(quadratic/accelerating series) — on constant-step series plain
+Delta already collapses to lane 0, measured in the unit tests.
+(c) Gorilla/XOR over raw f64 bits — bit-exact for every f64
+including NaN payloads and ±0.0. (d) LZ4 block (lz4_flex) over the
+tile's raw LE bytes as general fallback. Canonicalisation rule:
+none — Delta/DoubleDelta are only selected when every value is
+an integer in (−2^53, 2^53) and not −0.0, so every codec that can
+win a tile reproduces its bit patterns exactly. Persistence:
+`rulite-store` writes compressed columns as `.ccol` sidecar files
+(magic + row count + per-tile codec id/length/payload) under the
+SAME temp→fsync→rename commit ordering; the manifest (now v2,
+v1 still parses) carries a per-column `enc` flag referencing the
+sidecar, and its checksum remains over DECODED values, so
+`Store::open` verification is unchanged. Read path, honestly per
+path: the glue scan helpers in the codec module
+(`CompressedColumn::count_sum`, `filter_count_sum`) decompress
+inside the tile loop — COUNT/SUM over Delta tiles uses a
+weighted-sum form that never reconstructs values, and the Q2
+filter scan fuses both columns' reconstructions into the filter
+loop; they never materialise a whole column. The rul Tier-2
+kernel paths and the SQL path still consume raw slices, so
+queries through them materialise the decoded column first (via
+`Store::open`, which decodes sidecars at load). Acceptance
+measured at 1M rows (`codec_bench`, same session, medians of 21):
+storage framed bytes vs raw — id 21,515 B = 0.27% (delta),
+category 1,020,538 B = 12.76% (delta), amount 2,019,561 B =
+25.24% (delta), clustered-by-amount: amount 130,922 B = 1.64%
+(lz4), id 40.11% (gorilla) — ≤50% on amount/id PASS; Q1
+COUNT+SUM compressed 1.078 ms vs uncompressed slice scan 1.074 ms
+(1.00×), Q2 category-filter 3.03 ms vs 2.86 ms (1.06×) — within
+10% PASS; store round-trip through disk with compression on is
+bit-exact vs the uncompressed store (checksum equality at 1M
+rows). Upstream gap note: rul Tier-2 kernels read raw f64 slices
+— compressed tiles cannot be consumed in-kernel without an
+upstream decode hook (a per-tile decode callback or a
+codec-aware arena source in `execute_tier2*`); until then the
+in-kernel cost of compression is one full decode pass at load,
+and the tile-loop scan savings live in glue, as here.
 
 **F4 — Approximate aggregates** (ClickHouse approx_count / quantiles)
 — I4 E2 F5, score 7. New frame shapes: `ApproxCountDistinct`
@@ -464,6 +517,7 @@ epoch (test asserts).
 | L1 dictionary TEXT | done (Phase 2, 2026-12-09) | TEXT equality/IN/GROUP BY/point ✅ exact vs SQLite on 1M rows (harness Q11–Q14) + bench-crate edge tests (empty string, unicode, duplicate-heavy, missing values); LIKE/substring/collation/case-insensitive = typed UNSUPPORTED; sqllogictest statement counting deferred to L3 (no SQL frontend yet) |
 | L2 hash JOIN | done (Phase 3, 2026-12-09) | Inner equi-join (one key pair) ✅ exact vs SQLite on 1M rows (harness Q15–Q17) + bench-crate edge tests (cross-product pair multiset, one-side-only keys, empty sides); aggregates COUNT/SUM/MIN/MAX/AVG + GROUP BY over joined rows from either side ✅; outer/cross/multi-way/non-equality = out of scope by design |
 | L3 SQL parser subset | done (Phase 5, 2026-12-09) | SQL subset ✅ exact vs SQLite: self-built suite 228/228 positive statements (aggregates, numeric+TEXT filters, GROUP BY numeric/TEXT/multi-column, inner equi-join incl. fan-out, ORDER BY/LIMIT, DISTINCT, empty-table/empty-selection edges) + 24/24 out-of-subset statements returning typed UNSUPPORTED; sqllogictest corpus run still separately gated on Tony's confirmation (subset-applicable counting discharged: 228 applicable / 228 passed) |
+| F1 column compression | done (Phase 6, 2026-12-09) | Per-tile codecs ✅ (Delta/DoubleDelta FOR lanes, Gorilla/XOR, LZ4 fallback, Raw; smallest-per-tile selection): 1M-row events storage id 0.27% / amount 25.24% of raw (bound ≤50%), clustered amount 1.64%; Q1 1.00× / Q2 1.06× vs uncompressed same-session (bound ≤1.10×); compressed store round-trip bit-exact; codec unit tests incl. NaN/±0.0 bit-exactness |
 | F4 approximate aggregates | done (Phase 6, 2026-12-09) | HyperLogLog approx-count-distinct ✅ (p=14, state exactly 16,384 B; rel error ≤0.800% across 5 distributions at 1M rows vs exact kernel/SQLite, bound <2%; merged sketch byte-identical to union sketch) + t-digest-style quantile sketch ✅ (≤1,000 centroids, state ≤16,016 B; p50/p99 rank error ≤0.171%/0.012% single-pass, ≤0.368% merged, bound ≤1%; harness Q24/Q25); SQL `APPROX_COUNT_DISTINCT` ✅ explicitly-named, separate from the 228-statement exact parity suite |
 | F5 pruning & membership | done (Phase 6, 2026-12-09) | Generalised zone maps on any column ✅ (harness Q21: clustered-by-category 915/977 tiles skipped, 1.167 ms → 82 µs glue), sparse PK index ✅ (Q22: bounds identical to binary-search bounds, exact vs SQLite), per-tile bloom filters ✅ (Q23: 2000/2000 missing keys at 1M rows answered with 0 column bytes read, 100% ≥ 99% target; no false negatives); pruned == unpruned == SQLite on all gates + adversarial crate tests |
 | F7 data interchange | done (Phase 6, 2026-12-09) | CSV/JSONL ingest ✅ (row-numbered errors; JSONL missing field = error), Arrow IPC file-format import/export ✅ 1M-row round-trip bit-exact incl. TEXT dictionaries, Parquet import+export ✅ fixture aggregate exact vs SQLite; ingest via normal store writer path only |

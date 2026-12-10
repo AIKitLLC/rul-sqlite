@@ -4,3 +4,6 @@ version = "0.1.0"
 edition = "2021"
 description = "rul-sqlite SoA column storage: dataset generation, clustered layout, binary column-file IO."
 license = "MIT OR Apache-2.0"
+
+[dependencies]
+lz4_flex = "0.12"

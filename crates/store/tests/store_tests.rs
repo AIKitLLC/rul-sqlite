@@ -249,3 +249,38 @@ fn kill9_mid_commit_recovery_20_rounds() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = Path::new(&dir);
 }
+
+#[test]
+fn compressed_round_trip_bit_exact_and_smaller() {
+    // F1: same data through a compression-enabled store must reload
+    // bit-exact (checksum is over decoded values) and the on-disk
+    // column files must be smaller than the raw layout.
+    let dir = tmpdir("compressed");
+    let n = 100_000usize;
+    let ids: Vec<f64> = (0..n).map(|i| i as f64).collect();
+    let amounts: Vec<f64> = (0..n).map(|i| (1 + (i * 7919) % 10_000) as f64).collect();
+    let store = Store::open_compressed(&dir).unwrap();
+    store.create_table(1, "events", f64defs(&["id", "amount"]), vec![]).unwrap();
+    store.append(1, batch(vec![ids, amounts])).unwrap();
+    let before = store.reader().table(1).unwrap().checksum();
+    drop(store);
+
+    let mut disk: u64 = 0;
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.ends_with(".ccol") {
+            disk += e.metadata().unwrap().len();
+        }
+        assert!(!name.ends_with(".col"), "compressed store must not write raw .col files: {name}");
+    }
+    let raw = (n * 8 * 2 + 16) as u64;
+    assert!(disk * 2 <= raw, "compressed disk {disk} must be <=50% of raw {raw}");
+
+    // Plain open() reads the compressed store too (format-driven).
+    let store2 = Store::open(&dir).unwrap();
+    let t = store2.reader().table(1).unwrap();
+    assert_eq!(t.checksum(), before, "compressed reload must be bit-exact");
+    assert_eq!(t.agg(1), (n as i64, t.columns[1].as_f64().iter().sum::<f64>()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

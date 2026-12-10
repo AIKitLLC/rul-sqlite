@@ -725,6 +725,7 @@ source = "git+https://github.com/AIKitLLC/rul?rev=ca578a4deca5d844305157a21fc932
 name = "rulite-bench"
 version = "0.1.0"
 dependencies = [
+ "rulite-columns",
  "rulite-engine",
  "rulite-store",
  "rusqlite",
@@ -733,6 +734,9 @@ dependencies = [
 [[package]]
 name = "rulite-columns"
 version = "0.1.0"
+dependencies = [
+ "lz4_flex",
+]
 
 [[package]]
 name = "rulite-engine"

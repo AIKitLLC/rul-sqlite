@@ -10,7 +10,10 @@
 //! regardless of summation order. That makes exact-equality correctness
 //! checks against SQLite meaningful.
 //!
-//! This crate depends on nothing.
+//! This crate's only dependency is `lz4_flex` (F1 codec fallback,
+//! see [`codec`]).
+
+pub mod codec;
 
 use std::path::Path;
 
