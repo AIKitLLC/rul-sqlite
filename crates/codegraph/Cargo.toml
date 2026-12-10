@@ -1,0 +1,10 @@
+[package]
+name = "rulite-codegraph"
+version = "0.1.0"
+edition = "2021"
+description = "Code graph on rulite: nodes/edges as frame/SoA tables with f32 vector embeddings, exact hybrid vector+graph query for ARCADE (issue #92)."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rulite-columns = { path = "../columns" }
+rulite-index = { path = "../index" }
