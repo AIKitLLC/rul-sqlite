@@ -1,0 +1,310 @@
+//! P5 dogfood (#108): the FULL MCP flow driven as an
+//! EXTERNAL stdio client against the real server binary —
+//! initialize → tools/list (the two meta-tools) → search the
+//! catalog → ingest this very repo → vector_search →
+//! blast_radius → arcade_report → ingest a second worktree
+//! at an older commit → arcade_delta between the two real
+//! commits. Every operation goes through `rulite.execute`
+//! (the search/execute surface of PR #105) and every result
+//! is asserted exact-equal to calling the direct crate APIs
+//! on the same data.
+//!
+//! The server is spawned as a subprocess and spoken to in
+//! raw JSON-RPC lines: nothing in this test touches the
+//! server's internals.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use rulite_codegraph::delta::delta_json;
+use rulite_codegraph::rul_host::{
+    report_json_rul, semantic_blast_radius_rul, RulHost,
+};
+use rulite_codegraph::{build_report, ingest_dir, CodeGraph};
+use rulite_mcp::json::{self, Value};
+
+struct Client {
+    child: Child,
+    stdin: ChildStdin,
+    out: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Client {
+    fn spawn() -> Client {
+        let bin = env!("CARGO_BIN_EXE_rulite-mcp");
+        let mut child = Command::new(bin)
+            .arg("--rows")
+            .arg("1000")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn rulite-mcp server");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        Client { child, stdin, out: BufReader::new(stdout), next_id: 0 }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let req = json::obj(vec![
+            ("jsonrpc", Value::Str("2.0".into())),
+            ("id", json::num(self.next_id as f64)),
+            ("method", Value::Str(method.into())),
+            ("params", params),
+        ]);
+        let line = json::stringify(&req);
+        writeln!(self.stdin, "{line}").expect("write request");
+        self.stdin.flush().expect("flush");
+        let mut resp = String::new();
+        self.out.read_line(&mut resp).expect("read response");
+        assert!(!resp.is_empty(), "server closed stdout on {method}");
+        let v = json::parse(&resp).expect("parse response");
+        assert!(v.get("error").is_none(), "{method} returned error: {resp}");
+        v.get("result").cloned().expect("result field")
+    }
+
+    /// Run one catalog operation through the `rulite.execute`
+    /// meta-tool, as an external client of the search/execute
+    /// surface must.
+    fn tool(&mut self, op: &str, args: Value) -> Value {
+        let r = self.call(
+            "tools/call",
+            json::obj(vec![
+                ("name", Value::Str("rulite.execute".into())),
+                (
+                    "arguments",
+                    json::obj(vec![
+                        ("op", Value::Str(op.into())),
+                        ("arguments", args),
+                    ]),
+                ),
+            ]),
+        );
+        assert_eq!(
+            r.get("isError"),
+            Some(&Value::Bool(false)),
+            "op {op} reported an error: {}",
+            json::stringify(&r)
+        );
+        r
+    }
+
+    /// Search the catalog through the `rulite.search` meta-tool.
+    fn search(&mut self, query: &str) -> Value {
+        let r = self.call(
+            "tools/call",
+            json::obj(vec![
+                ("name", Value::Str("rulite.search".into())),
+                (
+                    "arguments",
+                    json::obj(vec![("query", Value::Str(query.into()))]),
+                ),
+            ]),
+        );
+        assert_eq!(
+            r.get("isError"),
+            Some(&Value::Bool(false)),
+            "search {query:?} reported an error: {}",
+            json::stringify(&r)
+        );
+        r
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn structured(r: &Value) -> &Value {
+    r.get("structuredContent").expect("structuredContent")
+}
+
+fn text_content(r: &Value) -> String {
+    r.get("content")
+        .and_then(|c| c.as_arr())
+        .and_then(|a| a.first())
+        .and_then(|t| t.get("text"))
+        .and_then(|t| t.as_str())
+        .expect("text content")
+        .to_string()
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repo root")
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .expect("git command");
+    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn full_mcp_flow_on_this_repo() {
+    let root = repo_root();
+    let mut c = Client::spawn();
+
+    // initialize + tool inventory
+    let init = c.call(
+        "initialize",
+        json::obj(vec![("protocolVersion", Value::Str("2024-11-05".into()))]),
+    );
+    assert!(init.get("serverInfo").is_some());
+    let tools = c.call("tools/list", json::obj(vec![]));
+    let names: Vec<&str> = tools
+        .get("tools")
+        .and_then(|t| t.as_arr())
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        ["rulite.search", "rulite.execute"],
+        "exactly the two meta-tools: {names:?}"
+    );
+    // the catalog behind the meta-tools: empty search returns
+    // every operation (11 at the top of the #108 stack)
+    let cat = c.search("");
+    let ops: Vec<&str> = structured(&cat)
+        .get("results")
+        .and_then(|t| t.as_arr())
+        .expect("results array")
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+        .collect();
+    assert_eq!(ops.len(), 11, "full catalog: {ops:?}");
+    for op in [
+        "describe",
+        "run_frame",
+        "run_rul",
+        "sql_query",
+        "vector_search",
+        "graph_ingest",
+        "graph_lookup",
+        "graph_expand",
+        "graph_blast_radius",
+        "arcade_report",
+        "arcade_delta",
+    ] {
+        assert!(ops.contains(&op), "catalog missing {op}: {ops:?}");
+    }
+
+    // ingest THIS repo (the dogfood tree) + direct oracle
+    let res = c.tool(
+        "graph_ingest",
+        json::obj(vec![("path", Value::Str(root.to_string_lossy().into_owned()))]),
+    );
+    let sc = structured(&res);
+    let handle = sc.get("handle").and_then(|h| h.as_str()).expect("handle").to_string();
+    let direct = ingest_dir(&root).expect("direct ingest");
+    assert_eq!(
+        sc.get("nodes").and_then(|n| n.as_f64()) as Option<f64>,
+        Some(direct.node_count() as f64),
+        "ingest node count must match the direct ingest"
+    );
+
+    // vector_search vs direct nearest (rows + order)
+    let vs = c.tool(
+        "vector_search",
+        json::obj(vec![
+            ("handle", Value::Str(handle.clone())),
+            ("query_text", Value::Str("graph traversal expansion".into())),
+            ("k", json::num(5.0)),
+        ]),
+    );
+    let q = CodeGraph::embed_text("graph traversal expansion");
+    let want = direct.nearest(&q, 5, None).expect("direct nearest");
+    let got_rows: Vec<u32> = structured(&vs)
+        .get("neighbors")
+        .and_then(|n| n.as_arr())
+        .expect("neighbors")
+        .iter()
+        .map(|n| n.get("id").and_then(|i| i.as_f64()).expect("neighbor id") as u32)
+        .collect();
+    let want_rows: Vec<u32> = want.iter().map(|n| n.row).collect();
+    assert_eq!(got_rows, want_rows, "vector_search rows must equal direct nearest");
+
+    // blast_radius vs the direct Rul path
+    let br = c.tool(
+        "graph_blast_radius",
+        json::obj(vec![
+            ("handle", Value::Str(handle.clone())),
+            ("query_text", Value::Str("graph traversal expansion".into())),
+            ("k", json::num(3.0)),
+            ("hops", json::num(1.0)),
+        ]),
+    );
+    let mut host = RulHost::new();
+    let want_br =
+        semantic_blast_radius_rul(&mut host, &direct, &q, 3, 1).expect("direct blast");
+    let got_nodes: Vec<u32> = structured(&br)
+        .get("nodes")
+        .and_then(|n| n.as_arr())
+        .expect("blast nodes")
+        .iter()
+        .map(|n| n.as_f64().expect("node id") as u32)
+        .collect();
+    assert_eq!(got_nodes, want_br.nodes, "blast_radius nodes must equal the direct Rul path");
+
+    // arcade_report: byte-equal to the direct report
+    let ar = c.tool(
+        "arcade_report",
+        json::obj(vec![("handle", Value::Str(handle.clone()))]),
+    );
+    let mut host = RulHost::new();
+    let want_report = report_json_rul(&mut host, &direct).expect("direct report");
+    assert_eq!(text_content(&ar), want_report, "arcade_report must byte-equal the direct report");
+
+    // arcade_delta between two REAL commits of this repo
+    let sha_head = git(&root, &["rev-parse", "HEAD"]);
+    let sha_old = git(&root, &["rev-parse", "HEAD~6"]);
+    let pid = std::process::id();
+    let wt_old = std::env::temp_dir().join(format!("rulite-dogfood-old-{pid}"));
+    let wt_head = std::env::temp_dir().join(format!("rulite-dogfood-head-{pid}"));
+    git(&root, &["worktree", "add", "--detach", wt_old.to_str().unwrap(), &sha_old]);
+    git(&root, &["worktree", "add", "--detach", wt_head.to_str().unwrap(), &sha_head]);
+
+    let ingest_at = |c: &mut Client, p: &Path| -> String {
+        let r = c.tool(
+            "graph_ingest",
+            json::obj(vec![("path", Value::Str(p.to_string_lossy().into_owned()))]),
+        );
+        structured(&r)
+            .get("handle")
+            .and_then(|h| h.as_str())
+            .expect("handle")
+            .to_string()
+    };
+    let h_old = ingest_at(&mut c, &wt_old);
+    let h_head = ingest_at(&mut c, &wt_head);
+    let delta = c.tool(
+        "arcade_delta",
+        json::obj(vec![
+            ("base", Value::Str(h_old)),
+            ("head", Value::Str(h_head)),
+        ]),
+    );
+    let want_delta = delta_json(
+        &build_report(&ingest_dir(&wt_old).expect("ingest old")),
+        &build_report(&ingest_dir(&wt_head).expect("ingest head")),
+    );
+    assert_eq!(text_content(&delta), want_delta, "arcade_delta must byte-equal the direct delta");
+
+    git(&root, &["worktree", "remove", "--force", wt_old.to_str().unwrap()]);
+    git(&root, &["worktree", "remove", "--force", wt_head.to_str().unwrap()]);
+}

@@ -326,3 +326,23 @@ driving, the instability/cosine scalar assembly, and JSON
 presentation. Embeddings are computed at ingest by the host
 (gap G4); SCC is computed by the oracle (gap G2) and labelled
 as such in every report.
+
+## Addendum 2026-12-10 (#108 P5): scale findings
+
+Measured with `examples/scale_bench.rs` (synthetic seeded
+trees; full table in `docs/benchmarks.md`):
+
+- Full report JSON is 2.51 MB at 10,200 nodes and 25.41 MB
+  at 102,000 — too large for an MCP text payload. A summary
+  mode (`report_summary_json_rul`, MCP `mode="summary"`)
+  ships: headline blocks + top-50 fans, 20.5 KB at 10k.
+- The grouped counting path (P2c) is exact up to 16,384
+  nodes; above that the fan per-kind family exceeds the
+  intrinsic's 65,536-group cap and the report falls back to
+  per-group programs. RFC #78's segmented reduction is the
+  fix; the ceiling is checked, never silent.
+- BFS over Rul count programs (expand / blast radius)
+  remains gap G2 with hard numbers now: one hop at 10k
+  nodes = 1.02e9 row-visits (3.7 s); blast radius 18.0 s vs
+  1.85 ms for the adjacency path. A traversal primitive is
+  the single highest-leverage upstream ask after group-by.
