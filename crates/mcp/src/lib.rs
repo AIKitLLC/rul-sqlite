@@ -2,7 +2,7 @@
 //! Slice 1).
 //!
 //! A stdio JSON-RPC 2.0 MCP server that exposes ONE rulite snapshot
-//! to external agents. Exactly three tools:
+//! to external agents. Nine tools in a fixed set:
 //!
 //! - `rulite.describe` — snapshot schema (table/columns) + epoch.
 //! - `rulite.run_frame` — base64 of the 16-byte frame stream
@@ -11,6 +11,10 @@
 //! - `rulite.run_rul` — user-supplied `.rls` source, assembled and
 //!   verified in `rulite-rul` (CAP_NONE-only gate) and run on the
 //!   snapshot columns the caller names.
+//! - The three channels (#108 P1, see [`channels`]): `rulite.sql_query`
+//!   (SQL), `rulite.vector_search` (vector), and `rulite.graph_ingest`
+//!   / `rulite.graph_expand` / `rulite.graph_blast_radius` /
+//!   `rulite.arcade_report` (graph).
 //!
 //! The snapshot is the in-process generated demo dataset (the same
 //! deterministic generator the bench uses), clearly labelled as
@@ -25,11 +29,17 @@
 //! columns. Every refusal is a clean error, never a panic.
 
 pub mod base64;
+pub mod channels;
 pub mod json;
+
+use std::cell::RefCell;
 
 use rulite_engine::{assemble_rul, gen_dataset, run_assembled, run_scalar, Dataset, Engine};
 use rulite_frames::{layout, Frame, Query};
+use rulite_index::VectorMetric;
+use rulite_sql::SqlDb;
 
+use channels::GraphRegistry;
 use json::Value;
 
 /// Column names of the snapshot table, in dataset column order.
@@ -48,6 +58,13 @@ pub const MAX_FRAMES_PER_CALL: usize = 512;
 pub struct McpServer {
     engine: Engine,
     rows: usize,
+    /// SQL-channel bridge over the snapshot, built lazily on the
+    /// first `rulite.sql_query` (#108 P1).
+    sqldb: RefCell<Option<SqlDb>>,
+    /// Graph-channel registry: handle → ingested code graph
+    /// (#108 P1). Interior mutability because the JSON-RPC surface
+    /// is `&self`; the stdio loop is single-threaded.
+    graphs: RefCell<GraphRegistry>,
 }
 
 impl McpServer {
@@ -57,6 +74,8 @@ impl McpServer {
         McpServer {
             engine: Engine::new(gen_dataset(rows)),
             rows,
+            sqldb: RefCell::new(None),
+            graphs: RefCell::new(GraphRegistry::default()),
         }
     }
 
@@ -247,8 +266,89 @@ impl McpServer {
             .get("arguments")
             .cloned()
             .unwrap_or(Value::Obj(vec![]));
+        // arcade_report returns the report JSON verbatim as its
+        // text content (byte-canonical form), so it wraps itself.
+        if name == "rulite.arcade_report" {
+            let handle = channels::arg_str(&args, "handle").map_err(|e| (-32602.0, e))?;
+            return Ok(match self.arcade_report(handle) {
+                Ok(report) => json::obj(vec![
+                    (
+                        "content",
+                        Value::Arr(vec![json::obj(vec![
+                            ("type", Value::Str("text".into())),
+                            ("text", Value::Str(report.clone())),
+                        ])]),
+                    ),
+                    (
+                        "structuredContent",
+                        json::obj(vec![
+                            ("handle", Value::Str(handle.to_string())),
+                            ("report_json", Value::Str(report)),
+                        ]),
+                    ),
+                    ("isError", Value::Bool(false)),
+                ]),
+                Err(msg) => wrap_tool_error(&msg),
+            });
+        }
         let out: Result<Value, String> = match name {
             "rulite.describe" => Ok(self.describe()),
+            "rulite.sql_query" => match args.get("sql").and_then(Value::as_str) {
+                Some(sql) => self.sql_query(sql),
+                None => Err("missing string argument sql".to_string()),
+            },
+            "rulite.graph_ingest" => match args.get("path").and_then(Value::as_str) {
+                Some(p) => self.graph_ingest(p),
+                None => Err("missing string argument path".to_string()),
+            },
+            "rulite.vector_search" => (|| {
+                let handle = channels::arg_str(&args, "handle")?;
+                let k = channels::arg_usize(&args, "k", 5, channels::MAX_K)?;
+                let kinds = channels::arg_node_kinds(&args, "kind")?;
+                let metric = match args.get("metric").and_then(Value::as_str) {
+                    None | Some("cosine") => VectorMetric::Cosine,
+                    Some("l2") => VectorMetric::L2Squared,
+                    Some(other) => {
+                        return Err(format!(
+                            "unknown metric {other:?} (cosine|l2)"
+                        ))
+                    }
+                };
+                let query = match (
+                    args.get("query_text").and_then(Value::as_str),
+                    args.get("query_vec"),
+                ) {
+                    (Some(text), None) => {
+                        rulite_codegraph::CodeGraph::embed_text(text)
+                    }
+                    (None, Some(_)) => channels::arg_query_vec(&args, "query_vec")?,
+                    (Some(_), Some(_)) => {
+                        return Err(
+                            "give exactly one of query_text / query_vec".to_string()
+                        )
+                    }
+                    (None, None) => {
+                        return Err(
+                            "missing query_text or query_vec argument".to_string()
+                        )
+                    }
+                };
+                self.vector_search(handle, &query, k, kinds.as_deref(), metric)
+            })(),
+            "rulite.graph_expand" => (|| {
+                let handle = channels::arg_str(&args, "handle")?;
+                let seeds = channels::arg_seed_ids(&args, "seeds")?;
+                let hops = channels::arg_usize(&args, "hops", 1, channels::MAX_HOPS)?;
+                let kinds = channels::arg_edge_kinds(&args, "edge_kinds")?;
+                self.graph_expand(handle, &seeds, hops, kinds.as_deref())
+            })(),
+            "rulite.graph_blast_radius" => (|| {
+                let handle = channels::arg_str(&args, "handle")?;
+                let text = channels::arg_str(&args, "query_text")?;
+                let k = channels::arg_usize(&args, "k", 5, channels::MAX_K)?;
+                let hops = channels::arg_usize(&args, "hops", 2, channels::MAX_HOPS)?;
+                self.graph_blast_radius(handle, text, k, hops)
+            })(),
             "rulite.run_frame" => match args.get("frames_b64").and_then(Value::as_str) {
                 Some(b64) => self.run_frame(b64),
                 None => Err("missing string argument frames_b64".to_string()),
@@ -292,18 +392,24 @@ impl McpServer {
                 ("structuredContent", v),
                 ("isError", Value::Bool(false)),
             ]),
-            Err(msg) => json::obj(vec![
-                (
-                    "content",
-                    Value::Arr(vec![json::obj(vec![
-                        ("type", Value::Str("text".into())),
-                        ("text", Value::Str(msg)),
-                    ])]),
-                ),
-                ("isError", Value::Bool(true)),
-            ]),
+            Err(msg) => wrap_tool_error(&msg),
         })
     }
+}
+
+/// The MCP tool-error envelope: the message as text content with
+/// `isError: true` (a tool failure, not a protocol error).
+fn wrap_tool_error(msg: &str) -> Value {
+    json::obj(vec![
+        (
+            "content",
+            Value::Arr(vec![json::obj(vec![
+                ("type", Value::Str("text".into())),
+                ("text", Value::Str(msg.to_string())),
+            ])]),
+        ),
+        ("isError", Value::Bool(true)),
+    ])
 }
 
 fn tool_defs() -> Vec<Value> {
@@ -330,6 +436,26 @@ fn tool_defs() -> Vec<Value> {
             ("description", Value::Str(desc.to_string())),
         ])
     };
+    let num_prop = |desc: &str| {
+        json::obj(vec![
+            ("type", Value::Str("number".into())),
+            ("description", Value::Str(desc.to_string())),
+        ])
+    };
+    let str_arr_prop = |desc: &str| {
+        json::obj(vec![
+            ("type", Value::Str("array".into())),
+            ("items", json::obj(vec![("type", Value::Str("string".into()))])),
+            ("description", Value::Str(desc.to_string())),
+        ])
+    };
+    let num_arr_prop = |desc: &str| {
+        json::obj(vec![
+            ("type", Value::Str("array".into())),
+            ("items", json::obj(vec![("type", Value::Str("number".into()))])),
+            ("description", Value::Str(desc.to_string())),
+        ])
+    };
     vec![
         tool("rulite.describe", "Schema (table/columns) and epoch of the rulite snapshot.", vec![], vec![]),
         tool(
@@ -350,6 +476,60 @@ fn tool_defs() -> Vec<Value> {
                 ])),
             ],
             vec!["source", "columns"],
+        ),
+        // ---- #108 P1: the three channels over the same server ----
+        tool(
+            "rulite.sql_query",
+            "SQL channel: run one statement of the L3 SQL subset over the snapshot table events(id, category, amount) via rulite-sql. Returns rows / affected count.",
+            vec![("sql", str_prop("one SQL statement"))],
+            vec!["sql"],
+        ),
+        tool(
+            "rulite.graph_ingest",
+            "Graph channel: ingest a Rust repo directory into a code graph (rulite-codegraph). Returns a handle naming the immutable graph + its ingest epoch.",
+            vec![("path", str_prop("path to a Rust repo directory"))],
+            vec!["path"],
+        ),
+        tool(
+            "rulite.vector_search",
+            "Vector channel: exact nearest neighbours over an ingested graph's embedding column. Give query_text (embedded with the ingest embedding) or query_vec (128-dim). kind filters node kinds (filter-then-search); metric is cosine (default) or l2.",
+            vec![
+                ("handle", str_prop("graph handle from rulite.graph_ingest")),
+                ("query_text", str_prop("free-text query (embedded like ingest)")),
+                ("query_vec", num_arr_prop("raw 128-dim query vector")),
+                ("k", num_prop("max neighbours (default 5, cap 100)")),
+                ("kind", str_arr_prop("node kinds to keep: file|module|function|type|trait")),
+                ("metric", str_prop("cosine (default) or l2")),
+            ],
+            vec!["handle"],
+        ),
+        tool(
+            "rulite.graph_expand",
+            "Graph channel: BFS expansion from seed node ids over an ingested graph (Rul port), both edge directions, up to hops (default 1, cap 16), optionally restricted to edge_kinds.",
+            vec![
+                ("handle", str_prop("graph handle from rulite.graph_ingest")),
+                ("seeds", num_arr_prop("seed node ids")),
+                ("hops", num_prop("expansion hops (default 1, cap 16)")),
+                ("edge_kinds", str_arr_prop("edge kinds to follow: calls|imports|uses|inherits")),
+            ],
+            vec!["handle", "seeds"],
+        ),
+        tool(
+            "rulite.graph_blast_radius",
+            "Graph channel hybrid: text query -> k semantic seed nodes (Rul nearest) -> BFS expansion hops deep (Rul port), in one call against one graph epoch.",
+            vec![
+                ("handle", str_prop("graph handle from rulite.graph_ingest")),
+                ("query_text", str_prop("free-text semantic query")),
+                ("k", num_prop("seed count (default 5, cap 100)")),
+                ("hops", num_prop("expansion hops (default 2, cap 16)")),
+            ],
+            vec!["handle", "query_text"],
+        ),
+        tool(
+            "rulite.arcade_report",
+            "Graph channel: the ARCADE metrics report (fan-in/out, module coupling, SCC, stats + complexity + provenance blocks) for an ingested graph, computed by the Rul port. Text content is the byte-canonical report JSON.",
+            vec![("handle", str_prop("graph handle from rulite.graph_ingest"))],
+            vec!["handle"],
         ),
     ]
 }
@@ -749,7 +929,7 @@ mod tests {
             .unwrap()
             .as_arr()
             .unwrap();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 9);
         // describe over the wire
         let d = call(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rulite.describe","arguments":{}}}"#,

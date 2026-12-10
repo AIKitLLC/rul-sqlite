@@ -8,3 +8,6 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 rulite-engine = { path = "../engine" }
 rulite-frames = { path = "../frames" }
+rulite-sql = { path = "../sql" }
+rulite-codegraph = { path = "../codegraph" }
+rulite-index = { path = "../index" }
