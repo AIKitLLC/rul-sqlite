@@ -63,6 +63,21 @@ oversight.
 | ARCADE module table | wasm 354 LOC; bench 796 LOC; post-refactor Q1 400 → 386 µs, Q5 1.69 → 1.61 ms; gates 9/9 ×3 runs | module_arcade_2026-12-09.md | MATCH (dated 2026-12-09 snapshot, labelled as such on the site) |
 | Roadmap tables | PR numbers per phase (#19–#30), gate ranges (Q11–Q26) | merged PRs #19–#30; harness gates | MATCH |
 
+## Resolution (2026-12-10, owner-directed re-run)
+
+Both UNTRACEABLE items below are now **RESOLVED**. Per the owner's
+decision, the L1 harness rows (Q11/Q13) were re-run on `main`
+@ `0cd575d` and committed as
+[`docs/bench_l1_text_2026-12-10.md`](bench_l1_text_2026-12-10.md):
+3 full harness invocations, exact-equality gates PASS in every one,
+headline = median of the 3 invocation medians.
+
+- Text equality agg: **2.251 ms vs SQLite 13.244 ms** (was: untraceable
+  4.78 vs 33.3 ms) — the Pages caption now shows the re-run figures
+  and cites the new bench doc.
+- GROUP BY city: **32.156 ms vs SQLite 2269.152 ms** (was: untraceable
+  18.7 vs 4571 ms) — likewise updated on the site.
+
 ## Drift found — 2 items, NOT fixed here (per the issue's rule)
 
 Both are in the **Phase 2 — L1 caption** (docs/index.html, PR #20
@@ -91,6 +106,8 @@ values at the next Pages update.
 ## Summary
 
 ~85 quantitative claims audited: **83 MATCH, 2 UNTRACEABLE** (both in
-one caption, itemised above). Everything else on the site — headline
+one caption, itemised above; both **resolved 2026-12-10** by the
+re-run recorded in the Resolution section and
+`docs/bench_l1_text_2026-12-10.md`). Everything else on the site — headline
 table, competitor table, all other phase captions, parallel/WASM/v1
 sections, ARCADE snapshot — traces identically to its bench doc.
