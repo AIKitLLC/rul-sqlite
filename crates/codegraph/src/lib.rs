@@ -59,6 +59,9 @@ use std::path::{Path, PathBuf};
 use rulite_columns::{VectorColumn, VectorError};
 use rulite_index::{nearest_k, NearestK, Neighbor, VectorMetric};
 
+pub mod arcade;
+pub use arcade::{build_report, module_of_path, Report};
+
 /// Embedding dimension for v1 lexical embeddings.
 pub const EMBED_DIM: usize = 128;
 

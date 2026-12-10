@@ -1,6 +1,6 @@
 # ADR: Code graph on rulite — vector DB support + ARCADE integration
 
-Status: Slice 1 implemented (crate `rulite-codegraph`), issue #92.
+Status: Slices 1 + 3 implemented (crate `rulite-codegraph`), issue #92.
 Date: 2026-12-10.
 
 ## Context
@@ -61,16 +61,68 @@ an external graph DB.
    snapshot — the same seat rulite already occupies everywhere
    else in this project (source of truth stays in the repo).
 
-## What ARCADE consumes (Slice 3)
+## What ARCADE consumes (Slice 3 — implemented)
 
-From the same graph, as a machine-readable report:
+`rulite_codegraph::arcade` builds a deterministic,
+machine-readable report (`Report::to_json()`, hand-rolled JSON —
+no serde in this crate's dependency tree; fixed key order,
+canonically sorted arrays, byte-identical for identical graphs):
 
-- fan-in / fan-out per node and per module,
-- the module coupling matrix (aggregated `calls`/`imports` edges
-  between modules),
-- cycles: strongly connected components over the module graph,
-- plus the hybrid query itself for review-time questions
-  ("code like X" → blast radius → coupling of what it touches).
+- **summary** — node/edge counts with per-kind edge breakdown,
+  module count, SCC count, largest SCC size and its share of all
+  nodes (%), self-loop count. These are the headline numbers
+  ARCADE scoring consumes.
+- **node_fans** — fan-in / fan-out per node, totalled and broken
+  down by edge kind.
+- **modules** — per-module node count, afferent coupling (total
+  incoming cross-module edges), efferent coupling (outgoing),
+  and instability `efferent / (afferent + efferent)`.
+- **coupling** — the module coupling matrix: cross-module edges
+  aggregated per (from, to) pair, per edge kind plus total.
+- **sccs / self_loops** — cycles: strongly connected components
+  (Kosaraju) over the directed graph of `calls` + `imports`
+  edges (the dependency-bearing kinds); components of size > 1,
+  plus self-loop nodes listed separately.
+
+Metric definitions:
+
+- A node's **module** is derived from its path: under
+  `crates/<name>/…` the module is `<name>` (the crate); otherwise
+  the first path component (`wasm/src/…` → `wasm`); a root-level
+  file is its own module. This follows the tree layout ingest
+  already assumes (one crate per `crates/<name>` directory).
+- Coupling counts ALL edge kinds (the per-kind breakdown is in
+  the matrix, so a consumer can re-weight); afferent/efferent are
+  the row/column totals over cross-module edges only.
+- The report is a pure function of the published node/edge
+  tables — equal tables, equal report, on any machine.
+
+How ARCADE consumes it for lumilink-be scoring: run
+`examples/arcade_report.rs` over the target repo, take the JSON
+as the score input for that commit — fan/coupling/SCC deltas
+between the merge-base report and the PR-head report are the
+review signal (new SCC, coupling growth into a hot module,
+fan-in spikes on a changed node), replacing ad-hoc parsing on
+the ARCADE side with one ingest against one epoch.
+
+Dogfood on this repo (release build, 2026-12-10, measured):
+ingest 244.6 ms, metrics build 0.90 ms; 864 nodes, 2,845 edges,
+13 modules; 4 SCCs (sizes 3, 2, 2, 2; largest 0.35% of nodes),
+0 self-loops; strongest coupling `index → columns` (83 edges),
+most depended-on module `columns` (afferent 379, instability
+0.033), most efferent `bench` (280, instability 0.983); top
+fan-in node `len` in `crates/columns` (128). One of the four
+SCCs is this crate's own test-fixture text (in `arcade.rs`)
+being read as code by the line-based ingest — a visible v1
+ingest artifact, disclosed rather than filtered silently; the
+other three are genuine mutual-recursion groups in
+`columns`/`sql`/`store`.
+
+**Honest limitation:** ingest v1 is Rust-only, so lumilink-be
+(TypeScript) cannot be scored by this pipeline yet — ARCADE
+consumption for lumilink-be waits on a TypeScript ingest slice
+behind the same schema/report. The report format does not
+change when that lands.
 
 ## Gaps found in the existing APIs (recorded, not worked around silently)
 
