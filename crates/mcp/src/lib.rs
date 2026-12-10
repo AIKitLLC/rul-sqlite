@@ -19,7 +19,7 @@
 //! under the CAP_NONE-only gate) plus the three channels (SQL
 //! `sql_query`, vector `vector_search`, graph `graph_ingest` /
 //! `graph_lookup` / `graph_expand` / `graph_blast_radius` /
-//! `arcade_report`; see [`channels`]). The catalog in
+//! `arcade_report` / `arcade_delta`; see [`channels`]). The catalog in
 //! [`catalog`] is the single place that maps op names to those
 //! handlers.
 //!

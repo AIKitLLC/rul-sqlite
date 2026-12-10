@@ -14,7 +14,8 @@
 //!   (cosine or L2²) over a graph's embedding column, with a
 //!   node-kind metadata filter (filter-then-search).
 //! - Graph channel — `graph_ingest` / `graph_lookup` /
-//!   `graph_expand` / `graph_blast_radius` / `arcade_report`:
+//!   `graph_expand` / `graph_blast_radius` / `arcade_report` /
+//!   `arcade_delta`:
 //!   `rulite-codegraph` behind explicit handles. Where the Rul port
 //!   (#104) exists it is the path taken — expand, blast-radius and
 //!   the ARCADE report run as verified Rul programs via
@@ -689,5 +690,80 @@ mod lookup_tests {
             let err = call(&srv, "rulite.graph_lookup", args);
             assert_eq!(err.get("isError"), Some(&Value::Bool(true)));
         }
+    }
+}
+
+#[cfg(test)]
+mod p4_tests {
+    use super::tests::*;
+    use super::*;
+    use crate::McpServer;
+    use rulite_codegraph::delta::delta_json;
+    use rulite_codegraph::ingest_ts::ingest_ts_dir;
+    use rulite_codegraph::{build_report, ingest_dir};
+    use std::fs;
+
+    fn text_of(v: &Value) -> String {
+        v.get("content")
+            .and_then(|c| c.as_arr())
+            .and_then(|a| a.first())
+            .and_then(|t| t.get("text"))
+            .and_then(|t| t.as_str())
+            .expect("text content")
+            .to_string()
+    }
+
+    /// P4 gate (#108): arcade_delta over MCP equals the direct
+    /// delta over direct reports, byte for byte; TS ingest via
+    /// MCP (lang=ts) matches the direct TS ingest.
+    #[test]
+    fn p4_delta_and_ts_ingest_exact_vs_direct() {
+        let base_dir = write_fixture("p4base");
+        let head_dir = write_fixture("p4head");
+        let srv = McpServer::new(1_000);
+        let h_base = ingest_mcp(&srv, &base_dir);
+        let h_head = ingest_mcp(&srv, &head_dir);
+
+        let got = call(
+            &srv,
+            "rulite.arcade_delta",
+            json::obj(vec![
+                ("base", Value::Str(h_base.clone())),
+                ("head", Value::Str(h_head.clone())),
+            ]),
+        );
+        let want = delta_json(
+            &build_report(&ingest_dir(&base_dir).unwrap()),
+            &build_report(&ingest_dir(&head_dir).unwrap()),
+        );
+        assert_eq!(text_of(&got), want, "MCP delta must byte-equal the direct delta");
+
+        // TS ingest through the MCP frontend selector.
+        let ts_dir = std::env::temp_dir().join(format!("rulite-mcp-ts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ts_dir);
+        fs::create_dir_all(&ts_dir).unwrap();
+        fs::write(
+            ts_dir.join("m.ts"),
+            "export function f(): void {\n    g();\n}\nfunction g(): void {\n}\n",
+        )
+        .unwrap();
+        let res = call(
+            &srv,
+            "rulite.graph_ingest",
+            json::obj(vec![
+                ("path", Value::Str(ts_dir.to_string_lossy().into_owned())),
+                ("lang", Value::Str("ts".into())),
+            ]),
+        );
+        let direct = ingest_ts_dir(&ts_dir).unwrap();
+        let nodes = res
+            .get("structuredContent")
+            .and_then(|s| s.get("nodes"))
+            .and_then(|n| n.as_f64())
+            .expect("nodes in ingest result");
+        assert_eq!(nodes as usize, direct.node_count(), "TS ingest node count");
+        let _ = fs::remove_dir_all(&ts_dir);
+        let _ = fs::remove_dir_all(&base_dir);
+        let _ = fs::remove_dir_all(&head_dir);
     }
 }
