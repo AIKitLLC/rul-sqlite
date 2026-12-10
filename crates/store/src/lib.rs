@@ -8,6 +8,11 @@
 //!   checksum) and, for TEXT columns, its dictionary file.
 //! - Immutable column files `t<table>_c<col>_e<epoch>.col` (raw format
 //!   of `rulite_columns::write_col`: u64 LE row count + f64 LE values)
+//!   — or, in a compression-enabled store (F1, [`Store::open_compressed`]),
+//!   `t<table>_c<col>_e<epoch>.ccol` sidecar files holding per-tile
+//!   codec ids + payloads (`rulite_columns::codec`); the manifest
+//!   (v2; v1 still parses) records a per-column `enc` flag selecting
+//!   the format, and checksums are always over the decoded values —
 //!   and dictionary files `t<table>_c<col>_e<epoch>.dict`
 //!   (u32 count, then per string u32 byte-len + UTF-8 bytes).
 //! Column files are never overwritten: each commit writes new files
@@ -63,6 +68,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
+use rulite_columns::codec::{CodecId, CompressedColumn, Tile, TILE};
 use rulite_columns::{Dictionary, TextColumn};
 use rulite_frames::Pred;
 
@@ -211,6 +217,12 @@ struct ColMeta {
     dict_file: Option<String>,
     rows: usize,
     checksum: u64,
+    /// F1: 0 = raw `.col` file, 1 = per-tile compressed sidecar file
+    /// (`.ccol`, format in [`ccol_bytes`]); the per-tile codec ids live
+    /// in the sidecar header, and the manifest references it via this
+    /// flag + the file name. The checksum above is always over the
+    /// DECODED values, so verification is identical either way.
+    enc: u8,
 }
 #[derive(Clone, Debug)]
 struct TableMeta {
@@ -255,6 +267,9 @@ struct State {
 
 pub struct Store {
     dir: PathBuf,
+    /// F1: when true, commits write F64 columns (and TEXT code
+    /// columns) as per-tile compressed `.ccol` sidecar files.
+    compress: bool,
     state: RwLock<State>,
     table_locks: RwLock<HashMap<u64, Arc<Mutex<()>>>>,
     ddl_lock: Mutex<()>,
@@ -277,6 +292,57 @@ fn write_fsynced(path: &Path, bytes: &[u8]) -> Result<()> {
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
+}
+
+/// F1 compressed-column sidecar format (`.ccol`):
+/// `"RULC1"` magic (5 B) + u64 LE row count + u32 LE tile size +
+/// u32 LE tile count, then per tile: u8 codec id + u32 LE payload
+/// length + payload bytes (payload formats: `rulite_columns::codec`).
+/// Written with the same temp→fsync→rename ordering as raw columns.
+fn ccol_bytes(col: &[f64]) -> Vec<u8> {
+    let cc = CompressedColumn::compress(col);
+    let mut buf = Vec::with_capacity(cc.framed_bytes());
+    buf.extend_from_slice(b"RULC1");
+    buf.extend_from_slice(&(col.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&(TILE as u32).to_le_bytes());
+    buf.extend_from_slice(&(cc.tiles.len() as u32).to_le_bytes());
+    for t in &cc.tiles {
+        buf.push(t.codec as u8);
+        buf.extend_from_slice(&(t.data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&t.data);
+    }
+    buf
+}
+
+fn read_ccol(bytes: &[u8]) -> Result<Vec<f64>> {
+    if bytes.len() < 21 || &bytes[0..5] != b"RULC1" {
+        return Err(StoreError::Corrupt("bad ccol header".into()));
+    }
+    let rows = u64::from_le_bytes(bytes[5..13].try_into().unwrap()) as usize;
+    let tile_size = u32::from_le_bytes(bytes[13..17].try_into().unwrap()) as usize;
+    let n_tiles = u32::from_le_bytes(bytes[17..21].try_into().unwrap()) as usize;
+    if tile_size == 0 || n_tiles != rows.div_ceil(tile_size) {
+        return Err(StoreError::Corrupt("ccol tile count mismatch".into()));
+    }
+    let mut tiles = Vec::with_capacity(n_tiles);
+    let mut off = 21;
+    let mut remaining = rows;
+    for _ in 0..n_tiles {
+        if off + 5 > bytes.len() {
+            return Err(StoreError::Corrupt("ccol truncated tile header".into()));
+        }
+        let codec = CodecId::from_u8(bytes[off]).ok_or_else(|| StoreError::Corrupt("ccol bad codec id".into()))?;
+        let plen = u32::from_le_bytes(bytes[off + 1..off + 5].try_into().unwrap()) as usize;
+        off += 5;
+        if off + plen > bytes.len() {
+            return Err(StoreError::Corrupt("ccol truncated tile payload".into()));
+        }
+        let len = remaining.min(tile_size);
+        tiles.push(Tile { codec, data: bytes[off..off + plen].to_vec(), len });
+        off += plen;
+        remaining -= len;
+    }
+    Ok(CompressedColumn { tiles, len: rows }.decode_all())
 }
 
 fn col_bytes(col: &[f64]) -> Vec<u8> {
@@ -317,6 +383,18 @@ impl Store {
     /// Open (or create) a store directory. Verifies every file the
     /// manifest references (row count + checksum).
     pub fn open(dir: &Path) -> Result<Store> {
+        Self::open_inner(dir, false)
+    }
+
+    /// Open with F1 compression enabled for subsequent commits.
+    /// Reading is format-driven (per-column `enc` flag in the
+    /// manifest), so compressed and raw stores both open through
+    /// either constructor; this flag only steers the write path.
+    pub fn open_compressed(dir: &Path) -> Result<Store> {
+        Self::open_inner(dir, true)
+    }
+
+    fn open_inner(dir: &Path, compress: bool) -> Result<Store> {
         std::fs::create_dir_all(dir)?;
         let mpath = dir.join("MANIFEST");
         let (epoch, tables, metas) = if mpath.exists() {
@@ -327,7 +405,11 @@ impl Store {
             for tm in &m.tables {
                 let mut columns = Vec::new();
                 for (ci, cm) in tm.cols.iter().enumerate() {
-                    let vals = rulite_columns::read_col(&dir.join(&cm.file));
+                    let vals = if cm.enc == 1 {
+                        read_ccol(&std::fs::read(dir.join(&cm.file))?)?
+                    } else {
+                        rulite_columns::read_col(&dir.join(&cm.file))
+                    };
                     if vals.len() != cm.rows {
                         return Err(StoreError::Corrupt(format!("table {} col {ci}: file rows {} != manifest {}", tm.id, vals.len(), cm.rows)));
                     }
@@ -357,6 +439,7 @@ impl Store {
         history.insert(epoch, tables.clone());
         Ok(Store {
             dir: dir.to_path_buf(),
+            compress,
             state: RwLock::new(State { epoch, tables, history, metas }),
             table_locks: RwLock::new(locks),
             ddl_lock: Mutex::new(()),
@@ -487,9 +570,13 @@ impl Store {
         for t in &news {
             let mut cols = Vec::new();
             for (ci, col) in t.columns.iter().enumerate() {
-                let fname = format!("t{}_c{}_e{}.col", t.id, ci, new_epoch);
+                let (fname, bytes, enc) = if self.compress {
+                    (format!("t{}_c{}_e{}.ccol", t.id, ci, new_epoch), ccol_bytes(col.as_f64()), 1u8)
+                } else {
+                    (format!("t{}_c{}_e{}.col", t.id, ci, new_epoch), col_bytes(col.as_f64()), 0u8)
+                };
                 let tmp = self.dir.join(format!("{}.tmp-{}-{}", fname, std::process::id(), new_epoch));
-                write_fsynced(&tmp, &col_bytes(col.as_f64()))?;
+                write_fsynced(&tmp, &bytes)?;
                 std::fs::rename(&tmp, self.dir.join(&fname))?;
                 let dict_file = match col {
                     Column::Text(tc) => {
@@ -501,7 +588,7 @@ impl Store {
                     }
                     _ => None,
                 };
-                cols.push(ColMeta { kind: col.kind(), file: fname, dict_file, rows: col.len(), checksum: col_checksum(col) });
+                cols.push(ColMeta { kind: col.kind(), file: fname, dict_file, rows: col.len(), checksum: col_checksum(col), enc });
             }
             metas.insert(t.id, TableMeta { id: t.id, name: t.name.clone(), rows: t.rows(), defs: t.defs.clone(), fks: t.fks.clone(), cols });
         }
@@ -608,7 +695,7 @@ impl Reader {
 
 fn render_manifest(m: &Manifest) -> String {
     let mut s = String::new();
-    s.push_str("RULITE-MANIFEST 1\n");
+    s.push_str("RULITE-MANIFEST 2\n");
     s.push_str(&format!("epoch {}\n", m.epoch));
     for t in &m.tables {
         s.push_str(&format!("table {} {} {}\n", t.id, t.name, t.rows));
@@ -619,7 +706,7 @@ fn render_manifest(m: &Manifest) -> String {
             s.push_str(&format!("fk {} {} {} {}\n", t.id, fk.column, fk.ref_table, fk.ref_column));
         }
         for (ci, c) in t.cols.iter().enumerate() {
-            s.push_str(&format!("col {} {} {} {} {} {} {}\n", t.id, ci, if c.kind == ColKind::F64 { "f64" } else { "text" }, c.file, c.dict_file.as_deref().unwrap_or("-"), c.rows, c.checksum));
+            s.push_str(&format!("col {} {} {} {} {} {} {} {}\n", t.id, ci, if c.kind == ColKind::F64 { "f64" } else { "text" }, c.file, c.dict_file.as_deref().unwrap_or("-"), c.rows, c.checksum, c.enc));
         }
     }
     s.push_str("end\n");
@@ -628,7 +715,13 @@ fn render_manifest(m: &Manifest) -> String {
 
 fn parse_manifest(text: &str) -> Result<Manifest> {
     let mut lines = text.lines();
-    if lines.next() != Some("RULITE-MANIFEST 1") { return Err(StoreError::Corrupt("bad manifest header".into())); }
+    // v1 manifests (pre-F1) have no per-column enc token; they parse
+    // with enc = 0 (raw). v2 appends the enc flag to each col line.
+    let version = match lines.next() {
+        Some("RULITE-MANIFEST 1") => 1,
+        Some("RULITE-MANIFEST 2") => 2,
+        _ => return Err(StoreError::Corrupt("bad manifest header".into())),
+    };
     let mut epoch = None;
     let mut tables: BTreeMap<u64, TableMeta> = BTreeMap::new();
     for line in lines {
@@ -649,10 +742,15 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
                 let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("fk before table".into()))?;
                 t.fks.push(ForeignKey { column: col.parse().map_err(|_| StoreError::Corrupt("bad fk".into()))?, ref_table: rt.parse().map_err(|_| StoreError::Corrupt("bad fk".into()))?, ref_column: rc.parse().map_err(|_| StoreError::Corrupt("bad fk".into()))? });
             }
-            ["col", id, _ci, kind, file, dict, rows, sum] => {
+            ["col", id, _ci, kind, file, dict, rows, sum] if version == 1 => {
                 let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad col id".into()))?;
                 let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("col before table".into()))?;
-                t.cols.push(ColMeta { kind: if *kind == "f64" { ColKind::F64 } else { ColKind::Text }, file: file.to_string(), dict_file: if *dict == "-" { None } else { Some(dict.to_string()) }, rows: rows.parse().map_err(|_| StoreError::Corrupt("bad col rows".into()))?, checksum: sum.parse().map_err(|_| StoreError::Corrupt("bad checksum".into()))? });
+                t.cols.push(ColMeta { kind: if *kind == "f64" { ColKind::F64 } else { ColKind::Text }, file: file.to_string(), dict_file: if *dict == "-" { None } else { Some(dict.to_string()) }, rows: rows.parse().map_err(|_| StoreError::Corrupt("bad col rows".into()))?, checksum: sum.parse().map_err(|_| StoreError::Corrupt("bad checksum".into()))?, enc: 0 });
+            }
+            ["col", id, _ci, kind, file, dict, rows, sum, enc] if version == 2 => {
+                let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad col id".into()))?;
+                let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("col before table".into()))?;
+                t.cols.push(ColMeta { kind: if *kind == "f64" { ColKind::F64 } else { ColKind::Text }, file: file.to_string(), dict_file: if *dict == "-" { None } else { Some(dict.to_string()) }, rows: rows.parse().map_err(|_| StoreError::Corrupt("bad col rows".into()))?, checksum: sum.parse().map_err(|_| StoreError::Corrupt("bad checksum".into()))?, enc: enc.parse().map_err(|_| StoreError::Corrupt("bad col enc".into()))? });
             }
             ["end"] => break,
             _ => return Err(StoreError::Corrupt(format!("bad manifest line: {line}"))),

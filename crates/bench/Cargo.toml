@@ -6,6 +6,7 @@ description = "rul-sqlite benchmark harness binaries (rul-sqlite, parallel_bench
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+rulite-columns = { path = "../columns" }
 rulite-engine = { path = "../engine" }
 rulite-store = { path = "../store" }
 rusqlite = { workspace = true }
