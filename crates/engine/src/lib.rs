@@ -23,6 +23,7 @@ pub use rulite_index::PkIndex;
 pub use rulite_store::{ColKind, Column, ColumnBatch, ColumnDef, ForeignKey, Reader as StoreReader, Store, TableData};
 pub use rulite_frames::{Agg, Frame, Pred, Query, COL_CITY, COL_STATUS};
 pub use rulite_index::{build_code_index, build_pk_index, CodeIndex};
+pub use rulite_index::{tokenize as fts_tokenize, FtsIndex, MatchMode, TextMatch};
 pub use rulite_index::{
     exists_via_bloom, filter_agg_pruned, ColumnPruning, ColumnZoneMap, ExistenceResult, PrunePred,
     PruneStats, SparsePkIndex, TablePruning, TableZoneMaps, TileBloom,
@@ -501,6 +502,36 @@ impl TextEngine {
     /// column through the existing index layer.
     pub fn text_code_range(&self, text_col: usize, lo: u32, hi: u32) -> &[usize] {
         self.code_index(text_col).rows_in_code_range(lo as f64, hi as f64)
+    }
+
+    // -- F9 — full-text search (issue #12). The index is built over
+    // an immutable snapshot of one text column and owned by the
+    // caller (build-at-load, in-RAM, like the F5 metadata); these
+    // methods are the TextMatch frame's execution path.
+
+    /// Build an F9 inverted index over `text_col`'s decoded values.
+    pub fn build_fts(&self, text_col: usize) -> FtsIndex {
+        FtsIndex::build(self.text_column(text_col))
+    }
+
+    /// Execute a [`TextMatch`] against an index built from the SAME
+    /// column: matching row ids, sorted ascending. The index does
+    /// not record which column it was built over, so pairing index
+    /// and column is the caller's responsibility; `text_col` is
+    /// validated as a text column here.
+    pub fn text_match(&self, index: &FtsIndex, m: &TextMatch) -> Vec<u32> {
+        let _ = self.text_column(m.text_col);
+        index.search(m)
+    }
+
+    /// Search-then-aggregate composition: the [`TextMatch`] row ids
+    /// feed [`agg_over_indices`] over the amount column — the F9
+    /// counterpart of the join composition in [`JoinEngine`].
+    /// COUNT of an empty match is 0 and SUM/MIN/MAX are `None`,
+    /// matching the AggSet convention (see `agg_over_indices`).
+    pub fn text_match_agg(&self, index: &FtsIndex, m: &TextMatch) -> AggSet {
+        let rows = self.text_match(index, m);
+        agg_over_indices(&rows, &self.tds.base.amount)
     }
 
     // -- Out of L1 scope: clear UNSUPPORTED errors, never wrong results.

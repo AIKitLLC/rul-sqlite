@@ -24,6 +24,8 @@
 //! 16 MB per 1M rows, plus the sort permutation. Read-only, PK-only,
 //! RAM-resident; category is not indexed.
 
+pub mod fts;
+pub use fts::{tokenize, FtsIndex, MatchMode, TextMatch};
 pub mod pruning;
 pub use pruning::{
     exists_via_bloom, filter_agg_pruned, ColumnPruning, ColumnZoneMap, ExistenceResult, PrunePred,
