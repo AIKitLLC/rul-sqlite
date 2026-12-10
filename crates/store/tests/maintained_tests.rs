@@ -321,6 +321,21 @@ fn crash_child_writer_f3() {
 fn kill9_mid_commit_maintained_consistency() {
     if std::env::var("RULITE_F3_CRASH_DIR").is_ok() { return; }
     let dir = tmpdir("kill9");
+    // Issue #58: complete the one-time setup (create_table +
+    // register_all, 4 separate commits) HERE, in the parent, before
+    // any child is spawned. Previously the first child performed the
+    // setup, so a SIGKILL landing mid-register_all left a recovered
+    // table with 1–2 of the 3 registrations and the parent asserted
+    // "registrations lost" — the test was racing its own setup
+    // instead of testing mid-append crash consistency. With setup
+    // done up front, every kill lands in the append loop (the child
+    // sees the table exists and skips setup), which is the window
+    // this test exists to exercise.
+    {
+        let store = Store::open(&dir).unwrap();
+        store.create_table(1, "events", defs(), vec![]).unwrap();
+        register_all(&store);
+    }
     let exe = std::env::current_exe().unwrap();
     let mut seed = 0xdead_beef_cafe_f00du64;
     let mut next_rand = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
