@@ -441,6 +441,28 @@ pub fn run_assembled(prog: &RulProgram, inputs: &[&[f64]]) -> Result<f64, String
     }
 }
 
+/// The rul CAS builtin `std::group_by_bucket_sum_i64` (issue #108
+/// P2c prototype): sums `vals` into `bucket_count` buckets indexed
+/// by `key.rem_euclid(bucket_count)`, in ONE pass over the input.
+///
+/// Exactness contract: the bucket mapping is the identity — and
+/// the result therefore an exact per-key group sum — IFF every key
+/// satisfies `0 <= key < bucket_count`. Upstream clamps
+/// `bucket_count` to 65,536, so exact grouping is available for at
+/// most 65,536 dense groups. Callers must check the precondition
+/// themselves; this wrapper adds nothing over the upstream exec
+/// function beyond a single documented home.
+///
+/// Honest status: at the pinned rul rev this intrinsic is a
+/// host-side CAS catalog function — no `.rl` program can invoke it
+/// yet (no opcode / assembler syntax / executor dispatch), which
+/// is exactly what upstream RFC Discussion #78 asks to fix. Using
+/// it does not touch the CAP_NONE program gate: no program is
+/// involved.
+pub fn group_by_bucket_sum_i64(keys: &[i64], vals: &[i64], bucket_count: usize) -> Vec<i64> {
+    rul::cas::exec_group_by_bucket_sum_i64(keys, vals, bucket_count)
+}
+
 /// Execute with a zone map (tile skipping) over the arena-0 column.
 pub fn run_scalar_zm(prog: &RulProgram, inputs: &[&[f64]], zm: &ArenaZoneMap) -> f64 {
     let rep = rul::engine::execute_tier2_with_zonemap(prog, inputs, Some(zm)).expect("rul tier2+zonemap");

@@ -270,7 +270,29 @@ https://github.com/rul-lang/rul/discussions/68
   that scans (group, value) columns once and outputs the
   per-group count vector (a `ColumnF64` output shape already
   exists). Today: O(V·E) per-group scalar runs. RFC-first per
-  Discussion #68.
+  Discussion #68. **Status 2026-12-10 (#108 P2c): PARTIALLY
+  CLOSED downstream.** RFC posted as Discussion #78. The
+  program-level gap stands (at the pinned rul rev the CAS
+  catalog has no opcode / assembler syntax / executor dispatch,
+  and the FFI declaration route is barred by our own CAP_NONE
+  gate), BUT the metrics path now uses rul's existing CAS
+  builtin `std::group_by_bucket_sum_i64` directly from the
+  host for every count family whose keys are dense
+  (≤ 65,536 groups): `build_report_rul_fast` = grouped path
+  with automatic fallback to the per-group programs. Measured
+  on the same dogfood graph (925 / 3,059): **1.63 ms, 8
+  passes, 22,338 row-visits** vs 295 ms / 9,767 runs /
+  29.85M row-visits per-group in the same session — the
+  report is byte-identical (gate test
+  `grouped_report_exact_and_cheap`). Honest limits: the
+  intrinsic is a host-side stdlib call, not a verified
+  program — the RFC remains the proper fix; bucket-modulo
+  semantics are exact only under the checked dense-key
+  precondition; > 65,536 groups (e.g. fan families past
+  16,384 nodes) fall back to the slow path. BFS expand still
+  uses per-group programs (its keys are frontier-dependent,
+  not a static grouping). Design + evidence:
+  `docs/rfc_group_by_prototype.md`.
 - **G2 — graph traversal / transitive closure.** Wanted: a
   reachability primitive so SCC (and multi-hop expansion
   without the O(F·V·E) blow-up) can be Rul programs. Today:
