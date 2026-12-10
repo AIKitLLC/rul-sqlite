@@ -24,11 +24,14 @@ pub use rulite_store::{ColKind, Column, ColumnBatch, ColumnDef, ForeignKey, Read
 pub use rulite_frames::{Agg, Frame, Pred, Query, COL_CITY, COL_STATUS};
 pub use rulite_index::{build_code_index, build_pk_index, CodeIndex};
 pub use rulite_index::{tokenize as fts_tokenize, FtsIndex, MatchMode, TextMatch};
+pub use rulite_columns::{VectorColumn, VectorError};
+pub use rulite_index::{nearest_k, NearestK, Neighbor, VectorMetric};
 pub use rulite_index::{
     exists_via_bloom, filter_agg_pruned, ColumnPruning, ColumnZoneMap, ExistenceResult, PrunePred,
     PruneStats, SparsePkIndex, TablePruning, TableZoneMaps, TileBloom,
 };
 pub use rulite_kernels::{categories_u8, group_by_parallel, group_by_single_pass};
+pub use rulite_kernels::{cmp_eq, cmp_ge, cmp_gt, cmp_le, cmp_lt, select_indices, PredSpec};
 pub use rulite_kernels::{
     agg_over_indices, avg as kernel_avg, count_distinct, filter_agg_in, filter_agg_multi,
     gather_f64, group_by_codes, group_by_multi, hash_join_pairs, min_max, AggSet, JoinPairs,
@@ -562,6 +565,52 @@ impl TextEngine {
 }
 
 // ---------------------------------------------------------------------------
+// F2 — vector search facade (issue #9, exact stage).
+//
+// The facade owns one immutable vector column (snapshot semantics,
+// like the rest of the engine) and executes [`NearestK`] frames
+// against it. The ANN stage is deliberately absent (roadmap: only
+// when a measured workload needs it) — every result here is exact.
+// ---------------------------------------------------------------------------
+
+pub struct VectorEngine {
+    col: VectorColumn,
+}
+
+impl VectorEngine {
+    pub fn new(col: VectorColumn) -> VectorEngine {
+        VectorEngine { col }
+    }
+
+    pub fn column(&self) -> &VectorColumn {
+        &self.col
+    }
+
+    /// Execute a [`NearestK`] frame exactly (brute force; see
+    /// `rulite_index::vector` for the normative distance and
+    /// tie-break definitions).
+    pub fn nearest_k(&self, q: &NearestK) -> Result<Vec<Neighbor>, VectorError> {
+        nearest_k(&self.col, q)
+    }
+
+    /// Filter-then-search composition: select rows with the
+    /// existing multi-predicate path (`rulite_kernels::select_indices`
+    /// over companion f64 columns — the same selection an F5-pruned
+    /// scan produces), then run the exact search over ONLY those
+    /// rows. `preds` columns must have one entry per vector row.
+    pub fn nearest_k_filtered(
+        &self,
+        preds: &[rulite_kernels::PredSpec],
+        query: Vec<f32>,
+        k: usize,
+        metric: VectorMetric,
+    ) -> Result<Vec<Neighbor>, VectorError> {
+        let sel = rulite_kernels::select_indices(preds, self.col.len());
+        self.nearest_k(&NearestK { vector_col: 0, query, k, metric, filter: Some(sel) })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // L2 — JOIN facade over a [`JoinDataset`].
 //
 // The join itself is a glue kernel ([`hash_join_pairs`]): rul's DAG
@@ -884,6 +933,34 @@ mod tests {
         assert!(fpairs.len() > j.fact_key.len(), "duplicate keys on both sides must fan out beyond the fact row count");
         let fagg = e.join_agg_right(&fpairs, &j.fact_score);
         assert_eq!(fagg.count, brute as i64);
+    }
+
+    #[test]
+    fn f2_vector_engine_exact_and_filtered() {
+        use rulite_columns::gen_embeddings;
+        // companion f64 column: category = row % 16, like the events dataset
+        let n = 4_000usize;
+        let col = gen_embeddings(n, 64, rulite_columns::EMBED_SEED);
+        let ve = VectorEngine::new(col.clone());
+        let query = gen_embeddings(1, 64, rulite_columns::EMBED_SEED ^ 0x51EED).row(0).to_vec();
+        // unfiltered exact search matches the index crate directly
+        let frame = NearestK { vector_col: 0, query: query.clone(), k: 10, metric: VectorMetric::L2Squared, filter: None };
+        assert_eq!(ve.nearest_k(&frame).unwrap(), nearest_k(&col, &frame).unwrap());
+        // filter-then-search via the predicate path: category == 7
+        let category: Vec<f64> = (0..n).map(|i| (i % 16) as f64).collect();
+        let spec = rulite_kernels::PredSpec { col: &category, cmp: rulite_kernels::cmp_eq, thr: 7.0 };
+        let got = ve.nearest_k_filtered(&[spec], query.clone(), 10, VectorMetric::Cosine).unwrap();
+        assert_eq!(got.len(), 10);
+        assert!(got.iter().all(|nb| nb.row % 16 == 7), "filtered results must be category-7 rows only");
+        // and it equals a direct filtered frame over the same selection
+        let sel = rulite_kernels::select_indices(&[spec], n);
+        let direct = ve
+            .nearest_k(&NearestK { vector_col: 0, query, k: 10, metric: VectorMetric::Cosine, filter: Some(sel) })
+            .unwrap();
+        assert_eq!(got, direct);
+        // dimension mismatch is a hard error through the facade too
+        let bad = NearestK { vector_col: 0, query: vec![0.0; 3], k: 1, metric: VectorMetric::L2Squared, filter: None };
+        assert!(matches!(ve.nearest_k(&bad), Err(VectorError::DimMismatch { expected: 64, got: 3 })));
     }
 
     #[test]

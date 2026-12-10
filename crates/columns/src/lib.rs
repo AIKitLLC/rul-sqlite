@@ -14,6 +14,9 @@
 //! see [`codec`]).
 
 pub mod codec;
+pub mod vector;
+
+pub use vector::{gen_embeddings, VectorColumn, VectorError, EMBED_SEED};
 
 use std::path::Path;
 

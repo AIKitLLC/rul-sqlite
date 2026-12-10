@@ -26,6 +26,8 @@
 
 pub mod fts;
 pub use fts::{tokenize, FtsIndex, MatchMode, TextMatch};
+pub mod vector;
+pub use vector::{nearest_k, Metric as VectorMetric, NearestK, Neighbor};
 pub mod pruning;
 pub use pruning::{
     exists_via_bloom, filter_agg_pruned, ColumnPruning, ColumnZoneMap, ExistenceResult, PrunePred,

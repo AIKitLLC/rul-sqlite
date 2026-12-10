@@ -11,9 +11,13 @@
 //!   — or, in a compression-enabled store (F1, [`Store::open_compressed`]),
 //!   `t<table>_c<col>_e<epoch>.ccol` sidecar files holding per-tile
 //!   codec ids + payloads (`rulite_columns::codec`); the manifest
-//!   (v3 since F3; v1/v2 still parse) records a per-column `enc` flag selecting
+//!   (v4 since F2; v1/v2/v3 still parse) records a per-column `enc` flag selecting
 //!   the format, and checksums are always over the decoded values —
 //!   and dictionary files `t<table>_c<col>_e<epoch>.dict`
+//!   — and, for F2 vector columns, `t<table>_c<col>_e<epoch>.vec`
+//!   files ("RULV1" magic + u64 row count + u32 dim + f32 LE
+//!   row-major data; vector columns are never F1-compressed in v1,
+//!   so their `enc` flag is always 0).
 //!   (u32 count, then per string u32 byte-len + UTF-8 bytes).
 //! Column files are never overwritten: each commit writes new files
 //! for the tables it changes; unchanged tables keep referencing the
@@ -91,7 +95,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rulite_columns::codec::{CodecId, CompressedColumn, Tile, TILE};
-use rulite_columns::{Dictionary, TextColumn};
+use rulite_columns::{Dictionary, TextColumn, VectorColumn};
 use rulite_frames::Pred;
 use rulite_kernels::HyperLogLog;
 
@@ -103,12 +107,18 @@ use rulite_kernels::HyperLogLog;
 pub enum ColKind {
     F64,
     Text,
+    /// F2: fixed-dimension f32 vector column; the payload is the
+    /// dimension, fixed at table creation.
+    Vector(u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Column {
     F64(Vec<f64>),
     Text(TextColumn),
+    /// F2: fixed-dimension f32 vectors (row-major; see
+    /// `rulite_columns::vector`).
+    Vector(VectorColumn),
 }
 
 impl Column {
@@ -116,15 +126,32 @@ impl Column {
         match self {
             Column::F64(v) => v.len(),
             Column::Text(t) => t.len(),
+            Column::Vector(v) => v.len(),
         }
     }
     pub fn is_empty(&self) -> bool { self.len() == 0 }
     pub fn kind(&self) -> ColKind {
-        match self { Column::F64(_) => ColKind::F64, Column::Text(_) => ColKind::Text }
+        match self {
+            Column::F64(_) => ColKind::F64,
+            Column::Text(_) => ColKind::Text,
+            Column::Vector(v) => ColKind::Vector(v.dim() as u32),
+        }
     }
     /// Numeric view (TEXT columns expose their dictionary codes).
+    /// Vector columns have NO f64 view — aggregates, predicates and
+    /// FK checks over them are unsupported by design (F2 v1), and
+    /// the store's schema-checked paths reject them before reaching
+    /// here; this panics rather than fabricate a view.
     pub fn as_f64(&self) -> &[f64] {
-        match self { Column::F64(v) => v, Column::Text(t) => &t.codes }
+        match self {
+            Column::F64(v) => v,
+            Column::Text(t) => &t.codes,
+            Column::Vector(_) => panic!("vector columns have no f64 view (F2: use the NearestK path)"),
+        }
+    }
+    /// The vector view, for F2 NearestK over a stored snapshot.
+    pub fn as_vector(&self) -> Option<&VectorColumn> {
+        match self { Column::Vector(v) => Some(v), _ => None }
     }
 }
 
@@ -333,6 +360,10 @@ impl TableData {
                     for x in &t.codes { h.write(&x.to_bits().to_le_bytes()); }
                     for s in t.dict.values() { h.write(s.as_bytes()); h.write(&[0xff]); }
                 }
+                Column::Vector(v) => {
+                    h.write(&(v.dim() as u64).to_le_bytes());
+                    for x in v.as_slice() { h.write(&x.to_bits().to_le_bytes()); }
+                }
             }
         }
         h.0
@@ -358,6 +389,10 @@ impl Fnv {
 pub enum ColumnBatch {
     F64(Vec<f64>),
     Text(Vec<String>),
+    /// F2: flat row-major f32 batch for a vector column; its length
+    /// must be a multiple of the column dimension (rows = len/dim),
+    /// validated in `build_append` — a mismatch is a schema error.
+    Vector(Vec<f32>),
 }
 
 pub type Predicates = Vec<(usize, Pred, f64)>;
@@ -447,6 +482,10 @@ fn col_checksum(col: &Column) -> u64 {
         Column::Text(t) => {
             for x in &t.codes { h.write(&x.to_bits().to_le_bytes()); }
             for s in t.dict.values() { h.write(s.as_bytes()); h.write(&[0xff]); }
+        }
+        Column::Vector(v) => {
+            h.write(&(v.dim() as u64).to_le_bytes());
+            for x in v.as_slice() { h.write(&x.to_bits().to_le_bytes()); }
         }
     }
     h.0
@@ -546,6 +585,38 @@ fn read_ccol(bytes: &[u8]) -> Result<Vec<f64>> {
     Ok(CompressedColumn { tiles, len: rows }.decode_all())
 }
 
+/// F2 vector-column file format (`.vec`): `"RULV1"` magic (5 B) +
+/// u64 LE row count + u32 LE dimension + rows*dim f32 LE values,
+/// row-major. Written with the same temp→fsync→rename ordering as
+/// raw columns; never F1-compressed in v1.
+fn vec_bytes(col: &VectorColumn) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(17 + col.as_slice().len() * 4);
+    buf.extend_from_slice(b"RULV1");
+    buf.extend_from_slice(&(col.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&(col.dim() as u32).to_le_bytes());
+    for v in col.as_slice() { buf.extend_from_slice(&v.to_le_bytes()); }
+    buf
+}
+
+fn read_vec(bytes: &[u8], expect_dim: u32) -> Result<VectorColumn> {
+    if bytes.len() < 17 || &bytes[0..5] != b"RULV1" {
+        return Err(StoreError::Corrupt("bad vec header".into()));
+    }
+    let rows = u64::from_le_bytes(bytes[5..13].try_into().unwrap()) as usize;
+    let dim = u32::from_le_bytes(bytes[13..17].try_into().unwrap());
+    if dim != expect_dim || dim == 0 {
+        return Err(StoreError::Corrupt(format!("vec dim {dim} != manifest dim {expect_dim}")));
+    }
+    if bytes.len() != 17 + rows * dim as usize * 4 {
+        return Err(StoreError::Corrupt("vec file length mismatch".into()));
+    }
+    let mut data = Vec::with_capacity(rows * dim as usize);
+    for i in 0..rows * dim as usize {
+        data.push(f32::from_le_bytes(bytes[17 + i * 4..21 + i * 4].try_into().unwrap()));
+    }
+    VectorColumn::from_flat(dim as usize, data).map_err(|e| StoreError::Corrupt(format!("vec data: {e}")))
+}
+
 fn col_bytes(col: &[f64]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(8 + col.len() * 8);
     buf.extend_from_slice(&(col.len() as u64).to_le_bytes());
@@ -606,20 +677,35 @@ impl Store {
             for tm in &m.tables {
                 let mut columns = Vec::new();
                 for (ci, cm) in tm.cols.iter().enumerate() {
-                    let vals = if cm.enc == 1 {
-                        read_ccol(&std::fs::read(dir.join(&cm.file))?)?
-                    } else {
-                        rulite_columns::read_col(&dir.join(&cm.file))
-                    };
-                    if vals.len() != cm.rows {
-                        return Err(StoreError::Corrupt(format!("table {} col {ci}: file rows {} != manifest {}", tm.id, vals.len(), cm.rows)));
-                    }
                     let col = match cm.kind {
-                        ColKind::F64 => Column::F64(vals),
-                        ColKind::Text => {
-                            let df = cm.dict_file.as_ref().ok_or_else(|| StoreError::Corrupt("text col without dict".into()))?;
-                            let dict = read_dict(&std::fs::read(dir.join(df))?)?;
-                            Column::Text(TextColumn { dict, codes: vals })
+                        ColKind::Vector(dim) => {
+                            if cm.enc != 0 {
+                                return Err(StoreError::Corrupt("vector column with compressed enc".into()));
+                            }
+                            let vc = read_vec(&std::fs::read(dir.join(&cm.file))?, dim)?;
+                            if vc.len() != cm.rows {
+                                return Err(StoreError::Corrupt(format!("table {} col {ci}: file rows {} != manifest {}", tm.id, vc.len(), cm.rows)));
+                            }
+                            Column::Vector(vc)
+                        }
+                        _ => {
+                            let vals = if cm.enc == 1 {
+                                read_ccol(&std::fs::read(dir.join(&cm.file))?)?
+                            } else {
+                                rulite_columns::read_col(&dir.join(&cm.file))
+                            };
+                            if vals.len() != cm.rows {
+                                return Err(StoreError::Corrupt(format!("table {} col {ci}: file rows {} != manifest {}", tm.id, vals.len(), cm.rows)));
+                            }
+                            match cm.kind {
+                                ColKind::F64 => Column::F64(vals),
+                                ColKind::Text => {
+                                    let df = cm.dict_file.as_ref().ok_or_else(|| StoreError::Corrupt("text col without dict".into()))?;
+                                    let dict = read_dict(&std::fs::read(dir.join(df))?)?;
+                                    Column::Text(TextColumn { dict, codes: vals })
+                                }
+                                ColKind::Vector(_) => unreachable!("vector handled above"),
+                            }
                         }
                     };
                     if col_checksum(&col) != cm.checksum {
@@ -693,10 +779,22 @@ impl Store {
         if self.state.read().unwrap().tables.contains_key(&id) {
             return Err(StoreError::Schema(format!("table id {id} already exists")));
         }
-        let columns = defs.iter().map(|d| match d.kind {
-            ColKind::F64 => Column::F64(Vec::new()),
-            ColKind::Text => Column::Text(TextColumn::from_strs(&[])),
-        }).collect();
+        for fk in &fks {
+            match defs.get(fk.column) {
+                Some(d) if d.kind == ColKind::F64 => {}
+                _ => return Err(StoreError::Schema("FK columns must be f64 columns".into())),
+            }
+        }
+        let mut columns = Vec::with_capacity(defs.len());
+        for d in &defs {
+            columns.push(match d.kind {
+                ColKind::F64 => Column::F64(Vec::new()),
+                ColKind::Text => Column::Text(TextColumn::from_strs(&[])),
+                ColKind::Vector(dim) => Column::Vector(
+                    VectorColumn::new(dim as usize).map_err(|e| StoreError::Schema(e.to_string()))?,
+                ),
+            });
+        }
         let td = TableData { id, name: name.to_string(), defs, fks, columns, aggs: Vec::new() };
         self.commit(vec![td])
     }
@@ -724,7 +822,11 @@ impl Store {
             }
         };
         let need_col = |ci: usize, what: &str| -> Result<()> {
-            if ci < cur.defs.len() { Ok(()) } else { Err(StoreError::Schema(format!("{what} column {ci} out of range"))) }
+            match cur.defs.get(ci) {
+                Some(d) if !matches!(d.kind, ColKind::Vector(_)) => Ok(()),
+                Some(_) => Err(StoreError::Schema(format!("{what} column {ci} is a vector column (no f64 view)"))),
+                None => Err(StoreError::Schema(format!("{what} column {ci} out of range"))),
+            }
         };
         match spec {
             AggSpec::CountSum { value_col } => need_f64(value_col, "value")?,
@@ -773,6 +875,7 @@ impl Store {
         let lock = self.lock_for(table);
         let _g = lock.lock().unwrap();
         let cur = self.snapshot(table)?;
+        check_pred_cols(&cur, &preds)?;
         let new = build_update(&cur, &preds, &assignments)?;
         self.commit_locked(vec![new])
     }
@@ -782,6 +885,7 @@ impl Store {
         let lock = self.lock_for(table);
         let _g = lock.lock().unwrap();
         let cur = self.snapshot(table)?;
+        check_pred_cols(&cur, &preds)?;
         let new = build_filter(&cur, &preds, false)?;
         self.commit_locked(vec![new])
     }
@@ -822,10 +926,18 @@ impl Store {
         for t in &news {
             let mut cols = Vec::new();
             for (ci, col) in t.columns.iter().enumerate() {
-                let (fname, bytes, enc) = if self.compress {
-                    (format!("t{}_c{}_e{}.ccol", t.id, ci, new_epoch), ccol_bytes(col.as_f64()), 1u8)
-                } else {
-                    (format!("t{}_c{}_e{}.col", t.id, ci, new_epoch), col_bytes(col.as_f64()), 0u8)
+                let (fname, bytes, enc) = match col {
+                    // F2: vector columns persist as raw .vec files;
+                    // F1 compression does not apply to them in v1.
+                    Column::Vector(vc) => {
+                        (format!("t{}_c{}_e{}.vec", t.id, ci, new_epoch), vec_bytes(vc), 0u8)
+                    }
+                    _ if self.compress => {
+                        (format!("t{}_c{}_e{}.ccol", t.id, ci, new_epoch), ccol_bytes(col.as_f64()), 1u8)
+                    }
+                    _ => {
+                        (format!("t{}_c{}_e{}.col", t.id, ci, new_epoch), col_bytes(col.as_f64()), 0u8)
+                    }
                 };
                 let tmp = self.dir.join(format!("{}.tmp-{}-{}", fname, std::process::id(), new_epoch));
                 write_fsynced(&tmp, &bytes)?;
@@ -883,6 +995,21 @@ impl Store {
 
 }
 
+/// UPDATE/DELETE predicates read the f64 view of their columns;
+/// a predicate over a vector column is a schema error, not a panic.
+fn check_pred_cols(t: &TableData, preds: &Predicates) -> Result<()> {
+    for &(ci, _, _) in preds {
+        match t.defs.get(ci) {
+            Some(d) if matches!(d.kind, ColKind::Vector(_)) => {
+                return Err(StoreError::Schema(format!("predicate over vector column {ci} is unsupported (F2)")));
+            }
+            Some(_) => {}
+            None => return Err(StoreError::Schema(format!("predicate column {ci} out of range"))),
+        }
+    }
+    Ok(())
+}
+
 fn check_fks(post: &BTreeMap<u64, Arc<TableData>>) -> Result<()> {
     for t in post.values() {
         for fk in &t.fks {
@@ -903,7 +1030,21 @@ fn build_append(cur: &TableData, batch: Vec<ColumnBatch>) -> Result<TableData> {
     let mut columns = Vec::new();
     let mut nrows: Option<usize> = None;
     for (col, b) in cur.columns.iter().zip(batch) {
-        let blen = match &b { ColumnBatch::F64(v) => v.len(), ColumnBatch::Text(v) => v.len() };
+        let blen = match (&col, &b) {
+            (Column::Vector(vc), ColumnBatch::Vector(v)) => {
+                if v.len() % vc.dim() != 0 {
+                    return Err(StoreError::Schema(format!(
+                        "vector batch length {} is not a multiple of the column dimension {}",
+                        v.len(), vc.dim())));
+                }
+                v.len() / vc.dim()
+            }
+            (_, ColumnBatch::F64(v)) => v.len(),
+            (_, ColumnBatch::Text(v)) => v.len(),
+            (_, ColumnBatch::Vector(_)) => {
+                return Err(StoreError::Schema("vector batch for a non-vector column".into()));
+            }
+        };
         if let Some(n) = nrows { if n != blen { return Err(StoreError::Schema("batch columns have differing lengths".into())); } }
         nrows = Some(blen);
         columns.push(match (col, b) {
@@ -912,6 +1053,11 @@ fn build_append(cur: &TableData, batch: Vec<ColumnBatch>) -> Result<TableData> {
                 let mut tc = old.clone();
                 for s in &vals { let c = tc.dict.intern(s); tc.codes.push(c as f64); }
                 Column::Text(tc)
+            }
+            (Column::Vector(old), ColumnBatch::Vector(v)) => {
+                let mut nv = old.clone();
+                nv.extend_flat(&v).map_err(|e| StoreError::Schema(e.to_string()))?;
+                Column::Vector(nv)
             }
             _ => return Err(StoreError::Schema("batch kind does not match column kind".into())),
         });
@@ -955,6 +1101,7 @@ fn build_filter(cur: &TableData, preds: &Predicates, keep_matches: bool) -> Resu
     let columns: Vec<Column> = cur.columns.iter().map(|c| match c {
         Column::F64(v) => Column::F64(keep.iter().map(|&i| v[i]).collect()),
         Column::Text(t) => Column::Text(TextColumn { dict: t.dict.clone(), codes: keep.iter().map(|&i| t.codes[i]).collect() }),
+        Column::Vector(v) => Column::Vector(v.select_rows(&keep)),
     }).collect();
     let aggs = rebuild_aggs(cur, &columns);
     Ok(TableData { id: cur.id, name: cur.name.clone(), defs: cur.defs.clone(), fks: cur.fks.clone(), columns, aggs })
@@ -989,14 +1136,36 @@ impl Reader {
 // Manifest render / parse
 // ---------------------------------------------------------------------------
 
+fn kind_token(k: ColKind) -> String {
+    match k {
+        ColKind::F64 => "f64".to_string(),
+        ColKind::Text => "text".to_string(),
+        ColKind::Vector(dim) => format!("vec{dim}"),
+    }
+}
+
+fn parse_kind(tok: &str) -> Result<ColKind> {
+    match tok {
+        "f64" => Ok(ColKind::F64),
+        "text" => Ok(ColKind::Text),
+        _ => match tok.strip_prefix("vec") {
+            Some(d) => d
+                .parse::<u32>()
+                .map(ColKind::Vector)
+                .map_err(|_| StoreError::Corrupt(format!("bad vector dim in kind token {tok}"))),
+            None => Err(StoreError::Corrupt(format!("bad kind token {tok}"))),
+        },
+    }
+}
+
 fn render_manifest(m: &Manifest) -> String {
     let mut s = String::new();
-    s.push_str("RULITE-MANIFEST 3\n");
+    s.push_str("RULITE-MANIFEST 4\n");
     s.push_str(&format!("epoch {}\n", m.epoch));
     for t in &m.tables {
         s.push_str(&format!("table {} {} {}\n", t.id, t.name, t.rows));
         for d in &t.defs {
-            s.push_str(&format!("def {} {} {}\n", t.id, d.name, if d.kind == ColKind::F64 { "f64" } else { "text" }));
+            s.push_str(&format!("def {} {} {}\n", t.id, d.name, kind_token(d.kind)));
         }
         for fk in &t.fks {
             s.push_str(&format!("fk {} {} {} {}\n", t.id, fk.column, fk.ref_table, fk.ref_column));
@@ -1009,7 +1178,7 @@ fn render_manifest(m: &Manifest) -> String {
             }
         }
         for (ci, c) in t.cols.iter().enumerate() {
-            s.push_str(&format!("col {} {} {} {} {} {} {} {}\n", t.id, ci, if c.kind == ColKind::F64 { "f64" } else { "text" }, c.file, c.dict_file.as_deref().unwrap_or("-"), c.rows, c.checksum, c.enc));
+            s.push_str(&format!("col {} {} {} {} {} {} {} {}\n", t.id, ci, kind_token(c.kind), c.file, c.dict_file.as_deref().unwrap_or("-"), c.rows, c.checksum, c.enc));
         }
         for (ai, a) in t.aggs.iter().enumerate() {
             s.push_str(&format!("aggstate {} {} {} {}\n", t.id, ai, a.file, a.checksum));
@@ -1025,10 +1194,13 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
     // with enc = 0 (raw). v2 appends the enc flag to each col line.
     // v3 (F3) adds per-table `agg` registration lines and
     // `aggstate` state-file lines; v1/v2 manifests have neither.
+    // v4 (F2) adds vector columns: kind tokens `vec<dim>` in `def`
+    // and `col` lines (older manifests contain no such tokens).
     let version = match lines.next() {
         Some("RULITE-MANIFEST 1") => 1,
         Some("RULITE-MANIFEST 2") => 2,
         Some("RULITE-MANIFEST 3") => 3,
+        Some("RULITE-MANIFEST 4") => 4,
         _ => return Err(StoreError::Corrupt("bad manifest header".into())),
     };
     let mut epoch = None;
@@ -1044,7 +1216,7 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
             ["def", id, name, kind] => {
                 let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad def id".into()))?;
                 let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("def before table".into()))?;
-                t.defs.push(ColumnDef { name: name.to_string(), kind: if *kind == "f64" { ColKind::F64 } else { ColKind::Text } });
+                t.defs.push(ColumnDef { name: name.to_string(), kind: parse_kind(kind)? });
             }
             ["fk", id, col, rt, rc] => {
                 let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad fk id".into()))?;
@@ -1054,29 +1226,29 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
             ["col", id, _ci, kind, file, dict, rows, sum] if version == 1 => {
                 let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad col id".into()))?;
                 let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("col before table".into()))?;
-                t.cols.push(ColMeta { kind: if *kind == "f64" { ColKind::F64 } else { ColKind::Text }, file: file.to_string(), dict_file: if *dict == "-" { None } else { Some(dict.to_string()) }, rows: rows.parse().map_err(|_| StoreError::Corrupt("bad col rows".into()))?, checksum: sum.parse().map_err(|_| StoreError::Corrupt("bad checksum".into()))?, enc: 0 });
+                t.cols.push(ColMeta { kind: parse_kind(kind)?, file: file.to_string(), dict_file: if *dict == "-" { None } else { Some(dict.to_string()) }, rows: rows.parse().map_err(|_| StoreError::Corrupt("bad col rows".into()))?, checksum: sum.parse().map_err(|_| StoreError::Corrupt("bad checksum".into()))?, enc: 0 });
             }
             ["col", id, _ci, kind, file, dict, rows, sum, enc] if version >= 2 => {
                 let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad col id".into()))?;
                 let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("col before table".into()))?;
-                t.cols.push(ColMeta { kind: if *kind == "f64" { ColKind::F64 } else { ColKind::Text }, file: file.to_string(), dict_file: if *dict == "-" { None } else { Some(dict.to_string()) }, rows: rows.parse().map_err(|_| StoreError::Corrupt("bad col rows".into()))?, checksum: sum.parse().map_err(|_| StoreError::Corrupt("bad checksum".into()))?, enc: enc.parse().map_err(|_| StoreError::Corrupt("bad col enc".into()))? });
+                t.cols.push(ColMeta { kind: parse_kind(kind)?, file: file.to_string(), dict_file: if *dict == "-" { None } else { Some(dict.to_string()) }, rows: rows.parse().map_err(|_| StoreError::Corrupt("bad col rows".into()))?, checksum: sum.parse().map_err(|_| StoreError::Corrupt("bad checksum".into()))?, enc: enc.parse().map_err(|_| StoreError::Corrupt("bad col enc".into()))? });
             }
-            ["agg", id, _ai, name, "cs", vcol] if version == 3 => {
+            ["agg", id, _ai, name, "cs", vcol] if version >= 3 => {
                 let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad agg id".into()))?;
                 let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("agg before table".into()))?;
                 t.aggs.push(AggMeta { name: name.to_string(), spec: AggSpec::CountSum { value_col: vcol.parse().map_err(|_| StoreError::Corrupt("bad agg col".into()))? }, file: String::new(), checksum: 0 });
             }
-            ["agg", id, _ai, name, "gb", kcol, vcol] if version == 3 => {
+            ["agg", id, _ai, name, "gb", kcol, vcol] if version >= 3 => {
                 let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad agg id".into()))?;
                 let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("agg before table".into()))?;
                 t.aggs.push(AggMeta { name: name.to_string(), spec: AggSpec::GroupBy { key_col: kcol.parse().map_err(|_| StoreError::Corrupt("bad agg col".into()))?, value_col: vcol.parse().map_err(|_| StoreError::Corrupt("bad agg col".into()))? }, file: String::new(), checksum: 0 });
             }
-            ["agg", id, _ai, name, "hll", col] if version == 3 => {
+            ["agg", id, _ai, name, "hll", col] if version >= 3 => {
                 let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad agg id".into()))?;
                 let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("agg before table".into()))?;
                 t.aggs.push(AggMeta { name: name.to_string(), spec: AggSpec::ApproxDistinct { col: col.parse().map_err(|_| StoreError::Corrupt("bad agg col".into()))? }, file: String::new(), checksum: 0 });
             }
-            ["aggstate", id, ai, file, sum] if version == 3 => {
+            ["aggstate", id, ai, file, sum] if version >= 3 => {
                 let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad aggstate id".into()))?;
                 let ai: usize = ai.parse().map_err(|_| StoreError::Corrupt("bad aggstate idx".into()))?;
                 let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("aggstate before table".into()))?;
