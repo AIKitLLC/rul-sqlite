@@ -66,11 +66,15 @@
 </header>
 
 <div class="caveat">
-  <b>Web mode, honestly:</b> in the browser, tiles are served over <b>HTTPS from this site</b>,
-  which acts as the <i>seed peer</i>. The magnet link's <code>ticket</code> parameter belongs to
-  the Iroh transport used by the native prototype (<code>integrations/magnet-iroh</code>, PR&nbsp;#69)
-  and is <b>ignored in web mode</b> — browsers cannot open Iroh/QUIC sockets. Everything else is
-  the real magnet flow: same manifest, same tiles, same BLAKE3 verification, same snapshot bytes.
+  <b>Web mode, honestly:</b> in the browser, tiles are served over <b>HTTPS</b> — first from
+  <b>this site</b> (the <i>seed peer</i>), with the <b>jsDelivr CDN mirror</b> of the same files
+  in GitHub as a fallback. A mirror does not need to be trusted: the manifest is checked against
+  the link's <code>xt</code> hash and <b>every tile is BLAKE3-verified</b> before use, so a mirror
+  can only serve the exact right bytes or fail loudly. The magnet link's <code>ticket</code>
+  parameter belongs to the Iroh transport used by the native prototype
+  (<code>integrations/magnet-iroh</code>, PR&nbsp;#69) and is <b>ignored in web mode</b> —
+  browsers cannot open Iroh/QUIC sockets. Everything else is the real magnet flow: same
+  manifest, same tiles, same BLAKE3 verification, same snapshot bytes.
 </div>
 
 <div class="panel">
@@ -121,7 +125,10 @@
 </div>
 
 <div class="foot">
-  Seed snapshot: <code>seed/manifest.json</code> + <code>seed/tiles/&lt;blake3&gt;</code> (13 tiles, 2,402,872 B served).
+  Seed snapshot: <code>seed/manifest.json</code> + <code>seed/tiles/&lt;blake3&gt;</code> (13 tiles, 2,402,872 B served),
+  mirrored untrusted-but-hash-verified via <a href="https://cdn.jsdelivr.net/gh/AIKitLLC/rul-sqlite@main/docs/magnet/seed/manifest.json">jsDelivr</a>
+  and downloadable as a store archive from the
+  <a href="https://github.com/AIKitLLC/rul-sqlite/releases/tag/magnet-events-e2">magnet-events-e2 GitHub Release</a>.
   BLAKE3 in this page: vendored <a href="./blake3.umd.min.js">hash-wasm</a> build (MIT, WASM inlined — no CDN).
   Format &amp; regeneration: <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/magnet/README.md">docs/magnet/README.md</a>.
   Built by <b>AI Kit LLC</b> · <a href="https://github.com/AIKitLLC/rul-sqlite">AIKitLLC/rul-sqlite</a>
@@ -240,6 +247,29 @@ function tableChecksum(columns) {
   return h.toString();
 }
 
+// ---------------- seed sources (primary + untrusted mirror) ----------------
+// Every byte from any source is BLAKE3-verified (manifest vs the link's xt,
+// then every tile), so sources after the first are pure availability
+// fallbacks — a mirror can serve the exact right bytes or fail, never
+// substitute different data.
+const SEED_SOURCES = [
+  { name: "GitHub Pages (this site)", base: "./seed/" },
+  { name: "jsDelivr mirror (GitHub main)", base: "https://cdn.jsdelivr.net/gh/AIKitLLC/rul-sqlite@main/docs/magnet/seed/" },
+];
+let servedBy = null; // name of the source that served the most recent file
+async function fetchSeed(rel) {
+  let lastErr = null;
+  for (const s of SEED_SOURCES) {
+    try {
+      const r = await fetch(s.base + rel);
+      if (!r.ok) { lastErr = new Error(`${s.name}: HTTP ${r.status}`); continue; }
+      servedBy = s.name;
+      return new Uint8Array(await r.arrayBuffer());
+    } catch (e) { lastErr = e; }
+  }
+  throw new Error(`all seed sources failed for ${rel} (last: ${lastErr && lastErr.message})`);
+}
+
 // ---------------- main flow -------------------------------------------------
 let engineReady = null;
 async function loadSnapshot() {
@@ -257,10 +287,9 @@ async function loadSnapshot() {
     let record = await cacheGet(mag.hash);
     let fromCache = !!record;
     if (!record) {
-      status("fetching manifest from seed peer (this site, over HTTPS)…");
-      const mresp = await fetch("./seed/manifest.json");
-      if (!mresp.ok) throw new Error(`manifest fetch failed: HTTP ${mresp.status}`);
-      const mbytes = new Uint8Array(await mresp.arrayBuffer());
+      status("fetching manifest from seed sources (Pages, then jsDelivr mirror)…");
+      const mbytes = await fetchSeed("manifest.json");
+      status(`manifest served by: ${servedBy}. verifying its BLAKE3 against the link's xt…`);
 
       // 2) verify manifest hash BEFORE trusting its contents.
       const mhash = await blake3hex(mbytes);
@@ -287,9 +316,7 @@ async function loadSnapshot() {
       for (const f of ordered) {
         const parts = [];
         for (const t of f.tiles) {
-          const tresp = await fetch(`./seed/tiles/${t.hash}`);
-          if (!tresp.ok) throw new Error(`tile ${t.hash.slice(0, 12)}… fetch failed: HTTP ${tresp.status}`);
-          const tb = new Uint8Array(await tresp.arrayBuffer());
+          const tb = await fetchSeed(`tiles/${t.hash}`);
           const th = await blake3hex(tb);
           if (th !== t.hash || tb.length !== t.size) {
             cells[ti].className = "tile bad";
@@ -297,7 +324,7 @@ async function loadSnapshot() {
           }
           cells[ti].className = "tile done";
           ti++; verifiedBytes += tb.length;
-          status(`tiles verified: ${ti}/${totalTiles} — ${f.name} (${verifiedBytes.toLocaleString()} B so far)`);
+          status(`tiles verified: ${ti}/${totalTiles} — ${f.name} (${verifiedBytes.toLocaleString()} B so far, via ${servedBy})`);
           parts.push(tb);
         }
         const data = new Uint8Array(f.size);
@@ -310,7 +337,7 @@ async function loadSnapshot() {
       setRes("v-tiles-res", true);
       record = { manifest: mbytes, files };
       await cachePut(mag.hash, record);
-      status(`snapshot reassembled & cached locally (${manifest.total_bytes.toLocaleString()} B, epoch ${manifest.snapshot_epoch}). running queries…`);
+      status(`snapshot reassembled & cached locally (${manifest.total_bytes.toLocaleString()} B, epoch ${manifest.snapshot_epoch}, seed source: ${servedBy}). running queries…`);
     } else {
       $("v-manifest-got").textContent = mag.hash.slice(0, 16) + "… (cached)";
       $("v-manifest-exp").textContent = mag.hash.slice(0, 16) + "…";
@@ -379,7 +406,7 @@ async function loadSnapshot() {
       $("v-q1c-exp").textContent = $("v-q1s-exp").textContent = $("v-q5-exp").textContent = "no reference";
       $("verdict").innerHTML = '<span style="color:var(--warn)">Hash chain verified</span> — no reference values for this snapshot hash';
     }
-    status(`done${fromCache ? " (from local cache)" : ""}. epoch and rows are in the manifest; queries ran in the WASM engine on this machine.`);
+    status(`done${fromCache ? " (from local cache)" : ` (seed source: ${servedBy})`}. epoch and rows are in the manifest; queries ran in the WASM engine on this machine.`);
   } catch (e) {
     status("ERROR: " + e.message);
     $("verdict").innerHTML = '<span class="fail">LOAD FAILED</span> — ' + e.message;

@@ -25,9 +25,23 @@ in `integrations/magnet-iroh`, PR #69). Paste a magnet link and the page:
   set, every BLAKE3 hash, the reassembled snapshot bytes (byte-identical
   to the prototype's store), the checksum and the query results.
 - **Different transport:** browsers cannot open Iroh/QUIC sockets, so in
-  web mode the tiles are served over **HTTPS from this site**, which
-  acts as the *seed peer*. The link's `ticket` parameter (an Iroh
-  BlobTicket) is **ignored** in web mode and the page says so.
+  web mode the tiles are served over **HTTPS**. The link's `ticket`
+  parameter (an Iroh BlobTicket) is **ignored** in web mode and the page
+  says so.
+- **Two seed sources, one trust root:** the player tries this site
+  (GitHub Pages) first, then the **jsDelivr CDN mirror** of the same
+  files in GitHub
+  (`https://cdn.jsdelivr.net/gh/AIKitLLC/rul-sqlite@main/docs/magnet/seed/`),
+  and shows which source served the snapshot. The mirror needs no trust:
+  the manifest is verified against the link's `xt` and every tile is
+  BLAKE3-verified, so a mirror can only serve the exact right bytes or
+  fail loudly. (The Chrome extension still uses the Pages origin only —
+  its CSP/host permissions pin that single origin by design.)
+- **Snapshot as a GitHub Release:** the same snapshot is attached to
+  the [`magnet-events-e2` release](https://github.com/AIKitLLC/rul-sqlite/releases/tag/magnet-events-e2)
+  as `rulite-events-e2.zip` — the reassembled store directory
+  (`MANIFEST` + the three `.col` files), consumable directly without
+  tile reassembly. The magnet link is in the release notes.
 - **v1 simplification:** the player reads **raw (enc 0)** f64 column
   files only — the trivial `u64 LE row count + f64 LE values` layout
   from `crates/store`. Compressed columns (`.ccol`, enc ≠ 0) are
@@ -86,3 +100,11 @@ Serves `docs/` locally, fetches manifest + tiles over HTTP, verifies
 the full hash chain, byte-compares the reassembled files against the
 original store (when a store dir is passed), and runs Q1/Q5 + checksum
 through the shipped `docs/wasm` engine in Node. All checks must PASS.
+
+The same gate runs in CI: `.github/workflows/magnet-seed-verify.yml`
+triggers on any change to the seed, the verifier, the vendored BLAKE3,
+or the shipped WASM engine (push to `main`, PRs, or manual dispatch)
+and fails the run if any check fails — an unverifiable snapshot cannot
+be published. The jsDelivr-served copy passes the identical checks
+(manifest + all 13 tiles byte-identical to the repo files, verified
+2026-12-10).
