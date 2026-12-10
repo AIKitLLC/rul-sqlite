@@ -169,55 +169,106 @@ impl Agg {
 /// which of the pair a frame asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Query {
-    SumAll { value_col: usize },
-    FilterAgg { filter_col: usize, pred: Pred, thr: f64, count: bool },
-    RangeAgg { lo: f64, hi: f64, count: bool },
-    GroupAgg { group: f64, count: bool },
-    PointLookup { target_id: f64 },
+    SumAll {
+        value_col: usize,
+    },
+    FilterAgg {
+        filter_col: usize,
+        pred: Pred,
+        thr: f64,
+        count: bool,
+    },
+    RangeAgg {
+        lo: f64,
+        hi: f64,
+        count: bool,
+    },
+    GroupAgg {
+        group: f64,
+        count: bool,
+    },
+    PointLookup {
+        target_id: f64,
+    },
     /// Phase 1: MIN (`max == false`) or MAX over a whole column.
     /// Executed by genuine rul ReduceMin/ReduceMax programs.
-    MinMaxAll { value_col: usize, max: bool },
+    MinMaxAll {
+        value_col: usize,
+        max: bool,
+    },
     /// Phase 1: AVG over a whole column — a native composed frame:
     /// one engine call runs SUM (+COUNT) and divides, with SQLite
     /// semantics (empty input → NULL/None).
-    AvgAll { value_col: usize },
+    AvgAll {
+        value_col: usize,
+    },
     /// Phase 1: one predicate feeding one aggregate (value column is
     /// the amount column, per the frame conventions).
-    FilterReduce { filter_col: usize, pred: Pred, thr: f64, agg: Agg },
+    FilterReduce {
+        filter_col: usize,
+        pred: Pred,
+        thr: f64,
+        agg: Agg,
+    },
     /// Phase 1: AND of several predicates (any columns) feeding one
     /// aggregate over the amount column. A `BETWEEN a AND b` on a
     /// column is expressed as Ge(a) + Lt/Le(b) predicate pairs.
-    MultiFilterAgg { preds: Vec<(usize, Pred, f64)>, agg: Agg },
+    MultiFilterAgg {
+        preds: Vec<(usize, Pred, f64)>,
+        agg: Agg,
+    },
     /// Phase 1: exact COUNT DISTINCT over one column (glue kernel).
-    CountDistinct { col: usize },
+    CountDistinct {
+        col: usize,
+    },
     /// Phase 1: GROUP BY over several columns (value = amount),
     /// single-pass glue kernel.
-    GroupMulti { group_cols: Vec<usize> },
+    GroupMulti {
+        group_cols: Vec<usize>,
+    },
     /// L1: `text_col = <string>` feeding one aggregate over the
     /// amount column, where the string has already been resolved to
     /// its dictionary `code`. Executed by the same masked-reduce rul
     /// programs as FilterReduce (the code column is a plain f64
     /// column; equality on codes IS equality on strings).
-    TextEqAgg { text_col: usize, code: f64, agg: Agg },
+    TextEqAgg {
+        text_col: usize,
+        code: f64,
+        agg: Agg,
+    },
     /// L1: `text_col IN (<strings>)` feeding one aggregate; `codes`
     /// are the resolved dictionary codes (strings with no code are
     /// dropped by the resolver — they can match no row). Glue kernel.
-    TextInAgg { text_col: usize, codes: Vec<f64>, agg: Agg },
+    TextInAgg {
+        text_col: usize,
+        codes: Vec<f64>,
+        agg: Agg,
+    },
     /// L1: GROUP BY on a text column (value = amount); the result
     /// keys are dictionary strings. Glue kernel.
-    TextGroupBy { text_col: usize },
+    TextGroupBy {
+        text_col: usize,
+    },
     /// L1: point lookup by text key: the rows carrying `code` on
     /// `text_col`, via the code index (no scan).
-    TextPoint { text_col: usize, code: f64 },
+    TextPoint {
+        text_col: usize,
+        code: f64,
+    },
     /// F4: APPROXIMATE COUNT DISTINCT over one column (HyperLogLog
     /// glue kernel in rulite-kernels::approx). The result is an
     /// estimate with a measured error bound — it is NOT the exact
     /// [`Query::CountDistinct`] and must never be fed into an
     /// exact-equality check.
-    ApproxCountDistinct { col: usize },
+    ApproxCountDistinct {
+        col: usize,
+    },
     /// F4: APPROXIMATE quantile `q` (in [0, 1]) over one column
     /// (t-digest-style glue sketch). Estimate only, as above.
-    ApproxQuantile { col: usize, q: f64 },
+    ApproxQuantile {
+        col: usize,
+        q: f64,
+    },
 }
 
 /// One 16-byte query frame. See the crate docs for the byte layout.
@@ -259,7 +310,11 @@ impl Frame {
 }
 
 fn count_aux(count: bool) -> f32 {
-    if count { 1.0 } else { 0.0 }
+    if count {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 impl Query {
@@ -275,7 +330,12 @@ impl Query {
                 threshold: 0.0,
                 aux: 0.0,
             }],
-            Query::FilterAgg { filter_col, pred, thr, count } => vec![Frame {
+            Query::FilterAgg {
+                filter_col,
+                pred,
+                thr,
+                count,
+            } => vec![Frame {
                 kind: KIND_FILTER,
                 value_col: COL_AMOUNT as u8,
                 filter_col: *filter_col as u8,
@@ -333,7 +393,12 @@ impl Query {
                 threshold: 0.0,
                 aux: 0.0,
             }],
-            Query::FilterReduce { filter_col, pred, thr, agg } => vec![Frame {
+            Query::FilterReduce {
+                filter_col,
+                pred,
+                thr,
+                agg,
+            } => vec![Frame {
                 kind: KIND_FILTER_REDUCE,
                 value_col: COL_AMOUNT as u8,
                 filter_col: *filter_col as u8,
@@ -371,7 +436,11 @@ impl Query {
                     aux: 0.0,
                 })
                 .collect(),
-            Query::TextEqAgg { text_col, code, agg } => vec![Frame {
+            Query::TextEqAgg {
+                text_col,
+                code,
+                agg,
+            } => vec![Frame {
                 kind: KIND_TEXT_EQ,
                 value_col: COL_AMOUNT as u8,
                 filter_col: *text_col as u8,
@@ -379,7 +448,11 @@ impl Query {
                 threshold: *code,
                 aux: agg.code(),
             }],
-            Query::TextInAgg { text_col, codes, agg } => {
+            Query::TextInAgg {
+                text_col,
+                codes,
+                agg,
+            } => {
                 if codes.is_empty() {
                     // An IN list that resolved to zero codes can match
                     // no row; it still needs a decodable frame
@@ -447,7 +520,9 @@ impl Query {
         let f = frames.first()?;
         let count = f.aux != 0.0;
         match f.kind {
-            KIND_SUM if frames.len() == 1 => Some(Query::SumAll { value_col: f.value_col as usize }),
+            KIND_SUM if frames.len() == 1 => Some(Query::SumAll {
+                value_col: f.value_col as usize,
+            }),
             KIND_FILTER if frames.len() == 1 => Some(Query::FilterAgg {
                 filter_col: f.filter_col as usize,
                 pred: Pred::from_code(f.pred)?,
@@ -456,20 +531,32 @@ impl Query {
             }),
             KIND_RANGE if frames.len() == 2 => {
                 let (lo_f, hi_f) = (frames[0], frames[1]);
-                if lo_f.pred != Pred::Gt.code() || hi_f.pred != Pred::Lt.code() || hi_f.kind != KIND_RANGE {
+                if lo_f.pred != Pred::Gt.code()
+                    || hi_f.pred != Pred::Lt.code()
+                    || hi_f.kind != KIND_RANGE
+                {
                     return None;
                 }
-                Some(Query::RangeAgg { lo: lo_f.threshold, hi: hi_f.threshold, count })
+                Some(Query::RangeAgg {
+                    lo: lo_f.threshold,
+                    hi: hi_f.threshold,
+                    count,
+                })
             }
-            KIND_GROUP if frames.len() == 1 => {
-                Some(Query::GroupAgg { group: f.threshold, count })
-            }
-            KIND_POINT if frames.len() == 1 => Some(Query::PointLookup { target_id: f.threshold }),
+            KIND_GROUP if frames.len() == 1 => Some(Query::GroupAgg {
+                group: f.threshold,
+                count,
+            }),
+            KIND_POINT if frames.len() == 1 => Some(Query::PointLookup {
+                target_id: f.threshold,
+            }),
             KIND_MINMAX if frames.len() == 1 => Some(Query::MinMaxAll {
                 value_col: f.value_col as usize,
                 max: f.aux != 0.0,
             }),
-            KIND_AVG if frames.len() == 1 => Some(Query::AvgAll { value_col: f.value_col as usize }),
+            KIND_AVG if frames.len() == 1 => Some(Query::AvgAll {
+                value_col: f.value_col as usize,
+            }),
             KIND_FILTER_REDUCE if frames.len() == 1 => Some(Query::FilterReduce {
                 filter_col: f.filter_col as usize,
                 pred: Pred::from_code(f.pred)?,
@@ -490,9 +577,9 @@ impl Query {
                 }
                 Some(Query::MultiFilterAgg { preds, agg })
             }
-            KIND_COUNT_DISTINCT if frames.len() == 1 => {
-                Some(Query::CountDistinct { col: f.value_col as usize })
-            }
+            KIND_COUNT_DISTINCT if frames.len() == 1 => Some(Query::CountDistinct {
+                col: f.value_col as usize,
+            }),
             KIND_GROUP_MULTI => {
                 if frames.is_empty() || frames.iter().any(|x| x.kind != KIND_GROUP_MULTI) {
                     return None;
@@ -511,31 +598,45 @@ impl Query {
                     return None;
                 }
                 let agg = Agg::from_code(f.aux)?;
-                if frames.iter().any(|x| x.aux != f.aux || x.filter_col != f.filter_col) {
+                if frames
+                    .iter()
+                    .any(|x| x.aux != f.aux || x.filter_col != f.filter_col)
+                {
                     return None; // agg and column must agree on every frame
                 }
                 // negative thresholds are the empty-IN sentinel (see
                 // encode) and any other out-of-dictionary marker:
                 // they match no row, so they decode away.
-                let codes: Vec<f64> = frames.iter().map(|x| x.threshold).filter(|&c| c >= 0.0).collect();
-                Some(Query::TextInAgg { text_col: f.filter_col as usize, codes, agg })
+                let codes: Vec<f64> = frames
+                    .iter()
+                    .map(|x| x.threshold)
+                    .filter(|&c| c >= 0.0)
+                    .collect();
+                Some(Query::TextInAgg {
+                    text_col: f.filter_col as usize,
+                    codes,
+                    agg,
+                })
             }
-            KIND_TEXT_GROUP if frames.len() == 1 => {
-                Some(Query::TextGroupBy { text_col: f.filter_col as usize })
-            }
+            KIND_TEXT_GROUP if frames.len() == 1 => Some(Query::TextGroupBy {
+                text_col: f.filter_col as usize,
+            }),
             KIND_TEXT_POINT if frames.len() == 1 => Some(Query::TextPoint {
                 text_col: f.filter_col as usize,
                 code: f.threshold,
             }),
-            KIND_APPROX_COUNT_DISTINCT if frames.len() == 1 => {
-                Some(Query::ApproxCountDistinct { col: f.value_col as usize })
-            }
+            KIND_APPROX_COUNT_DISTINCT if frames.len() == 1 => Some(Query::ApproxCountDistinct {
+                col: f.value_col as usize,
+            }),
             KIND_APPROX_QUANTILE if frames.len() == 1 => {
                 // q outside [0, 1] is malformed, never a query.
                 if !(0.0..=1.0).contains(&f.threshold) {
                     return None;
                 }
-                Some(Query::ApproxQuantile { col: f.value_col as usize, q: f.threshold })
+                Some(Query::ApproxQuantile {
+                    col: f.value_col as usize,
+                    q: f.threshold,
+                })
             }
             _ => None,
         }
@@ -553,14 +654,22 @@ pub fn layout(q: &Query) -> Vec<usize> {
     match q {
         Query::SumAll { value_col } => vec![*value_col],
         Query::FilterAgg { filter_col, .. } => {
-            if *filter_col == COL_AMOUNT { vec![COL_AMOUNT] } else { vec![*filter_col, COL_AMOUNT] }
+            if *filter_col == COL_AMOUNT {
+                vec![COL_AMOUNT]
+            } else {
+                vec![*filter_col, COL_AMOUNT]
+            }
         }
         Query::RangeAgg { .. } | Query::PointLookup { .. } => vec![COL_ID, COL_AMOUNT],
         Query::GroupAgg { .. } => vec![COL_CATEGORY, COL_AMOUNT],
         Query::MinMaxAll { value_col, .. } => vec![*value_col],
         Query::AvgAll { value_col } => vec![*value_col],
         Query::FilterReduce { filter_col, .. } => {
-            if *filter_col == COL_AMOUNT { vec![COL_AMOUNT] } else { vec![*filter_col, COL_AMOUNT] }
+            if *filter_col == COL_AMOUNT {
+                vec![COL_AMOUNT]
+            } else {
+                vec![*filter_col, COL_AMOUNT]
+            }
         }
         Query::MultiFilterAgg { preds, .. } => {
             // distinct predicate columns in first-appearance order,
@@ -588,7 +697,11 @@ pub fn layout(q: &Query) -> Vec<usize> {
         | Query::TextInAgg { text_col, .. }
         | Query::TextGroupBy { text_col }
         | Query::TextPoint { text_col, .. } => {
-            if *text_col == COL_AMOUNT { vec![COL_AMOUNT] } else { vec![*text_col, COL_AMOUNT] }
+            if *text_col == COL_AMOUNT {
+                vec![COL_AMOUNT]
+            } else {
+                vec![*text_col, COL_AMOUNT]
+            }
         }
         // F4 approximate shapes read exactly one column (glue only;
         // there is no rul program for them — see rul-adapter).
@@ -598,7 +711,10 @@ pub fn layout(q: &Query) -> Vec<usize> {
 
 /// Arena position of a dataset column within the query's layout.
 pub fn arena_of(q: &Query, dataset_col: usize) -> u32 {
-    layout(q).iter().position(|&c| c == dataset_col).expect("col in layout") as u32
+    layout(q)
+        .iter()
+        .position(|&c| c == dataset_col)
+        .expect("col in layout") as u32
 }
 
 #[cfg(test)]
@@ -618,32 +734,102 @@ mod tests {
     #[test]
     fn roundtrip_all_shapes() {
         roundtrip(Query::SumAll { value_col: 2 });
-        roundtrip(Query::FilterAgg { filter_col: 2, pred: Pred::Gt, thr: 9900.0, count: false });
-        roundtrip(Query::FilterAgg { filter_col: 1, pred: Pred::Eq, thr: 7.0, count: true });
-        roundtrip(Query::FilterAgg { filter_col: 0, pred: Pred::Lt, thr: 5.5, count: true });
-        roundtrip(Query::RangeAgg { lo: 500_000.0, hi: 501_000.0, count: false });
-        roundtrip(Query::RangeAgg { lo: 0.0, hi: 16_777_217.0, count: true });
-        roundtrip(Query::GroupAgg { group: 13.0, count: true });
-        roundtrip(Query::PointLookup { target_id: 731_947.0 });
+        roundtrip(Query::FilterAgg {
+            filter_col: 2,
+            pred: Pred::Gt,
+            thr: 9900.0,
+            count: false,
+        });
+        roundtrip(Query::FilterAgg {
+            filter_col: 1,
+            pred: Pred::Eq,
+            thr: 7.0,
+            count: true,
+        });
+        roundtrip(Query::FilterAgg {
+            filter_col: 0,
+            pred: Pred::Lt,
+            thr: 5.5,
+            count: true,
+        });
+        roundtrip(Query::RangeAgg {
+            lo: 500_000.0,
+            hi: 501_000.0,
+            count: false,
+        });
+        roundtrip(Query::RangeAgg {
+            lo: 0.0,
+            hi: 16_777_217.0,
+            count: true,
+        });
+        roundtrip(Query::GroupAgg {
+            group: 13.0,
+            count: true,
+        });
+        roundtrip(Query::PointLookup {
+            target_id: 731_947.0,
+        });
         // Phase 1 shapes
-        roundtrip(Query::MinMaxAll { value_col: 2, max: true });
-        roundtrip(Query::MinMaxAll { value_col: 0, max: false });
+        roundtrip(Query::MinMaxAll {
+            value_col: 2,
+            max: true,
+        });
+        roundtrip(Query::MinMaxAll {
+            value_col: 0,
+            max: false,
+        });
         roundtrip(Query::AvgAll { value_col: 2 });
-        roundtrip(Query::FilterReduce { filter_col: 2, pred: Pred::Ge, thr: 100.0, agg: Agg::Min });
-        roundtrip(Query::FilterReduce { filter_col: 1, pred: Pred::Eq, thr: 3.0, agg: Agg::Avg });
+        roundtrip(Query::FilterReduce {
+            filter_col: 2,
+            pred: Pred::Ge,
+            thr: 100.0,
+            agg: Agg::Min,
+        });
+        roundtrip(Query::FilterReduce {
+            filter_col: 1,
+            pred: Pred::Eq,
+            thr: 3.0,
+            agg: Agg::Avg,
+        });
         roundtrip(Query::MultiFilterAgg {
-            preds: vec![(2, Pred::Gt, 5000.0), (1, Pred::Eq, 7.0), (0, Pred::Ge, 100_000.0), (0, Pred::Lt, 200_000.0)],
+            preds: vec![
+                (2, Pred::Gt, 5000.0),
+                (1, Pred::Eq, 7.0),
+                (0, Pred::Ge, 100_000.0),
+                (0, Pred::Lt, 200_000.0),
+            ],
             agg: Agg::Max,
         });
         roundtrip(Query::CountDistinct { col: 1 });
-        roundtrip(Query::GroupMulti { group_cols: vec![1, 2] });
+        roundtrip(Query::GroupMulti {
+            group_cols: vec![1, 2],
+        });
         // L1 text shapes
-        roundtrip(Query::TextEqAgg { text_col: COL_CITY, code: 42.0, agg: Agg::Sum });
-        roundtrip(Query::TextEqAgg { text_col: COL_STATUS, code: 0.0, agg: Agg::Count });
-        roundtrip(Query::TextInAgg { text_col: COL_CITY, codes: vec![1.0, 2.0, 3.0], agg: Agg::Avg });
-        roundtrip(Query::TextInAgg { text_col: COL_CITY, codes: vec![], agg: Agg::Count });
+        roundtrip(Query::TextEqAgg {
+            text_col: COL_CITY,
+            code: 42.0,
+            agg: Agg::Sum,
+        });
+        roundtrip(Query::TextEqAgg {
+            text_col: COL_STATUS,
+            code: 0.0,
+            agg: Agg::Count,
+        });
+        roundtrip(Query::TextInAgg {
+            text_col: COL_CITY,
+            codes: vec![1.0, 2.0, 3.0],
+            agg: Agg::Avg,
+        });
+        roundtrip(Query::TextInAgg {
+            text_col: COL_CITY,
+            codes: vec![],
+            agg: Agg::Count,
+        });
         roundtrip(Query::TextGroupBy { text_col: COL_CITY });
-        roundtrip(Query::TextPoint { text_col: COL_STATUS, code: 7.0 });
+        roundtrip(Query::TextPoint {
+            text_col: COL_STATUS,
+            code: 7.0,
+        });
         // F4 approximate shapes (kind codes distinct from the exact ones)
         roundtrip(Query::ApproxCountDistinct { col: 2 });
         roundtrip(Query::ApproxQuantile { col: 2, q: 0.99 });
@@ -667,29 +853,83 @@ mod tests {
 
     #[test]
     fn l1_layouts_and_in_validation() {
-        assert_eq!(layout(&Query::TextEqAgg { text_col: COL_CITY, code: 0.0, agg: Agg::Sum }), vec![COL_CITY, COL_AMOUNT]);
-        assert_eq!(layout(&Query::TextGroupBy { text_col: COL_STATUS }), vec![COL_STATUS, COL_AMOUNT]);
+        assert_eq!(
+            layout(&Query::TextEqAgg {
+                text_col: COL_CITY,
+                code: 0.0,
+                agg: Agg::Sum
+            }),
+            vec![COL_CITY, COL_AMOUNT]
+        );
+        assert_eq!(
+            layout(&Query::TextGroupBy {
+                text_col: COL_STATUS
+            }),
+            vec![COL_STATUS, COL_AMOUNT]
+        );
         // IN frames with disagreeing agg codes are malformed
-        let mut frames = Query::TextInAgg { text_col: COL_CITY, codes: vec![1.0, 2.0], agg: Agg::Sum }.encode();
+        let mut frames = Query::TextInAgg {
+            text_col: COL_CITY,
+            codes: vec![1.0, 2.0],
+            agg: Agg::Sum,
+        }
+        .encode();
         frames[1].aux = Agg::Count.code();
         assert_eq!(Query::decode(&frames), None);
         // IN frames with disagreeing columns are malformed
-        let mut frames = Query::TextInAgg { text_col: COL_CITY, codes: vec![1.0, 2.0], agg: Agg::Sum }.encode();
+        let mut frames = Query::TextInAgg {
+            text_col: COL_CITY,
+            codes: vec![1.0, 2.0],
+            agg: Agg::Sum,
+        }
+        .encode();
         frames[1].filter_col = COL_STATUS as u8;
         assert_eq!(Query::decode(&frames), None);
     }
 
     #[test]
     fn phase1_layouts() {
-        assert_eq!(layout(&Query::MinMaxAll { value_col: 2, max: false }), vec![2]);
-        assert_eq!(layout(&Query::FilterReduce { filter_col: 2, pred: Pred::Gt, thr: 0.0, agg: Agg::Sum }), vec![2]);
-        assert_eq!(layout(&Query::FilterReduce { filter_col: 1, pred: Pred::Eq, thr: 0.0, agg: Agg::Sum }), vec![1, 2]);
+        assert_eq!(
+            layout(&Query::MinMaxAll {
+                value_col: 2,
+                max: false
+            }),
+            vec![2]
+        );
+        assert_eq!(
+            layout(&Query::FilterReduce {
+                filter_col: 2,
+                pred: Pred::Gt,
+                thr: 0.0,
+                agg: Agg::Sum
+            }),
+            vec![2]
+        );
+        assert_eq!(
+            layout(&Query::FilterReduce {
+                filter_col: 1,
+                pred: Pred::Eq,
+                thr: 0.0,
+                agg: Agg::Sum
+            }),
+            vec![1, 2]
+        );
         let mf = Query::MultiFilterAgg {
-            preds: vec![(2, Pred::Gt, 1.0), (1, Pred::Eq, 2.0), (0, Pred::Ge, 3.0), (0, Pred::Lt, 4.0)],
+            preds: vec![
+                (2, Pred::Gt, 1.0),
+                (1, Pred::Eq, 2.0),
+                (0, Pred::Ge, 3.0),
+                (0, Pred::Lt, 4.0),
+            ],
             agg: Agg::Count,
         };
         assert_eq!(layout(&mf), vec![2, 1, 0]);
-        assert_eq!(layout(&Query::GroupMulti { group_cols: vec![1, 0] }), vec![1, 0, 2]);
+        assert_eq!(
+            layout(&Query::GroupMulti {
+                group_cols: vec![1, 0]
+            }),
+            vec![1, 0, 2]
+        );
     }
 
     #[test]
@@ -703,14 +943,22 @@ mod tests {
         frames[1].aux = Agg::Count.code();
         assert_eq!(Query::decode(&frames), None);
         // mixed kinds in a group-multi sequence
-        let mut gm = Query::GroupMulti { group_cols: vec![1, 0] }.encode();
+        let mut gm = Query::GroupMulti {
+            group_cols: vec![1, 0],
+        }
+        .encode();
         gm[1].kind = KIND_SUM;
         assert_eq!(Query::decode(&gm), None);
     }
 
     #[test]
     fn byte_layout_is_as_documented() {
-        let q = Query::FilterAgg { filter_col: 2, pred: Pred::Gt, thr: 9900.0, count: false };
+        let q = Query::FilterAgg {
+            filter_col: 2,
+            pred: Pred::Gt,
+            thr: 9900.0,
+            count: false,
+        };
         let b = q.encode()[0].to_bytes();
         assert_eq!(b[0], KIND_FILTER);
         assert_eq!(b[1], COL_AMOUNT as u8);
@@ -719,16 +967,38 @@ mod tests {
         assert_eq!(f64::from_le_bytes(b[4..12].try_into().unwrap()), 9900.0);
         assert_eq!(f32::from_le_bytes(b[12..16].try_into().unwrap()), 0.0);
         // range encodes as exactly two frames
-        assert_eq!(Query::RangeAgg { lo: 1.0, hi: 2.0, count: false }.encode().len(), 2);
+        assert_eq!(
+            Query::RangeAgg {
+                lo: 1.0,
+                hi: 2.0,
+                count: false
+            }
+            .encode()
+            .len(),
+            2
+        );
     }
 
     #[test]
     fn decode_rejects_garbage() {
         assert_eq!(Query::decode(&[]), None);
-        let bad = Frame { kind: 99, value_col: 0, filter_col: 0, pred: 0, threshold: 0.0, aux: 0.0 };
+        let bad = Frame {
+            kind: 99,
+            value_col: 0,
+            filter_col: 0,
+            pred: 0,
+            threshold: 0.0,
+            aux: 0.0,
+        };
         assert_eq!(Query::decode(&[bad]), None);
         // range with only one frame is malformed
-        let one = Query::RangeAgg { lo: 1.0, hi: 2.0, count: false }.encode()[..1].to_vec();
+        let one = Query::RangeAgg {
+            lo: 1.0,
+            hi: 2.0,
+            count: false,
+        }
+        .encode()[..1]
+            .to_vec();
         assert_eq!(Query::decode(&one), None);
         assert_eq!(Frame::from_bytes(&[0u8; 15]), None);
     }
@@ -736,11 +1006,43 @@ mod tests {
     #[test]
     fn layout_invariants() {
         // filter == value collapses to a single arena (zone-map fast path)
-        assert_eq!(layout(&Query::FilterAgg { filter_col: 2, pred: Pred::Gt, thr: 0.0, count: false }), vec![2]);
-        assert_eq!(layout(&Query::FilterAgg { filter_col: 1, pred: Pred::Eq, thr: 0.0, count: false }), vec![1, 2]);
-        assert_eq!(layout(&Query::GroupAgg { group: 0.0, count: false }), vec![1, 2]);
-        assert_eq!(layout(&Query::RangeAgg { lo: 0.0, hi: 1.0, count: false }), vec![0, 2]);
-        let q = Query::GroupAgg { group: 0.0, count: false };
+        assert_eq!(
+            layout(&Query::FilterAgg {
+                filter_col: 2,
+                pred: Pred::Gt,
+                thr: 0.0,
+                count: false
+            }),
+            vec![2]
+        );
+        assert_eq!(
+            layout(&Query::FilterAgg {
+                filter_col: 1,
+                pred: Pred::Eq,
+                thr: 0.0,
+                count: false
+            }),
+            vec![1, 2]
+        );
+        assert_eq!(
+            layout(&Query::GroupAgg {
+                group: 0.0,
+                count: false
+            }),
+            vec![1, 2]
+        );
+        assert_eq!(
+            layout(&Query::RangeAgg {
+                lo: 0.0,
+                hi: 1.0,
+                count: false
+            }),
+            vec![0, 2]
+        );
+        let q = Query::GroupAgg {
+            group: 0.0,
+            count: false,
+        };
         assert_eq!(arena_of(&q, COL_CATEGORY), 0);
         assert_eq!(arena_of(&q, COL_AMOUNT), 1);
     }

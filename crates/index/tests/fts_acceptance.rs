@@ -19,7 +19,11 @@ use rulite_index::{FtsIndex, MatchMode, TextMatch};
 
 fn ref_tokenize(text: &str) -> Vec<String> {
     let lowered: String = text.chars().flat_map(char::to_lowercase).collect();
-    lowered.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).map(str::to_string).collect()
+    lowered
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn ref_postings(docs: &[String]) -> HashMap<String, Vec<u32>> {
@@ -47,7 +51,8 @@ fn ref_search(docs: &[String], query: &str, mode: MatchMode) -> Vec<u32> {
             MatchMode::Any => qtoks.iter().any(|t| toks.contains(t)),
             MatchMode::All => qtoks.iter().all(|t| toks.contains(t)),
             MatchMode::Phrase => {
-                qtoks.len() <= toks.len() && toks.windows(qtoks.len()).any(|w| w == qtoks.as_slice())
+                qtoks.len() <= toks.len()
+                    && toks.windows(qtoks.len()).any(|w| w == qtoks.as_slice())
             }
         };
         if hit {
@@ -68,7 +73,11 @@ fn gen_corpus(n: usize, seed: u64) -> Vec<String> {
     for i in 0..n {
         if i < SPECIALS.len() {
             // guarantee the unicode specials occur (in known docs)
-            docs.push(format!("{} w000 {}", SPECIALS[i], SPECIALS[(i + 1) % SPECIALS.len()]));
+            docs.push(format!(
+                "{} w000 {}",
+                SPECIALS[i],
+                SPECIALS[(i + 1) % SPECIALS.len()]
+            ));
             continue;
         }
         let len = (rng.next_u64() % 41) as usize; // 0..=40 tokens, some empty docs
@@ -85,7 +94,11 @@ fn gen_corpus(n: usize, seed: u64) -> Vec<String> {
 }
 
 fn q(terms: &str, mode: MatchMode) -> TextMatch {
-    TextMatch { text_col: 3, terms: terms.to_string(), mode }
+    TextMatch {
+        text_col: 3,
+        terms: terms.to_string(),
+        mode,
+    }
 }
 
 // ---- acceptance (a): 1M docs, exact posting sets ----------------------
@@ -98,7 +111,11 @@ fn acceptance_1m_term_postings_exact() {
     let reference = ref_postings(&docs);
 
     // vocabulary sanity: every reference token is indexed and vice versa
-    assert_eq!(ix.vocab_len(), reference.len(), "vocab size must match the reference exactly");
+    assert_eq!(
+        ix.vocab_len(),
+        reference.len(),
+        "vocab size must match the reference exactly"
+    );
 
     // sample: the most common token, a mid token, tail/rare tokens,
     // the unicode specials, and absent terms.
@@ -107,13 +124,34 @@ fn acceptance_1m_term_postings_exact() {
     let rare = by_df[0].0.clone();
     let mid = by_df[by_df.len() / 2].0.clone();
     let common = by_df[by_df.len() - 1].0.clone();
-    for term in [rare.as_str(), mid.as_str(), common.as_str(), "w000", "w511", "são", "zürich", "東京"] {
+    for term in [
+        rare.as_str(),
+        mid.as_str(),
+        common.as_str(),
+        "w000",
+        "w511",
+        "são",
+        "zürich",
+        "東京",
+    ] {
         let want = reference.get(term).cloned().unwrap_or_default();
-        assert_eq!(ix.postings_for(term), want, "posting set mismatch for term {term:?}");
-        assert_eq!(ix.doc_freq(term), want.len(), "doc freq mismatch for {term:?}");
+        assert_eq!(
+            ix.postings_for(term),
+            want,
+            "posting set mismatch for term {term:?}"
+        );
+        assert_eq!(
+            ix.doc_freq(term),
+            want.len(),
+            "doc freq mismatch for {term:?}"
+        );
     }
     for absent in ["nonexistenttoken", "w9999", "notinvocab"] {
-        assert_eq!(ix.postings_for(absent), Vec::<u32>::new(), "absent term {absent:?} must be empty");
+        assert_eq!(
+            ix.postings_for(absent),
+            Vec::<u32>::new(),
+            "absent term {absent:?} must be empty"
+        );
         assert_eq!(ix.doc_freq(absent), 0);
     }
     println!(
@@ -134,14 +172,14 @@ fn acceptance_10k_all_modes_match_brute_force() {
     let ix = FtsIndex::build_from_strs(&refs);
 
     let queries = [
-        "w000",                    // single term
-        "w000 w001",               // pair, any/all/phrase
-        "w010 w200 w400",          // triple
-        "são zürich",              // unicode phrase (planted in doc 0)
-        "zürich café",             // unicode, not a planted phrase
-        "W000, W001!",             // case + punctuation normalisation
-        "absentterm w000",         // one absent term
-        "absentterm otherabsent",  // all absent
+        "w000",                   // single term
+        "w000 w001",              // pair, any/all/phrase
+        "w010 w200 w400",         // triple
+        "são zürich",             // unicode phrase (planted in doc 0)
+        "zürich café",            // unicode, not a planted phrase
+        "W000, W001!",            // case + punctuation normalisation
+        "absentterm w000",        // one absent term
+        "absentterm otherabsent", // all absent
     ];
     for query in queries {
         for mode in [MatchMode::Any, MatchMode::All, MatchMode::Phrase] {

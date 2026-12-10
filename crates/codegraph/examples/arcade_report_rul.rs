@@ -64,7 +64,12 @@ fn main() {
     );
     eprintln!("strongest coupling:");
     let mut coupling: Vec<_> = rul.coupling.iter().collect();
-    coupling.sort_by(|a, b| b.total.cmp(&a.total).then(a.from.cmp(&b.from)).then(a.to.cmp(&b.to)));
+    coupling.sort_by(|a, b| {
+        b.total
+            .cmp(&a.total)
+            .then(a.from.cmp(&b.from))
+            .then(a.to.cmp(&b.to))
+    });
     for c in coupling.iter().take(5) {
         eprintln!("  {} -> {}: {} edges", c.from, c.to, c.total);
     }

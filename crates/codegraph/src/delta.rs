@@ -68,8 +68,20 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
     let mut out = String::with_capacity(4096);
     out.push_str("{\n\"summary\":{");
     let mut first = true;
-    push_usize_pair(&mut out, "nodes", base.summary.nodes, head.summary.nodes, &mut first);
-    push_usize_pair(&mut out, "edges", base.summary.edges, head.summary.edges, &mut first);
+    push_usize_pair(
+        &mut out,
+        "nodes",
+        base.summary.nodes,
+        head.summary.nodes,
+        &mut first,
+    );
+    push_usize_pair(
+        &mut out,
+        "edges",
+        base.summary.edges,
+        head.summary.edges,
+        &mut first,
+    );
     push_usize_pair(
         &mut out,
         "modules",
@@ -150,7 +162,10 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
 
     // --- coupling changes
     fn cmap(r: &Report) -> BTreeMap<(String, String), &CouplingEntry> {
-        r.coupling.iter().map(|c| ((c.from.clone(), c.to.clone()), c)).collect()
+        r.coupling
+            .iter()
+            .map(|c| ((c.from.clone(), c.to.clone()), c))
+            .collect()
     }
     let (bc, hc) = (cmap(base), cmap(head));
     let pairs: BTreeSet<&(String, String)> = bc.keys().chain(hc.keys()).collect();
@@ -203,9 +218,8 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
         mi += 1;
         out.push('{');
         push_str_field(&mut out, "module", name);
-        let get = |m: Option<&&ModuleStats>, f: fn(&ModuleStats) -> usize| {
-            m.map(|m| f(m)).unwrap_or(0)
-        };
+        let get =
+            |m: Option<&&ModuleStats>, f: fn(&ModuleStats) -> usize| m.map(|m| f(m)).unwrap_or(0);
         out.push_str(&format!(
             ",\"nodes\":{{\"base\":{},\"head\":{}}},\"afferent\":{{\"base\":{},\"head\":{}}},\"efferent\":{{\"base\":{},\"head\":{}}},\"instability\":{{\"base\":{:.4},\"head\":{:.4}}}}}",
             get(b, |m| m.nodes),
@@ -221,10 +235,16 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
     out.push(']');
 
     // --- SCC changes (as name sets)
-    let bsccs: BTreeSet<Vec<String>> =
-        base.sccs.iter().map(|s| scc_names(base, &s.nodes)).collect();
-    let hsccs: BTreeSet<Vec<String>> =
-        head.sccs.iter().map(|s| scc_names(head, &s.nodes)).collect();
+    let bsccs: BTreeSet<Vec<String>> = base
+        .sccs
+        .iter()
+        .map(|s| scc_names(base, &s.nodes))
+        .collect();
+    let hsccs: BTreeSet<Vec<String>> = head
+        .sccs
+        .iter()
+        .map(|s| scc_names(head, &s.nodes))
+        .collect();
     let push_scc_list = |out: &mut String, sets: &BTreeSet<Vec<String>>| {
         for (i, set) in sets.iter().enumerate() {
             if i > 0 {
@@ -248,8 +268,7 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
 
     // --- self-loop changes (by identity)
     let loop_names = |r: &Report| -> BTreeSet<String> {
-        let by_id: HashMap<u32, &NodeFan> =
-            r.node_fans.iter().map(|f| (f.node, f)).collect();
+        let by_id: HashMap<u32, &NodeFan> = r.node_fans.iter().map(|f| (f.node, f)).collect();
         r.self_loops
             .iter()
             .filter_map(|id| by_id.get(id).map(|f| ident(f)))
@@ -285,14 +304,10 @@ mod tests {
     use std::fs;
 
     fn write_pair(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let base_dir = std::env::temp_dir().join(format!(
-            "rulite-delta-base-{}-{tag}",
-            std::process::id()
-        ));
-        let head_dir = std::env::temp_dir().join(format!(
-            "rulite-delta-head-{}-{tag}",
-            std::process::id()
-        ));
+        let base_dir =
+            std::env::temp_dir().join(format!("rulite-delta-base-{}-{tag}", std::process::id()));
+        let head_dir =
+            std::env::temp_dir().join(format!("rulite-delta-head-{}-{tag}", std::process::id()));
         for d in [&base_dir, &head_dir] {
             let _ = fs::remove_dir_all(d);
             fs::create_dir_all(d).unwrap();
@@ -321,8 +336,14 @@ mod tests {
         let d = delta_json(&base, &head);
 
         // The a<->b SCC exists in base and is gone in head.
-        assert!(d.contains("\"sccs\":{\"added\":[]"), "no SCC should be added: {d}");
-        assert!(d.contains("x.rs::a"), "removed SCC must name its members: {d}");
+        assert!(
+            d.contains("\"sccs\":{\"added\":[]"),
+            "no SCC should be added: {d}"
+        );
+        assert!(
+            d.contains("x.rs::a"),
+            "removed SCC must name its members: {d}"
+        );
         // d is an added node.
         assert!(d.contains("\"added\":[\"x.rs::d\"]"), "added node: {d}");
         // c's fan-out changed 0 -> 1; it must be a mover.

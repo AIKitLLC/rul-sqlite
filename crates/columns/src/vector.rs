@@ -46,7 +46,10 @@ impl std::fmt::Display for VectorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             VectorError::DimMismatch { expected, got } => {
-                write!(f, "vector dimension mismatch: column dim is {expected}, got {got}")
+                write!(
+                    f,
+                    "vector dimension mismatch: column dim is {expected}, got {got}"
+                )
             }
             VectorError::NonFinite { index } => {
                 write!(f, "non-finite vector component at flat index {index}")
@@ -82,7 +85,10 @@ impl VectorColumn {
         if dim == 0 {
             return Err(VectorError::ZeroDim);
         }
-        Ok(VectorColumn { dim, data: Vec::new() })
+        Ok(VectorColumn {
+            dim,
+            data: Vec::new(),
+        })
     }
 
     /// Build from a flat row-major buffer. `data.len()` must be a
@@ -92,7 +98,10 @@ impl VectorColumn {
             return Err(VectorError::ZeroDim);
         }
         if !data.len().is_multiple_of(dim) {
-            return Err(VectorError::DimMismatch { expected: dim, got: data.len() });
+            return Err(VectorError::DimMismatch {
+                expected: dim,
+                got: data.len(),
+            });
         }
         check_finite(&data)?;
         Ok(VectorColumn { dim, data })
@@ -113,7 +122,10 @@ impl VectorColumn {
     /// failure.
     pub fn push_row(&mut self, row: &[f32]) -> Result<(), VectorError> {
         if row.len() != self.dim {
-            return Err(VectorError::DimMismatch { expected: self.dim, got: row.len() });
+            return Err(VectorError::DimMismatch {
+                expected: self.dim,
+                got: row.len(),
+            });
         }
         check_finite(row)?;
         self.data.extend_from_slice(row);
@@ -124,7 +136,10 @@ impl VectorColumn {
     /// [`VectorColumn::from_flat`]).
     pub fn extend_flat(&mut self, data: &[f32]) -> Result<(), VectorError> {
         if !data.len().is_multiple_of(self.dim) {
-            return Err(VectorError::DimMismatch { expected: self.dim, got: data.len() });
+            return Err(VectorError::DimMismatch {
+                expected: self.dim,
+                got: data.len(),
+            });
         }
         check_finite(data)?;
         self.data.extend_from_slice(data);
@@ -135,7 +150,10 @@ impl VectorColumn {
     /// otherwise).
     pub fn extend(&mut self, other: &VectorColumn) -> Result<(), VectorError> {
         if other.dim != self.dim {
-            return Err(VectorError::DimMismatch { expected: self.dim, got: other.dim });
+            return Err(VectorError::DimMismatch {
+                expected: self.dim,
+                got: other.dim,
+            });
         }
         self.data.extend_from_slice(&other.data);
         Ok(())
@@ -172,7 +190,10 @@ impl VectorColumn {
         for &r in keep {
             data.extend_from_slice(self.row(r));
         }
-        VectorColumn { dim: self.dim, data }
+        VectorColumn {
+            dim: self.dim,
+            data,
+        }
     }
 }
 
@@ -206,13 +227,37 @@ mod tests {
     fn dim_is_fixed_and_mismatch_is_a_hard_error() {
         let mut c = VectorColumn::new(3).unwrap();
         c.push_row(&[1.0, 2.0, 3.0]).unwrap();
-        assert_eq!(c.push_row(&[1.0, 2.0]), Err(VectorError::DimMismatch { expected: 3, got: 2 }));
-        assert_eq!(c.push_row(&[1.0, 2.0, 3.0, 4.0]), Err(VectorError::DimMismatch { expected: 3, got: 4 }));
+        assert_eq!(
+            c.push_row(&[1.0, 2.0]),
+            Err(VectorError::DimMismatch {
+                expected: 3,
+                got: 2
+            })
+        );
+        assert_eq!(
+            c.push_row(&[1.0, 2.0, 3.0, 4.0]),
+            Err(VectorError::DimMismatch {
+                expected: 3,
+                got: 4
+            })
+        );
         assert_eq!(c.len(), 1, "failed pushes append nothing");
-        assert_eq!(VectorColumn::from_flat(3, vec![0.0; 5]), Err(VectorError::DimMismatch { expected: 3, got: 5 }));
+        assert_eq!(
+            VectorColumn::from_flat(3, vec![0.0; 5]),
+            Err(VectorError::DimMismatch {
+                expected: 3,
+                got: 5
+            })
+        );
         assert_eq!(VectorColumn::new(0), Err(VectorError::ZeroDim));
         let other = VectorColumn::from_flat(4, vec![0.0; 8]).unwrap();
-        assert_eq!(c.extend(&other), Err(VectorError::DimMismatch { expected: 3, got: 4 }));
+        assert_eq!(
+            c.extend(&other),
+            Err(VectorError::DimMismatch {
+                expected: 3,
+                got: 4
+            })
+        );
     }
 
     #[test]
@@ -222,7 +267,10 @@ mod tests {
             Err(VectorError::NonFinite { index: 1 })
         );
         let mut c = VectorColumn::new(2).unwrap();
-        assert_eq!(c.push_row(&[f32::INFINITY, 0.0]), Err(VectorError::NonFinite { index: 0 }));
+        assert_eq!(
+            c.push_row(&[f32::INFINITY, 0.0]),
+            Err(VectorError::NonFinite { index: 0 })
+        );
         assert_eq!(c.len(), 0);
     }
 

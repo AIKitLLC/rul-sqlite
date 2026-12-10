@@ -174,7 +174,9 @@ impl Table {
         self.data.first().map(|c| c.len()).unwrap_or(0)
     }
     fn col_index(&self, name: &str) -> Option<usize> {
-        self.cols.iter().position(|(n, _)| n.eq_ignore_ascii_case(name))
+        self.cols
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case(name))
     }
     fn value(&self, col: usize, row: usize) -> Value {
         match &self.data[col] {
@@ -197,10 +199,14 @@ impl SqlDb {
         SqlDb { tables: Vec::new() }
     }
     pub fn table(&self, name: &str) -> Option<&Table> {
-        self.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name))
+        self.tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
     }
     fn table_mut(&mut self, name: &str) -> Option<&mut Table> {
-        self.tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(name))
+        self.tables
+            .iter_mut()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
     }
     pub fn table_names(&self) -> Vec<String> {
         self.tables.iter().map(|t| t.name.clone()).collect()
@@ -236,12 +242,20 @@ fn literal(expr: &Expr) -> Result<Lit> {
             SqlValue::Null => unsupported("NULL literal (L3 columns store no NULLs)"),
             other => unsupported(format!("literal {other}")),
         },
-        Expr::UnaryOp { op: UnaryOperator::Minus, expr } => match literal(expr)? {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => match literal(expr)? {
             Lit::Num(n) => Ok(Lit::Num(-n)),
             Lit::Text(_) => Err(SqlError::Type("cannot negate a string literal".into())),
         },
-        Expr::UnaryOp { op: UnaryOperator::Plus, expr } => literal(expr),
-        other => unsupported(format!("expression `{other}` (only literals and column refs are supported)")),
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr,
+        } => literal(expr),
+        other => unsupported(format!(
+            "expression `{other}` (only literals and column refs are supported)"
+        )),
     }
 }
 
@@ -288,10 +302,18 @@ impl<'a> Scope<'a> {
                         return t
                             .col_index(&parts[1])
                             .map(|ci| ColRef { table: ti, col: ci })
-                            .ok_or_else(|| SqlError::Schema(format!("no such column: {}.{}", parts[0], parts[1])));
+                            .ok_or_else(|| {
+                                SqlError::Schema(format!(
+                                    "no such column: {}.{}",
+                                    parts[0], parts[1]
+                                ))
+                            });
                     }
                 }
-                Err(SqlError::Schema(format!("no such table qualifier: {}", parts[0])))
+                Err(SqlError::Schema(format!(
+                    "no such table qualifier: {}",
+                    parts[0]
+                )))
             }
             _ => unsupported(format!("qualified name {name} (at most table.column)")),
         }
@@ -315,12 +337,22 @@ impl<'a> Scope<'a> {
 
 fn expr_colref(expr: &Expr, scope: &Scope) -> Result<ColRef> {
     match expr {
-        Expr::Identifier(id) => scope.resolve(&ObjectName(vec![ObjectNamePart::Identifier(id.clone())])),
+        Expr::Identifier(id) => {
+            scope.resolve(&ObjectName(vec![ObjectNamePart::Identifier(id.clone())]))
+        }
         Expr::CompoundIdentifier(parts) => {
-            let name = ObjectName(parts.iter().cloned().map(ObjectNamePart::Identifier).collect());
+            let name = ObjectName(
+                parts
+                    .iter()
+                    .cloned()
+                    .map(ObjectNamePart::Identifier)
+                    .collect(),
+            );
             scope.resolve(&name)
         }
-        other => unsupported(format!("expression `{other}` (only column refs are supported here)")),
+        other => unsupported(format!(
+            "expression `{other}` (only column refs are supported here)"
+        )),
     }
 }
 
@@ -463,8 +495,12 @@ fn parse_where(expr: &Expr, scope: &Scope) -> Result<Vec<Conj>> {
 fn check_lit_ty(scope: &Scope, col: ColRef, lit: &Lit) -> Result<()> {
     match (scope.ty(col), lit) {
         (ColTy::Num, Lit::Num(_)) | (ColTy::Text, Lit::Text(_)) => Ok(()),
-        (ColTy::Num, Lit::Text(_)) => Err(SqlError::Type("string literal compared with a numeric column".into())),
-        (ColTy::Text, Lit::Num(_)) => Err(SqlError::Type("numeric literal compared with a TEXT column".into())),
+        (ColTy::Num, Lit::Text(_)) => Err(SqlError::Type(
+            "string literal compared with a numeric column".into(),
+        )),
+        (ColTy::Text, Lit::Num(_)) => Err(SqlError::Type(
+            "numeric literal compared with a TEXT column".into(),
+        )),
     }
 }
 
@@ -518,7 +554,11 @@ enum AggFn {
 #[derive(Clone, Debug)]
 enum Proj {
     Col(ColRef),
-    Agg { func: AggFn, arg: Option<ColRef>, distinct: bool },
+    Agg {
+        func: AggFn,
+        arg: Option<ColRef>,
+        distinct: bool,
+    },
     Star,
 }
 
@@ -531,12 +571,18 @@ fn parse_projection(items: &[SelectItem], scope: &Scope) -> Result<Vec<ProjItem>
     let mut out = Vec::new();
     for item in items {
         match item {
-            SelectItem::UnnamedExpr(e) => out.push(ProjItem { proj: parse_proj_expr(e, scope)?, alias: None }),
+            SelectItem::UnnamedExpr(e) => out.push(ProjItem {
+                proj: parse_proj_expr(e, scope)?,
+                alias: None,
+            }),
             SelectItem::ExprWithAlias { expr, alias } => out.push(ProjItem {
                 proj: parse_proj_expr(expr, scope)?,
                 alias: Some(alias.value.clone()),
             }),
-            SelectItem::Wildcard(_) => out.push(ProjItem { proj: Proj::Star, alias: None }),
+            SelectItem::Wildcard(_) => out.push(ProjItem {
+                proj: Proj::Star,
+                alias: None,
+            }),
             SelectItem::QualifiedWildcard(_, _) => {
                 return unsupported("qualified wildcard (t.*) in SELECT");
             }
@@ -548,7 +594,12 @@ fn parse_projection(items: &[SelectItem], scope: &Scope) -> Result<Vec<ProjItem>
 fn parse_proj_expr(e: &Expr, scope: &Scope) -> Result<Proj> {
     match e {
         Expr::Function(f) => {
-            let fname = f.name.0.last().map(|p| part_string(p).to_uppercase()).unwrap_or_default();
+            let fname = f
+                .name
+                .0
+                .last()
+                .map(|p| part_string(p).to_uppercase())
+                .unwrap_or_default();
             let func = match fname.as_str() {
                 "COUNT" => AggFn::Count,
                 "SUM" => AggFn::Sum,
@@ -562,14 +613,22 @@ fn parse_proj_expr(e: &Expr, scope: &Scope) -> Result<Proj> {
                 _ => return unsupported(format!("function {fname}() (only COUNT/SUM/MIN/MAX/AVG and APPROX_COUNT_DISTINCT are in the subset)")),
             };
             if f.over.is_some() {
-                return unsupported(format!("window function {fname}() OVER (...) (window functions are deferred post-L3)"));
+                return unsupported(format!(
+                    "window function {fname}() OVER (...) (window functions are deferred post-L3)"
+                ));
             }
             let args: Vec<&Expr> = match &f.args {
                 FunctionArguments::None => Vec::new(),
-                FunctionArguments::Subquery(_) => return unsupported("subquery as function argument"),
+                FunctionArguments::Subquery(_) => {
+                    return unsupported("subquery as function argument")
+                }
                 FunctionArguments::List(l) => {
-                    if l.duplicate_treatment == Some(DuplicateTreatment::Distinct) && func != AggFn::Count {
-                        return unsupported(format!("{fname}(DISTINCT ...) (only COUNT DISTINCT is in the subset)"));
+                    if l.duplicate_treatment == Some(DuplicateTreatment::Distinct)
+                        && func != AggFn::Count
+                    {
+                        return unsupported(format!(
+                            "{fname}(DISTINCT ...) (only COUNT DISTINCT is in the subset)"
+                        ));
                     }
                     let mut v = Vec::new();
                     for a in &l.args {
@@ -582,7 +641,11 @@ fn parse_proj_expr(e: &Expr, scope: &Scope) -> Result<Proj> {
                             FunctionArgExpr::Expr(e2) => v.push(e2),
                             FunctionArgExpr::Wildcard => {
                                 if func == AggFn::Count {
-                                    return Ok(Proj::Agg { func, arg: None, distinct: false });
+                                    return Ok(Proj::Agg {
+                                        func,
+                                        arg: None,
+                                        distinct: false,
+                                    });
                                 }
                                 return unsupported(format!("{fname}(*)"));
                             }
@@ -595,29 +658,50 @@ fn parse_proj_expr(e: &Expr, scope: &Scope) -> Result<Proj> {
             // COUNT(*) also arrives as Expr::Wildcard inside the list.
             if args.len() == 1 && matches!(args[0], Expr::Wildcard(_)) {
                 if func == AggFn::Count {
-                    return Ok(Proj::Agg { func, arg: None, distinct: false });
+                    return Ok(Proj::Agg {
+                        func,
+                        arg: None,
+                        distinct: false,
+                    });
                 }
                 return unsupported(format!("{fname}(*)"));
             }
             if args.len() != 1 {
-                return Err(SqlError::Schema(format!("{fname}() takes exactly one argument in the subset")));
+                return Err(SqlError::Schema(format!(
+                    "{fname}() takes exactly one argument in the subset"
+                )));
             }
             let distinct = matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment == Some(DuplicateTreatment::Distinct));
             let arg = expr_colref(args[0], scope)?;
             if distinct && func != AggFn::Count {
-                return unsupported(format!("{fname}(DISTINCT ...) (only COUNT DISTINCT maps to the Phase-1 kernel)"));
+                return unsupported(format!(
+                    "{fname}(DISTINCT ...) (only COUNT DISTINCT maps to the Phase-1 kernel)"
+                ));
             }
             // APPROX_COUNT_DISTINCT over TEXT counts distinct
             // dictionary codes = distinct strings (the same trick
             // exact COUNT DISTINCT uses), so it is allowed on TEXT;
             // SUM/AVG remain numeric-only.
-            if func != AggFn::Count && func != AggFn::Min && func != AggFn::Max && func != AggFn::ApproxCountDistinct && scope.ty(arg) == ColTy::Text {
-                return Err(SqlError::Type(format!("{fname} over a TEXT column (SUM/AVG are numeric-only)")));
+            if func != AggFn::Count
+                && func != AggFn::Min
+                && func != AggFn::Max
+                && func != AggFn::ApproxCountDistinct
+                && scope.ty(arg) == ColTy::Text
+            {
+                return Err(SqlError::Type(format!(
+                    "{fname} over a TEXT column (SUM/AVG are numeric-only)"
+                )));
             }
-            Ok(Proj::Agg { func, arg: Some(arg), distinct })
+            Ok(Proj::Agg {
+                func,
+                arg: Some(arg),
+                distinct,
+            })
         }
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => Ok(Proj::Col(expr_colref(e, scope)?)),
-        other => unsupported(format!("expression `{other}` in SELECT (only column refs and the five aggregates)")),
+        other => unsupported(format!(
+            "expression `{other}` in SELECT (only column refs and the five aggregates)"
+        )),
     }
 }
 
@@ -664,7 +748,9 @@ fn aggset_value(func: AggFn, set: &AggSet) -> Value {
         // about to be fabricated from exact aggregates — refuse
         // loudly instead (exactness firewall).
         AggFn::ApproxCountDistinct => {
-            unreachable!("APPROX_COUNT_DISTINCT is computed by the HyperLogLog path in agg_for_rows")
+            unreachable!(
+                "APPROX_COUNT_DISTINCT is computed by the HyperLogLog path in agg_for_rows"
+            )
         }
     }
 }
@@ -679,15 +765,26 @@ impl SqlDb {
         let stmts = Parser::parse_sql(&SQLiteDialect {}, sql)
             .map_err(|e| SqlError::Parse(e.to_string()))?;
         if stmts.len() != 1 {
-            return Err(SqlError::Parse(format!("expected exactly one statement, got {}", stmts.len())));
+            return Err(SqlError::Parse(format!(
+                "expected exactly one statement, got {}",
+                stmts.len()
+            )));
         }
         match &stmts[0] {
             Statement::Query(q) => Ok(ExecResult::Rows(self.exec_query(q)?)),
             Statement::CreateTable(ct) => self.exec_create(ct),
             Statement::Insert(ins) => self.exec_insert(ins),
-            Statement::Update { table, assignments, selection, .. } => self.exec_update(table, assignments, selection.as_ref()),
+            Statement::Update {
+                table,
+                assignments,
+                selection,
+                ..
+            } => self.exec_update(table, assignments, selection.as_ref()),
             Statement::Delete(d) => self.exec_delete(d),
-            other => unsupported(format!("statement {} (only SELECT/CREATE TABLE/INSERT/UPDATE/DELETE are in the subset)", stmt_kind(other))),
+            other => unsupported(format!(
+                "statement {} (only SELECT/CREATE TABLE/INSERT/UPDATE/DELETE are in the subset)",
+                stmt_kind(other)
+            )),
         }
     }
 
@@ -701,9 +798,12 @@ impl SqlDb {
                 Statement::Query(q) => ExecResult::Rows(self.exec_query(q)?),
                 Statement::CreateTable(ct) => self.exec_create(ct)?,
                 Statement::Insert(ins) => self.exec_insert(ins)?,
-                Statement::Update { table, assignments, selection, .. } => {
-                    self.exec_update(table, assignments, selection.as_ref())?
-                }
+                Statement::Update {
+                    table,
+                    assignments,
+                    selection,
+                    ..
+                } => self.exec_update(table, assignments, selection.as_ref())?,
                 Statement::Delete(d) => self.exec_delete(d)?,
                 other => return unsupported(format!("statement {} ", stmt_kind(other))),
             });
@@ -729,24 +829,44 @@ impl SqlDb {
         let mut cols = Vec::new();
         for c in &ct.columns {
             if !c.options.is_empty() {
-                return unsupported(format!("column constraint on {} (constraints are not enforced by the L3 store)", c.name.value));
+                return unsupported(format!(
+                    "column constraint on {} (constraints are not enforced by the L3 store)",
+                    c.name.value
+                ));
             }
             let ty = match &c.data_type {
-                DataType::Int(_) | DataType::Integer(_) | DataType::BigInt(_) | DataType::SmallInt(_)
-                | DataType::TinyInt(_) | DataType::Float(_) | DataType::Real | DataType::Double(_)
-                | DataType::DoublePrecision | DataType::Numeric(_) | DataType::Decimal(_) => ColTy::Num,
-                DataType::Text | DataType::Varchar(_) | DataType::Char(_) | DataType::String(_) => ColTy::Text,
-                other => return unsupported(format!("column type {other} (only numeric and TEXT types)")),
+                DataType::Int(_)
+                | DataType::Integer(_)
+                | DataType::BigInt(_)
+                | DataType::SmallInt(_)
+                | DataType::TinyInt(_)
+                | DataType::Float(_)
+                | DataType::Real
+                | DataType::Double(_)
+                | DataType::DoublePrecision
+                | DataType::Numeric(_)
+                | DataType::Decimal(_) => ColTy::Num,
+                DataType::Text | DataType::Varchar(_) | DataType::Char(_) | DataType::String(_) => {
+                    ColTy::Text
+                }
+                other => {
+                    return unsupported(format!(
+                        "column type {other} (only numeric and TEXT types)"
+                    ))
+                }
             };
             cols.push((c.name.value.clone(), ty));
         }
         if cols.is_empty() {
             return Err(SqlError::Schema("CREATE TABLE with no columns".into()));
         }
-        let data = cols.iter().map(|(_, ty)| match ty {
-            ColTy::Num => ColData::Num(Vec::new()),
-            ColTy::Text => ColData::Txt(TextColumn::from_strs(&[])),
-        }).collect();
+        let data = cols
+            .iter()
+            .map(|(_, ty)| match ty {
+                ColTy::Num => ColData::Num(Vec::new()),
+                ColTy::Text => ColData::Txt(TextColumn::from_strs(&[])),
+            })
+            .collect();
         self.tables.push(Table { name, cols, data });
         Ok(ExecResult::Ok)
     }
@@ -766,34 +886,47 @@ impl SqlDb {
             TableObject::TableName(n) => object_name_string(n)?,
             other => return unsupported(format!("INSERT INTO {other}")),
         };
-        let src = ins.source.as_ref().ok_or_else(|| SqlError::Schema("INSERT without VALUES".into()))?;
+        let src = ins
+            .source
+            .as_ref()
+            .ok_or_else(|| SqlError::Schema("INSERT without VALUES".into()))?;
         let rows_expr: &Vec<Vec<Expr>> = match &*src.body {
             SetExpr::Values(v) => &v.rows,
-            SetExpr::Select(_) => return unsupported("INSERT INTO ... SELECT (only VALUES rows load data)"),
+            SetExpr::Select(_) => {
+                return unsupported("INSERT INTO ... SELECT (only VALUES rows load data)")
+            }
             other => return unsupported(format!("INSERT source {other}")),
         };
         if src.with.is_some() {
             return unsupported("WITH/CTE in INSERT");
         }
-        let table = self.table_mut(&name).ok_or_else(|| SqlError::Schema(format!("no such table: {name}")))?;
+        let table = self
+            .table_mut(&name)
+            .ok_or_else(|| SqlError::Schema(format!("no such table: {name}")))?;
         // Target column order.
-        let target: Vec<usize> = if ins.columns.is_empty() {
-            (0..table.cols.len()).collect()
-        } else {
-            let mut v = Vec::new();
-            for id in &ins.columns {
-                v.push(table.col_index(&id.value)
-                    .ok_or_else(|| SqlError::Schema(format!("no such column: {}", id.value)))?);
-            }
-            v
-        };
+        let target: Vec<usize> =
+            if ins.columns.is_empty() {
+                (0..table.cols.len()).collect()
+            } else {
+                let mut v = Vec::new();
+                for id in &ins.columns {
+                    v.push(table.col_index(&id.value).ok_or_else(|| {
+                        SqlError::Schema(format!("no such column: {}", id.value))
+                    })?);
+                }
+                v
+            };
         if target.len() != table.cols.len() {
             return unsupported("partial-column INSERT (every column needs a value: L3 columns have no defaults/NULLs)");
         }
         let mut count = 0usize;
         for row in rows_expr {
             if row.len() != target.len() {
-                return Err(SqlError::Schema(format!("INSERT row has {} values for {} columns", row.len(), target.len())));
+                return Err(SqlError::Schema(format!(
+                    "INSERT row has {} values for {} columns",
+                    row.len(),
+                    target.len()
+                )));
             }
             let mut vals: Vec<Option<Lit>> = (0..table.cols.len()).map(|_| None).collect();
             for (pos, e) in row.iter().enumerate() {
@@ -808,10 +941,16 @@ impl SqlDb {
                         t.codes.push(code as f64);
                     }
                     (ColData::Num(_), Lit::Text(_)) => {
-                        return Err(SqlError::Type(format!("string value for numeric column {}", table.cols[ci].0)));
+                        return Err(SqlError::Type(format!(
+                            "string value for numeric column {}",
+                            table.cols[ci].0
+                        )));
                     }
                     (ColData::Txt(_), Lit::Num(_)) => {
-                        return Err(SqlError::Type(format!("numeric value for TEXT column {}", table.cols[ci].0)));
+                        return Err(SqlError::Type(format!(
+                            "numeric value for TEXT column {}",
+                            table.cols[ci].0
+                        )));
                     }
                 }
             }
@@ -822,8 +961,12 @@ impl SqlDb {
 
     // -- UPDATE / DELETE (Phase-4 snapshot-rebuild model) ---------------
     fn single_table_scope(&self, name: &str) -> Result<Scope<'_>> {
-        let t = self.table(name).ok_or_else(|| SqlError::Schema(format!("no such table: {name}")))?;
-        Ok(Scope { tables: vec![(t.name.clone(), t)] })
+        let t = self
+            .table(name)
+            .ok_or_else(|| SqlError::Schema(format!("no such table: {name}")))?;
+        Ok(Scope {
+            tables: vec![(t.name.clone(), t)],
+        })
     }
 
     fn exec_update(
@@ -848,7 +991,8 @@ impl SqlDb {
                 other => return unsupported(format!("UPDATE target {other}")),
             };
             let t = scope.tables[0].1;
-            let ci = t.col_index(&colname)
+            let ci = t
+                .col_index(&colname)
                 .ok_or_else(|| SqlError::Schema(format!("no such column: {colname}")))?;
             let lit = literal(&a.value)?;
             check_lit_ty(&scope, ColRef { table: 0, col: ci }, &lit)?;
@@ -857,7 +1001,10 @@ impl SqlDb {
         let t = self.table_mut(&name).expect("scope resolved");
         let mut affected = 0usize;
         for row in 0..t.rows() {
-            if conjs.iter().all(|c| c.matches(&scope_for_table(t), (row, row))) {
+            if conjs
+                .iter()
+                .all(|c| c.matches(&scope_for_table(t), (row, row)))
+            {
                 affected += 1;
                 for (ci, lit) in &sets {
                     match (&mut t.data[*ci], lit) {
@@ -881,7 +1028,9 @@ impl SqlDb {
         let from_vec = match &d.from {
             FromTable::WithFromKeyword(v) | FromTable::WithoutKeyword(v) => v,
         };
-        let from = from_vec.first().ok_or_else(|| SqlError::Schema("DELETE without FROM".into()))?;
+        let from = from_vec
+            .first()
+            .ok_or_else(|| SqlError::Schema("DELETE without FROM".into()))?;
         if !from.joins.is_empty() {
             return unsupported("DELETE with JOIN");
         }
@@ -894,7 +1043,9 @@ impl SqlDb {
         let t = self.table_mut(&name).expect("scope resolved");
         let keep: Vec<usize> = {
             let sc = scope_for_table(t);
-            (0..t.rows()).filter(|&r| !conjs.iter().all(|c| c.matches(&sc, (r, r)))).collect()
+            (0..t.rows())
+                .filter(|&r| !conjs.iter().all(|c| c.matches(&sc, (r, r))))
+                .collect()
         };
         let before = t.rows();
         for col in t.data.iter_mut() {
@@ -910,7 +1061,9 @@ impl SqlDb {
 }
 
 fn scope_for_table(t: &Table) -> Scope<'_> {
-    Scope { tables: vec![(t.name.clone(), t)] }
+    Scope {
+        tables: vec![(t.name.clone(), t)],
+    }
 }
 
 fn stmt_kind(s: &Statement) -> String {
@@ -931,11 +1084,16 @@ fn object_name_string(n: &ObjectName) -> Result<String> {
 /// a plain table reference is UNSUPPORTED (subqueries, table fns).
 fn table_factor_name(tf: &TableFactor) -> Result<(String, Option<String>)> {
     match tf {
-        TableFactor::Table { name, alias, args, .. } => {
+        TableFactor::Table {
+            name, alias, args, ..
+        } => {
             if args.is_some() {
                 return unsupported("table function in FROM");
             }
-            Ok((object_name_string(name)?, alias.as_ref().map(|a| a.name.value.clone())))
+            Ok((
+                object_name_string(name)?,
+                alias.as_ref().map(|a| a.name.value.clone()),
+            ))
         }
         TableFactor::Derived { .. } => unsupported("subquery in FROM (derived table)"),
         other => unsupported(format!("FROM item {other}")),
@@ -955,7 +1113,11 @@ enum Key {
 
 fn key_of(v: &Value) -> Key {
     match v {
-        Value::Num(n) => Key::Num(if *n == 0.0 { 0.0f64.to_bits() } else { n.to_bits() }),
+        Value::Num(n) => Key::Num(if *n == 0.0 {
+            0.0f64.to_bits()
+        } else {
+            n.to_bits()
+        }),
         Value::Text(s) => Key::Text(s.clone()),
         Value::Null => Key::Num(0), // never a stored key; placeholder
     }
@@ -1002,23 +1164,36 @@ impl SqlDb {
         }
         let twj = &sel.from[0];
         let (base_name, base_alias) = table_factor_name(&twj.relation)?;
-        let base = self.table(&base_name).ok_or_else(|| SqlError::Schema(format!("no such table: {base_name}")))?;
-        let mut scope_tables: Vec<(String, &Table)> = vec![(base_alias.unwrap_or_else(|| base.name.clone()), base)];
+        let base = self
+            .table(&base_name)
+            .ok_or_else(|| SqlError::Schema(format!("no such table: {base_name}")))?;
+        let mut scope_tables: Vec<(String, &Table)> =
+            vec![(base_alias.unwrap_or_else(|| base.name.clone()), base)];
         let mut join_on: Option<(ColRef, ColRef)> = None;
         if twj.joins.len() > 1 {
-            return unsupported("multi-way JOIN (only one two-table inner equi-join is in the subset)");
+            return unsupported(
+                "multi-way JOIN (only one two-table inner equi-join is in the subset)",
+            );
         }
         if let Some(j) = twj.joins.first() {
             let (jname, jalias) = table_factor_name(&j.relation)?;
-            let jt = self.table(&jname).ok_or_else(|| SqlError::Schema(format!("no such table: {jname}")))?;
+            let jt = self
+                .table(&jname)
+                .ok_or_else(|| SqlError::Schema(format!("no such table: {jname}")))?;
             scope_tables.push((jalias.unwrap_or_else(|| jt.name.clone()), jt));
             let constraint = match &j.join_operator {
                 JoinOperator::Join(c) | JoinOperator::Inner(c) => c,
                 JoinOperator::Left(_) | JoinOperator::LeftOuter(_) => {
-                    return unsupported("LEFT [OUTER] JOIN (only inner equi-join is in the L2/L3 subset)");
+                    return unsupported(
+                        "LEFT [OUTER] JOIN (only inner equi-join is in the L2/L3 subset)",
+                    );
                 }
-                JoinOperator::Right(_) | JoinOperator::RightOuter(_) | JoinOperator::FullOuter(_) => {
-                    return unsupported("RIGHT/FULL OUTER JOIN (only inner equi-join is in the subset)");
+                JoinOperator::Right(_)
+                | JoinOperator::RightOuter(_)
+                | JoinOperator::FullOuter(_) => {
+                    return unsupported(
+                        "RIGHT/FULL OUTER JOIN (only inner equi-join is in the subset)",
+                    );
                 }
                 JoinOperator::CrossJoin(_) | JoinOperator::CrossApply => {
                     return unsupported("CROSS JOIN (only inner equi-join is in the subset)");
@@ -1027,14 +1202,20 @@ impl SqlDb {
             };
             let on_expr = match constraint {
                 JoinConstraint::On(e) => e,
-                JoinConstraint::Using(_) => return unsupported("JOIN ... USING (use ON a.x = b.y)"),
+                JoinConstraint::Using(_) => {
+                    return unsupported("JOIN ... USING (use ON a.x = b.y)")
+                }
                 JoinConstraint::Natural => return unsupported("NATURAL JOIN"),
                 JoinConstraint::None => return unsupported("JOIN without ON"),
             };
-            let scope = Scope { tables: scope_tables.clone() };
+            let scope = Scope {
+                tables: scope_tables.clone(),
+            };
             join_on = Some(parse_join_on(on_expr, &scope)?);
         }
-        let scope = Scope { tables: scope_tables };
+        let scope = Scope {
+            tables: scope_tables,
+        };
 
         // ---- Joined row list: (left row, right row) ----
         let left_rows = scope.tables[0].1.rows();
@@ -1044,7 +1225,12 @@ impl SqlDb {
                 // Normalise: lc on table 0, rc on table 1.
                 let (lc, rc) = if lc.table == 0 { (lc, rc) } else { (rc, lc) };
                 let pairs = join_pairs(&scope, lc, rc)?;
-                pairs.left.iter().zip(pairs.right.iter()).map(|(&l, &r)| (l as usize, r as usize)).collect()
+                pairs
+                    .left
+                    .iter()
+                    .zip(pairs.right.iter())
+                    .map(|(&l, &r)| (l as usize, r as usize))
+                    .collect()
             }
         };
 
@@ -1053,7 +1239,10 @@ impl SqlDb {
             Some(e) => parse_where(e, &scope)?,
             None => Vec::new(),
         };
-        let selected: Vec<(usize, usize)> = joined.into_iter().filter(|&lr| conjs.iter().all(|c| c.matches(&scope, lr))).collect();
+        let selected: Vec<(usize, usize)> = joined
+            .into_iter()
+            .filter(|&lr| conjs.iter().all(|c| c.matches(&scope, lr)))
+            .collect();
 
         // ---- GROUP BY keys ----
         let group_cols: Vec<ColRef> = match &sel.group_by {
@@ -1075,7 +1264,9 @@ impl SqlDb {
         let has_agg = proj.iter().any(|p| matches!(p.proj, Proj::Agg { .. }));
         let has_star = proj.iter().any(|p| matches!(p.proj, Proj::Star));
         if has_star && (has_agg || !group_cols.is_empty() || scope.tables.len() > 1) {
-            return unsupported("SELECT * with aggregates, GROUP BY or JOIN (expand the columns explicitly)");
+            return unsupported(
+                "SELECT * with aggregates, GROUP BY or JOIN (expand the columns explicitly)",
+            );
         }
 
         // ORDER BY terms (resolved against aliases / colrefs).
@@ -1107,7 +1298,11 @@ impl SqlDb {
         }
 
         // LIMIT/OFFSET over the final output.
-        let rows: Vec<Vec<Value>> = rows.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
+        let rows: Vec<Vec<Value>> = rows
+            .into_iter()
+            .skip(offset)
+            .take(limit.unwrap_or(usize::MAX))
+            .collect();
         Ok(rows)
     }
 
@@ -1123,18 +1318,39 @@ impl SqlDb {
         // Phase-1 filter_agg_multi kernel computes the whole AggSet
         // per aggregate argument column in one pass.
         let fast = scope.tables.len() == 1
-            && conjs.iter().all(|c| matches!(c, Conj::Cmp { lit: Lit::Num(_), .. } | Conj::Between { lo: Lit::Num(_), hi: Lit::Num(_), .. }));
+            && conjs.iter().all(|c| {
+                matches!(
+                    c,
+                    Conj::Cmp {
+                        lit: Lit::Num(_),
+                        ..
+                    } | Conj::Between {
+                        lo: Lit::Num(_),
+                        hi: Lit::Num(_),
+                        ..
+                    }
+                )
+            });
         let mut aggsets: HashMap<usize, AggSet> = HashMap::new();
         if fast {
             let t = scope.tables[0].1;
             for p in proj {
-                if let Proj::Agg { arg: Some(a), distinct: false, .. } = p.proj {
+                if let Proj::Agg {
+                    arg: Some(a),
+                    distinct: false,
+                    ..
+                } = p.proj
+                {
                     if scope.ty(a) == ColTy::Num {
                         aggsets.entry(a.col).or_insert_with(|| {
                             let mut specs: Vec<PredSpec> = Vec::new();
                             for c in conjs {
                                 match c {
-                                    Conj::Cmp { col, op, lit: Lit::Num(thr) } => specs.push(PredSpec {
+                                    Conj::Cmp {
+                                        col,
+                                        op,
+                                        lit: Lit::Num(thr),
+                                    } => specs.push(PredSpec {
                                         col: t.data[col.col].as_f64(),
                                         cmp: match op {
                                             CmpOp::Gt => rulite_kernels::cmp_gt,
@@ -1146,9 +1362,21 @@ impl SqlDb {
                                         },
                                         thr: *thr,
                                     }),
-                                    Conj::Between { col, lo: Lit::Num(a), hi: Lit::Num(b) } => {
-                                        specs.push(PredSpec { col: t.data[col.col].as_f64(), cmp: rulite_kernels::cmp_ge, thr: *a });
-                                        specs.push(PredSpec { col: t.data[col.col].as_f64(), cmp: rulite_kernels::cmp_le, thr: *b });
+                                    Conj::Between {
+                                        col,
+                                        lo: Lit::Num(a),
+                                        hi: Lit::Num(b),
+                                    } => {
+                                        specs.push(PredSpec {
+                                            col: t.data[col.col].as_f64(),
+                                            cmp: rulite_kernels::cmp_ge,
+                                            thr: *a,
+                                        });
+                                        specs.push(PredSpec {
+                                            col: t.data[col.col].as_f64(),
+                                            cmp: rulite_kernels::cmp_le,
+                                            thr: *b,
+                                        });
                                     }
                                     _ => unreachable!("fast path gated on numeric conjuncts"),
                                 }
@@ -1166,14 +1394,29 @@ impl SqlDb {
             if let Conj::In { col, lits } = &conjs[0] {
                 if scope.ty(*col) == ColTy::Text && lits.iter().all(|l| matches!(l, Lit::Text(_))) {
                     if let ColData::Txt(tc) = &scope.tables[0].1.data[col.col] {
-                        let set: HashSet<u32> = lits.iter().filter_map(|l| match l {
-                            Lit::Text(s) => tc.dict.code(s),
-                            _ => None,
-                        }).collect();
+                        let set: HashSet<u32> = lits
+                            .iter()
+                            .filter_map(|l| match l {
+                                Lit::Text(s) => tc.dict.code(s),
+                                _ => None,
+                            })
+                            .collect();
                         for p in proj {
-                            if let Proj::Agg { arg: Some(a), distinct: false, .. } = p.proj {
+                            if let Proj::Agg {
+                                arg: Some(a),
+                                distinct: false,
+                                ..
+                            } = p.proj
+                            {
                                 if scope.ty(a) == ColTy::Num {
-                                    in_set_result.insert(a.col, filter_agg_in(&tc.codes, &set, scope.tables[0].1.data[a.col].as_f64()));
+                                    in_set_result.insert(
+                                        a.col,
+                                        filter_agg_in(
+                                            &tc.codes,
+                                            &set,
+                                            scope.tables[0].1.data[a.col].as_f64(),
+                                        ),
+                                    );
                                 }
                             }
                         }
@@ -1185,8 +1428,20 @@ impl SqlDb {
         let mut out = Vec::new();
         for p in proj {
             match &p.proj {
-                Proj::Agg { func, arg, distinct } => {
-                    out.push(self.agg_for_rows(scope, selected, *func, *arg, *distinct, &aggsets, &in_set_result)?);
+                Proj::Agg {
+                    func,
+                    arg,
+                    distinct,
+                } => {
+                    out.push(self.agg_for_rows(
+                        scope,
+                        selected,
+                        *func,
+                        *arg,
+                        *distinct,
+                        &aggsets,
+                        &in_set_result,
+                    )?);
                 }
                 Proj::Col(_) => {
                     return unsupported("bare column with aggregates and no GROUP BY (SQLite would pick an arbitrary row; the subset refuses)");
@@ -1239,10 +1494,13 @@ impl SqlDb {
                 return Ok(Value::Num(rows.len() as f64));
             }
             // MIN/MAX over TEXT compare decoded strings.
-            let texts: Vec<String> = rows.iter().map(|&lr| match scope.value_at(a, lr) {
-                Value::Text(s) => s,
-                _ => unreachable!(),
-            }).collect();
+            let texts: Vec<String> = rows
+                .iter()
+                .map(|&lr| match scope.value_at(a, lr) {
+                    Value::Text(s) => s,
+                    _ => unreachable!(),
+                })
+                .collect();
             return Ok(agg_value(func, false, &[], Some(texts)));
         }
         // Gather the argument column through the joined rows, then
@@ -1272,7 +1530,9 @@ impl SqlDb {
         for p in proj {
             if let Proj::Col(c) = p.proj {
                 if !group_cols.contains(&c) {
-                    return unsupported("column in SELECT that is neither a GROUP BY key nor an aggregate");
+                    return unsupported(
+                        "column in SELECT that is neither a GROUP BY key nor an aggregate",
+                    );
                 }
             }
             if let Proj::Star = p.proj {
@@ -1302,8 +1562,14 @@ impl SqlDb {
                         let pos = group_cols.iter().position(|g| g == c).unwrap();
                         row.push(key_vals[pos].clone());
                     }
-                    Proj::Agg { func, arg, distinct } => {
-                        row.push(self.agg_for_rows(scope, rows, *func, *arg, *distinct, &empty_map, &empty_map)?);
+                    Proj::Agg {
+                        func,
+                        arg,
+                        distinct,
+                    } => {
+                        row.push(self.agg_for_rows(
+                            scope, rows, *func, *arg, *distinct, &empty_map, &empty_map,
+                        )?);
                     }
                     Proj::Star => unreachable!("rejected above"),
                 }
@@ -1347,9 +1613,15 @@ impl SqlDb {
         rows.sort_by(|(lr_a, out_a), (lr_b, out_b)| {
             for term in order {
                 let (va, vb) = if let Some(ord) = term.ordinal {
-                    (out_a.get(ord).cloned().unwrap_or(Value::Null), out_b.get(ord).cloned().unwrap_or(Value::Null))
+                    (
+                        out_a.get(ord).cloned().unwrap_or(Value::Null),
+                        out_b.get(ord).cloned().unwrap_or(Value::Null),
+                    )
                 } else if let Some(alias) = &term.alias {
-                    let pos = proj.iter().position(|p| p.alias.as_deref() == Some(alias.as_str())).unwrap();
+                    let pos = proj
+                        .iter()
+                        .position(|p| p.alias.as_deref() == Some(alias.as_str()))
+                        .unwrap();
                     (out_a[pos].clone(), out_b[pos].clone())
                 } else if let Some(c) = term.col {
                     (scope.value_at(c, *lr_a), scope.value_at(c, *lr_b))
@@ -1373,7 +1645,10 @@ impl SqlDb {
 /// no left code can never match; it maps to the never-valid code -1).
 fn join_pairs(scope: &Scope, lc: ColRef, rc: ColRef) -> Result<rulite_kernels::JoinPairs> {
     match (scope.ty(lc), scope.ty(rc)) {
-        (ColTy::Num, ColTy::Num) => Ok(hash_join_pairs(scope.data(lc).as_f64(), scope.data(rc).as_f64())),
+        (ColTy::Num, ColTy::Num) => Ok(hash_join_pairs(
+            scope.data(lc).as_f64(),
+            scope.data(rc).as_f64(),
+        )),
         (ColTy::Text, ColTy::Text) => {
             let (lt, rt) = match (scope.data(lc), scope.data(rc)) {
                 (ColData::Txt(a), ColData::Txt(b)) => (a, b),
@@ -1389,26 +1664,39 @@ fn join_pairs(scope: &Scope, lc: ColRef, rc: ColRef) -> Result<rulite_kernels::J
                 .collect();
             Ok(hash_join_pairs(&lt.codes, &translated))
         }
-        _ => Err(SqlError::Type("JOIN ON between a numeric and a TEXT column".into())),
+        _ => Err(SqlError::Type(
+            "JOIN ON between a numeric and a TEXT column".into(),
+        )),
     }
 }
 
 fn parse_join_on(expr: &Expr, scope: &Scope) -> Result<(ColRef, ColRef)> {
     match expr {
-        Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => {
-            let a = expr_colref(left, scope)
-                .map_err(|_| SqlError::Unsupported("JOIN ON must be an equality between two columns".into()))?;
-            let b = expr_colref(right, scope)
-                .map_err(|_| SqlError::Unsupported("JOIN ON must be an equality between two columns".into()))?;
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => {
+            let a = expr_colref(left, scope).map_err(|_| {
+                SqlError::Unsupported("JOIN ON must be an equality between two columns".into())
+            })?;
+            let b = expr_colref(right, scope).map_err(|_| {
+                SqlError::Unsupported("JOIN ON must be an equality between two columns".into())
+            })?;
             if a.table == b.table {
-                return unsupported("JOIN ON columns from the same table (need one column from each side)");
+                return unsupported(
+                    "JOIN ON columns from the same table (need one column from each side)",
+                );
             }
             Ok((a, b))
         }
-        Expr::BinaryOp { op: BinaryOperator::And, .. } => {
-            unsupported("JOIN ON with multiple conditions (single equality only, per L2)")
+        Expr::BinaryOp {
+            op: BinaryOperator::And,
+            ..
+        } => unsupported("JOIN ON with multiple conditions (single equality only, per L2)"),
+        Expr::BinaryOp { .. } => {
+            unsupported("JOIN ON non-equality predicate (L2 is equi-join only)")
         }
-        Expr::BinaryOp { .. } => unsupported("JOIN ON non-equality predicate (L2 is equi-join only)"),
         other => unsupported(format!("JOIN ON `{other}` (single column equality only)")),
     }
 }
@@ -1423,33 +1711,64 @@ fn parse_order_by(q: &Query, scope: &Scope, proj: &[ProjItem]) -> Result<Vec<Ord
         for t in exprs {
             let desc = t.options.asc == Some(false);
             if t.options.nulls_first.is_some() {
-                return unsupported("ORDER BY ... NULLS FIRST/LAST (no NULL ordering in the subset)");
+                return unsupported(
+                    "ORDER BY ... NULLS FIRST/LAST (no NULL ordering in the subset)",
+                );
             }
             match &t.expr {
                 Expr::Value(v) => match &v.value {
                     SqlValue::Number(s, _) => {
-                        let n: usize = s.parse().map_err(|_| SqlError::Parse(format!("bad ORDER BY ordinal {s}")))?;
+                        let n: usize = s
+                            .parse()
+                            .map_err(|_| SqlError::Parse(format!("bad ORDER BY ordinal {s}")))?;
                         if n == 0 {
                             return Err(SqlError::Schema("ORDER BY ordinal 0".into()));
                         }
-                        out.push(OrderTerm { alias: None, ordinal: Some(n - 1), col: None, desc });
+                        out.push(OrderTerm {
+                            alias: None,
+                            ordinal: Some(n - 1),
+                            col: None,
+                            desc,
+                        });
                     }
                     _ => return unsupported("ORDER BY literal"),
                 },
                 Expr::Identifier(id) => {
                     // Alias wins (SQLite resolves output aliases first).
-                    if proj.iter().any(|p| p.alias.as_deref() == Some(id.value.as_str())) {
-                        out.push(OrderTerm { alias: Some(id.value.clone()), ordinal: None, col: None, desc });
+                    if proj
+                        .iter()
+                        .any(|p| p.alias.as_deref() == Some(id.value.as_str()))
+                    {
+                        out.push(OrderTerm {
+                            alias: Some(id.value.clone()),
+                            ordinal: None,
+                            col: None,
+                            desc,
+                        });
                     } else {
                         let c = expr_colref(&t.expr, scope)?;
-                        out.push(OrderTerm { alias: None, ordinal: None, col: Some(c), desc });
+                        out.push(OrderTerm {
+                            alias: None,
+                            ordinal: None,
+                            col: Some(c),
+                            desc,
+                        });
                     }
                 }
                 Expr::CompoundIdentifier(_) => {
                     let c = expr_colref(&t.expr, scope)?;
-                    out.push(OrderTerm { alias: None, ordinal: None, col: Some(c), desc });
+                    out.push(OrderTerm {
+                        alias: None,
+                        ordinal: None,
+                        col: Some(c),
+                        desc,
+                    });
                 }
-                other => return unsupported(format!("ORDER BY expression `{other}` (column refs, aliases and ordinals only)")),
+                other => {
+                    return unsupported(format!(
+                        "ORDER BY expression `{other}` (column refs, aliases and ordinals only)"
+                    ))
+                }
             }
         }
     }
@@ -1474,18 +1793,23 @@ fn sort_output_rows(
         let idx = if let Some(o) = t.ordinal {
             o
         } else if let Some(a) = &t.alias {
-            proj.iter().position(|p| p.alias.as_deref() == Some(a.as_str()))
+            proj.iter()
+                .position(|p| p.alias.as_deref() == Some(a.as_str()))
                 .ok_or_else(|| SqlError::Schema(format!("no such ORDER BY alias {a}")))?
         } else if let Some(c) = t.col {
             // A group key column: find the projection item carrying it.
-            let pos = proj.iter().position(|p| matches!(p.proj, Proj::Col(pc) if pc == c));
+            let pos = proj
+                .iter()
+                .position(|p| matches!(p.proj, Proj::Col(pc) if pc == c));
             match pos {
                 Some(i) => i,
                 None => {
                     if group_cols.contains(&c) {
                         return unsupported("ORDER BY a GROUP BY key that is not projected (project it or alias the aggregate)");
                     }
-                    return unsupported("ORDER BY a non-grouped column in an aggregate/GROUP BY query");
+                    return unsupported(
+                        "ORDER BY a non-grouped column in an aggregate/GROUP BY query",
+                    );
                 }
             }
         } else {
@@ -1509,7 +1833,11 @@ fn sort_output_rows(
 fn parse_limit(q: &Query) -> Result<(Option<usize>, usize)> {
     match &q.limit_clause {
         None => Ok((None, 0)),
-        Some(LimitClause::LimitOffset { limit, offset, limit_by }) => {
+        Some(LimitClause::LimitOffset {
+            limit,
+            offset,
+            limit_by,
+        }) => {
             if !limit_by.is_empty() {
                 return unsupported("LIMIT BY");
             }
@@ -1523,13 +1851,17 @@ fn parse_limit(q: &Query) -> Result<(Option<usize>, usize)> {
             };
             Ok((lim, off))
         }
-        Some(LimitClause::OffsetCommaLimit { .. }) => unsupported("LIMIT offset, count (MySQL form; use LIMIT count OFFSET offset)"),
+        Some(LimitClause::OffsetCommaLimit { .. }) => {
+            unsupported("LIMIT offset, count (MySQL form; use LIMIT count OFFSET offset)")
+        }
     }
 }
 
 fn limit_literal(e: &Expr) -> Result<usize> {
     match literal(e)? {
         Lit::Num(n) if n >= 0.0 && n == n.trunc() => Ok(n as usize),
-        _ => Err(SqlError::Schema("LIMIT/OFFSET must be a non-negative integer literal".into())),
+        _ => Err(SqlError::Schema(
+            "LIMIT/OFFSET must be a non-negative integer literal".into(),
+        )),
     }
 }

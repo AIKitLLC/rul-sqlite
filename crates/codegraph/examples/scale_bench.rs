@@ -18,8 +18,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use rulite_codegraph::rul_host::{
-    build_report_rul_fast, expand_rul, nearest_rul, report_json_rul,
-    report_summary_json_rul, semantic_blast_radius_rul, RulHost,
+    build_report_rul_fast, expand_rul, nearest_rul, report_json_rul, report_summary_json_rul,
+    semantic_blast_radius_rul, RulHost,
 };
 use rulite_codegraph::{build_report, ingest_dir};
 
@@ -77,7 +77,13 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-fn run_scale(label: &str, files: usize, fns_per_file: usize, calls_per_fn: usize, run_rul_bfs: bool) {
+fn run_scale(
+    label: &str,
+    files: usize,
+    fns_per_file: usize,
+    calls_per_fn: usize,
+    run_rul_bfs: bool,
+) {
     let root = std::env::temp_dir().join(format!("rulite-scale-{label}"));
     gen_tree(&root, files, fns_per_file, calls_per_fn, 0x5CA1E);
     let t = Instant::now();
@@ -116,7 +122,11 @@ fn run_scale(label: &str, files: usize, fns_per_file: usize, calls_per_fn: usize
     for hops in 1..=3usize {
         let t = Instant::now();
         let out = g.expand(&[seed_node], hops, None);
-        println!("expand direct hops={hops}: {:.2} ms ({} nodes)", ms(t), out.len());
+        println!(
+            "expand direct hops={hops}: {:.2} ms ({} nodes)",
+            ms(t),
+            out.len()
+        );
     }
     if run_rul_bfs {
         let mut host = RulHost::new();

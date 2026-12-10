@@ -139,10 +139,7 @@ impl Server {
                         ("op", json::Value::Str("run_frame".into())),
                         (
                             "arguments",
-                            json::obj(vec![(
-                                "frames_b64",
-                                json::Value::Str(frames_b64(q)),
-                            )]),
+                            json::obj(vec![("frames_b64", json::Value::Str(frames_b64(q)))]),
                         ),
                     ]),
                 ),

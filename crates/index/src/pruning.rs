@@ -83,15 +83,25 @@ impl ColumnZoneMap {
             let mut mn = f64::INFINITY;
             let mut mx = f64::NEG_INFINITY;
             for &v in tile {
-                if v < mn { mn = v; }
-                if v > mx { mx = v; }
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
             }
             mins.push(mn);
             maxs.push(mx);
         }
-        ColumnZoneMap { mins, maxs, n: col.len() }
+        ColumnZoneMap {
+            mins,
+            maxs,
+            n: col.len(),
+        }
     }
-    pub fn tiles(&self) -> usize { self.mins.len() }
+    pub fn tiles(&self) -> usize {
+        self.mins.len()
+    }
     pub fn tile_range(&self, t: usize) -> (usize, usize) {
         (t * TILE, ((t + 1) * TILE).min(self.n))
     }
@@ -107,7 +117,9 @@ pub struct TableZoneMaps {
 }
 impl TableZoneMaps {
     pub fn build(cols: &[&[f64]]) -> Self {
-        TableZoneMaps { columns: cols.iter().map(|c| ColumnZoneMap::build(c)).collect() }
+        TableZoneMaps {
+            columns: cols.iter().map(|c| ColumnZoneMap::build(c)).collect(),
+        }
     }
 }
 
@@ -121,7 +133,10 @@ pub fn filter_agg_pruned(
     prune: bool,
 ) -> (i64, f64, PruneStats) {
     assert_eq!(filter_col.len(), value_col.len());
-    let mut st = PruneStats { tiles_total: filter_col.len().div_ceil(TILE), ..Default::default() };
+    let mut st = PruneStats {
+        tiles_total: filter_col.len().div_ceil(TILE),
+        ..Default::default()
+    };
     let mut count = 0i64;
     let mut sum = 0.0f64;
     for t in 0..st.tiles_total {
@@ -166,7 +181,9 @@ pub struct SparsePkIndex {
 impl SparsePkIndex {
     pub fn build(sorted_pk: &[f64]) -> Self {
         debug_assert!(sorted_pk.windows(2).all(|w| w[0] <= w[1]));
-        SparsePkIndex { zm: ColumnZoneMap::build(sorted_pk) }
+        SparsePkIndex {
+            zm: ColumnZoneMap::build(sorted_pk),
+        }
     }
     /// Tile range [t0, t1) that may contain values in [lo, hi).
     pub fn tile_bounds(&self, lo: f64, hi: f64) -> (usize, usize) {
@@ -179,22 +196,30 @@ impl SparsePkIndex {
     /// result slice, vs a full scan.
     pub fn range_bounds(&self, sorted_pk: &[f64], lo: f64, hi: f64) -> (usize, usize) {
         let (t0, t1) = self.tile_bounds(lo, hi);
-        if t0 >= t1 { 
+        if t0 >= t1 {
             let p = sorted_pk.partition_point(|&v| v < lo);
             return (p, p);
         }
         let start_tile_start = t0 * TILE;
-        let start = start_tile_start + sorted_pk[start_tile_start..self.zm.tile_range(t0).1].partition_point(|&v| v < lo);
+        let start = start_tile_start
+            + sorted_pk[start_tile_start..self.zm.tile_range(t0).1].partition_point(|&v| v < lo);
         let end_tile_end = self.zm.tile_range(t1 - 1).1;
         let end_tile_start = (t1 - 1) * TILE;
-        let end = end_tile_start + sorted_pk[end_tile_start..end_tile_end].partition_point(|&v| v < hi);
+        let end =
+            end_tile_start + sorted_pk[end_tile_start..end_tile_end].partition_point(|&v| v < hi);
         (start, end)
     }
     /// Candidate tile for a point key, or None if outside all tiles.
     pub fn point_tile(&self, key: f64) -> Option<usize> {
-        if self.zm.tiles() == 0 { return None; }
+        if self.zm.tiles() == 0 {
+            return None;
+        }
         let t = self.zm.maxs.partition_point(|&mx| mx < key);
-        if t < self.zm.tiles() && self.zm.mins[t] <= key { Some(t) } else { None }
+        if t < self.zm.tiles() && self.zm.mins[t] <= key {
+            Some(t)
+        } else {
+            None
+        }
     }
 }
 
@@ -234,7 +259,9 @@ impl TileBloom {
         }
         TileBloom { bits, n: col.len() }
     }
-    pub fn tiles(&self) -> usize { self.n.div_ceil(TILE) }
+    pub fn tiles(&self) -> usize {
+        self.n.div_ceil(TILE)
+    }
     pub fn positions(v: f64) -> [u64; BLOOM_K] {
         let (h1, h2) = hash_pair(v);
         let mut out = [0u64; BLOOM_K];
@@ -250,7 +277,9 @@ impl TileBloom {
         let base = t * (BLOOM_BITS / 64);
         pos.iter().all(|&p| bits_get(&self.bits, base, p))
     }
-    pub fn memory_bytes(&self) -> usize { self.bits.len() * 8 }
+    pub fn memory_bytes(&self) -> usize {
+        self.bits.len() * 8
+    }
 }
 fn bits_get(bits: &[u64], base: usize, p: u64) -> bool {
     bits[base + (p / 64) as usize] >> (p % 64) & 1 == 1
@@ -272,7 +301,9 @@ pub fn exists_via_bloom(col: &[f64], bloom: &TileBloom, key: f64) -> ExistenceRe
     let mut r = ExistenceResult::default();
     let pos = TileBloom::positions(key);
     for t in 0..bloom.tiles() {
-        if !bloom.tile_maybe_contains_pos(t, &pos) { continue; }
+        if !bloom.tile_maybe_contains_pos(t, &pos) {
+            continue;
+        }
         r.bloom_positive_tiles += 1;
         let (s, e) = (t * TILE, ((t + 1) * TILE).min(col.len()));
         r.tiles_scanned += 1;
@@ -293,7 +324,10 @@ pub struct ColumnPruning {
 }
 impl ColumnPruning {
     pub fn build(col: &[f64]) -> Self {
-        ColumnPruning { zone: ColumnZoneMap::build(col), bloom: TileBloom::build(col) }
+        ColumnPruning {
+            zone: ColumnZoneMap::build(col),
+            bloom: TileBloom::build(col),
+        }
     }
 }
 
@@ -305,7 +339,9 @@ pub struct TablePruning {
 }
 impl TablePruning {
     pub fn build(cols: &[&[f64]]) -> Self {
-        TablePruning { columns: cols.iter().map(|c| ColumnPruning::build(c)).collect() }
+        TablePruning {
+            columns: cols.iter().map(|c| ColumnPruning::build(c)).collect(),
+        }
     }
     pub fn exists(&self, col_idx: usize, col: &[f64], key: f64) -> ExistenceResult {
         exists_via_bloom(col, &self.columns[col_idx].bloom, key)
@@ -318,8 +354,14 @@ mod tests {
     use rulite_columns::{gen_dataset, SplitMix64, SEED};
 
     fn brute(col: &[f64], pred: PrunePred) -> (i64, f64) {
-        let mut c = 0; let mut s = 0.0;
-        for (i, &v) in col.iter().enumerate() { if pred.matches(v) { c += 1; s += col[i]; } }
+        let mut c = 0;
+        let mut s = 0.0;
+        for (i, &v) in col.iter().enumerate() {
+            if pred.matches(v) {
+                c += 1;
+                s += col[i];
+            }
+        }
         (c, s)
     }
 
@@ -328,18 +370,26 @@ mod tests {
         // adversarial layouts: all-equal tiles, single-row tile (tail),
         // boundary values exactly at tile edges, clustered + random.
         let mut cases: Vec<Vec<f64>> = vec![
-            vec![5.0; 3000],                                   // all-equal
-            (0..1025).map(|i| i as f64).collect(),             // single-row tail tile
+            vec![5.0; 3000],                                        // all-equal
+            (0..1025).map(|i| i as f64).collect(),                  // single-row tail tile
             (0..2048).map(|i| (i / TILE) as f64 * 100.0).collect(), // constant per tile, boundary jumps
-            vec![42.0],                                        // single row total
-            vec![],                                            // empty
+            vec![42.0],                                             // single row total
+            vec![],                                                 // empty
         ];
         let ds = gen_dataset(5000);
         cases.push(ds.amount.clone());
         cases.push(ds.clustered().amount);
-        let preds = [PrunePred::Eq(5.0), PrunePred::Eq(0.0), PrunePred::Lt(5.0), PrunePred::Le(5.0),
-                     PrunePred::Gt(99.0), PrunePred::Ge(100.0), PrunePred::Range(100.0, 200.0),
-                     PrunePred::Range(0.0, 0.0), PrunePred::Eq(10_000.0)];
+        let preds = [
+            PrunePred::Eq(5.0),
+            PrunePred::Eq(0.0),
+            PrunePred::Lt(5.0),
+            PrunePred::Le(5.0),
+            PrunePred::Gt(99.0),
+            PrunePred::Ge(100.0),
+            PrunePred::Range(100.0, 200.0),
+            PrunePred::Range(0.0, 0.0),
+            PrunePred::Eq(10_000.0),
+        ];
         for col in &cases {
             let zm = ColumnZoneMap::build(col);
             for p in preds {
@@ -356,16 +406,38 @@ mod tests {
         let ds = gen_dataset(100_000);
         let cl = ds.clustered();
         let zm = ColumnZoneMap::build(&cl.amount);
-        let (_, _, st) = filter_agg_pruned(&cl.amount, &cl.amount, PrunePred::Gt(9900.0), Some(&zm), true);
-        assert!(st.tiles_skipped as f64 / st.tiles_total as f64 > 0.9, "skipped {}/{}", st.tiles_skipped, st.tiles_total);
+        let (_, _, st) = filter_agg_pruned(
+            &cl.amount,
+            &cl.amount,
+            PrunePred::Gt(9900.0),
+            Some(&zm),
+            true,
+        );
+        assert!(
+            st.tiles_skipped as f64 / st.tiles_total as f64 > 0.9,
+            "skipped {}/{}",
+            st.tiles_skipped,
+            st.tiles_total
+        );
     }
 
     #[test]
     fn sparse_pk_matches_binary_search_bounds() {
         let pk: Vec<f64> = (0..10_000).map(|i| i as f64 * 2.0).collect();
         let sp = SparsePkIndex::build(&pk);
-        for (lo, hi) in [(0.0, 20_000.0), (100.0, 200.0), (1024.0, 1026.0), (2048.0, 2048.0), (19_998.0, 99_999.0), (3.0, 5.0), (20_000.0, 30_000.0)] {
-            let want = (pk.partition_point(|&v| v < lo), pk.partition_point(|&v| v < hi));
+        for (lo, hi) in [
+            (0.0, 20_000.0),
+            (100.0, 200.0),
+            (1024.0, 1026.0),
+            (2048.0, 2048.0),
+            (19_998.0, 99_999.0),
+            (3.0, 5.0),
+            (20_000.0, 30_000.0),
+        ] {
+            let want = (
+                pk.partition_point(|&v| v < lo),
+                pk.partition_point(|&v| v < hi),
+            );
             assert_eq!(sp.range_bounds(&pk, lo, hi), want, "range {lo}..{hi}");
         }
         assert_eq!(sp.point_tile(0.0), Some(0));
@@ -381,7 +453,11 @@ mod tests {
         // every present value must be found (no false negatives, ever)
         for i in (0..ds.n).step_by(613) {
             let r = exists_via_bloom(&ds.amount, &bloom, ds.amount[i]);
-            assert!(r.present, "false negative for present value {}", ds.amount[i]);
+            assert!(
+                r.present,
+                "false negative for present value {}",
+                ds.amount[i]
+            );
         }
         // missing keys: values outside the amount domain are certainly missing
         let mut zero_byte = 0;
@@ -390,9 +466,14 @@ mod tests {
             let missing = 20_000.0 + i as f64;
             let r = exists_via_bloom(&ds.amount, &bloom, missing);
             assert!(!r.present);
-            if r.column_bytes_read == 0 { zero_byte += 1; }
+            if r.column_bytes_read == 0 {
+                zero_byte += 1;
+            }
         }
-        assert!(zero_byte as f64 / trials as f64 >= 0.99, "zero-byte {zero_byte}/{trials}");
+        assert!(
+            zero_byte as f64 / trials as f64 >= 0.99,
+            "zero-byte {zero_byte}/{trials}"
+        );
     }
 
     #[test]
@@ -411,9 +492,14 @@ mod tests {
             let missing = (1 + rng.next_u64() % 10_000) as f64 + 0.5;
             let r = exists_via_bloom(&ds.amount, &bloom, missing);
             assert!(!r.present);
-            if r.column_bytes_read == 0 { zero_byte += 1; }
+            if r.column_bytes_read == 0 {
+                zero_byte += 1;
+            }
         }
         let rate = zero_byte as f64 / trials as f64;
-        assert!(rate >= 0.99, "bloom-only negative rate {rate} ({zero_byte}/{trials})");
+        assert!(
+            rate >= 0.99,
+            "bloom-only negative rate {rate} ({zero_byte}/{trials})"
+        );
     }
 }

@@ -18,14 +18,22 @@ fn tmpdir(tag: &str) -> std::path::PathBuf {
 }
 
 fn f64defs(names: &[&str]) -> Vec<ColumnDef> {
-    names.iter().map(|n| ColumnDef { name: n.to_string(), kind: ColKind::F64 }).collect()
+    names
+        .iter()
+        .map(|n| ColumnDef {
+            name: n.to_string(),
+            kind: ColKind::F64,
+        })
+        .collect()
 }
 
 fn check_vs_sqlite(store: &Store, conn: &Connection, step: &str) {
     let t = store.reader().table(1).unwrap();
     let (cnt, sum) = t.agg(2);
     let (scnt, ssum): (i64, f64) = conn
-        .query_row("SELECT COUNT(*), COALESCE(SUM(amount),0) FROM t", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row("SELECT COUNT(*), COALESCE(SUM(amount),0) FROM t", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .unwrap();
     assert_eq!(cnt, scnt, "{step}: count");
     assert_eq!(sum, ssum, "{step}: sum(amount)");
@@ -37,15 +45,27 @@ fn check_vs_sqlite(store: &Store, conn: &Connection, step: &str) {
         e.0 += 1;
         e.1 += amts[i];
     }
-    let mut stmt = conn.prepare("SELECT category, COUNT(*), SUM(amount) FROM t GROUP BY category ORDER BY category").unwrap();
-    let sq: Vec<(i64, i64, f64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT category, COUNT(*), SUM(amount) FROM t GROUP BY category ORDER BY category",
+        )
+        .unwrap();
+    let sq: Vec<(i64, i64, f64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
     let got: Vec<(i64, i64, f64)> = g.into_iter().map(|(k, (c, s))| (k, c, s)).collect();
     assert_eq!(got, sq, "{step}: group by category");
     // point lookups: every 97th id present in the store must match
     // SQLite, and ids SQLite lacks must be absent in the store too.
     let ids = t.columns[0].as_f64();
     for probe in (0..20_000i64).step_by(977) {
-        let sqv: Option<f64> = conn.query_row("SELECT amount FROM t WHERE id=?1", params![probe], |r| r.get(0)).ok();
+        let sqv: Option<f64> = conn
+            .query_row("SELECT amount FROM t WHERE id=?1", params![probe], |r| {
+                r.get(0)
+            })
+            .ok();
         let ours = ids.iter().position(|&v| v == probe as f64).map(|i| amts[i]);
         assert_eq!(ours, sqv, "{step}: point lookup id={probe}");
     }
@@ -55,17 +75,31 @@ fn check_vs_sqlite(store: &Store, conn: &Connection, step: &str) {
 fn ud_exactness_vs_sqlite_scripted() {
     let dir = tmpdir("ud");
     let store = Store::open(&dir).unwrap();
-    store.create_table(1, "t", f64defs(&["id", "category", "amount"]), vec![]).unwrap();
+    store
+        .create_table(1, "t", f64defs(&["id", "category", "amount"]), vec![])
+        .unwrap();
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, category INTEGER NOT NULL, amount REAL NOT NULL)").unwrap();
+    conn.execute_batch(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, category INTEGER NOT NULL, amount REAL NOT NULL)",
+    )
+    .unwrap();
 
     // Deterministic pseudo-random source data (splitmix via engine SEED path).
     let ds = gen_dataset(5_000);
     let apply_append = |store: &Store, conn: &Connection, rows: &[usize]| {
         let b = |col: &Vec<f64>| ColumnBatch::F64(rows.iter().map(|&i| col[i]).collect());
-        store.append(1, vec![b(&ds.id), b(&ds.category), b(&ds.amount)]).unwrap();
+        store
+            .append(1, vec![b(&ds.id), b(&ds.category), b(&ds.amount)])
+            .unwrap();
         let mut st = conn.prepare("INSERT INTO t VALUES (?1,?2,?3)").unwrap();
-        for &i in rows { st.execute(params![ds.id[i] as i64, ds.category[i] as i64, ds.amount[i]]).unwrap(); }
+        for &i in rows {
+            st.execute(params![
+                ds.id[i] as i64,
+                ds.category[i] as i64,
+                ds.amount[i]
+            ])
+            .unwrap();
+        }
     };
 
     let all: Vec<usize> = (0..3_000).collect();
@@ -77,13 +111,23 @@ fn ud_exactness_vs_sqlite_scripted() {
     check_vs_sqlite(&store, &conn, "append 2000 more");
 
     // UPDATE amount=777 WHERE category=3
-    store.update(1, vec![(1, Pred::Eq, 3.0)], vec![(2, 777.0)]).unwrap();
-    conn.execute("UPDATE t SET amount=777 WHERE category=3", []).unwrap();
+    store
+        .update(1, vec![(1, Pred::Eq, 3.0)], vec![(2, 777.0)])
+        .unwrap();
+    conn.execute("UPDATE t SET amount=777 WHERE category=3", [])
+        .unwrap();
     check_vs_sqlite(&store, &conn, "update category=3");
 
     // UPDATE amount=1 WHERE amount>9000 AND category<2 (multi-predicate AND)
-    store.update(1, vec![(2, Pred::Gt, 9000.0), (1, Pred::Lt, 2.0)], vec![(2, 1.0)]).unwrap();
-    conn.execute("UPDATE t SET amount=1 WHERE amount>9000 AND category<2", []).unwrap();
+    store
+        .update(
+            1,
+            vec![(2, Pred::Gt, 9000.0), (1, Pred::Lt, 2.0)],
+            vec![(2, 1.0)],
+        )
+        .unwrap();
+    conn.execute("UPDATE t SET amount=1 WHERE amount>9000 AND category<2", [])
+        .unwrap();
     check_vs_sqlite(&store, &conn, "update multi-pred");
 
     // DELETE WHERE amount<100
@@ -98,12 +142,22 @@ fn ud_exactness_vs_sqlite_scripted() {
 
     // Final full comparison, row by row in id order.
     let t = store.reader().table(1).unwrap();
-    let mut stmt = conn.prepare("SELECT id, category, amount FROM t ORDER BY id").unwrap();
-    let sq: Vec<(i64, i64, f64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT id, category, amount FROM t ORDER BY id")
+        .unwrap();
+    let sq: Vec<(i64, i64, f64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
     assert_eq!(t.rows(), sq.len(), "final row count");
     for (i, (id, cat, amt)) in sq.iter().enumerate() {
         assert_eq!(t.columns[0].as_f64()[i], *id as f64, "final id row {i}");
-        assert_eq!(t.columns[1].as_f64()[i], *cat as f64, "final category row {i}");
+        assert_eq!(
+            t.columns[1].as_f64()[i],
+            *cat as f64,
+            "final category row {i}"
+        );
         assert_eq!(t.columns[2].as_f64()[i], *amt, "final amount row {i}");
     }
 
@@ -111,7 +165,11 @@ fn ud_exactness_vs_sqlite_scripted() {
     let chk = t.checksum();
     drop(store);
     let store = Store::open(&dir).unwrap();
-    assert_eq!(store.reader().table(1).unwrap().checksum(), chk, "reload after U/D must be exact");
+    assert_eq!(
+        store.reader().table(1).unwrap().checksum(),
+        chk,
+        "reload after U/D must be exact"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -121,16 +179,27 @@ fn round_trip_harness_dataset_aggregates() {
     let ds = gen_dataset(n);
     let dir = tmpdir("rt100k");
     let store = Store::open(&dir).unwrap();
-    store.create_table(1, "events", f64defs(&["id", "category", "amount"]), vec![]).unwrap();
-    store.append(1, vec![
-        ColumnBatch::F64(ds.id.clone()),
-        ColumnBatch::F64(ds.category.clone()),
-        ColumnBatch::F64(ds.amount.clone()),
-    ]).unwrap();
+    store
+        .create_table(1, "events", f64defs(&["id", "category", "amount"]), vec![])
+        .unwrap();
+    store
+        .append(
+            1,
+            vec![
+                ColumnBatch::F64(ds.id.clone()),
+                ColumnBatch::F64(ds.category.clone()),
+                ColumnBatch::F64(ds.amount.clone()),
+            ],
+        )
+        .unwrap();
     drop(store);
     let store = Store::open(&dir).unwrap();
     let t = store.reader().table(1).unwrap();
-    assert_eq!(t.columns[0].as_f64(), &ds.id[..], "id column must round-trip exactly");
+    assert_eq!(
+        t.columns[0].as_f64(),
+        &ds.id[..],
+        "id column must round-trip exactly"
+    );
     assert_eq!(t.columns[1].as_f64(), &ds.category[..]);
     assert_eq!(t.columns[2].as_f64(), &ds.amount[..]);
     let (cnt, sum) = t.agg(2);

@@ -113,7 +113,10 @@ fn bool_prop(desc: &str) -> Value {
 fn str_arr_prop(desc: &str) -> Value {
     json::obj(vec![
         ("type", Value::Str("array".into())),
-        ("items", json::obj(vec![("type", Value::Str("string".into()))])),
+        (
+            "items",
+            json::obj(vec![("type", Value::Str("string".into()))]),
+        ),
         ("description", Value::Str(desc.to_string())),
     ])
 }
@@ -121,7 +124,10 @@ fn str_arr_prop(desc: &str) -> Value {
 fn num_arr_prop(desc: &str) -> Value {
     json::obj(vec![
         ("type", Value::Str("array".into())),
-        ("items", json::obj(vec![("type", Value::Str("number".into()))])),
+        (
+            "items",
+            json::obj(vec![("type", Value::Str("number".into()))]),
+        ),
         ("description", Value::Str(desc.to_string())),
     ])
 }
@@ -318,16 +324,10 @@ fn desc_overlap(op: &OpDef, qtoks: &[String]) -> usize {
 /// (or whitespace-only) query returns the full catalog in name
 /// order. A non-empty query drops operations with no name match
 /// and no description overlap.
-pub fn search(
-    query: &str,
-    channel: Option<&str>,
-    limit: usize,
-) -> Result<Vec<Value>, String> {
+pub fn search(query: &str, channel: Option<&str>, limit: usize) -> Result<Vec<Value>, String> {
     if let Some(c) = channel {
         if !CHANNELS.contains(&c) {
-            return Err(format!(
-                "unknown channel {c:?} (core|sql|vector|graph)"
-            ));
+            return Err(format!("unknown channel {c:?} (core|sql|vector|graph)"));
         }
     }
     let limit = limit.min(MAX_SEARCH_RESULTS);
@@ -357,7 +357,10 @@ pub fn search(
             .then(a.2.name.cmp(b.2.name))
     });
     scored.truncate(limit);
-    Ok(scored.into_iter().map(|(_, _, op)| op.entry_json()).collect())
+    Ok(scored
+        .into_iter()
+        .map(|(_, _, op)| op.entry_json())
+        .collect())
 }
 
 // ---------------------------------------------------------------------
@@ -429,9 +432,7 @@ fn check_type(key: &str, schema: &Value, v: &Value) -> Result<(), String> {
                             _ => true,
                         };
                         if !ok {
-                            return Err(format!(
-                                "argument {key}[{i}] must be a {item_ty}"
-                            ));
+                            return Err(format!("argument {key}[{i}] must be a {item_ty}"));
                         }
                     }
                 }
@@ -461,16 +462,13 @@ pub enum Dispatch {
 }
 
 pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispatch, String> {
-    let op = find_op(op_name).ok_or_else(|| {
-        format!("unknown op {op_name:?} (use rulite.search to list operations)")
-    })?;
+    let op = find_op(op_name)
+        .ok_or_else(|| format!("unknown op {op_name:?} (use rulite.search to list operations)"))?;
     validate_args(&op, args)?;
     let payload = |v: Value| Dispatch::Payload(v);
     Ok(match op.name {
         "describe" => payload(server.describe()),
-        "run_frame" => {
-            payload(server.run_frame(channels::arg_str(args, "frames_b64")?)?)
-        }
+        "run_frame" => payload(server.run_frame(channels::arg_str(args, "frames_b64")?)?),
         "run_rul" => {
             let source = channels::arg_str(args, "source")?;
             // Validation has already proven `columns` is an array
@@ -499,9 +497,7 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
             let metric = match args.get("metric").and_then(Value::as_str) {
                 None | Some("cosine") => VectorMetric::Cosine,
                 Some("l2") => VectorMetric::L2Squared,
-                Some(other) => {
-                    return Err(format!("unknown metric {other:?} (cosine|l2)"))
-                }
+                Some(other) => return Err(format!("unknown metric {other:?} (cosine|l2)")),
             };
             let query = match (
                 args.get("query_text").and_then(Value::as_str),
@@ -512,9 +508,7 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
                 (Some(_), Some(_)) => {
                     return Err("give exactly one of query_text / query_vec".to_string())
                 }
-                (None, None) => {
-                    return Err("missing query_text or query_vec argument".to_string())
-                }
+                (None, None) => return Err("missing query_text or query_vec argument".to_string()),
             };
             payload(server.vector_search(handle, &query, k, kinds.as_deref(), metric)?)
         }
@@ -524,14 +518,10 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
             let exact = matches!(args.get("exact"), Some(Value::Bool(true)));
             let id = match args.get("id") {
                 None => None,
-                Some(Value::Num(v))
-                    if *v >= 0.0 && v.fract() == 0.0 && *v <= u32::MAX as f64 =>
-                {
+                Some(Value::Num(v)) if *v >= 0.0 && v.fract() == 0.0 && *v <= u32::MAX as f64 => {
                     Some(*v as u32)
                 }
-                Some(_) => {
-                    return Err("argument id must be a non-negative integer".to_string())
-                }
+                Some(_) => return Err("argument id must be a non-negative integer".to_string()),
             };
             payload(server.graph_lookup(handle, name, exact, id)?)
         }
@@ -551,8 +541,7 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
         }
         "arcade_report" => {
             let handle = channels::arg_str(args, "handle")?;
-            let summary_mode =
-                args.get("mode").and_then(Value::as_str) == Some("summary");
+            let summary_mode = args.get("mode").and_then(Value::as_str) == Some("summary");
             let report = if summary_mode {
                 server.arcade_report_summary(handle)?
             } else {
@@ -652,9 +641,9 @@ mod tests {
     #[test]
     fn search_channel_filter_and_bound() {
         let r = search("", Some("graph"), MAX_SEARCH_RESULTS).unwrap();
-        assert!(r.iter().all(|e| {
-            e.get("channel").and_then(Value::as_str) == Some("graph")
-        }));
+        assert!(r
+            .iter()
+            .all(|e| { e.get("channel").and_then(Value::as_str) == Some("graph") }));
         assert_eq!(r.len(), 6);
         let r = search("", Some("core"), MAX_SEARCH_RESULTS).unwrap();
         assert_eq!(r.len(), 3);
@@ -670,19 +659,13 @@ mod tests {
         let op = find_op("run_rul").unwrap();
         let good = json::obj(vec![
             ("source", Value::Str("x".into())),
-            (
-                "columns",
-                Value::Arr(vec![Value::Str("amount".into())]),
-            ),
+            ("columns", Value::Arr(vec![Value::Str("amount".into())])),
         ]);
         assert!(validate_args(&op, &good).is_ok());
         // unknown argument
         let bad = json::obj(vec![
             ("source", Value::Str("x".into())),
-            (
-                "columns",
-                Value::Arr(vec![Value::Str("amount".into())]),
-            ),
+            ("columns", Value::Arr(vec![Value::Str("amount".into())])),
             ("bogus", json::num(1.0)),
         ]);
         let e = validate_args(&op, &bad).unwrap_err();
@@ -701,10 +684,7 @@ mod tests {
         // wrong array item type: the F5 message shape (key[i])
         let bad = json::obj(vec![
             ("source", Value::Str("x".into())),
-            (
-                "columns",
-                Value::Arr(vec![json::num(1.0), json::num(2.0)]),
-            ),
+            ("columns", Value::Arr(vec![json::num(1.0), json::num(2.0)])),
         ]);
         let e = validate_args(&op, &bad).unwrap_err();
         assert!(e.contains("columns[0]"), "{e}");

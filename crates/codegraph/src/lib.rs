@@ -60,9 +60,9 @@ use rulite_columns::{Dictionary, VectorColumn, VectorError};
 use rulite_index::{nearest_k, NearestK, Neighbor, VectorMetric};
 
 pub mod arcade;
-pub mod rul_host;
 pub mod delta;
 pub mod ingest_ts;
+pub mod rul_host;
 pub mod store_bridge;
 pub use arcade::{build_report, module_of_path, Report};
 
@@ -707,7 +707,12 @@ pub fn ingest_dir(root: &Path) -> std::io::Result<CodeGraph> {
         .filter(|(ty, tr)| raw.contains_key(ty) && raw.contains_key(tr))
         .map(|(ty, tr)| (ty, EdgeKind::Inherits, tr))
         .collect();
-    Ok(assemble_graph(raw, pending_calls, pending_imports, extra_edges))
+    Ok(assemble_graph(
+        raw,
+        pending_calls,
+        pending_imports,
+        extra_edges,
+    ))
 }
 
 /// Shared graph assembly for all ingest frontends (Rust in this
@@ -726,127 +731,131 @@ pub(crate) fn assemble_graph(
     pending_imports: Vec<(NodeKey, String)>,
     extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)>,
 ) -> CodeGraph {
-// --- assign ids in sorted key order; build dictionaries ---
-let keys: Vec<NodeKey> = raw.keys().cloned().collect();
-let id_of: HashMap<NodeKey, u32> = keys
-    .iter()
-    .enumerate()
-    .map(|(i, k)| (k.clone(), i as u32))
-    .collect();
-// Shared dictionary type (#108 P2): interning in key order
-// reproduces the exact code assignment the private tables had.
-let mut name_dict = Dictionary::new();
-let mut path_dict = Dictionary::new();
-let mut kind_dict = Dictionary::new();
-for k in ["file", "module", "function", "type", "trait"] {
-    kind_dict.intern(k);
-}
-let mut edge_kind_dict = Dictionary::new();
-for k in ["calls", "imports", "uses", "inherits"] {
-    edge_kind_dict.intern(k);
-}
-let kind_id = |k: NodeKind| k as u32;
-let edge_kind_id = |k: EdgeKind| k as u32;
+    // --- assign ids in sorted key order; build dictionaries ---
+    let keys: Vec<NodeKey> = raw.keys().cloned().collect();
+    let id_of: HashMap<NodeKey, u32> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.clone(), i as u32))
+        .collect();
+    // Shared dictionary type (#108 P2): interning in key order
+    // reproduces the exact code assignment the private tables had.
+    let mut name_dict = Dictionary::new();
+    let mut path_dict = Dictionary::new();
+    let mut kind_dict = Dictionary::new();
+    for k in ["file", "module", "function", "type", "trait"] {
+        kind_dict.intern(k);
+    }
+    let mut edge_kind_dict = Dictionary::new();
+    for k in ["calls", "imports", "uses", "inherits"] {
+        edge_kind_dict.intern(k);
+    }
+    let kind_id = |k: NodeKind| k as u32;
+    let edge_kind_id = |k: EdgeKind| k as u32;
 
-let mut nodes: Vec<Node> = Vec::with_capacity(keys.len());
-let mut embeddings = VectorColumn::new(EMBED_DIM).expect("EMBED_DIM >= 1");
-for key in &keys {
-    let name = name_dict.intern(&key.2);
-    let path = path_dict.intern(&key.0);
-    nodes.push(Node {
-        kind: kind_id(key.1),
-        name,
-        path,
-    });
-    embeddings
-        .push_row(&embed_tokens(&raw[key].tokens))
-        .expect("embedding rows are finite and dim-aligned");
-}
+    let mut nodes: Vec<Node> = Vec::with_capacity(keys.len());
+    let mut embeddings = VectorColumn::new(EMBED_DIM).expect("EMBED_DIM >= 1");
+    for key in &keys {
+        let name = name_dict.intern(&key.2);
+        let path = path_dict.intern(&key.0);
+        nodes.push(Node {
+            kind: kind_id(key.1),
+            name,
+            path,
+        });
+        embeddings
+            .push_row(&embed_tokens(&raw[key].tokens))
+            .expect("embedding rows are finite and dim-aligned");
+    }
 
-// name -> candidate node ids (sorted by construction)
-let mut by_name: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-for (i, key) in keys.iter().enumerate() {
-    by_name.entry(key.2.clone()).or_default().push(i as u32);
-}
+    // name -> candidate node ids (sorted by construction)
+    let mut by_name: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    for (i, key) in keys.iter().enumerate() {
+        by_name.entry(key.2.clone()).or_default().push(i as u32);
+    }
 
-let mut edge_set: BTreeSet<Edge> = BTreeSet::new();
-// uses: file -> each node it declares
-for (i, key) in keys.iter().enumerate() {
-    if key.1 != NodeKind::File {
-        if let Some(&fid) = id_of.get(&(key.0.clone(), NodeKind::File, key.0.clone())) {
-            edge_set.insert(Edge {
-                src: fid,
-                kind: edge_kind_id(EdgeKind::Uses),
-                dst: i as u32,
-            });
+    let mut edge_set: BTreeSet<Edge> = BTreeSet::new();
+    // uses: file -> each node it declares
+    for (i, key) in keys.iter().enumerate() {
+        if key.1 != NodeKind::File {
+            if let Some(&fid) = id_of.get(&(key.0.clone(), NodeKind::File, key.0.clone())) {
+                edge_set.insert(Edge {
+                    src: fid,
+                    kind: edge_kind_id(EdgeKind::Uses),
+                    dst: i as u32,
+                });
+            }
         }
     }
-}
-// calls: resolve callee name; same-file candidate wins, else lowest id
-for (caller, callee) in &pending_calls {
-    if let (Some(&src), Some(cands)) = (id_of.get(caller), by_name.get(callee)) {
-        let fns: Vec<u32> = cands
-            .iter()
-            .copied()
-            .filter(|&c| keys[c as usize].1 == NodeKind::Function)
-            .collect();
-        if let Some(&dst) = fns
-            .iter()
-            .find(|&&c| keys[c as usize].0 == caller.0)
-            .or_else(|| fns.first())
-        {
-            if dst != src {
-                edge_set.insert(Edge {
+    // calls: resolve callee name; same-file candidate wins, else lowest id
+    for (caller, callee) in &pending_calls {
+        if let (Some(&src), Some(cands)) = (id_of.get(caller), by_name.get(callee)) {
+            let fns: Vec<u32> = cands
+                .iter()
+                .copied()
+                .filter(|&c| keys[c as usize].1 == NodeKind::Function)
+                .collect();
+            if let Some(&dst) = fns
+                .iter()
+                .find(|&&c| keys[c as usize].0 == caller.0)
+                .or_else(|| fns.first())
+            {
+                if dst != src {
+                    edge_set.insert(Edge {
+                        src,
+                        kind: edge_kind_id(EdgeKind::Calls),
+                        dst,
+                    });
+                }
+            }
+        }
+    }
+    // imports: file -> node of that name (any kind; lowest id)
+    for (file_key, name) in &pending_imports {
+        if let (Some(&src), Some(cands)) = (id_of.get(file_key), by_name.get(name)) {
+            if let Some(&dst) = cands.first() {
+                if dst != src {
+                    edge_set.insert(Edge {
+                        src,
+                        kind: edge_kind_id(EdgeKind::Imports),
+                        dst,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut edges: Vec<Edge> = edge_set.into_iter().collect();
+    for (src_key, kind, dst_key) in &extra_edges {
+        if let (Some(&src), Some(&dst)) = (id_of.get(src_key), id_of.get(dst_key)) {
+            if src != dst {
+                edges.push(Edge {
                     src,
-                    kind: edge_kind_id(EdgeKind::Calls),
+                    kind: edge_kind_id(*kind),
                     dst,
                 });
             }
         }
     }
-}
-// imports: file -> node of that name (any kind; lowest id)
-for (file_key, name) in &pending_imports {
-    if let (Some(&src), Some(cands)) = (id_of.get(file_key), by_name.get(name)) {
-        if let Some(&dst) = cands.first() {
-            if dst != src {
-                edge_set.insert(Edge {
-                    src,
-                    kind: edge_kind_id(EdgeKind::Imports),
-                    dst,
-                });
-            }
-        }
+    edges.sort();
+    edges.dedup();
+    let mut out_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nodes.len()];
+    let mut in_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nodes.len()];
+    for e in &edges {
+        out_adj[e.src as usize].push((e.kind, e.dst));
+        in_adj[e.dst as usize].push((e.kind, e.src));
     }
-}
-
-let mut edges: Vec<Edge> = edge_set.into_iter().collect();
-for (src_key, kind, dst_key) in &extra_edges {
-    if let (Some(&src), Some(&dst)) = (id_of.get(src_key), id_of.get(dst_key)) {
-        if src != dst {
-            edges.push(Edge { src, kind: edge_kind_id(*kind), dst });
-        }
+    CodeGraph {
+        kind_dict,
+        name_dict,
+        path_dict,
+        edge_kind_dict,
+        nodes,
+        edges,
+        embeddings,
+        out_adj,
+        in_adj,
     }
-}
-edges.sort();
-edges.dedup();
-let mut out_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nodes.len()];
-let mut in_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nodes.len()];
-for e in &edges {
-    out_adj[e.src as usize].push((e.kind, e.dst));
-    in_adj[e.dst as usize].push((e.kind, e.src));
-}
-CodeGraph {
-    kind_dict,
-    name_dict,
-    path_dict,
-    edge_kind_dict,
-    nodes,
-    edges,
-    embeddings,
-    out_adj,
-    in_adj,
-}
 }
 
 #[cfg(test)]

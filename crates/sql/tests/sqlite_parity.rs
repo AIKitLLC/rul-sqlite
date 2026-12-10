@@ -146,67 +146,154 @@ fn positive_suite() -> Vec<(String, bool)> {
         }
     }
     // combined aggregates in one statement
-    add("SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM events", false);
-    add("SELECT COUNT(*), SUM(amount) FROM events WHERE city = 'Zürich' AND category IN (0, 2)", false);
+    add(
+        "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM events",
+        false,
+    );
+    add(
+        "SELECT COUNT(*), SUM(amount) FROM events WHERE city = 'Zürich' AND category IN (0, 2)",
+        false,
+    );
     add("SELECT MIN(city), MAX(city) FROM events", false);
-    add("SELECT MIN(city), MAX(city) FROM events WHERE amount > 999999", false);
-    add("SELECT SUM(amount) AS total, COUNT(*) AS n FROM events WHERE status = 'pending'", false);
+    add(
+        "SELECT MIN(city), MAX(city) FROM events WHERE amount > 999999",
+        false,
+    );
+    add(
+        "SELECT SUM(amount) AS total, COUNT(*) AS n FROM events WHERE status = 'pending'",
+        false,
+    );
 
     // --- GROUP BY ---
-    add("SELECT category, COUNT(*), SUM(amount) FROM events GROUP BY category", false);
+    add(
+        "SELECT category, COUNT(*), SUM(amount) FROM events GROUP BY category",
+        false,
+    );
     add("SELECT category, COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM events GROUP BY category ORDER BY category", true);
-    add("SELECT city, COUNT(*), SUM(amount) FROM events GROUP BY city", false);
-    add("SELECT city, COUNT(*) FROM events GROUP BY city ORDER BY city", true);
-    add("SELECT status, COUNT(*) FROM events GROUP BY status ORDER BY status", true);
-    add("SELECT category, status, COUNT(*), SUM(amount) FROM events GROUP BY category, status", false);
+    add(
+        "SELECT city, COUNT(*), SUM(amount) FROM events GROUP BY city",
+        false,
+    );
+    add(
+        "SELECT city, COUNT(*) FROM events GROUP BY city ORDER BY city",
+        true,
+    );
+    add(
+        "SELECT status, COUNT(*) FROM events GROUP BY status ORDER BY status",
+        true,
+    );
+    add(
+        "SELECT category, status, COUNT(*), SUM(amount) FROM events GROUP BY category, status",
+        false,
+    );
     add("SELECT category, status, COUNT(*) FROM events GROUP BY category, status ORDER BY category, status", true);
     add("SELECT city, category, COUNT(*) FROM events GROUP BY city, category ORDER BY city, category", true);
     add("SELECT category, SUM(amount) AS s FROM events WHERE amount > 300 GROUP BY category ORDER BY s DESC", true);
     add("SELECT category, SUM(amount) AS s FROM events GROUP BY category ORDER BY s ASC, category LIMIT 2", true);
-    add("SELECT city, COUNT(*) AS n FROM events GROUP BY city ORDER BY n DESC, city LIMIT 3", true);
+    add(
+        "SELECT city, COUNT(*) AS n FROM events GROUP BY city ORDER BY n DESC, city LIMIT 3",
+        true,
+    );
     add("SELECT category, COUNT(*) FROM events WHERE city = 'Oslo' GROUP BY category ORDER BY category", true);
-    add("SELECT category, COUNT(DISTINCT city) FROM events GROUP BY category ORDER BY category", true);
-    add("SELECT bucket, AVG(amount) FROM events GROUP BY bucket ORDER BY bucket", true);
-    add("SELECT category, COUNT(*) FROM events WHERE amount > 999999 GROUP BY category", false);
+    add(
+        "SELECT category, COUNT(DISTINCT city) FROM events GROUP BY category ORDER BY category",
+        true,
+    );
+    add(
+        "SELECT bucket, AVG(amount) FROM events GROUP BY bucket ORDER BY bucket",
+        true,
+    );
+    add(
+        "SELECT category, COUNT(*) FROM events WHERE amount > 999999 GROUP BY category",
+        false,
+    );
 
     // --- row output, ORDER BY / LIMIT / DISTINCT ---
-    add("SELECT id, amount FROM events WHERE category = 1 ORDER BY amount, id", true);
-    add("SELECT id, city FROM events WHERE amount BETWEEN 800 AND 900 ORDER BY id", true);
+    add(
+        "SELECT id, amount FROM events WHERE category = 1 ORDER BY amount, id",
+        true,
+    );
+    add(
+        "SELECT id, city FROM events WHERE amount BETWEEN 800 AND 900 ORDER BY id",
+        true,
+    );
     add("SELECT * FROM dim ORDER BY k", true);
     add("SELECT id FROM events ORDER BY id DESC LIMIT 5", true);
     add("SELECT id FROM events ORDER BY id LIMIT 5 OFFSET 55", true);
-    add("SELECT id, amount FROM events WHERE city = 'Đà Nẵng' ORDER BY amount DESC, id LIMIT 3", true);
-    add("SELECT DISTINCT category FROM events ORDER BY category", true);
+    add(
+        "SELECT id, amount FROM events WHERE city = 'Đà Nẵng' ORDER BY amount DESC, id LIMIT 3",
+        true,
+    );
+    add(
+        "SELECT DISTINCT category FROM events ORDER BY category",
+        true,
+    );
     add("SELECT DISTINCT status FROM events", false);
     add("SELECT DISTINCT city, status FROM events", false);
-    add("SELECT amount FROM events WHERE status = 'unpaid' ORDER BY amount, id LIMIT 4 OFFSET 2", true);
-    add("SELECT id AS x, amount AS y FROM events WHERE id IN (3, 1, 2) ORDER BY x", true);
+    add(
+        "SELECT amount FROM events WHERE status = 'unpaid' ORDER BY amount, id LIMIT 4 OFFSET 2",
+        true,
+    );
+    add(
+        "SELECT id AS x, amount AS y FROM events WHERE id IN (3, 1, 2) ORDER BY x",
+        true,
+    );
     add("SELECT id FROM events ORDER BY 1 DESC LIMIT 3", true);
 
     // --- joins: events ⋈ dim on category = k ---
-    add("SELECT COUNT(*) FROM events JOIN dim ON events.category = dim.k", false);
-    add("SELECT SUM(events.amount), SUM(dim.bonus) FROM events JOIN dim ON category = k", false);
-    add("SELECT COUNT(*) FROM events e JOIN dim d ON e.category = d.k WHERE e.amount > 500", false);
-    add("SELECT COUNT(*) FROM events JOIN dim ON category = k WHERE label = 'gamma'", false);
+    add(
+        "SELECT COUNT(*) FROM events JOIN dim ON events.category = dim.k",
+        false,
+    );
+    add(
+        "SELECT SUM(events.amount), SUM(dim.bonus) FROM events JOIN dim ON category = k",
+        false,
+    );
+    add(
+        "SELECT COUNT(*) FROM events e JOIN dim d ON e.category = d.k WHERE e.amount > 500",
+        false,
+    );
+    add(
+        "SELECT COUNT(*) FROM events JOIN dim ON category = k WHERE label = 'gamma'",
+        false,
+    );
     add("SELECT tier, COUNT(*), SUM(amount) FROM events JOIN dim ON category = k GROUP BY tier ORDER BY tier", true);
-    add("SELECT label, COUNT(*) FROM events JOIN dim ON category = k GROUP BY label ORDER BY label", true);
+    add(
+        "SELECT label, COUNT(*) FROM events JOIN dim ON category = k GROUP BY label ORDER BY label",
+        true,
+    );
     add("SELECT category, SUM(bonus) FROM events JOIN dim ON category = k GROUP BY category ORDER BY category", true);
     add("SELECT e.id, d.label FROM events e JOIN dim d ON e.category = d.k WHERE e.id < 4 ORDER BY e.id", true);
-    add("SELECT AVG(bonus), MIN(bonus), MAX(bonus) FROM events JOIN dim ON category = k", false);
-    add("SELECT COUNT(*) FROM events JOIN dim ON category = k WHERE city = 'Oslo' AND tier = 1", false);
+    add(
+        "SELECT AVG(bonus), MIN(bonus), MAX(bonus) FROM events JOIN dim ON category = k",
+        false,
+    );
+    add(
+        "SELECT COUNT(*) FROM events JOIN dim ON category = k WHERE city = 'Oslo' AND tier = 1",
+        false,
+    );
     // fan-out join: events ⋈ facts on bucket (duplicates both sides)
-    add("SELECT COUNT(*), SUM(score) FROM events JOIN facts ON events.bucket = facts.bucket", false);
+    add(
+        "SELECT COUNT(*), SUM(score) FROM events JOIN facts ON events.bucket = facts.bucket",
+        false,
+    );
     add("SELECT events.bucket, COUNT(*), SUM(score) FROM events JOIN facts ON events.bucket = facts.bucket GROUP BY events.bucket ORDER BY events.bucket", true);
     add("SELECT COUNT(*) FROM events JOIN facts ON events.bucket = facts.bucket WHERE amount > 999999", false);
 
     // --- empty table / empty selections ---
     add("SELECT COUNT(*) FROM empty_t", false);
-    add("SELECT SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM empty_t", false);
+    add(
+        "SELECT SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM empty_t",
+        false,
+    );
     add("SELECT COUNT(DISTINCT city) FROM empty_t", false);
     add("SELECT id, amount FROM empty_t ORDER BY id", true);
     add("SELECT city, COUNT(*) FROM empty_t GROUP BY city", false);
     add("SELECT COUNT(*) FROM events WHERE city = 'Atlantis'", false);
-    add("SELECT AVG(amount) FROM events WHERE city = 'Atlantis'", false);
+    add(
+        "SELECT AVG(amount) FROM events WHERE city = 'Atlantis'",
+        false,
+    );
     v
 }
 
@@ -226,9 +313,16 @@ fn parity_suite_vs_sqlite() {
         }
         passed += 1;
     }
-    println!("L3 parity suite: {passed}/{} statements exact vs SQLite", suite.len());
+    println!(
+        "L3 parity suite: {passed}/{} statements exact vs SQLite",
+        suite.len()
+    );
     assert_eq!(passed, suite.len());
-    assert!(suite.len() >= 100, "suite must cover >= 100 statements, has {}", suite.len());
+    assert!(
+        suite.len() >= 100,
+        "suite must cover >= 100 statements, has {}",
+        suite.len()
+    );
 }
 
 #[test]
@@ -256,7 +350,11 @@ fn update_delete_script_matches_sqlite() {
             let q = format!("SELECT * FROM {t}");
             let w = sqlite_rows(&conn, &q);
             let g = rulite_rows(&mut db, &q);
-            assert_eq!(canon(&g), canon(&w), "content mismatch after `{step}` on {t}");
+            assert_eq!(
+                canon(&g),
+                canon(&w),
+                "content mismatch after `{step}` on {t}"
+            );
         }
     }
 }
@@ -313,13 +411,19 @@ fn negative_suite_all_unsupported() {
     for sql in &cases {
         match db.execute(sql) {
             Err(SqlError::Unsupported(msg)) => {
-                assert!(!msg.is_empty(), "UNSUPPORTED must name the construct: {sql}");
+                assert!(
+                    !msg.is_empty(),
+                    "UNSUPPORTED must name the construct: {sql}"
+                );
                 passed += 1;
             }
             other => panic!("expected UNSUPPORTED for `{sql}`, got {other:?}"),
         }
     }
-    println!("L3 negative suite: {passed}/{} statements returned UNSUPPORTED", cases.len());
+    println!(
+        "L3 negative suite: {passed}/{} statements returned UNSUPPORTED",
+        cases.len()
+    );
     assert_eq!(passed, cases.len());
     assert!(cases.len() >= 10);
 }

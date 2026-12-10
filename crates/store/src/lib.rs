@@ -131,7 +131,9 @@ impl Column {
             Column::Vector(v) => v.len(),
         }
     }
-    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     pub fn kind(&self) -> ColKind {
         match self {
             Column::F64(_) => ColKind::F64,
@@ -148,12 +150,17 @@ impl Column {
         match self {
             Column::F64(v) => v,
             Column::Text(t) => &t.codes,
-            Column::Vector(_) => panic!("vector columns have no f64 view (F2: use the NearestK path)"),
+            Column::Vector(_) => {
+                panic!("vector columns have no f64 view (F2: use the NearestK path)")
+            }
         }
     }
     /// The vector view, for F2 NearestK over a stored snapshot.
     pub fn as_vector(&self) -> Option<&VectorColumn> {
-        match self { Column::Vector(v) => Some(v), _ => None }
+        match self {
+            Column::Vector(v) => Some(v),
+            _ => None,
+        }
     }
 }
 
@@ -238,15 +245,24 @@ impl AggState {
 
     /// (count, sum) for a CountSum state; `None` for other kinds.
     pub fn count_sum(&self) -> Option<(i64, f64)> {
-        match self { AggState::CountSum { count, sum } => Some((*count, *sum)), _ => None }
+        match self {
+            AggState::CountSum { count, sum } => Some((*count, *sum)),
+            _ => None,
+        }
     }
     /// Per-group (key bits, count, sum) for a GroupBy state.
     pub fn groups(&self) -> Option<&HashMap<u64, (i64, f64)>> {
-        match self { AggState::GroupBy(g) => Some(g), _ => None }
+        match self {
+            AggState::GroupBy(g) => Some(g),
+            _ => None,
+        }
     }
     /// Approximate distinct count for an ApproxDistinct state.
     pub fn distinct_estimate(&self) -> Option<f64> {
-        match self { AggState::ApproxDistinct(h) => Some(h.estimate()), _ => None }
+        match self {
+            AggState::ApproxDistinct(h) => Some(h.estimate()),
+            _ => None,
+        }
     }
 
     /// Serialised form persisted in the per-epoch `.agg` file:
@@ -286,29 +302,38 @@ impl AggState {
         let corrupt = |m: &str| StoreError::Corrupt(format!("agg state: {m}"));
         match (spec, bytes.first()) {
             (AggSpec::CountSum { .. }, Some(0)) => {
-                if bytes.len() != 17 { return Err(corrupt("countsum length")); }
+                if bytes.len() != 17 {
+                    return Err(corrupt("countsum length"));
+                }
                 Ok(AggState::CountSum {
                     count: i64::from_le_bytes(bytes[1..9].try_into().unwrap()),
                     sum: f64::from_bits(u64::from_le_bytes(bytes[9..17].try_into().unwrap())),
                 })
             }
             (AggSpec::GroupBy { .. }, Some(1)) => {
-                if bytes.len() < 9 { return Err(corrupt("groupby length")); }
+                if bytes.len() < 9 {
+                    return Err(corrupt("groupby length"));
+                }
                 let n = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
-                if bytes.len() != 9 + n * 24 { return Err(corrupt("groupby length")); }
+                if bytes.len() != 9 + n * 24 {
+                    return Err(corrupt("groupby length"));
+                }
                 let mut groups = HashMap::with_capacity(n);
                 let mut off = 9;
                 for _ in 0..n {
                     let k = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
                     let c = i64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
-                    let s = f64::from_bits(u64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap()));
+                    let s = f64::from_bits(u64::from_le_bytes(
+                        bytes[off + 16..off + 24].try_into().unwrap(),
+                    ));
                     groups.insert(k, (c, s));
                     off += 24;
                 }
                 Ok(AggState::GroupBy(groups))
             }
             (AggSpec::ApproxDistinct { .. }, Some(2)) => {
-                let h = HyperLogLog::from_bytes(&bytes[1..]).ok_or_else(|| corrupt("hll length"))?;
+                let h =
+                    HyperLogLog::from_bytes(&bytes[1..]).ok_or_else(|| corrupt("hll length"))?;
                 Ok(AggState::ApproxDistinct(h))
             }
             _ => Err(corrupt("kind byte does not match spec")),
@@ -357,14 +382,25 @@ impl TableData {
         let mut h = Fnv::new();
         for c in &self.columns {
             match c {
-                Column::F64(v) => for x in v { h.write(&x.to_bits().to_le_bytes()); },
+                Column::F64(v) => {
+                    for x in v {
+                        h.write(&x.to_bits().to_le_bytes());
+                    }
+                }
                 Column::Text(t) => {
-                    for x in &t.codes { h.write(&x.to_bits().to_le_bytes()); }
-                    for s in t.dict.values() { h.write(s.as_bytes()); h.write(&[0xff]); }
+                    for x in &t.codes {
+                        h.write(&x.to_bits().to_le_bytes());
+                    }
+                    for s in t.dict.values() {
+                        h.write(s.as_bytes());
+                        h.write(&[0xff]);
+                    }
                 }
                 Column::Vector(v) => {
                     h.write(&(v.dim() as u64).to_le_bytes());
-                    for x in v.as_slice() { h.write(&x.to_bits().to_le_bytes()); }
+                    for x in v.as_slice() {
+                        h.write(&x.to_bits().to_le_bytes());
+                    }
                 }
             }
         }
@@ -378,7 +414,9 @@ impl TableData {
 
 struct Fnv(u64);
 impl Fnv {
-    fn new() -> Fnv { Fnv(0xcbf29ce484222325) }
+    fn new() -> Fnv {
+        Fnv(0xcbf29ce484222325)
+    }
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.0 ^= b as u64;
@@ -400,7 +438,9 @@ pub enum ColumnBatch {
 pub type Predicates = Vec<(usize, Pred, f64)>;
 
 fn row_matches(cols: &[Column], preds: &Predicates, row: usize) -> bool {
-    preds.iter().all(|&(ci, p, thr)| p.apply(cols[ci].as_f64()[row], thr))
+    preds
+        .iter()
+        .all(|&(ci, p, thr)| p.apply(cols[ci].as_f64()[row], thr))
 }
 
 #[derive(Debug)]
@@ -424,12 +464,16 @@ impl std::fmt::Display for StoreError {
 }
 impl std::error::Error for StoreError {}
 impl From<std::io::Error> for StoreError {
-    fn from(e: std::io::Error) -> Self { StoreError::Io(e) }
+    fn from(e: std::io::Error) -> Self {
+        StoreError::Io(e)
+    }
 }
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 fn valid_name(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 // ---------------------------------------------------------------------------
@@ -480,14 +524,25 @@ struct Manifest {
 fn col_checksum(col: &Column) -> u64 {
     let mut h = Fnv::new();
     match col {
-        Column::F64(v) => for x in v { h.write(&x.to_bits().to_le_bytes()); },
+        Column::F64(v) => {
+            for x in v {
+                h.write(&x.to_bits().to_le_bytes());
+            }
+        }
         Column::Text(t) => {
-            for x in &t.codes { h.write(&x.to_bits().to_le_bytes()); }
-            for s in t.dict.values() { h.write(s.as_bytes()); h.write(&[0xff]); }
+            for x in &t.codes {
+                h.write(&x.to_bits().to_le_bytes());
+            }
+            for s in t.dict.values() {
+                h.write(s.as_bytes());
+                h.write(&[0xff]);
+            }
         }
         Column::Vector(v) => {
             h.write(&(v.dim() as u64).to_le_bytes());
-            for x in v.as_slice() { h.write(&x.to_bits().to_le_bytes()); }
+            for x in v.as_slice() {
+                h.write(&x.to_bits().to_le_bytes());
+            }
         }
     }
     h.0
@@ -573,14 +628,19 @@ fn read_ccol(bytes: &[u8]) -> Result<Vec<f64>> {
         if off + 5 > bytes.len() {
             return Err(StoreError::Corrupt("ccol truncated tile header".into()));
         }
-        let codec = CodecId::from_u8(bytes[off]).ok_or_else(|| StoreError::Corrupt("ccol bad codec id".into()))?;
+        let codec = CodecId::from_u8(bytes[off])
+            .ok_or_else(|| StoreError::Corrupt("ccol bad codec id".into()))?;
         let plen = u32::from_le_bytes(bytes[off + 1..off + 5].try_into().unwrap()) as usize;
         off += 5;
         if off + plen > bytes.len() {
             return Err(StoreError::Corrupt("ccol truncated tile payload".into()));
         }
         let len = remaining.min(tile_size);
-        tiles.push(Tile { codec, data: bytes[off..off + plen].to_vec(), len });
+        tiles.push(Tile {
+            codec,
+            data: bytes[off..off + plen].to_vec(),
+            len,
+        });
         off += plen;
         remaining -= len;
     }
@@ -596,7 +656,9 @@ fn vec_bytes(col: &VectorColumn) -> Vec<u8> {
     buf.extend_from_slice(b"RULV1");
     buf.extend_from_slice(&(col.len() as u64).to_le_bytes());
     buf.extend_from_slice(&(col.dim() as u32).to_le_bytes());
-    for v in col.as_slice() { buf.extend_from_slice(&v.to_le_bytes()); }
+    for v in col.as_slice() {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
     buf
 }
 
@@ -607,22 +669,29 @@ fn read_vec(bytes: &[u8], expect_dim: u32) -> Result<VectorColumn> {
     let rows = u64::from_le_bytes(bytes[5..13].try_into().unwrap()) as usize;
     let dim = u32::from_le_bytes(bytes[13..17].try_into().unwrap());
     if dim != expect_dim || dim == 0 {
-        return Err(StoreError::Corrupt(format!("vec dim {dim} != manifest dim {expect_dim}")));
+        return Err(StoreError::Corrupt(format!(
+            "vec dim {dim} != manifest dim {expect_dim}"
+        )));
     }
     if bytes.len() != 17 + rows * dim as usize * 4 {
         return Err(StoreError::Corrupt("vec file length mismatch".into()));
     }
     let mut data = Vec::with_capacity(rows * dim as usize);
     for i in 0..rows * dim as usize {
-        data.push(f32::from_le_bytes(bytes[17 + i * 4..21 + i * 4].try_into().unwrap()));
+        data.push(f32::from_le_bytes(
+            bytes[17 + i * 4..21 + i * 4].try_into().unwrap(),
+        ));
     }
-    VectorColumn::from_flat(dim as usize, data).map_err(|e| StoreError::Corrupt(format!("vec data: {e}")))
+    VectorColumn::from_flat(dim as usize, data)
+        .map_err(|e| StoreError::Corrupt(format!("vec data: {e}")))
 }
 
 fn col_bytes(col: &[f64]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(8 + col.len() * 8);
     buf.extend_from_slice(&(col.len() as u64).to_le_bytes());
-    for v in col { buf.extend_from_slice(&v.to_le_bytes()); }
+    for v in col {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
     buf
 }
 
@@ -638,15 +707,22 @@ fn dict_bytes(d: &Dictionary) -> Vec<u8> {
 
 fn read_dict(bytes: &[u8]) -> Result<Dictionary> {
     let mut d = Dictionary::new();
-    if bytes.len() < 4 { return Err(StoreError::Corrupt("dict too short".into())); }
+    if bytes.len() < 4 {
+        return Err(StoreError::Corrupt("dict too short".into()));
+    }
     let n = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
     let mut off = 4;
     for _ in 0..n {
-        if off + 4 > bytes.len() { return Err(StoreError::Corrupt("dict truncated".into())); }
+        if off + 4 > bytes.len() {
+            return Err(StoreError::Corrupt("dict truncated".into()));
+        }
         let len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
         off += 4;
-        if off + len > bytes.len() { return Err(StoreError::Corrupt("dict string truncated".into())); }
-        let s = std::str::from_utf8(&bytes[off..off + len]).map_err(|_| StoreError::Corrupt("dict not utf8".into()))?;
+        if off + len > bytes.len() {
+            return Err(StoreError::Corrupt("dict string truncated".into()));
+        }
+        let s = std::str::from_utf8(&bytes[off..off + len])
+            .map_err(|_| StoreError::Corrupt("dict not utf8".into()))?;
         d.intern(s);
         off += len;
     }
@@ -674,7 +750,8 @@ impl Store {
         let (epoch, tables, metas) = if mpath.exists() {
             let text = std::fs::read_to_string(&mpath)?;
             let m = parse_manifest(&text)?;
-            let metas: BTreeMap<u64, TableMeta> = m.tables.iter().map(|t| (t.id, t.clone())).collect();
+            let metas: BTreeMap<u64, TableMeta> =
+                m.tables.iter().map(|t| (t.id, t.clone())).collect();
             let mut tables = BTreeMap::new();
             for tm in &m.tables {
                 let mut columns = Vec::new();
@@ -682,11 +759,18 @@ impl Store {
                     let col = match cm.kind {
                         ColKind::Vector(dim) => {
                             if cm.enc != 0 {
-                                return Err(StoreError::Corrupt("vector column with compressed enc".into()));
+                                return Err(StoreError::Corrupt(
+                                    "vector column with compressed enc".into(),
+                                ));
                             }
                             let vc = read_vec(&std::fs::read(dir.join(&cm.file))?, dim)?;
                             if vc.len() != cm.rows {
-                                return Err(StoreError::Corrupt(format!("table {} col {ci}: file rows {} != manifest {}", tm.id, vc.len(), cm.rows)));
+                                return Err(StoreError::Corrupt(format!(
+                                    "table {} col {ci}: file rows {} != manifest {}",
+                                    tm.id,
+                                    vc.len(),
+                                    cm.rows
+                                )));
                             }
                             Column::Vector(vc)
                         }
@@ -697,12 +781,19 @@ impl Store {
                                 rulite_columns::read_col(&dir.join(&cm.file))
                             };
                             if vals.len() != cm.rows {
-                                return Err(StoreError::Corrupt(format!("table {} col {ci}: file rows {} != manifest {}", tm.id, vals.len(), cm.rows)));
+                                return Err(StoreError::Corrupt(format!(
+                                    "table {} col {ci}: file rows {} != manifest {}",
+                                    tm.id,
+                                    vals.len(),
+                                    cm.rows
+                                )));
                             }
                             match cm.kind {
                                 ColKind::F64 => Column::F64(vals),
                                 ColKind::Text => {
-                                    let df = cm.dict_file.as_ref().ok_or_else(|| StoreError::Corrupt("text col without dict".into()))?;
+                                    let df = cm.dict_file.as_ref().ok_or_else(|| {
+                                        StoreError::Corrupt("text col without dict".into())
+                                    })?;
                                     let dict = read_dict(&std::fs::read(dir.join(df))?)?;
                                     Column::Text(TextColumn { dict, codes: vals })
                                 }
@@ -711,7 +802,10 @@ impl Store {
                         }
                     };
                     if col_checksum(&col) != cm.checksum {
-                        return Err(StoreError::Corrupt(format!("table {} col {ci}: checksum mismatch", tm.id)));
+                        return Err(StoreError::Corrupt(format!(
+                            "table {} col {ci}: checksum mismatch",
+                            tm.id
+                        )));
                     }
                     columns.push(col);
                 }
@@ -721,59 +815,110 @@ impl Store {
                     let mut h = Fnv::new();
                     h.write(&bytes);
                     if h.0 != am.checksum {
-                        return Err(StoreError::Corrupt(format!("table {} agg {}: checksum mismatch", tm.id, am.name)));
+                        return Err(StoreError::Corrupt(format!(
+                            "table {} agg {}: checksum mismatch",
+                            tm.id, am.name
+                        )));
                     }
-                    aggs.push(MaintainedAgg { name: am.name.clone(), spec: am.spec, state: AggState::from_bytes(&am.spec, &bytes)? });
+                    aggs.push(MaintainedAgg {
+                        name: am.name.clone(),
+                        spec: am.spec,
+                        state: AggState::from_bytes(&am.spec, &bytes)?,
+                    });
                 }
-                let td = TableData { id: tm.id, name: tm.name.clone(), defs: tm.defs.clone(), fks: tm.fks.clone(), columns, aggs };
-                if td.rows() != tm.rows { return Err(StoreError::Corrupt(format!("table {} row count mismatch", tm.id))); }
+                let td = TableData {
+                    id: tm.id,
+                    name: tm.name.clone(),
+                    defs: tm.defs.clone(),
+                    fks: tm.fks.clone(),
+                    columns,
+                    aggs,
+                };
+                if td.rows() != tm.rows {
+                    return Err(StoreError::Corrupt(format!(
+                        "table {} row count mismatch",
+                        tm.id
+                    )));
+                }
                 tables.insert(tm.id, Arc::new(td));
             }
             (m.epoch, tables, metas)
         } else {
             (0, BTreeMap::new(), BTreeMap::new())
         };
-        let locks: HashMap<u64, Arc<Mutex<()>>> = tables.keys().map(|&id| (id, Arc::new(Mutex::new(())))).collect();
+        let locks: HashMap<u64, Arc<Mutex<()>>> = tables
+            .keys()
+            .map(|&id| (id, Arc::new(Mutex::new(()))))
+            .collect();
         let mut history = BTreeMap::new();
         history.insert(epoch, tables.clone());
         Ok(Store {
             dir: dir.to_path_buf(),
             compress,
-            state: RwLock::new(State { epoch, tables, history, metas }),
+            state: RwLock::new(State {
+                epoch,
+                tables,
+                history,
+                metas,
+            }),
             table_locks: RwLock::new(locks),
             ddl_lock: Mutex::new(()),
             commit_lock: Mutex::new(()),
         })
     }
 
-    pub fn epoch(&self) -> u64 { self.state.read().unwrap().epoch }
+    pub fn epoch(&self) -> u64 {
+        self.state.read().unwrap().epoch
+    }
 
-    pub fn table_ids(&self) -> Vec<u64> { self.state.read().unwrap().tables.keys().copied().collect() }
+    pub fn table_ids(&self) -> Vec<u64> {
+        self.state.read().unwrap().tables.keys().copied().collect()
+    }
 
     /// Pin the current epoch for reading.
     pub fn reader(&self) -> Reader {
         let st = self.state.read().unwrap();
-        Reader { epoch: st.epoch, tables: st.tables.clone() }
+        Reader {
+            epoch: st.epoch,
+            tables: st.tables.clone(),
+        }
     }
 
     /// Pin a specific epoch (must be retained in session history, or
     /// be the on-disk epoch after open).
     pub fn reader_at(&self, epoch: u64) -> Option<Reader> {
         let st = self.state.read().unwrap();
-        st.history.get(&epoch).map(|t| Reader { epoch, tables: t.clone() })
+        st.history.get(&epoch).map(|t| Reader {
+            epoch,
+            tables: t.clone(),
+        })
     }
 
     fn lock_for(&self, id: u64) -> Arc<Mutex<()>> {
         let mut m = self.table_locks.write().unwrap();
-        m.entry(id).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+        m.entry(id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     fn snapshot(&self, id: u64) -> Result<Arc<TableData>> {
-        self.state.read().unwrap().tables.get(&id).cloned().ok_or(StoreError::NoSuchTable(id))
+        self.state
+            .read()
+            .unwrap()
+            .tables
+            .get(&id)
+            .cloned()
+            .ok_or(StoreError::NoSuchTable(id))
     }
 
     // -- DDL ------------------------------------------------------------
-    pub fn create_table(&self, id: u64, name: &str, defs: Vec<ColumnDef>, fks: Vec<ForeignKey>) -> Result<u64> {
+    pub fn create_table(
+        &self,
+        id: u64,
+        name: &str,
+        defs: Vec<ColumnDef>,
+        fks: Vec<ForeignKey>,
+    ) -> Result<u64> {
         let _ddl = self.ddl_lock.lock().unwrap();
         if !valid_name(name) || defs.iter().any(|d| !valid_name(&d.name)) {
             return Err(StoreError::Schema("names must be [A-Za-z0-9_-]+".into()));
@@ -793,11 +938,19 @@ impl Store {
                 ColKind::F64 => Column::F64(Vec::new()),
                 ColKind::Text => Column::Text(TextColumn::from_strs(&[])),
                 ColKind::Vector(dim) => Column::Vector(
-                    VectorColumn::new(dim as usize).map_err(|e| StoreError::Schema(e.to_string()))?,
+                    VectorColumn::new(dim as usize)
+                        .map_err(|e| StoreError::Schema(e.to_string()))?,
                 ),
             });
         }
-        let td = TableData { id, name: name.to_string(), defs, fks, columns, aggs: Vec::new() };
+        let td = TableData {
+            id,
+            name: name.to_string(),
+            defs,
+            fks,
+            columns,
+            aggs: Vec::new(),
+        };
         self.commit(vec![td])
     }
 
@@ -811,39 +964,64 @@ impl Store {
         let _g = lock.lock().unwrap();
         let cur = self.snapshot(table)?;
         if !valid_name(name) {
-            return Err(StoreError::Schema("aggregate names must be [A-Za-z0-9_-]+".into()));
+            return Err(StoreError::Schema(
+                "aggregate names must be [A-Za-z0-9_-]+".into(),
+            ));
         }
         if cur.aggs.iter().any(|a| a.name == name) {
-            return Err(StoreError::Schema(format!("aggregate {name} already registered on table {table}")));
+            return Err(StoreError::Schema(format!(
+                "aggregate {name} already registered on table {table}"
+            )));
         }
         let need_f64 = |ci: usize, what: &str| -> Result<()> {
             match cur.defs.get(ci) {
                 Some(d) if d.kind == ColKind::F64 => Ok(()),
-                Some(_) => Err(StoreError::Schema(format!("{what} column {ci} must be f64"))),
-                None => Err(StoreError::Schema(format!("{what} column {ci} out of range"))),
+                Some(_) => Err(StoreError::Schema(format!(
+                    "{what} column {ci} must be f64"
+                ))),
+                None => Err(StoreError::Schema(format!(
+                    "{what} column {ci} out of range"
+                ))),
             }
         };
         let need_col = |ci: usize, what: &str| -> Result<()> {
             match cur.defs.get(ci) {
                 Some(d) if !matches!(d.kind, ColKind::Vector(_)) => Ok(()),
-                Some(_) => Err(StoreError::Schema(format!("{what} column {ci} is a vector column (no f64 view)"))),
-                None => Err(StoreError::Schema(format!("{what} column {ci} out of range"))),
+                Some(_) => Err(StoreError::Schema(format!(
+                    "{what} column {ci} is a vector column (no f64 view)"
+                ))),
+                None => Err(StoreError::Schema(format!(
+                    "{what} column {ci} out of range"
+                ))),
             }
         };
         match spec {
             AggSpec::CountSum { value_col } => need_f64(value_col, "value")?,
-            AggSpec::GroupBy { key_col, value_col } => { need_col(key_col, "key")?; need_f64(value_col, "value")?; }
+            AggSpec::GroupBy { key_col, value_col } => {
+                need_col(key_col, "key")?;
+                need_f64(value_col, "value")?;
+            }
             AggSpec::ApproxDistinct { col } => need_col(col, "distinct")?,
         }
         let mut new = (*cur).clone();
-        new.aggs.push(MaintainedAgg { name: name.to_string(), spec, state: compute_agg_state(&spec, &cur.columns) });
+        new.aggs.push(MaintainedAgg {
+            name: name.to_string(),
+            spec,
+            state: compute_agg_state(&spec, &cur.columns),
+        });
         self.commit_locked(vec![new])
     }
 
     /// F3: the maintained aggregates registered on a table at the
     /// current epoch (empty if none / no such table).
     pub fn maintained_aggs(&self, table: u64) -> Vec<MaintainedAgg> {
-        self.state.read().unwrap().tables.get(&table).map(|t| t.aggs.clone()).unwrap_or_default()
+        self.state
+            .read()
+            .unwrap()
+            .tables
+            .get(&table)
+            .map(|t| t.aggs.clone())
+            .unwrap_or_default()
     }
 
     // -- Write path -------------------------------------------------------
@@ -873,7 +1051,12 @@ impl Store {
 
     /// UPDATE: set `assignments` (f64 columns, by column index) on rows
     /// matching all predicates; snapshot-rebuild commit.
-    pub fn update(&self, table: u64, preds: Predicates, assignments: Vec<(usize, f64)>) -> Result<u64> {
+    pub fn update(
+        &self,
+        table: u64,
+        preds: Predicates,
+        assignments: Vec<(usize, f64)>,
+    ) -> Result<u64> {
         let lock = self.lock_for(table);
         let _g = lock.lock().unwrap();
         let cur = self.snapshot(table)?;
@@ -906,7 +1089,8 @@ impl Store {
     fn commit(&self, news: Vec<TableData>) -> Result<u64> {
         // DDL / internal path: still take the per-table locks in order.
         let mut ids: Vec<u64> = news.iter().map(|t| t.id).collect();
-        ids.sort_unstable(); ids.dedup();
+        ids.sort_unstable();
+        ids.dedup();
         let locks: Vec<Arc<Mutex<()>>> = ids.iter().map(|&i| self.lock_for(i)).collect();
         let _guards: Vec<_> = locks.iter().map(|l| l.lock().unwrap()).collect();
         self.commit_locked(news)
@@ -920,7 +1104,9 @@ impl Store {
         let _commit = self.commit_lock.lock().unwrap();
         // Post-commit view for FK checks.
         let mut post: BTreeMap<u64, Arc<TableData>> = self.state.read().unwrap().tables.clone();
-        for t in &news { post.insert(t.id, Arc::new(t.clone())); }
+        for t in &news {
+            post.insert(t.id, Arc::new(t.clone()));
+        }
         check_fks(&post)?;
         let new_epoch = self.state.read().unwrap().epoch + 1;
         // Steps 2–3: write + fsync new column files, fsync dir.
@@ -931,30 +1117,53 @@ impl Store {
                 let (fname, bytes, enc) = match col {
                     // F2: vector columns persist as raw .vec files;
                     // F1 compression does not apply to them in v1.
-                    Column::Vector(vc) => {
-                        (format!("t{}_c{}_e{}.vec", t.id, ci, new_epoch), vec_bytes(vc), 0u8)
-                    }
-                    _ if self.compress => {
-                        (format!("t{}_c{}_e{}.ccol", t.id, ci, new_epoch), ccol_bytes(col.as_f64()), 1u8)
-                    }
-                    _ => {
-                        (format!("t{}_c{}_e{}.col", t.id, ci, new_epoch), col_bytes(col.as_f64()), 0u8)
-                    }
+                    Column::Vector(vc) => (
+                        format!("t{}_c{}_e{}.vec", t.id, ci, new_epoch),
+                        vec_bytes(vc),
+                        0u8,
+                    ),
+                    _ if self.compress => (
+                        format!("t{}_c{}_e{}.ccol", t.id, ci, new_epoch),
+                        ccol_bytes(col.as_f64()),
+                        1u8,
+                    ),
+                    _ => (
+                        format!("t{}_c{}_e{}.col", t.id, ci, new_epoch),
+                        col_bytes(col.as_f64()),
+                        0u8,
+                    ),
                 };
-                let tmp = self.dir.join(format!("{}.tmp-{}-{}", fname, std::process::id(), new_epoch));
+                let tmp = self.dir.join(format!(
+                    "{}.tmp-{}-{}",
+                    fname,
+                    std::process::id(),
+                    new_epoch
+                ));
                 write_fsynced(&tmp, &bytes)?;
                 std::fs::rename(&tmp, self.dir.join(&fname))?;
                 let dict_file = match col {
                     Column::Text(tc) => {
                         let df = format!("t{}_c{}_e{}.dict", t.id, ci, new_epoch);
-                        let dtmp = self.dir.join(format!("{}.tmp-{}-{}", df, std::process::id(), new_epoch));
+                        let dtmp = self.dir.join(format!(
+                            "{}.tmp-{}-{}",
+                            df,
+                            std::process::id(),
+                            new_epoch
+                        ));
                         write_fsynced(&dtmp, &dict_bytes(&tc.dict))?;
                         std::fs::rename(&dtmp, self.dir.join(&df))?;
                         Some(df)
                     }
                     _ => None,
                 };
-                cols.push(ColMeta { kind: col.kind(), file: fname, dict_file, rows: col.len(), checksum: col_checksum(col), enc });
+                cols.push(ColMeta {
+                    kind: col.kind(),
+                    file: fname,
+                    dict_file,
+                    rows: col.len(),
+                    checksum: col_checksum(col),
+                    enc,
+                });
             }
             // F3: write each maintained-aggregate state file with
             // the same temp→fsync→rename ordering, BEFORE the
@@ -966,35 +1175,64 @@ impl Store {
             for (ai, agg) in t.aggs.iter().enumerate() {
                 let bytes = agg.state.to_bytes();
                 let fname = format!("t{}_a{}_e{}.agg", t.id, ai, new_epoch);
-                let tmp = self.dir.join(format!("{}.tmp-{}-{}", fname, std::process::id(), new_epoch));
+                let tmp = self.dir.join(format!(
+                    "{}.tmp-{}-{}",
+                    fname,
+                    std::process::id(),
+                    new_epoch
+                ));
                 write_fsynced(&tmp, &bytes)?;
                 std::fs::rename(&tmp, self.dir.join(&fname))?;
                 let mut h = Fnv::new();
                 h.write(&bytes);
-                agg_metas.push(AggMeta { name: agg.name.clone(), spec: agg.spec, file: fname, checksum: h.0 });
+                agg_metas.push(AggMeta {
+                    name: agg.name.clone(),
+                    spec: agg.spec,
+                    file: fname,
+                    checksum: h.0,
+                });
             }
-            metas.insert(t.id, TableMeta { id: t.id, name: t.name.clone(), rows: t.rows(), defs: t.defs.clone(), fks: t.fks.clone(), cols, aggs: agg_metas });
+            metas.insert(
+                t.id,
+                TableMeta {
+                    id: t.id,
+                    name: t.name.clone(),
+                    rows: t.rows(),
+                    defs: t.defs.clone(),
+                    fks: t.fks.clone(),
+                    cols,
+                    aggs: agg_metas,
+                },
+            );
         }
         fsync_dir(&self.dir)?;
         // Steps 4–5: manifest tmp + fsync, atomic rename, dir fsync.
         let mut all_map: BTreeMap<u64, TableMeta> = self.state.read().unwrap().metas.clone();
-        for (id, m) in &metas { all_map.insert(*id, m.clone()); }
+        for (id, m) in &metas {
+            all_map.insert(*id, m.clone());
+        }
         let all: Vec<TableMeta> = all_map.values().cloned().collect();
-        let manifest = Manifest { epoch: new_epoch, tables: all };
-        let mtmp = self.dir.join(format!("MANIFEST.tmp-{}-{}", std::process::id(), new_epoch));
+        let manifest = Manifest {
+            epoch: new_epoch,
+            tables: all,
+        };
+        let mtmp = self
+            .dir
+            .join(format!("MANIFEST.tmp-{}-{}", std::process::id(), new_epoch));
         write_fsynced(&mtmp, render_manifest(&manifest).as_bytes())?;
         std::fs::rename(&mtmp, self.dir.join("MANIFEST"))?;
         fsync_dir(&self.dir)?;
         // Publish: swap all tables, then bump epoch + record history.
         let mut st = self.state.write().unwrap();
-        for t in news { st.tables.insert(t.id, Arc::new(t)); }
+        for t in news {
+            st.tables.insert(t.id, Arc::new(t));
+        }
         st.epoch = new_epoch;
         st.metas = all_map;
         let snap = st.tables.clone();
         st.history.insert(new_epoch, snap);
         Ok(new_epoch)
     }
-
 }
 
 /// UPDATE/DELETE predicates read the f64 view of their columns;
@@ -1003,10 +1241,16 @@ fn check_pred_cols(t: &TableData, preds: &Predicates) -> Result<()> {
     for &(ci, _, _) in preds {
         match t.defs.get(ci) {
             Some(d) if matches!(d.kind, ColKind::Vector(_)) => {
-                return Err(StoreError::Schema(format!("predicate over vector column {ci} is unsupported (F2)")));
+                return Err(StoreError::Schema(format!(
+                    "predicate over vector column {ci} is unsupported (F2)"
+                )));
             }
             Some(_) => {}
-            None => return Err(StoreError::Schema(format!("predicate column {ci} out of range"))),
+            None => {
+                return Err(StoreError::Schema(format!(
+                    "predicate column {ci} out of range"
+                )))
+            }
         }
     }
     Ok(())
@@ -1015,11 +1259,23 @@ fn check_pred_cols(t: &TableData, preds: &Predicates) -> Result<()> {
 fn check_fks(post: &BTreeMap<u64, Arc<TableData>>) -> Result<()> {
     for t in post.values() {
         for fk in &t.fks {
-            let ref_t = post.get(&fk.ref_table).ok_or_else(|| StoreError::FkViolation(format!("table {} references missing table {}", t.id, fk.ref_table)))?;
-            let ref_vals: HashSet<u64> = ref_t.columns[fk.ref_column].as_f64().iter().map(|v| v.to_bits()).collect();
+            let ref_t = post.get(&fk.ref_table).ok_or_else(|| {
+                StoreError::FkViolation(format!(
+                    "table {} references missing table {}",
+                    t.id, fk.ref_table
+                ))
+            })?;
+            let ref_vals: HashSet<u64> = ref_t.columns[fk.ref_column]
+                .as_f64()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
             for v in t.columns[fk.column].as_f64() {
                 if !ref_vals.contains(&v.to_bits()) {
-                    return Err(StoreError::FkViolation(format!("table {} col {} value {v} not in table {} col {}", t.id, fk.column, fk.ref_table, fk.ref_column)));
+                    return Err(StoreError::FkViolation(format!(
+                        "table {} col {} value {v} not in table {} col {}",
+                        t.id, fk.column, fk.ref_table, fk.ref_column
+                    )));
                 }
             }
         }
@@ -1028,7 +1284,9 @@ fn check_fks(post: &BTreeMap<u64, Arc<TableData>>) -> Result<()> {
 }
 
 fn build_append(cur: &TableData, batch: Vec<ColumnBatch>) -> Result<TableData> {
-    if batch.len() != cur.columns.len() { return Err(StoreError::Schema("batch column count mismatch".into())); }
+    if batch.len() != cur.columns.len() {
+        return Err(StoreError::Schema("batch column count mismatch".into()));
+    }
     let mut columns = Vec::new();
     let mut nrows: Option<usize> = None;
     for (col, b) in cur.columns.iter().zip(batch) {
@@ -1037,31 +1295,53 @@ fn build_append(cur: &TableData, batch: Vec<ColumnBatch>) -> Result<TableData> {
                 if v.len() % vc.dim() != 0 {
                     return Err(StoreError::Schema(format!(
                         "vector batch length {} is not a multiple of the column dimension {}",
-                        v.len(), vc.dim())));
+                        v.len(),
+                        vc.dim()
+                    )));
                 }
                 v.len() / vc.dim()
             }
             (_, ColumnBatch::F64(v)) => v.len(),
             (_, ColumnBatch::Text(v)) => v.len(),
             (_, ColumnBatch::Vector(_)) => {
-                return Err(StoreError::Schema("vector batch for a non-vector column".into()));
+                return Err(StoreError::Schema(
+                    "vector batch for a non-vector column".into(),
+                ));
             }
         };
-        if let Some(n) = nrows { if n != blen { return Err(StoreError::Schema("batch columns have differing lengths".into())); } }
+        if let Some(n) = nrows {
+            if n != blen {
+                return Err(StoreError::Schema(
+                    "batch columns have differing lengths".into(),
+                ));
+            }
+        }
         nrows = Some(blen);
         columns.push(match (col, b) {
-            (Column::F64(old), ColumnBatch::F64(mut v)) => { let mut nv = old.clone(); nv.append(&mut v); Column::F64(nv) }
+            (Column::F64(old), ColumnBatch::F64(mut v)) => {
+                let mut nv = old.clone();
+                nv.append(&mut v);
+                Column::F64(nv)
+            }
             (Column::Text(old), ColumnBatch::Text(vals)) => {
                 let mut tc = old.clone();
-                for s in &vals { let c = tc.dict.intern(s); tc.codes.push(c as f64); }
+                for s in &vals {
+                    let c = tc.dict.intern(s);
+                    tc.codes.push(c as f64);
+                }
                 Column::Text(tc)
             }
             (Column::Vector(old), ColumnBatch::Vector(v)) => {
                 let mut nv = old.clone();
-                nv.extend_flat(&v).map_err(|e| StoreError::Schema(e.to_string()))?;
+                nv.extend_flat(&v)
+                    .map_err(|e| StoreError::Schema(e.to_string()))?;
                 Column::Vector(nv)
             }
-            _ => return Err(StoreError::Schema("batch kind does not match column kind".into())),
+            _ => {
+                return Err(StoreError::Schema(
+                    "batch kind does not match column kind".into(),
+                ))
+            }
         });
     }
     // F3 incremental maintenance: fold ONLY the appended tail
@@ -1072,41 +1352,88 @@ fn build_append(cur: &TableData, batch: Vec<ColumnBatch>) -> Result<TableData> {
     for agg in &mut aggs {
         agg.state.apply_appended(&agg.spec, &columns, cur.rows());
     }
-    Ok(TableData { id: cur.id, name: cur.name.clone(), defs: cur.defs.clone(), fks: cur.fks.clone(), columns, aggs })
+    Ok(TableData {
+        id: cur.id,
+        name: cur.name.clone(),
+        defs: cur.defs.clone(),
+        fks: cur.fks.clone(),
+        columns,
+        aggs,
+    })
 }
 
-fn build_update(cur: &TableData, preds: &Predicates, assignments: &[(usize, f64)]) -> Result<TableData> {
+fn build_update(
+    cur: &TableData,
+    preds: &Predicates,
+    assignments: &[(usize, f64)],
+) -> Result<TableData> {
     for &(ci, _) in assignments {
-        if cur.columns[ci].kind() != ColKind::F64 { return Err(StoreError::Schema("UPDATE assignments support f64 columns only".into())); }
+        if cur.columns[ci].kind() != ColKind::F64 {
+            return Err(StoreError::Schema(
+                "UPDATE assignments support f64 columns only".into(),
+            ));
+        }
     }
     let mut columns = cur.columns.clone();
     for row in 0..cur.rows() {
         if row_matches(&cur.columns, preds, row) {
             for &(ci, v) in assignments {
-                if let Column::F64(c) = &mut columns[ci] { c[row] = v; }
+                if let Column::F64(c) = &mut columns[ci] {
+                    c[row] = v;
+                }
             }
         }
     }
     let aggs = rebuild_aggs(cur, &columns);
-    Ok(TableData { id: cur.id, name: cur.name.clone(), defs: cur.defs.clone(), fks: cur.fks.clone(), columns, aggs })
+    Ok(TableData {
+        id: cur.id,
+        name: cur.name.clone(),
+        defs: cur.defs.clone(),
+        fks: cur.fks.clone(),
+        columns,
+        aggs,
+    })
 }
 
 /// F3 v1 behaviour, stated honestly: UPDATE/DELETE snapshot-rebuild
 /// commits REBUILD every registered state from scratch over the
 /// rebuilt snapshot (incremental maintenance applies to appends).
 fn rebuild_aggs(cur: &TableData, columns: &[Column]) -> Vec<MaintainedAgg> {
-    cur.aggs.iter().map(|a| MaintainedAgg { name: a.name.clone(), spec: a.spec, state: compute_agg_state(&a.spec, columns) }).collect()
+    cur.aggs
+        .iter()
+        .map(|a| MaintainedAgg {
+            name: a.name.clone(),
+            spec: a.spec,
+            state: compute_agg_state(&a.spec, columns),
+        })
+        .collect()
 }
 
 fn build_filter(cur: &TableData, preds: &Predicates, keep_matches: bool) -> Result<TableData> {
-    let keep: Vec<usize> = (0..cur.rows()).filter(|&r| row_matches(&cur.columns, preds, r) == keep_matches).collect();
-    let columns: Vec<Column> = cur.columns.iter().map(|c| match c {
-        Column::F64(v) => Column::F64(keep.iter().map(|&i| v[i]).collect()),
-        Column::Text(t) => Column::Text(TextColumn { dict: t.dict.clone(), codes: keep.iter().map(|&i| t.codes[i]).collect() }),
-        Column::Vector(v) => Column::Vector(v.select_rows(&keep)),
-    }).collect();
+    let keep: Vec<usize> = (0..cur.rows())
+        .filter(|&r| row_matches(&cur.columns, preds, r) == keep_matches)
+        .collect();
+    let columns: Vec<Column> = cur
+        .columns
+        .iter()
+        .map(|c| match c {
+            Column::F64(v) => Column::F64(keep.iter().map(|&i| v[i]).collect()),
+            Column::Text(t) => Column::Text(TextColumn {
+                dict: t.dict.clone(),
+                codes: keep.iter().map(|&i| t.codes[i]).collect(),
+            }),
+            Column::Vector(v) => Column::Vector(v.select_rows(&keep)),
+        })
+        .collect();
     let aggs = rebuild_aggs(cur, &columns);
-    Ok(TableData { id: cur.id, name: cur.name.clone(), defs: cur.defs.clone(), fks: cur.fks.clone(), columns, aggs })
+    Ok(TableData {
+        id: cur.id,
+        name: cur.name.clone(),
+        defs: cur.defs.clone(),
+        fks: cur.fks.clone(),
+        columns,
+        aggs,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1119,9 +1446,15 @@ pub struct Reader {
     tables: BTreeMap<u64, Arc<TableData>>,
 }
 impl Reader {
-    pub fn epoch(&self) -> u64 { self.epoch }
-    pub fn table(&self, id: u64) -> Option<Arc<TableData>> { self.tables.get(&id).cloned() }
-    pub fn rows(&self, id: u64) -> Option<usize> { self.tables.get(&id).map(|t| t.rows()) }
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub fn table(&self, id: u64) -> Option<Arc<TableData>> {
+        self.tables.get(&id).cloned()
+    }
+    pub fn rows(&self, id: u64) -> Option<usize> {
+        self.tables.get(&id).map(|t| t.rows())
+    }
     /// F3: the maintained aggregate `name` on table `id` AT THIS
     /// READER'S PINNED EPOCH — the precomputed state, read in
     /// O(groups) (O(1) for COUNT/SUM / HLL), never a row scan.
@@ -1170,20 +1503,44 @@ fn render_manifest(m: &Manifest) -> String {
             s.push_str(&format!("def {} {} {}\n", t.id, d.name, kind_token(d.kind)));
         }
         for fk in &t.fks {
-            s.push_str(&format!("fk {} {} {} {}\n", t.id, fk.column, fk.ref_table, fk.ref_column));
+            s.push_str(&format!(
+                "fk {} {} {} {}\n",
+                t.id, fk.column, fk.ref_table, fk.ref_column
+            ));
         }
         for (ai, a) in t.aggs.iter().enumerate() {
             match a.spec {
-                AggSpec::CountSum { value_col } => s.push_str(&format!("agg {} {} {} cs {}\n", t.id, ai, a.name, value_col)),
-                AggSpec::GroupBy { key_col, value_col } => s.push_str(&format!("agg {} {} {} gb {} {}\n", t.id, ai, a.name, key_col, value_col)),
-                AggSpec::ApproxDistinct { col } => s.push_str(&format!("agg {} {} {} hll {}\n", t.id, ai, a.name, col)),
+                AggSpec::CountSum { value_col } => s.push_str(&format!(
+                    "agg {} {} {} cs {}\n",
+                    t.id, ai, a.name, value_col
+                )),
+                AggSpec::GroupBy { key_col, value_col } => s.push_str(&format!(
+                    "agg {} {} {} gb {} {}\n",
+                    t.id, ai, a.name, key_col, value_col
+                )),
+                AggSpec::ApproxDistinct { col } => {
+                    s.push_str(&format!("agg {} {} {} hll {}\n", t.id, ai, a.name, col))
+                }
             }
         }
         for (ci, c) in t.cols.iter().enumerate() {
-            s.push_str(&format!("col {} {} {} {} {} {} {} {}\n", t.id, ci, kind_token(c.kind), c.file, c.dict_file.as_deref().unwrap_or("-"), c.rows, c.checksum, c.enc));
+            s.push_str(&format!(
+                "col {} {} {} {} {} {} {} {}\n",
+                t.id,
+                ci,
+                kind_token(c.kind),
+                c.file,
+                c.dict_file.as_deref().unwrap_or("-"),
+                c.rows,
+                c.checksum,
+                c.enc
+            ));
         }
         for (ai, a) in t.aggs.iter().enumerate() {
-            s.push_str(&format!("aggstate {} {} {} {}\n", t.id, ai, a.file, a.checksum));
+            s.push_str(&format!(
+                "aggstate {} {} {} {}\n",
+                t.id, ai, a.file, a.checksum
+            ));
         }
     }
     s.push_str("end\n");
@@ -1210,57 +1567,194 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
     for line in lines {
         let p: Vec<&str> = line.split_whitespace().collect();
         match p.as_slice() {
-            ["epoch", e] => epoch = Some(e.parse().map_err(|_| StoreError::Corrupt("bad epoch".into()))?),
+            ["epoch", e] => {
+                epoch = Some(
+                    e.parse()
+                        .map_err(|_| StoreError::Corrupt("bad epoch".into()))?,
+                )
+            }
             ["table", id, name, rows] => {
-                let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad table id".into()))?;
-                tables.insert(id, TableMeta { id, name: name.to_string(), rows: rows.parse().map_err(|_| StoreError::Corrupt("bad rows".into()))?, defs: vec![], fks: vec![], cols: vec![], aggs: vec![] });
+                let id: u64 = id
+                    .parse()
+                    .map_err(|_| StoreError::Corrupt("bad table id".into()))?;
+                tables.insert(
+                    id,
+                    TableMeta {
+                        id,
+                        name: name.to_string(),
+                        rows: rows
+                            .parse()
+                            .map_err(|_| StoreError::Corrupt("bad rows".into()))?,
+                        defs: vec![],
+                        fks: vec![],
+                        cols: vec![],
+                        aggs: vec![],
+                    },
+                );
             }
             ["def", id, name, kind] => {
-                let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad def id".into()))?;
-                let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("def before table".into()))?;
-                t.defs.push(ColumnDef { name: name.to_string(), kind: parse_kind(kind)? });
+                let id: u64 = id
+                    .parse()
+                    .map_err(|_| StoreError::Corrupt("bad def id".into()))?;
+                let t = tables
+                    .get_mut(&id)
+                    .ok_or_else(|| StoreError::Corrupt("def before table".into()))?;
+                t.defs.push(ColumnDef {
+                    name: name.to_string(),
+                    kind: parse_kind(kind)?,
+                });
             }
             ["fk", id, col, rt, rc] => {
-                let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad fk id".into()))?;
-                let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("fk before table".into()))?;
-                t.fks.push(ForeignKey { column: col.parse().map_err(|_| StoreError::Corrupt("bad fk".into()))?, ref_table: rt.parse().map_err(|_| StoreError::Corrupt("bad fk".into()))?, ref_column: rc.parse().map_err(|_| StoreError::Corrupt("bad fk".into()))? });
+                let id: u64 = id
+                    .parse()
+                    .map_err(|_| StoreError::Corrupt("bad fk id".into()))?;
+                let t = tables
+                    .get_mut(&id)
+                    .ok_or_else(|| StoreError::Corrupt("fk before table".into()))?;
+                t.fks.push(ForeignKey {
+                    column: col
+                        .parse()
+                        .map_err(|_| StoreError::Corrupt("bad fk".into()))?,
+                    ref_table: rt
+                        .parse()
+                        .map_err(|_| StoreError::Corrupt("bad fk".into()))?,
+                    ref_column: rc
+                        .parse()
+                        .map_err(|_| StoreError::Corrupt("bad fk".into()))?,
+                });
             }
             ["col", id, _ci, kind, file, dict, rows, sum] if version == 1 => {
-                let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad col id".into()))?;
-                let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("col before table".into()))?;
-                t.cols.push(ColMeta { kind: parse_kind(kind)?, file: file.to_string(), dict_file: if *dict == "-" { None } else { Some(dict.to_string()) }, rows: rows.parse().map_err(|_| StoreError::Corrupt("bad col rows".into()))?, checksum: sum.parse().map_err(|_| StoreError::Corrupt("bad checksum".into()))?, enc: 0 });
+                let id: u64 = id
+                    .parse()
+                    .map_err(|_| StoreError::Corrupt("bad col id".into()))?;
+                let t = tables
+                    .get_mut(&id)
+                    .ok_or_else(|| StoreError::Corrupt("col before table".into()))?;
+                t.cols.push(ColMeta {
+                    kind: parse_kind(kind)?,
+                    file: file.to_string(),
+                    dict_file: if *dict == "-" {
+                        None
+                    } else {
+                        Some(dict.to_string())
+                    },
+                    rows: rows
+                        .parse()
+                        .map_err(|_| StoreError::Corrupt("bad col rows".into()))?,
+                    checksum: sum
+                        .parse()
+                        .map_err(|_| StoreError::Corrupt("bad checksum".into()))?,
+                    enc: 0,
+                });
             }
             ["col", id, _ci, kind, file, dict, rows, sum, enc] if version >= 2 => {
-                let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad col id".into()))?;
-                let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("col before table".into()))?;
-                t.cols.push(ColMeta { kind: parse_kind(kind)?, file: file.to_string(), dict_file: if *dict == "-" { None } else { Some(dict.to_string()) }, rows: rows.parse().map_err(|_| StoreError::Corrupt("bad col rows".into()))?, checksum: sum.parse().map_err(|_| StoreError::Corrupt("bad checksum".into()))?, enc: enc.parse().map_err(|_| StoreError::Corrupt("bad col enc".into()))? });
+                let id: u64 = id
+                    .parse()
+                    .map_err(|_| StoreError::Corrupt("bad col id".into()))?;
+                let t = tables
+                    .get_mut(&id)
+                    .ok_or_else(|| StoreError::Corrupt("col before table".into()))?;
+                t.cols.push(ColMeta {
+                    kind: parse_kind(kind)?,
+                    file: file.to_string(),
+                    dict_file: if *dict == "-" {
+                        None
+                    } else {
+                        Some(dict.to_string())
+                    },
+                    rows: rows
+                        .parse()
+                        .map_err(|_| StoreError::Corrupt("bad col rows".into()))?,
+                    checksum: sum
+                        .parse()
+                        .map_err(|_| StoreError::Corrupt("bad checksum".into()))?,
+                    enc: enc
+                        .parse()
+                        .map_err(|_| StoreError::Corrupt("bad col enc".into()))?,
+                });
             }
             ["agg", id, _ai, name, "cs", vcol] if version >= 3 => {
-                let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad agg id".into()))?;
-                let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("agg before table".into()))?;
-                t.aggs.push(AggMeta { name: name.to_string(), spec: AggSpec::CountSum { value_col: vcol.parse().map_err(|_| StoreError::Corrupt("bad agg col".into()))? }, file: String::new(), checksum: 0 });
+                let id: u64 = id
+                    .parse()
+                    .map_err(|_| StoreError::Corrupt("bad agg id".into()))?;
+                let t = tables
+                    .get_mut(&id)
+                    .ok_or_else(|| StoreError::Corrupt("agg before table".into()))?;
+                t.aggs.push(AggMeta {
+                    name: name.to_string(),
+                    spec: AggSpec::CountSum {
+                        value_col: vcol
+                            .parse()
+                            .map_err(|_| StoreError::Corrupt("bad agg col".into()))?,
+                    },
+                    file: String::new(),
+                    checksum: 0,
+                });
             }
             ["agg", id, _ai, name, "gb", kcol, vcol] if version >= 3 => {
-                let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad agg id".into()))?;
-                let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("agg before table".into()))?;
-                t.aggs.push(AggMeta { name: name.to_string(), spec: AggSpec::GroupBy { key_col: kcol.parse().map_err(|_| StoreError::Corrupt("bad agg col".into()))?, value_col: vcol.parse().map_err(|_| StoreError::Corrupt("bad agg col".into()))? }, file: String::new(), checksum: 0 });
+                let id: u64 = id
+                    .parse()
+                    .map_err(|_| StoreError::Corrupt("bad agg id".into()))?;
+                let t = tables
+                    .get_mut(&id)
+                    .ok_or_else(|| StoreError::Corrupt("agg before table".into()))?;
+                t.aggs.push(AggMeta {
+                    name: name.to_string(),
+                    spec: AggSpec::GroupBy {
+                        key_col: kcol
+                            .parse()
+                            .map_err(|_| StoreError::Corrupt("bad agg col".into()))?,
+                        value_col: vcol
+                            .parse()
+                            .map_err(|_| StoreError::Corrupt("bad agg col".into()))?,
+                    },
+                    file: String::new(),
+                    checksum: 0,
+                });
             }
             ["agg", id, _ai, name, "hll", col] if version >= 3 => {
-                let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad agg id".into()))?;
-                let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("agg before table".into()))?;
-                t.aggs.push(AggMeta { name: name.to_string(), spec: AggSpec::ApproxDistinct { col: col.parse().map_err(|_| StoreError::Corrupt("bad agg col".into()))? }, file: String::new(), checksum: 0 });
+                let id: u64 = id
+                    .parse()
+                    .map_err(|_| StoreError::Corrupt("bad agg id".into()))?;
+                let t = tables
+                    .get_mut(&id)
+                    .ok_or_else(|| StoreError::Corrupt("agg before table".into()))?;
+                t.aggs.push(AggMeta {
+                    name: name.to_string(),
+                    spec: AggSpec::ApproxDistinct {
+                        col: col
+                            .parse()
+                            .map_err(|_| StoreError::Corrupt("bad agg col".into()))?,
+                    },
+                    file: String::new(),
+                    checksum: 0,
+                });
             }
             ["aggstate", id, ai, file, sum] if version >= 3 => {
-                let id: u64 = id.parse().map_err(|_| StoreError::Corrupt("bad aggstate id".into()))?;
-                let ai: usize = ai.parse().map_err(|_| StoreError::Corrupt("bad aggstate idx".into()))?;
-                let t = tables.get_mut(&id).ok_or_else(|| StoreError::Corrupt("aggstate before table".into()))?;
-                let a = t.aggs.get_mut(ai).ok_or_else(|| StoreError::Corrupt("aggstate before agg".into()))?;
+                let id: u64 = id
+                    .parse()
+                    .map_err(|_| StoreError::Corrupt("bad aggstate id".into()))?;
+                let ai: usize = ai
+                    .parse()
+                    .map_err(|_| StoreError::Corrupt("bad aggstate idx".into()))?;
+                let t = tables
+                    .get_mut(&id)
+                    .ok_or_else(|| StoreError::Corrupt("aggstate before table".into()))?;
+                let a = t
+                    .aggs
+                    .get_mut(ai)
+                    .ok_or_else(|| StoreError::Corrupt("aggstate before agg".into()))?;
                 a.file = file.to_string();
-                a.checksum = sum.parse().map_err(|_| StoreError::Corrupt("bad aggstate checksum".into()))?;
+                a.checksum = sum
+                    .parse()
+                    .map_err(|_| StoreError::Corrupt("bad aggstate checksum".into()))?;
             }
             ["end"] => break,
             _ => return Err(StoreError::Corrupt(format!("bad manifest line: {line}"))),
         }
     }
-    Ok(Manifest { epoch: epoch.ok_or_else(|| StoreError::Corrupt("no epoch".into()))?, tables: tables.into_values().collect() })
+    Ok(Manifest {
+        epoch: epoch.ok_or_else(|| StoreError::Corrupt("no epoch".into()))?,
+        tables: tables.into_values().collect(),
+    })
 }

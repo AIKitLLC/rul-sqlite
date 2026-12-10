@@ -279,10 +279,7 @@ impl McpServer {
                 let query = channels::arg_str(&args, "query")?;
                 let channel = match args.get("channel") {
                     None => None,
-                    Some(v) => Some(
-                        v.as_str()
-                            .ok_or("argument channel must be a string")?,
-                    ),
+                    Some(v) => Some(v.as_str().ok_or("argument channel must be a string")?),
                 };
                 let limit = channels::arg_usize(
                     &args,
@@ -300,10 +297,7 @@ impl McpServer {
             })(),
             "rulite.execute" => (|| {
                 let op = channels::arg_str(&args, "op")?;
-                let op_args = args
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or(Value::Obj(vec![]));
+                let op_args = args.get("arguments").cloned().unwrap_or(Value::Obj(vec![]));
                 catalog::execute(self, op, &op_args)
             })(),
             other => return Err((-32602.0, format!("unknown tool: {other}"))),
@@ -711,11 +705,7 @@ mod tests {
 
         // F1: deeply nested input is a clean parse error, and the
         // server keeps serving afterwards (was: stack-overflow abort).
-        let deep = format!(
-            "{}{}",
-            "[".repeat(5_000),
-            "]".repeat(5_000)
-        );
+        let deep = format!("{}{}", "[".repeat(5_000), "]".repeat(5_000));
         let r = call(&format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"x","arguments":{{"a":{deep}}}}}}}"#
         ));
@@ -770,10 +760,7 @@ mod tests {
         );
         let sc = bad.get("result").unwrap();
         assert_eq!(sc.get("isError"), Some(&Value::Bool(true)));
-        let text = sc
-            .get("content")
-            .and_then(Value::as_arr)
-            .unwrap()[0]
+        let text = sc.get("content").and_then(Value::as_arr).unwrap()[0]
             .get("text")
             .and_then(Value::as_str)
             .unwrap()
@@ -891,10 +878,7 @@ mod tests {
                             ("op", Value::Str("run_frame".into())),
                             (
                                 "arguments",
-                                json::obj(vec![(
-                                    "frames_b64",
-                                    Value::Str(frames_b64(&qs)),
-                                )]),
+                                json::obj(vec![("frames_b64", Value::Str(frames_b64(&qs)))]),
                             ),
                         ]),
                     ),
