@@ -11,22 +11,22 @@ issue number.** Related existing issues are noted per line.
 
 ## Performance
 
-1. Plan-cache the WASM build's per-call program rebuild (native cache shipped in Phase 1; wasm crate still rebuilds) — relates #8.
-2. SIMD scan for the glue group-by over u8/i32 category widths (audit DO-LATER item) — new.
-3. Radix-partitioned PK index build to cut the 65 ms / 1M-row argsort build — new.
-4. Zone-map COUNT histogram: answer COUNT-only zone-mapped queries from tile metadata without touching rows (audit item) — relates #7 (closed, F5).
-5. Bulk column IO: single-syscall read/write for `.col` files; measure load time at 16M rows (audit DO-LATER) — new.
-6. Pre-verified execute path prototype *in the fork* of rul (downstream patch only; upstream API is Discussion #68) — relates #8.
-7. Parallel exact NearestK: chunked-thread search is exact-merged today; measure and tune chunk size at 1M×768 — relates #9.
-8. FTS posting decode: the df≈74k term lookup is decode-bound (282 µs); lazy/partial decode prototype — relates #12 (closed, F9).
+1. Plan-cache the WASM build's per-call program rebuild (native cache shipped in Phase 1; wasm crate still rebuilds) — relates #8. *(batch 2, #45)*
+2. SIMD scan for the glue group-by over u8/i32 category widths (audit DO-LATER item) — new. *(batch 2, #46)*
+3. Radix-partitioned PK index build to cut the 65 ms / 1M-row argsort build — new. *(batch 2, #47)*
+4. Zone-map COUNT histogram: answer COUNT-only zone-mapped queries from tile metadata without touching rows (audit item) — relates #7 (closed, F5). *(batch 2, #48)*
+5. Bulk column IO: single-syscall read/write for `.col` files; measure load time at 16M rows (audit DO-LATER) — new. *(batch 2, #49)*
+6. Pre-verified execute path prototype *in the fork* of rul (downstream patch only; upstream API is Discussion #68) — relates #8. *(batch 2, #50)*
+7. Parallel exact NearestK: chunked-thread search is exact-merged today; measure and tune chunk size at 1M×768 — relates #9. *(batch 2, #51)*
+8. FTS posting decode: the df≈74k term lookup is decode-bound (282 µs); lazy/partial decode prototype — relates #12 (closed, F9). *(batch 2, #52)*
 
 ## Ecosystem examples
 
 9. sqlite-vec comparison example: same embedding workload, sqlite-vec vs rulite exact NearestK, both configured per their docs — relates #9. *(batch 1)*
 10. DuckDB VSS comparison example: same workload vs DuckDB + VSS extension — relates #9. *(batch 1)*
 11. “rulite as an MCP aggregate tool” runnable example from `integrations/booking-pilot` — relates integrations doc. *(batch 1)*
-12. LanceDB comparison example: embedded vector search + filter, same dataset — relates #9.
-13. Turso/libSQL example: run the Q1–Q5 shapes against libSQL and print the same table — new.
+12. LanceDB comparison example: embedded vector search + filter, same dataset — relates #9. *(batch 2, #53)*
+13. Turso/libSQL example: run the Q1–Q5 shapes against libSQL and print the same table — new. *(batch 2, #54)*
 14. DuckDB full-shape example: the SQL subset's 228 statements against DuckDB, parity + timing — relates #3 (closed, L3).
 15. Polars streaming example: Q5 group-by at 10M rows via Polars streaming vs rulite glue — new.
 16. “SQLite is enough” example: a workload where SQLite plainly wins (mixed OLTP writes) documented as an example with numbers — honesty series, new.
