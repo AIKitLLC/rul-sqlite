@@ -322,6 +322,86 @@ pub fn build_program(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Opti
     }
 }
 
+/// Decompile a program to its canonical `.rls` text (lossless:
+/// `assemble_rls(program_to_rls(p)) == p` upstream). Exposed so MCP
+/// clients and tests can obtain the `.rls` form of a frame-built
+/// program and hand it back through the `run_rul` path.
+pub fn program_to_rls(prog: &RulProgram) -> String {
+    rul::transpiler::program_to_rls(prog)
+}
+
+/// The CAP_NONE gate for externally supplied programs (issue #93):
+/// a program may run on a rulite snapshot ONLY if it declares no
+/// capability at all (`capability_mask == CAP_NONE`) and carries no
+/// FFI import table and no C-ABI export table. Anything else is
+/// rejected here, before verification and before execution — a
+/// snapshot is data, and a program that can touch the host is not a
+/// query.
+pub fn check_cap_none(prog: &RulProgram) -> Result<(), String> {
+    if prog.capability_mask != CAP_NONE {
+        return Err(format!(
+            "rejected: capability_mask {:#x} != CAP_NONE ({:#x}); only CAP_NONE programs may run on a snapshot",
+            prog.capability_mask, CAP_NONE
+        ));
+    }
+    if !prog.ffi_meta.is_empty() {
+        return Err("rejected: program carries an FFI import table (ffi_meta); FFI is not CAP_NONE".to_string());
+    }
+    if !prog.export_meta.is_empty() {
+        return Err("rejected: program carries a C-ABI export table (export_meta); exports are not CAP_NONE".to_string());
+    }
+    Ok(())
+}
+
+/// Assemble user-supplied `.rls` source into a program that is
+/// allowed to run on a snapshot: assemble → CAP_NONE gate →
+/// [`verify_program`]. Every failure is a clean `Err` (never a
+/// panic): malformed source, a non-CAP_NONE request, or a program
+/// the verifier refuses.
+pub fn assemble_rul(source: &str) -> Result<RulProgram, String> {
+    let prog = rul::transpiler::assemble_rls(source).map_err(|e| format!("assemble failed: {e}"))?;
+    check_cap_none(&prog)?;
+    verify_program(&prog)?;
+    Ok(prog)
+}
+
+/// Execute a program obtained from [`assemble_rul`] against explicit
+/// column inputs (one slice per declared arena, in arena order).
+/// Re-checks the CAP_NONE gate, checks arena lengths against the
+/// inputs, and converts any engine panic into a clean `Err` — an
+/// external program must never take the host down with it.
+pub fn run_assembled(prog: &RulProgram, inputs: &[&[f64]]) -> Result<f64, String> {
+    check_cap_none(prog)?;
+    if inputs.len() != prog.arenas.len() {
+        return Err(format!(
+            "input count {} does not match program arena count {}",
+            inputs.len(),
+            prog.arenas.len()
+        ));
+    }
+    for (i, (arena, col)) in prog.arenas.iter().zip(inputs.iter()).enumerate() {
+        if arena.element_count as usize != col.len() {
+            return Err(format!(
+                "arena {i} expects {} rows, input column has {}",
+                arena.element_count,
+                col.len()
+            ));
+        }
+    }
+    let inputs_owned: Vec<&[f64]> = inputs.to_vec();
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rul::engine::execute_tier2_fused(prog, &inputs_owned)
+    }));
+    match out {
+        Ok(Ok(rep)) => match rep.output {
+            rul::engine::RuntimeValue::Scalar(v) => Ok(v),
+            other => Err(format!("expected scalar output, got {other:?}")),
+        },
+        Ok(Err(e)) => Err(format!("rul execution failed: {e:?}")),
+        Err(_) => Err("rul execution panicked; program rejected".to_string()),
+    }
+}
+
 /// Execute a program on the Tier-2 fused engine and return its scalar
 /// output. (rul re-verifies inside every execute — measured in the
 /// perf audit at 1.4–1.9 µs for 1M-row scans.)
@@ -603,6 +683,48 @@ mod tests {
         assert_ne!(frame_hash(&q), frame_hash(&q2));
         cache.invalidate();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn assemble_rul_roundtrip_runs_exactly() {
+        // A frame-built program decompiled to .rls and re-assembled
+        // through the external-program gate runs bit-exactly.
+        let col: Vec<f64> = (1..=1_000).map(|i| i as f64).collect();
+        let q = Query::SumAll { value_col: 2 };
+        let (built, _) = build_program(col.len(), &q, false);
+        let built = built.unwrap();
+        let src = program_to_rls(&built);
+        let prog = assemble_rul(&src).expect("round-tripped .rls must assemble + verify");
+        assert_eq!(prog, built);
+        assert_eq!(run_assembled(&prog, &[&col]), Ok(500_500.0));
+    }
+
+    #[test]
+    fn assemble_rul_rejects_garbage_and_capabilities() {
+        // malformed source: clean Err, no panic
+        assert!(assemble_rul("this is not rls at all $$$").is_err());
+        assert!(assemble_rul("").is_err());
+        // a real program that asks for a capability: the .rls `cap`
+        // directive carries the mask — flip it to CAP_FS_READ (0x10).
+        let col: Vec<f64> = (1..=100).map(|i| i as f64).collect();
+        let q = Query::SumAll { value_col: 2 };
+        let (built, _) = build_program(col.len(), &q, false);
+        let src = program_to_rls(&built.unwrap());
+        assert!(src.contains("cap 0x0"), "built programs are CAP_NONE: {src}");
+        let cap_src = src.replacen("cap 0x0", "cap 0x10", 1);
+        let err = assemble_rul(&cap_src).expect_err("CAP_FS_READ program must be rejected");
+        assert!(err.contains("CAP_NONE"), "gate message: {err}");
+        // FFI meta on an otherwise CAP_NONE program: also rejected,
+        // at both the assemble gate and the run gate.
+        let (built2, _) = build_program(col.len(), &q, false);
+        let mut ffi_prog = built2.unwrap();
+        ffi_prog.ffi_meta = b"RLFF".to_vec();
+        assert!(check_cap_none(&ffi_prog).is_err());
+        assert!(run_assembled(&ffi_prog, &[&col]).is_err());
+        // arena/input mismatch is a clean error too
+        let ok_prog = assemble_rul(&src).unwrap();
+        assert!(run_assembled(&ok_prog, &[]).is_err());
+        assert!(run_assembled(&ok_prog, &[&col[..50]]).is_err());
     }
 
     #[test]

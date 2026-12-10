@@ -59,3 +59,23 @@ Cosine 8.44 q/s, filtered to a 62,500-row selection 89.77 q/s;
 at 100k × 128 L2Squared 225.67 q/s. Full-scale exactness
 (1M × 128, k=10, both metrics) verified identical to the
 reference brute force in `vector_bench`.
+
+## Addendum — MCP frame extension (issue #93, Slice 1, 2026-12-10)
+
+New crate `rulite-mcp` exposes the snapshot over MCP (stdio
+JSON-RPC): `rulite.describe` / `rulite.run_frame` / `rulite.run_rul`.
+BEFORE (direct engine, `prepare_cached` + `run_scalar`) vs AFTER
+(the same queries as `run_frame` calls over stdio), identical
+1,000,000-row dataset, medians of 15 rounds, AFTER asserted
+bit-exact vs BEFORE per program: Q1 2.579 → 2.945 ms (1.1x),
+Q2 1.842 → 2.127 ms (1.2x), Q5 (32-program rul path — NOT the
+1.23 ms glue row above) 195.021 → 218.271 ms (1.1x). Exact gate:
+PASS (workspace tests 133/133, incl. Q1/Q2/Q5 exact-equality via
+both run_frame and run_rul against a brute-force oracle).
+Caution: the VM was heavily loaded during this measurement
+(load avg 2.3–4.7 on ~1.5 vCPU; Q1 BEFORE read 2.369–6.154 ms
+across three runs), so the absolute numbers are NOT comparable
+to the table above — only the within-session BEFORE→AFTER
+relationship is. Full report: `docs/mcp_frame_extension_2026-12-10.md`.
+Frame-path gate: no frame-path code changed (additive diff only);
+a quiet-VM re-run is owed before any absolute MCP number is quoted.

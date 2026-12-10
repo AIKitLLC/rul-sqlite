@@ -780,6 +780,14 @@ name = "rulite-kernels"
 version = "0.1.0"
 
 [[package]]
+name = "rulite-mcp"
+version = "0.1.0"
+dependencies = [
+ "rulite-engine",
+ "rulite-frames",
+]
+
+[[package]]
 name = "rulite-rul"
 version = "0.1.0"
 dependencies = [
