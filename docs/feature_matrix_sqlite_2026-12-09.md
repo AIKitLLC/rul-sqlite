@@ -28,7 +28,7 @@ F4 approx aggregates, F5 pruning/bloom, F7 ingest/Arrow, F8 plan cache, F9 FTS.
 |---|---|---|
 | Query interface | ✅ SQL | 🟡 frame API (canonical for agents) + Phase 5 (L3): SQL subset frontend (`rulite-sql`, sqlparser-rs) compiling down to the same frames/kernels — SELECT aggregates/filters/GROUP BY/ORDER BY/LIMIT, one inner equi-join, CREATE TABLE/INSERT/UPDATE/DELETE; everything outside the subset = typed UNSUPPORTED |
 | Row output (SELECT … rows) | ✅ | 🟡 Phase 5 (L3): row output for the SQL subset (projected columns over filtered single-table and joined rows, plus grouped/aggregate rows); the frame API itself still returns scalars / group arrays |
-| Aggregates COUNT/SUM | ✅ | ✅ measured, ~130–270× SQLite on 1M-row scans |
+| Aggregates COUNT/SUM | ✅ | ✅ measured, ~150× (Q1 full-scan COUNT+SUM) and ~347× (Q5 GROUP BY) vs SQLite on 1M rows — bench+compare 2026-12-19 |
 | MIN/MAX | ✅ | ✅ Phase 1: genuine rul ReduceMin/ReduceMax programs; filtered MIN/MAX via masked-reduce programs (sentinel composition); empty selection → NULL, exact vs SQLite on 1M rows (harness Q6) |
 | AVG | ✅ | ✅ Phase 1: native composed frame — SUM+COUNT in one engine call, exact f64 semantics on integer-valued data; empty → NULL (harness Q7) |
 | GROUP BY | ✅ any columns | ✅ single numeric column glue single-pass (measured ~229× at v3); Phase 1: multi-column GROUP BY, single-pass glue, exact vs SQLite on (category, amount) and (category, bucket) (harness Q10); Phase 2 (L1): GROUP BY on a TEXT column returning string keys in BINARY order, exact vs SQLite on city (~200 distinct) and status (harness Q13) |

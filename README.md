@@ -11,53 +11,79 @@ same process.
 This is an independent check of rul's self-reported performance claims — not
 marketing. Where SQLite wins, this README says so, with numbers.
 
-## TL;DR results — v2 (1,000,000 rows, medians, this VM, final v2 run)
+## Current results — bench+compare 2026-12-19 (final program run)
 
-**v2 upgrade: every headline metric now beats SQLite's best.** v1 lost the
-two indexed-lookup workloads because rul has no index; v2 adds a first-
-principles PK index layer (details in "The v2 upgrade" below) and closes
-exactly those two gaps, without changing any scan result.
+Scope for every number in this section: **in-memory, single-table
+`events(id, category, amount)`, 1,000,000 rows**, deterministic splitmix64
+dataset, medians on a shared VM (AMD EPYC 9D25, ~1.5 effective vCPUs —
+absolute numbers move ±20–50% between runs on this machine; compare
+within a run). Every engine's results were checked for **exact equality**
+against the generator reference before timing was accepted, and the
+native harness's exact-equality gates vs SQLite PASS. Full table, method
+notes and the delta-vs-previous-baseline section:
+[`docs/bench_compare_2026-12-19.md`](docs/bench_compare_2026-12-19.md).
 
-| query | SQLite (best) | rul-sqlite v2 (best) | winner |
-|---|---:|---:|---|
-| Q1 full-scan `COUNT, SUM(amount)` | 113.461 ms | **0.376 ms** (rul Tier-2) | rul-sqlite ≈302× |
-| Q2 `WHERE amount > 9900` count+sum (~1% selectivity) | 107.954 ms | **0.877 ms** (rul, 2 programs) | rul-sqlite ≈123× |
-| Q2c same, clustered-by-amount layout, + zone map | 106.407 ms | **0.639 ms** (rul + zone map) | rul-sqlite ≈166× |
-| Q2c-diag SUM only, clustered: zone map off → on | — | 207 µs → **3 µs** | zone map ≈69× |
-| Q3 range on PK, 1,000 rows | 69 µs (B-tree) | **2 µs** (v2 index + rul slice sum) | rul-sqlite ≈34× |
-| Q4 point lookup by PK | 12 µs (B-tree) | **80 ns** (v2 index binary search) | rul-sqlite ≈150× |
-| Q5 `GROUP BY category` (16 groups) count+sum | 1019.604 ms | **77.864 ms** (rul, 32 programs = 32 passes) | rul-sqlite ≈13× |
+| query | SQLite 3.46 | DuckDB 2.0.1 (best) | Polars 2.2.0 (best) | rul-sqlite | vs SQLite | vs best competitor |
+|---|---:|---:|---:|---:|---:|---:|
+| Q1 full-scan `COUNT, SUM(amount)` | 59.85 ms | 1.00 ms | 2.12 ms | **0.399 ms** | ~150× | ~2.5× |
+| Q2 `WHERE amount > 9900` count+sum (~1% selectivity) | 51.75 ms | 2.00 ms | 2.83 ms | **0.831 ms** | ~62× | ~2.4× |
+| Q3 range on PK, 1,000 rows † | 0.068 ms | 0.836 ms | 2.20 ms | **2 µs** | ~34× | † |
+| Q4 point lookup by PK † (mixed-key diagnostic, 10k random keys) | 0.016 ms | 0.516 ms | 2.06 ms | **0.334 µs** | ~48× | † |
+| Q5 `GROUP BY category` (16 groups) count+sum | 427.0 ms | 5.00 ms | 5.82 ms | **1.23 ms** | ~347× | ~4.1× |
 
-Full table, query plans and methodology below. Every result was checked
-for **exact equality** against SQLite before timing (all workloads,
-including both v2 paths, PASS).
+† Q3/Q4 are **overhead-dominated rows**: the DuckDB/Polars figures are
+~entirely per-statement fixed cost, and the rul-sqlite/SQLite Q4 figures
+are mixed-key diagnostic averages. They show the frame API's fixed-cost
+advantage in a many-small-queries regime; they are **not** kernel-speed
+comparisons and must not be quoted as such (the bench doc's footnote
+says the same). An earlier version of this README headlined Q4 as
+"80 ns ≈150×" from a single repeated warm key — that figure is retired;
+the mixed-key diagnostic above is the trustworthy form of the claim.
 
-How each win is produced — and the honest caveats:
+Also measured in the final program (same evidence standard; details in
+[`docs/compatibility_roadmap.md`](docs/compatibility_roadmap.md) and
+[`docs/feature_matrix_sqlite_2026-12-09.md`](docs/feature_matrix_sqlite_2026-12-09.md)):
 
-* **Scans/aggregates (Q1, Q2, Q2c, Q5):** unchanged from v1 — a columnar
-  SIMD engine reading one 8 MB `f64` column beats a row-store that must
-  decode every row.
-* **Indexed lookups (Q3, Q4):** v1's rul scan lost to SQLite's B-tree by
-  29–107×. v2 answers from a **pre-built sorted-array index** (our glue
-  layer, not rul — see below): binary search instead of B-tree descent,
-  and for ranges, a rul `ReduceSum` over just the located 1,000-row slice.
-  Fairness: SQLite's B-tree is likewise pre-built (at insert time) and its
-  build cost is not in its query timings; our index build (65 ms one-time
-  for 1M rows) is timed and reported, not hidden.
-* **Q4's 80 ns** repeats one fixed key for both engines (SQLite's 12 µs is
-  the same repeated key, fully warm). At that point the probe cache lines
-  are hot; most of SQLite's 12 µs is per-call SQL/statement/row-decode
-  overhead — which is precisely the layer this project removes. The target
-  key (731,947) is deliberately *not* the median element, so the binary
-  search cannot win by a first-probe hit.
-* **Zone maps:** on data physically clustered by the filtered column,
-  rul's zone map skips ~99% of tiles (207 µs → 3 µs on a SUM). On randomly
-  ordered data it does **nothing** (~200 µs → ~200 µs). Both facts are in
-  the table.
-* **Scope of "all metrics":** the five workloads above, best-vs-best, on
-  this dataset/machine. SQLite remains a full DBMS (transactions, joins,
-  TEXT, durability, arbitrary SQL) that this project does not attempt to
-  be — see the verdict at the bottom.
+* **SQL subset parity:** 228/228 self-built statements exact vs SQLite,
+  24/24 out-of-subset statements return typed UNSUPPORTED.
+* **Crash safety:** kill -9 mid-commit recovery 20/20 rounds consistent
+  (L4 store), 20/20 on the compressed format, 12/12 with maintained
+  aggregates.
+* **Compression:** per-tile codecs store the events columns at
+  0.27–25.24% of raw size, at 1.00–1.08× uncompressed query cost.
+* **Exact vector search:** 9.86 queries/s (squared-L2) and 8.44 q/s
+  (cosine) at 1M × 128, bit-identical to a reference brute force. The
+  ANN stage is **not built** (issue #9).
+
+## Status — what exists now (SQLite-parity program, completed 2026-12-09)
+
+The v1–v3 engine below has grown into **rulite**, a Cargo workspace of
+small crates (`frames`, `columns`, `index`, `kernels`, `rul-adapter`,
+`engine`, `store`, `sql`, `interchange`, `bench`) plus a standalone WASM
+crate. Shipped and measured, each as its own PR with before/after
+benchmarks: dictionary TEXT (L1), hash JOIN (L2), a SQL subset frontend
+compiling down to the same frames (L3), persistence + single-writer-
+per-table epoch transactions (L4), compression codecs (F1), maintained
+aggregates (F3), approximate aggregates (F4), pruning/zone maps/bloom
+filters (F5), CSV/JSONL/Arrow/Parquet interchange (F7), a pre-verified
+plan cache (F8, partial — see below), full-text search (F9), and exact
+vector search (F2 exact stage).
+
+Still open, stated plainly: the F8 ≤1 µs slice-latency acceptance is
+blocked on an upstream rul verify-once API (issue #8); the ANN stage of
+F2 is not built (issue #9, with its measured acceptance bar recorded);
+generated columns + snapshot TTL are not built (issue #13); SQLite
+`.db` file-format compatibility is a separate decision, **not** implied
+by L4. Full capability matrix vs SQLite:
+[`docs/feature_matrix_sqlite_2026-12-09.md`](docs/feature_matrix_sqlite_2026-12-09.md).
+
+## History — the v1 → v3 run records (kept on purpose)
+
+Everything from here to "Run it yourself" is the original v1–v3
+narrative, kept verbatim except where an annotation marked
+*[updated]* corrects a statement that later work superseded. The
+numbers in those sections are the runs they describe — the current
+headline numbers are the bench+compare table above.
 
 ## The v2 upgrade — PK index layer, in detail
 
@@ -111,7 +137,10 @@ bulk change; no incremental insert/delete), it indexes only the PK
 column (no secondary indexes), ids must be unique, and everything is
 RAM-resident — there is still no persistence, transaction, or crash-
 recovery story. Beating SQLite's *query latency on these five workloads*
-is not the same as replacing SQLite.
+is not the same as replacing SQLite. *[Updated: the persistence /
+transaction / crash-recovery gap was later closed by L4 (Phase 4) —
+manifest + atomic epoch commits, kill -9 recovery tested 20/20. The
+read-only, PK-only limits of this v2 index itself still stand.]*
 
 ## The v3 changes — the audit's four DO NOW items, implemented
 
@@ -150,7 +179,12 @@ between runs on this shared VM, so compare within the v3 run):
 
 ## What was actually built
 
-One Rust binary (`src/main.rs`, no other source files) that:
+*[Updated: the v1–v3 harness was a single Rust binary (`src/main.rs`).
+The current codebase is the Cargo workspace described under "Status"
+above; the harness lives on as `crates/bench/src/bin/rul-sqlite.rs` and
+still does exactly the three things below.]*
+
+One Rust binary (the harness) that:
 
 1. Generates a deterministic 1M-row dataset (splitmix64, fixed seed) and
    stores it two ways:
@@ -210,7 +244,11 @@ Findings, all verified in code or by experiment:
 3. **No index, no persistence, no transactions, no SQL** — in rul itself.
    In v1, point and range lookups were full scans (Q3/Q4). The v2 upgrade
    adds an index in *our* layer (see "The v2 upgrade" above); rul still
-   has none. Persistence/transactions/SQL remain absent in both versions.
+   has none. Persistence/transactions/SQL remain absent **in rul** in
+   both versions. *[Updated: rul-sqlite's own layers have since added
+   persistence + epoch transactions (L4) and a SQL subset frontend (L3)
+   on top of the same rul kernel — see "Status". The gap in rul itself
+   is unchanged, and is tracked upstream in Discussion #68.]*
 4. **Zone maps are narrow.** From `execute_l1_tile_plan` in rul's engine
    source: the zone map is consulted only when the filtered column is
    **arena 0** and the DAG matches the single-column fast predicated kernel
@@ -327,9 +365,13 @@ all five measured workloads, by ~13× (group-by) to ~300× (full-scan
 aggregate). The fair conclusion stands, sharpened: rul's columnar core is
 genuinely fast; a database is that core *plus* storage, indexes and
 semantics — and the index part, rebuilt from first principles for
-RAM-resident SoA data, is small. SQLite's generality (transactions,
-joins, TEXT, durability, arbitrary SQL, disk-scale data) remains entirely
-out of scope here.
+RAM-resident SoA data, is small. *[Updated: the parity program then
+built scoped forms of the remaining layers — TEXT (L1), inner equi-join
+(L2), a SQL subset (L3), persistence + transactions (L4). SQLite's full
+generality (arbitrary SQL, `.db` file compatibility, out-of-core
+disk-scale data, mature tooling) remains out of scope; the current
+capability matrix is in
+[`docs/feature_matrix_sqlite_2026-12-09.md`](docs/feature_matrix_sqlite_2026-12-09.md).]*
 
 ## Run it yourself
 
@@ -338,6 +380,9 @@ export RUSTFLAGS="-C target-cpu=native"
 cargo build --release
 ./target/release/rul-sqlite        # generates data/ on first run, then benches
 # RULITE_N=100000 ./target/release/rul-sqlite   # smaller dataset
+
+# the full competitor comparison (rul-sqlite vs SQLite vs DuckDB vs Polars):
+python3 scripts/bench_compare/run_bench_compare.py
 ```
 
 First run inserts 2M rows into SQLite (~1.4 s here) and writes the column
@@ -347,11 +392,24 @@ SQLite — a clean run is itself the correctness proof.
 ## Layout
 
 ```
-src/main.rs                     everything: data gen, frame decode, rul
-                                program builder, SQLite setup, bench driver
-docs/bench_results_2026-12-09.md     raw harness output of the v1 run
-docs/bench_results_2026-12-09_v2.md  raw harness output of the v2 run
-docs/bench_results_2026-12-09_v3.md  raw harness output of the v3 run (audit DO NOW items)
+crates/                         the rulite workspace (see "Status"):
+  frames/      typed 16-byte query frames + codec (canonical API)
+  columns/     SoA f64 columns, dictionary TEXT, F1 codecs, vector columns
+  index/       PK sorted-array index, zone maps, bloom filters, FTS,
+               exact NearestK vector search
+  kernels/     glue kernels: group-by, hash join, filter aggregates,
+               approximate aggregates (HLL / quantile sketch)
+  rul-adapter/ the only native crate that depends on rul (Tier-2 wrappers,
+               plan cache)
+  engine/      thin facade over the crates above
+  store/       L4 persistence: manifest + crash-safe epoch commits
+  sql/         L3 SQL subset frontend (sqlparser-rs → frames)
+  interchange/ F7 CSV/JSONL ingest, Arrow IPC, Parquet
+  bench/       harness binaries (the only crate with rusqlite)
+wasm/                           standalone WASM crate (rul-sqlite-wasm)
+docs/bench_compare_*.md         generated competitor comparisons (current
+                                headline evidence — see benchmark_protocol.md)
+docs/bench_results_2026-12-09*.md  raw harness outputs of the v1/v2/v3 runs
 docs/perf_audit_2026-12-09.md        per-component performance audit
 data/                           generated at runtime (gitignored)
 ```
