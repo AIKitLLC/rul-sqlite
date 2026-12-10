@@ -3,8 +3,8 @@
 //! Usage: cargo run --release --example grouped_bench -- <dir>
 use std::time::Instant;
 
-use rulite_codegraph::rul_host::{build_report_rul, build_report_rul_grouped, RulHost};
 use rulite_codegraph::ingest_dir;
+use rulite_codegraph::rul_host::{build_report_rul, build_report_rul_grouped, RulHost};
 
 fn median(mut xs: Vec<f64>) -> f64 {
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap());

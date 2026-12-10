@@ -19,19 +19,18 @@ pub use rulite_columns::{
     gen_columns, gen_dataset, gen_join_dataset, gen_text_dataset, read_col, write_col,
     ClusteredDataset, Dataset, Dictionary, JoinDataset, SplitMix64, TextColumn, TextDataset, SEED,
 };
-pub use rulite_index::PkIndex;
-pub use rulite_store::{ColKind, Column, ColumnBatch, ColumnDef, ForeignKey, Reader as StoreReader, Store, TableData};
-pub use rulite_frames::{Agg, Frame, Pred, Query, COL_CITY, COL_STATUS};
-pub use rulite_index::{build_code_index, build_pk_index, CodeIndex};
-pub use rulite_index::{tokenize as fts_tokenize, FtsIndex, MatchMode, TextMatch};
 pub use rulite_columns::{VectorColumn, VectorError};
-pub use rulite_index::{nearest_k, HnswIndex, HnswParams, IvfIndex, IvfParams, NearestK, Neighbor, VectorMetric};
+pub use rulite_frames::{Agg, Frame, Pred, Query, COL_CITY, COL_STATUS};
+pub use rulite_index::PkIndex;
+pub use rulite_index::{build_code_index, build_pk_index, CodeIndex};
 pub use rulite_index::{
     exists_via_bloom, filter_agg_pruned, ColumnPruning, ColumnZoneMap, ExistenceResult, PrunePred,
     PruneStats, SparsePkIndex, TablePruning, TableZoneMaps, TileBloom,
 };
-pub use rulite_kernels::{categories_u8, group_by_parallel, group_by_single_pass};
-pub use rulite_kernels::{cmp_eq, cmp_ge, cmp_gt, cmp_le, cmp_lt, select_indices, PredSpec};
+pub use rulite_index::{
+    nearest_k, HnswIndex, HnswParams, IvfIndex, IvfParams, NearestK, Neighbor, VectorMetric,
+};
+pub use rulite_index::{tokenize as fts_tokenize, FtsIndex, MatchMode, TextMatch};
 pub use rulite_kernels::{
     agg_over_indices, avg as kernel_avg, count_distinct, filter_agg_in, filter_agg_multi,
     gather_f64, group_by_codes, group_by_multi, hash_join_pairs, min_max, AggSet, JoinPairs,
@@ -40,10 +39,15 @@ pub use rulite_kernels::{
     approx_count_distinct, approx_quantile, HyperLogLog, QuantileSketch, HLL_STATE_BYTES,
     TDIGEST_MAX_STATE_BYTES,
 };
+pub use rulite_kernels::{categories_u8, group_by_parallel, group_by_single_pass};
+pub use rulite_kernels::{cmp_eq, cmp_ge, cmp_gt, cmp_le, cmp_lt, select_indices, PredSpec};
 pub use rulite_rul::{
     assemble_rul, build_program, build_zone_map, check_cap_none, frame_hash, mc_allowed,
     program_size_bytes, program_to_rls, run_assembled, run_scalar, run_scalar_report,
     run_scalar_zm, verify_program, ArenaZoneMap, PlanCache, PlanKey, RulProgram,
+};
+pub use rulite_store::{
+    ColKind, Column, ColumnBatch, ColumnDef, ForeignKey, Reader as StoreReader, Store, TableData,
 };
 
 /// Column slices in the query's arena order (see `rulite_frames::layout`).
@@ -91,7 +95,13 @@ impl Engine {
     /// Build the engine (and its one-time PK index) over a dataset.
     pub fn new(ds: Dataset) -> Engine {
         let pk = rulite_index::build_pk_index(&ds);
-        Engine { ds, pk, cache: std::cell::RefCell::new(PlanCache::new()), schema_epoch: 0, dataset_version: 0 }
+        Engine {
+            ds,
+            pk,
+            cache: std::cell::RefCell::new(PlanCache::new()),
+            schema_epoch: 0,
+            dataset_version: 0,
+        }
     }
 
     pub fn dataset(&self) -> &Dataset {
@@ -154,7 +164,11 @@ impl Engine {
 
     /// Translate a query into rul program(s) sized for `n` rows — e.g.
     /// the slice a PK-index range lookup lands on.
-    pub fn prepare_sized(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Option<RulProgram>) {
+    pub fn prepare_sized(
+        n: usize,
+        q: &Query,
+        mc: bool,
+    ) -> (Option<RulProgram>, Option<RulProgram>) {
         build_program(n, q, mc)
     }
 
@@ -180,7 +194,9 @@ impl Engine {
             schema_epoch: self.schema_epoch,
             dataset_version: self.dataset_version,
         };
-        self.cache.borrow_mut().get_or_build(key, || build_program(n, q, mc))
+        self.cache
+            .borrow_mut()
+            .get_or_build(key, || build_program(n, q, mc))
     }
 
     // -- Phase 1 executions (SQLite semantics: empty selection → None
@@ -222,14 +238,20 @@ impl Engine {
         };
         let (sum_p, cnt_p) = self.prepare_cached(q, false);
         let inp = self.inputs(q, None);
-        let cnt = run_scalar(&cnt_p.expect("reduce shapes always build a count program"), &inp);
+        let cnt = run_scalar(
+            &cnt_p.expect("reduce shapes always build a count program"),
+            &inp,
+        );
         if agg == Agg::Count {
             return Some(cnt);
         }
         if cnt == 0.0 {
             return None;
         }
-        let primary = run_scalar(&sum_p.expect("non-count reduce shapes build a primary program"), &inp);
+        let primary = run_scalar(
+            &sum_p.expect("non-count reduce shapes build a primary program"),
+            &inp,
+        );
         match agg {
             Agg::Sum | Agg::Min | Agg::Max => Some(primary),
             Agg::Avg => Some(primary / cnt),
@@ -318,7 +340,11 @@ impl Engine {
     }
 
     /// Arena-ordered column slices for a query (see [`inputs_for`]).
-    pub fn inputs<'a>(&'a self, q: &Query, clustered: Option<&'a ClusteredDataset>) -> Vec<&'a [f64]> {
+    pub fn inputs<'a>(
+        &'a self,
+        q: &Query,
+        clustered: Option<&'a ClusteredDataset>,
+    ) -> Vec<&'a [f64]> {
         inputs_for(q, &self.ds, clustered)
     }
 
@@ -385,7 +411,12 @@ impl TextEngine {
     pub fn new(tds: TextDataset) -> TextEngine {
         let city_index = build_code_index(&tds.city.codes);
         let status_index = build_code_index(&tds.status.codes);
-        TextEngine { tds, city_index, status_index, cache: std::cell::RefCell::new(PlanCache::new()) }
+        TextEngine {
+            tds,
+            city_index,
+            status_index,
+            cache: std::cell::RefCell::new(PlanCache::new()),
+        }
     }
 
     pub fn text_dataset(&self) -> &TextDataset {
@@ -432,7 +463,9 @@ impl TextEngine {
             schema_epoch: 0,
             dataset_version: 0,
         };
-        self.cache.borrow_mut().get_or_build(key, || build_program(self.tds.base.n, q, false))
+        self.cache
+            .borrow_mut()
+            .get_or_build(key, || build_program(self.tds.base.n, q, false))
     }
 
     /// `text_col = value` feeding one aggregate over amount, through
@@ -444,17 +477,27 @@ impl TextEngine {
         let Some(code) = col.code_of(value) else {
             return if agg == Agg::Count { Some(0.0) } else { None };
         };
-        let q = Query::TextEqAgg { text_col, code: code as f64, agg };
+        let q = Query::TextEqAgg {
+            text_col,
+            code: code as f64,
+            agg,
+        };
         let (sum_p, cnt_p) = self.prepare_cached(&q);
         let inp = self.inputs(&q);
-        let cnt = run_scalar(&cnt_p.expect("text-eq shapes always build a count program"), &inp);
+        let cnt = run_scalar(
+            &cnt_p.expect("text-eq shapes always build a count program"),
+            &inp,
+        );
         if agg == Agg::Count {
             return Some(cnt);
         }
         if cnt == 0.0 {
             return None;
         }
-        let primary = run_scalar(&sum_p.expect("non-count text-eq shapes build a primary program"), &inp);
+        let primary = run_scalar(
+            &sum_p.expect("non-count text-eq shapes build a primary program"),
+            &inp,
+        );
         match agg {
             Agg::Sum | Agg::Min | Agg::Max => Some(primary),
             Agg::Avg => Some(primary / cnt),
@@ -468,9 +511,18 @@ impl TextEngine {
     pub fn text_eq_agg_glue(&self, text_col: usize, value: &str) -> AggSet {
         let col = self.text_column(text_col);
         let Some(code) = col.code_of(value) else {
-            return AggSet { count: 0, sum: 0.0, min: None, max: None };
+            return AggSet {
+                count: 0,
+                sum: 0.0,
+                min: None,
+                max: None,
+            };
         };
-        let spec = rulite_kernels::PredSpec { col: &col.codes, cmp: rulite_kernels::cmp_eq, thr: code as f64 };
+        let spec = rulite_kernels::PredSpec {
+            col: &col.codes,
+            cmp: rulite_kernels::cmp_eq,
+            thr: code as f64,
+        };
         filter_agg_multi(&[spec], &self.tds.base.amount)
     }
 
@@ -479,12 +531,17 @@ impl TextEngine {
     /// and are silently dropped, exactly as in SQLite.
     pub fn text_in_agg(&self, text_col: usize, values: &[&str], agg: Agg) -> Option<f64> {
         let col = self.text_column(text_col);
-        let set: std::collections::HashSet<u32> = values.iter().filter_map(|v| col.code_of(v)).collect();
+        let set: std::collections::HashSet<u32> =
+            values.iter().filter_map(|v| col.code_of(v)).collect();
         let got = filter_agg_in(&col.codes, &set, &self.tds.base.amount);
         match agg {
             Agg::Count => Some(got.count as f64),
             Agg::Sum => {
-                if got.count == 0 { None } else { Some(got.sum) }
+                if got.count == 0 {
+                    None
+                } else {
+                    Some(got.sum)
+                }
             }
             Agg::Min => got.min,
             Agg::Max => got.max,
@@ -499,7 +556,16 @@ impl TextEngine {
         let col = self.text_column(text_col);
         let mut rows: Vec<(String, i64, f64)> = group_by_codes(&col.codes, &self.tds.base.amount)
             .into_iter()
-            .map(|(code, cnt, sum)| (col.dict.value(code).expect("group code in dictionary").to_string(), cnt, sum))
+            .map(|(code, cnt, sum)| {
+                (
+                    col.dict
+                        .value(code)
+                        .expect("group code in dictionary")
+                        .to_string(),
+                    cnt,
+                    sum,
+                )
+            })
             .collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         rows
@@ -527,7 +593,8 @@ impl TextEngine {
     /// codes), from the code index — range access over the code
     /// column through the existing index layer.
     pub fn text_code_range(&self, text_col: usize, lo: u32, hi: u32) -> &[usize] {
-        self.code_index(text_col).rows_in_code_range(lo as f64, hi as f64)
+        self.code_index(text_col)
+            .rows_in_code_range(lo as f64, hi as f64)
     }
 
     // -- F9 — full-text search (issue #12). The index is built over
@@ -564,14 +631,24 @@ impl TextEngine {
 
     /// LIKE is out of L1 scope (roadmap): patterns need substring
     /// semantics that fixed-width codes cannot express.
-    pub fn text_like_agg(&self, _text_col: usize, _pattern: &str, _agg: Agg) -> Result<Option<f64>, TextError> {
+    pub fn text_like_agg(
+        &self,
+        _text_col: usize,
+        _pattern: &str,
+        _agg: Agg,
+    ) -> Result<Option<f64>, TextError> {
         Err(TextError::Unsupported(
             "LIKE pattern matching on TEXT columns (needs substring semantics; see roadmap F9/L1 scope)".to_string(),
         ))
     }
 
     /// Substring search (`instr(col, x) > 0`) is out of L1 scope.
-    pub fn text_substring_agg(&self, _text_col: usize, _needle: &str, _agg: Agg) -> Result<Option<f64>, TextError> {
+    pub fn text_substring_agg(
+        &self,
+        _text_col: usize,
+        _needle: &str,
+        _agg: Agg,
+    ) -> Result<Option<f64>, TextError> {
         Err(TextError::Unsupported(
             "substring search on TEXT columns (out of L1 scope: fixed-width dictionary codes carry no substring structure)".to_string(),
         ))
@@ -580,9 +657,15 @@ impl TextEngine {
     /// Case-insensitive comparison is out of L1 scope: dictionary
     /// codes are exact-string codes; folding case would need a
     /// separate collation dictionary.
-    pub fn text_ilike_agg(&self, _text_col: usize, _value: &str, _agg: Agg) -> Result<Option<f64>, TextError> {
+    pub fn text_ilike_agg(
+        &self,
+        _text_col: usize,
+        _value: &str,
+        _agg: Agg,
+    ) -> Result<Option<f64>, TextError> {
         Err(TextError::Unsupported(
-            "case-insensitive TEXT comparison (dictionary codes are exact; no collation in L1)".to_string(),
+            "case-insensitive TEXT comparison (dictionary codes are exact; no collation in L1)"
+                .to_string(),
         ))
     }
 }
@@ -629,7 +712,13 @@ impl VectorEngine {
         metric: VectorMetric,
     ) -> Result<Vec<Neighbor>, VectorError> {
         let sel = rulite_kernels::select_indices(preds, self.col.len());
-        self.nearest_k(&NearestK { vector_col: 0, query, k, metric, filter: Some(sel) })
+        self.nearest_k(&NearestK {
+            vector_col: 0,
+            query,
+            k,
+            metric,
+            filter: Some(sel),
+        })
     }
 }
 
@@ -737,9 +826,18 @@ mod tests {
         let amt = ds.amount.clone();
         let cat = ds.category.clone();
         // MIN/MAX / AVG over the whole column
-        assert_eq!(engine.minmax_all(2, false), amt.iter().copied().reduce(f64::min));
-        assert_eq!(engine.minmax_all(2, true), amt.iter().copied().reduce(f64::max));
-        assert_eq!(engine.avg_all(2), Some(amt.iter().sum::<f64>() / amt.len() as f64));
+        assert_eq!(
+            engine.minmax_all(2, false),
+            amt.iter().copied().reduce(f64::min)
+        );
+        assert_eq!(
+            engine.minmax_all(2, true),
+            amt.iter().copied().reduce(f64::max)
+        );
+        assert_eq!(
+            engine.avg_all(2),
+            Some(amt.iter().sum::<f64>() / amt.len() as f64)
+        );
         // COUNT DISTINCT
         assert_eq!(engine.count_distinct(1), 16);
         let mut uniq = amt.clone();
@@ -761,19 +859,41 @@ mod tests {
             .map(|i| amt[i])
             .collect();
         assert_eq!(engine.filter_reduce(&q(Agg::Count)), Some(sel.len() as f64));
-        assert_eq!(engine.filter_reduce(&q(Agg::Sum)), Some(sel.iter().sum::<f64>()));
-        assert_eq!(engine.filter_reduce(&q(Agg::Min)), sel.iter().copied().reduce(f64::min));
-        assert_eq!(engine.filter_reduce(&q(Agg::Max)), sel.iter().copied().reduce(f64::max));
-        assert_eq!(engine.filter_reduce(&q(Agg::Avg)), Some(sel.iter().sum::<f64>() / sel.len() as f64));
+        assert_eq!(
+            engine.filter_reduce(&q(Agg::Sum)),
+            Some(sel.iter().sum::<f64>())
+        );
+        assert_eq!(
+            engine.filter_reduce(&q(Agg::Min)),
+            sel.iter().copied().reduce(f64::min)
+        );
+        assert_eq!(
+            engine.filter_reduce(&q(Agg::Max)),
+            sel.iter().copied().reduce(f64::max)
+        );
+        assert_eq!(
+            engine.filter_reduce(&q(Agg::Avg)),
+            Some(sel.iter().sum::<f64>() / sel.len() as f64)
+        );
         let glue = engine.filter_agg_glue(&q(Agg::Count));
         assert_eq!(glue.count, sel.len() as i64);
         assert_eq!(glue.sum, sel.iter().sum::<f64>());
         assert_eq!(glue.min, sel.iter().copied().reduce(f64::min));
         assert_eq!(glue.max, sel.iter().copied().reduce(f64::max));
         // empty selection → SQLite NULL semantics (COUNT still 0)
-        let empty = Query::FilterReduce { filter_col: 2, pred: Pred::Gt, thr: 99_999.0, agg: Agg::Sum };
+        let empty = Query::FilterReduce {
+            filter_col: 2,
+            pred: Pred::Gt,
+            thr: 99_999.0,
+            agg: Agg::Sum,
+        };
         assert_eq!(engine.filter_reduce(&empty), None);
-        let empty_c = Query::FilterReduce { filter_col: 2, pred: Pred::Gt, thr: 99_999.0, agg: Agg::Count };
+        let empty_c = Query::FilterReduce {
+            filter_col: 2,
+            pred: Pred::Gt,
+            thr: 99_999.0,
+            agg: Agg::Count,
+        };
         assert_eq!(engine.filter_reduce(&empty_c), Some(0.0));
         // multi-column group-by vs the single-pass kernel on (category)
         let rows = engine.group_by_multi(&[1]);
@@ -803,10 +923,16 @@ mod tests {
         // category: exactly 16 distinct; amount: 10,000 distinct.
         assert_eq!(engine.count_distinct(1), 16);
         let est_cat = engine.approx_count_distinct(1);
-        assert!((est_cat - 16.0).abs() / 16.0 < 0.02, "category approx {est_cat}");
+        assert!(
+            (est_cat - 16.0).abs() / 16.0 < 0.02,
+            "category approx {est_cat}"
+        );
         let exact_amt = engine.count_distinct(2) as f64;
         let est_amt = engine.approx_count_distinct(2);
-        assert!((est_amt - exact_amt).abs() / exact_amt < 0.02, "amount approx {est_amt} vs exact {exact_amt}");
+        assert!(
+            (est_amt - exact_amt).abs() / exact_amt < 0.02,
+            "amount approx {est_amt} vs exact {exact_amt}"
+        );
         // quantile estimates land on real column values near the
         // sorted reference's median / p99 (rank-interval check).
         let mut sorted = engine.dataset().amount.clone();
@@ -816,25 +942,56 @@ mod tests {
             let lo = sorted.partition_point(|&x| x < e) as f64;
             let hi = sorted.partition_point(|&x| x <= e) as f64;
             let target = q * sorted.len() as f64;
-            let dist = if target < lo { lo - target } else if target > hi { target - hi } else { 0.0 };
-            assert!(dist / sorted.len() as f64 <= 0.01, "q={q} rank err {}", dist / sorted.len() as f64);
+            let dist = if target < lo {
+                lo - target
+            } else if target > hi {
+                target - hi
+            } else {
+                0.0
+            };
+            assert!(
+                dist / sorted.len() as f64 <= 0.01,
+                "q={q} rank err {}",
+                dist / sorted.len() as f64
+            );
         }
         // sketch state sizes are the F4 budget numbers.
-        assert_eq!(engine.approx_count_distinct_sketch(2).state_bytes(), HLL_STATE_BYTES);
+        assert_eq!(
+            engine.approx_count_distinct_sketch(2).state_bytes(),
+            HLL_STATE_BYTES
+        );
         assert!(engine.approx_quantile_sketch(2).state_bytes() <= TDIGEST_MAX_STATE_BYTES);
         // the frame shapes build no rul program (glue-only) and the
         // exact shape stays a different query.
         let (p, _) = engine.prepare(&Query::ApproxCountDistinct { col: 2 }, false);
         assert!(p.is_none(), "approx shapes must not build rul programs");
-        assert_ne!(Query::ApproxCountDistinct { col: 2 }, Query::CountDistinct { col: 2 });
+        assert_ne!(
+            Query::ApproxCountDistinct { col: 2 },
+            Query::CountDistinct { col: 2 }
+        );
     }
 
     fn small_text_engine() -> TextEngine {
         // duplicate-heavy status, unicode + empty-string cities
-        let cities: Vec<String> = ["Zürich", "Oslo", "Zürich", "", "Oslo", "Zürich", "Đà Nẵng", ""]
-            .iter().map(|s| s.to_string()).collect();
-        let statuses: Vec<String> = ["paid", "paid", "unpaid", "paid", "paid", "unpaid", "paid", "paid"]
-            .iter().map(|s| s.to_string()).collect();
+        let cities: Vec<String> = [
+            "Zürich",
+            "Oslo",
+            "Zürich",
+            "",
+            "Oslo",
+            "Zürich",
+            "Đà Nẵng",
+            "",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let statuses: Vec<String> = [
+            "paid", "paid", "unpaid", "paid", "paid", "unpaid", "paid", "paid",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         let n = cities.len();
         let base = Dataset {
             n,
@@ -855,16 +1012,20 @@ mod tests {
         let e = small_text_engine();
         // equality aggregates, rul path and glue path agree
         for agg in [Agg::Count, Agg::Sum, Agg::Min, Agg::Max, Agg::Avg] {
-            assert_eq!(e.text_eq_agg(COL_CITY, "Zürich", agg), {
-                let sel = [100.0, 300.0, 600.0];
-                match agg {
-                    Agg::Count => Some(3.0),
-                    Agg::Sum => Some(sel.iter().sum()),
-                    Agg::Min => Some(100.0),
-                    Agg::Max => Some(600.0),
-                    Agg::Avg => Some(sel.iter().sum::<f64>() / 3.0),
-                }
-            }, "agg {agg:?}");
+            assert_eq!(
+                e.text_eq_agg(COL_CITY, "Zürich", agg),
+                {
+                    let sel = [100.0, 300.0, 600.0];
+                    match agg {
+                        Agg::Count => Some(3.0),
+                        Agg::Sum => Some(sel.iter().sum()),
+                        Agg::Min => Some(100.0),
+                        Agg::Max => Some(600.0),
+                        Agg::Avg => Some(sel.iter().sum::<f64>() / 3.0),
+                    }
+                },
+                "agg {agg:?}"
+            );
         }
         let glue = e.text_eq_agg_glue(COL_CITY, "Zürich");
         assert_eq!((glue.count, glue.sum), (3, 1000.0));
@@ -878,8 +1039,14 @@ mod tests {
         assert_eq!(e.text_point(COL_CITY, "Atlantis"), None);
         assert!(e.text_rows(COL_CITY, "Atlantis").is_empty());
         // IN: mixes present + absent values; absent match nothing
-        assert_eq!(e.text_in_agg(COL_CITY, &["Oslo", "Atlantis"], Agg::Count), Some(2.0));
-        assert_eq!(e.text_in_agg(COL_CITY, &["Oslo", "Đà Nẵng"], Agg::Sum), Some(1400.0));
+        assert_eq!(
+            e.text_in_agg(COL_CITY, &["Oslo", "Atlantis"], Agg::Count),
+            Some(2.0)
+        );
+        assert_eq!(
+            e.text_in_agg(COL_CITY, &["Oslo", "Đà Nẵng"], Agg::Sum),
+            Some(1400.0)
+        );
         assert_eq!(e.text_in_agg(COL_CITY, &[], Agg::Count), Some(0.0));
         assert_eq!(e.text_in_agg(COL_CITY, &[], Agg::Sum), None);
         assert_eq!(e.text_in_agg(COL_STATUS, &["paid"], Agg::Count), Some(6.0));
@@ -902,7 +1069,9 @@ mod tests {
         // (paid=0, unpaid=1); range [0,1) = paid rows only
         let paid_rows = e.text_code_range(COL_STATUS, 0, 1);
         assert_eq!(paid_rows.len(), 6);
-        assert!(paid_rows.iter().all(|&r| e.text_dataset().status.value_at(r) == "paid"));
+        assert!(paid_rows
+            .iter()
+            .all(|&r| e.text_dataset().status.value_at(r) == "paid"));
     }
 
     #[test]
@@ -915,7 +1084,9 @@ mod tests {
             e.text_ilike_agg(COL_CITY, "zürich", Agg::Count),
         ] {
             match r {
-                Err(TextError::Unsupported(msg)) => assert!(msg.contains("L1") || msg.contains("scope") || msg.contains("collation")),
+                Err(TextError::Unsupported(msg)) => assert!(
+                    msg.contains("L1") || msg.contains("scope") || msg.contains("collation")
+                ),
                 other => panic!("expected Unsupported, got {other:?}"),
             }
         }
@@ -931,19 +1102,31 @@ mod tests {
         assert_eq!(pairs.len(), 20_000);
         assert!(!pairs.build_on_left, "dim (20 rows) is the build side");
         for i in 0..pairs.len() {
-            assert_eq!(j.events.category[pairs.left[i] as usize], j.dim_key[pairs.right[i] as usize]);
+            assert_eq!(
+                j.events.category[pairs.left[i] as usize],
+                j.dim_key[pairs.right[i] as usize]
+            );
         }
         let agg_amt = e.join_agg_left(&pairs, &j.events.amount);
         assert_eq!(agg_amt.count, 20_000);
         assert_eq!(agg_amt.sum, j.events.amount.iter().sum::<f64>());
         let agg_bonus = e.join_agg_right(&pairs, &j.dim_bonus);
-        let want_bonus: f64 = j.events.category.iter().map(|&c| j.dim_bonus[c as usize]).sum();
+        let want_bonus: f64 = j
+            .events
+            .category
+            .iter()
+            .map(|&c| j.dim_bonus[c as usize])
+            .sum();
         assert_eq!(agg_bonus.sum, want_bonus);
         // GROUP BY from the dim side (tier) and from the events side (category)
         let by_tier = e.join_group_by(&pairs, ((&j.dim_tier), false), ((&j.events.amount), true));
         assert_eq!(by_tier.len(), 4);
         assert_eq!(by_tier.iter().map(|r| r.1).sum::<i64>(), 20_000);
-        let by_cat = e.join_group_by(&pairs, ((&j.events.category), true), ((&j.events.amount), true));
+        let by_cat = e.join_group_by(
+            &pairs,
+            ((&j.events.category), true),
+            ((&j.events.amount), true),
+        );
         assert_eq!(by_cat.len(), 16);
         // fan-out join vs brute-force count
         let fpairs = e.events_facts_join();
@@ -953,7 +1136,10 @@ mod tests {
             .map(|&b| j.fact_key.iter().filter(|&&k| k == b).count())
             .sum();
         assert_eq!(fpairs.len(), brute);
-        assert!(fpairs.len() > j.fact_key.len(), "duplicate keys on both sides must fan out beyond the fact row count");
+        assert!(
+            fpairs.len() > j.fact_key.len(),
+            "duplicate keys on both sides must fan out beyond the fact row count"
+        );
         let fagg = e.join_agg_right(&fpairs, &j.fact_score);
         assert_eq!(fagg.count, brute as i64);
     }
@@ -965,32 +1151,73 @@ mod tests {
         let n = 4_000usize;
         let col = gen_embeddings(n, 64, rulite_columns::EMBED_SEED);
         let ve = VectorEngine::new(col.clone());
-        let query = gen_embeddings(1, 64, rulite_columns::EMBED_SEED ^ 0x51EED).row(0).to_vec();
+        let query = gen_embeddings(1, 64, rulite_columns::EMBED_SEED ^ 0x51EED)
+            .row(0)
+            .to_vec();
         // unfiltered exact search matches the index crate directly
-        let frame = NearestK { vector_col: 0, query: query.clone(), k: 10, metric: VectorMetric::L2Squared, filter: None };
-        assert_eq!(ve.nearest_k(&frame).unwrap(), nearest_k(&col, &frame).unwrap());
+        let frame = NearestK {
+            vector_col: 0,
+            query: query.clone(),
+            k: 10,
+            metric: VectorMetric::L2Squared,
+            filter: None,
+        };
+        assert_eq!(
+            ve.nearest_k(&frame).unwrap(),
+            nearest_k(&col, &frame).unwrap()
+        );
         // filter-then-search via the predicate path: category == 7
         let category: Vec<f64> = (0..n).map(|i| (i % 16) as f64).collect();
-        let spec = rulite_kernels::PredSpec { col: &category, cmp: rulite_kernels::cmp_eq, thr: 7.0 };
-        let got = ve.nearest_k_filtered(&[spec], query.clone(), 10, VectorMetric::Cosine).unwrap();
+        let spec = rulite_kernels::PredSpec {
+            col: &category,
+            cmp: rulite_kernels::cmp_eq,
+            thr: 7.0,
+        };
+        let got = ve
+            .nearest_k_filtered(&[spec], query.clone(), 10, VectorMetric::Cosine)
+            .unwrap();
         assert_eq!(got.len(), 10);
-        assert!(got.iter().all(|nb| nb.row % 16 == 7), "filtered results must be category-7 rows only");
+        assert!(
+            got.iter().all(|nb| nb.row % 16 == 7),
+            "filtered results must be category-7 rows only"
+        );
         // and it equals a direct filtered frame over the same selection
         let sel = rulite_kernels::select_indices(&[spec], n);
         let direct = ve
-            .nearest_k(&NearestK { vector_col: 0, query, k: 10, metric: VectorMetric::Cosine, filter: Some(sel) })
+            .nearest_k(&NearestK {
+                vector_col: 0,
+                query,
+                k: 10,
+                metric: VectorMetric::Cosine,
+                filter: Some(sel),
+            })
             .unwrap();
         assert_eq!(got, direct);
         // dimension mismatch is a hard error through the facade too
-        let bad = NearestK { vector_col: 0, query: vec![0.0; 3], k: 1, metric: VectorMetric::L2Squared, filter: None };
-        assert!(matches!(ve.nearest_k(&bad), Err(VectorError::DimMismatch { expected: 64, got: 3 })));
+        let bad = NearestK {
+            vector_col: 0,
+            query: vec![0.0; 3],
+            k: 1,
+            metric: VectorMetric::L2Squared,
+            filter: None,
+        };
+        assert!(matches!(
+            ve.nearest_k(&bad),
+            Err(VectorError::DimMismatch {
+                expected: 64,
+                got: 3
+            })
+        ));
     }
 
     #[test]
     fn inputs_for_respects_layout_and_clustered() {
         let ds = gen_dataset(100);
         let cl = ds.clustered();
-        let q = Query::GroupAgg { group: 0.0, count: false };
+        let q = Query::GroupAgg {
+            group: 0.0,
+            count: false,
+        };
         let base = inputs_for(&q, &ds, None);
         assert_eq!(base.len(), 2);
         assert_eq!(base[0], &ds.category[..]);

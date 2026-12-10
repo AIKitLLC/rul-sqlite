@@ -61,10 +61,44 @@ fn collect_ts_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
 
 /// Words that look call-shaped but are not calls in TS.
 const NOT_CALLS: &[&str] = &[
-    "if", "while", "for", "switch", "catch", "return", "function", "typeof", "instanceof",
-    "new", "delete", "void", "in", "of", "await", "yield", "throw", "case", "super", "this",
-    "console", "require", "parseInt", "parseFloat", "isNaN", "isFinite", "String", "Number",
-    "Boolean", "Array", "Object", "Promise", "Error", "Date", "Math", "JSON", "Set", "Map",
+    "if",
+    "while",
+    "for",
+    "switch",
+    "catch",
+    "return",
+    "function",
+    "typeof",
+    "instanceof",
+    "new",
+    "delete",
+    "void",
+    "in",
+    "of",
+    "await",
+    "yield",
+    "throw",
+    "case",
+    "super",
+    "this",
+    "console",
+    "require",
+    "parseInt",
+    "parseFloat",
+    "isNaN",
+    "isFinite",
+    "String",
+    "Number",
+    "Boolean",
+    "Array",
+    "Object",
+    "Promise",
+    "Error",
+    "Date",
+    "Math",
+    "JSON",
+    "Set",
+    "Map",
 ];
 
 /// Identifiers used as calls on a line: `name(` or `.name(`,
@@ -157,7 +191,8 @@ pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
     let mut pending_extends: Vec<(NodeKey, String)> = Vec::new();
 
     let ensure = |raw: &mut BTreeMap<NodeKey, RawNode>, key: NodeKey| {
-        raw.entry(key).or_insert_with(|| RawNode { tokens: Vec::new() });
+        raw.entry(key)
+            .or_insert_with(|| RawNode { tokens: Vec::new() });
     };
 
     for file in &files {
@@ -267,7 +302,7 @@ pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
             if let Some(key) = declared.clone() {
                 ensure(&mut raw, key.clone());
                 if let Some(node) = raw.get_mut(&key) {
-                    node.tokens.extend(pending_doc.drain(..));
+                    node.tokens.append(&mut pending_doc);
                     node.tokens.extend(tokenize(&key.2));
                 }
                 if opens > closes {
@@ -312,9 +347,14 @@ pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
     // order (raw is a BTreeMap — iteration is key order).
     let mut extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)> = Vec::new();
     for (src, parent) in &pending_extends {
-        let cands: Vec<&NodeKey> =
-            raw.keys().filter(|k| k.1 == NodeKind::Type && k.2 == *parent).collect();
-        let dst = cands.iter().find(|k| k.0 == src.0).or_else(|| cands.first());
+        let cands: Vec<&NodeKey> = raw
+            .keys()
+            .filter(|k| k.1 == NodeKind::Type && k.2 == *parent)
+            .collect();
+        let dst = cands
+            .iter()
+            .find(|k| k.0 == src.0)
+            .or_else(|| cands.first());
         if let Some(dst) = dst {
             if *dst != src {
                 extra_edges.push((src.clone(), EdgeKind::Inherits, (*dst).clone()));
@@ -322,7 +362,12 @@ pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
         }
     }
 
-    Ok(assemble_graph(raw, pending_calls, pending_imports, extra_edges))
+    Ok(assemble_graph(
+        raw,
+        pending_calls,
+        pending_imports,
+        extra_edges,
+    ))
 }
 
 #[cfg(test)]
@@ -395,18 +440,41 @@ export const runAll = (): string => {
 
         assert!(g.node_count() > 0);
         let names: Vec<&str> = (0..g.node_count() as u32).map(|i| g.name_of(i)).collect();
-        for want in ["greetWorld", "formatGreeting", "Greeter", "BaseGreeter", "Speaker", "runAll"]
-        {
+        for want in [
+            "greetWorld",
+            "formatGreeting",
+            "Greeter",
+            "BaseGreeter",
+            "Speaker",
+            "runAll",
+        ] {
             assert!(names.contains(&want), "missing node {want}: {names:?}");
         }
-        let greeter = (0..g.node_count() as u32).find(|&i| g.name_of(i) == "Greeter").unwrap();
+        let greeter = (0..g.node_count() as u32)
+            .find(|&i| g.name_of(i) == "Greeter")
+            .unwrap();
         assert_eq!(g.kind_of(greeter), NodeKind::Type);
 
-        assert!(has_edge(&g, "greetWorld", EdgeKind::Calls, "formatGreeting"), "call edge");
-        assert!(has_edge(&g, "Greeter", EdgeKind::Inherits, "BaseGreeter"), "extends edge");
-        assert!(has_edge(&g, "Greeter", EdgeKind::Inherits, "Speaker"), "implements edge");
-        assert!(has_edge(&g, "b.ts", EdgeKind::Imports, "greetWorld"), "import edge");
-        assert!(has_edge(&g, "runAll", EdgeKind::Calls, "greetWorld"), "arrow fn call edge");
+        assert!(
+            has_edge(&g, "greetWorld", EdgeKind::Calls, "formatGreeting"),
+            "call edge"
+        );
+        assert!(
+            has_edge(&g, "Greeter", EdgeKind::Inherits, "BaseGreeter"),
+            "extends edge"
+        );
+        assert!(
+            has_edge(&g, "Greeter", EdgeKind::Inherits, "Speaker"),
+            "implements edge"
+        );
+        assert!(
+            has_edge(&g, "b.ts", EdgeKind::Imports, "greetWorld"),
+            "import edge"
+        );
+        assert!(
+            has_edge(&g, "runAll", EdgeKind::Calls, "greetWorld"),
+            "arrow fn call edge"
+        );
 
         // The shared assembly gives the graph the full report
         // machinery: a report builds and is deterministic.

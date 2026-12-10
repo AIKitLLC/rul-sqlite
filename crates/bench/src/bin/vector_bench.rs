@@ -44,10 +44,17 @@ fn reference(col: &VectorColumn, query: &[f32], metric: VectorMetric, k: usize) 
                         na += (row[i] as f64) * (row[i] as f64);
                         nb += (query[i] as f64) * (query[i] as f64);
                     }
-                    if na == 0.0 || nb == 0.0 { 1.0 } else { 1.0 - dot / (na.sqrt() * nb.sqrt()) }
+                    if na == 0.0 || nb == 0.0 {
+                        1.0
+                    } else {
+                        1.0 - dot / (na.sqrt() * nb.sqrt())
+                    }
                 }
             };
-            Neighbor { row: r, distance: d }
+            Neighbor {
+                row: r,
+                distance: d,
+            }
         })
         .collect();
     scored.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
@@ -55,8 +62,20 @@ fn reference(col: &VectorColumn, query: &[f32], metric: VectorMetric, k: usize) 
     scored
 }
 
-fn median_qps(col: &VectorColumn, query: &[f32], metric: VectorMetric, k: usize, iters: usize) -> f64 {
-    let frame = NearestK { vector_col: 0, query: query.to_vec(), k, metric, filter: None };
+fn median_qps(
+    col: &VectorColumn,
+    query: &[f32],
+    metric: VectorMetric,
+    k: usize,
+    iters: usize,
+) -> f64 {
+    let frame = NearestK {
+        vector_col: 0,
+        query: query.to_vec(),
+        k,
+        metric,
+        filter: None,
+    };
     let mut times = Vec::new();
     for _ in 0..iters {
         let t = Instant::now();
@@ -82,10 +101,20 @@ fn main() {
     // ---- full scale: 1M x 128 ----
     let t = Instant::now();
     let col = gen_embeddings(1_000_000, 128, EMBED_SEED);
-    println!("generated 1M x 128 in {:.1} ms ({} bytes f32)", t.elapsed().as_secs_f64() * 1e3, col.as_slice().len() * 4);
+    println!(
+        "generated 1M x 128 in {:.1} ms ({} bytes f32)",
+        t.elapsed().as_secs_f64() * 1e3,
+        col.as_slice().len() * 4
+    );
 
     for metric in [VectorMetric::L2Squared, VectorMetric::Cosine] {
-        let frame = NearestK { vector_col: 0, query: query.clone(), k: 10, metric, filter: None };
+        let frame = NearestK {
+            vector_col: 0,
+            query: query.clone(),
+            k: 10,
+            metric,
+            filter: None,
+        };
         let got = nearest_k(&col, &frame).unwrap();
         let want = reference(&col, &query, metric, 10);
         assert_eq!(got, want, "FULL-SCALE EXACTNESS FAILURE metric {metric:?}");
@@ -96,7 +125,13 @@ fn main() {
     let qps_cos = median_qps(&col, &query, VectorMetric::Cosine, 10, 21);
     // filtered: predicate-style selection id % 16 == 7 (62,500 rows)
     let sel: Vec<u32> = (0..1_000_000u32).filter(|r| r % 16 == 7).collect();
-    let frame = NearestK { vector_col: 0, query: query.clone(), k: 10, metric: VectorMetric::L2Squared, filter: Some(sel) };
+    let frame = NearestK {
+        vector_col: 0,
+        query: query.clone(),
+        k: 10,
+        metric: VectorMetric::L2Squared,
+        filter: Some(sel),
+    };
     let t = Instant::now();
     let mut times = Vec::new();
     for _ in 0..21 {
@@ -121,7 +156,10 @@ fn main() {
     println!("| exact Cosine k=10 throughput @1M | {qps_cos:.2} queries/s (median of 21) |");
     println!("| exact L2Squared k=10 filtered (id%16==7, 62,500 candidates) @1M | {qps_filt:.2} queries/s (median of 21) |");
     println!("| exact L2Squared k=10 throughput @100k | {qps_100k:.2} queries/s (median of 21) |");
-    println!("| ANN bar (roadmap) | recall@10 >= 0.95 at >= {:.2} queries/s (5x the @1M L2 number) |", qps_l2 * 5.0);
+    println!(
+        "| ANN bar (roadmap) | recall@10 >= 0.95 at >= {:.2} queries/s (5x the @1M L2 number) |",
+        qps_l2 * 5.0
+    );
 }
 
 // ================= IVF mode (issue #34) =================
@@ -141,7 +179,12 @@ fn ivf_main() {
         let t = Instant::now();
         let idx = IvfIndex::build(
             &col,
-            IvfParams { nlist, seed: 0x1BF0_5EED, max_iters: 20, train_sample: 30_000 },
+            IvfParams {
+                nlist,
+                seed: 0x1BF0_5EED,
+                max_iters: 20,
+                train_sample: 30_000,
+            },
         )
         .unwrap();
         let build_s = t.elapsed().as_secs_f64();
@@ -168,7 +211,7 @@ fn ivf_main() {
 
         for nprobe in [1usize, 4, 16, 64] {
             let mut hits = 0usize;
-            for i in 0..32 {
+            for (i, exact_q) in exact.iter().enumerate().take(32) {
                 let q = NearestK {
                     vector_col: 0,
                     query: queries.row(i).to_vec(),
@@ -178,7 +221,7 @@ fn ivf_main() {
                 };
                 let ann = idx.search(&col, &q, nprobe).unwrap();
                 let want: std::collections::HashSet<u32> =
-                    exact[i].iter().map(|nb| nb.row).collect();
+                    exact_q.iter().map(|nb| nb.row).collect();
                 hits += ann.iter().filter(|nb| want.contains(&nb.row)).count();
             }
             let recall = hits as f64 / (32.0 * 10.0);
@@ -218,7 +261,10 @@ fn ivf_main() {
             let wset: std::collections::HashSet<u32> = want.iter().map(|nb| nb.row).collect();
             hits += ann.iter().filter(|nb| wset.contains(&nb.row)).count();
         }
-        println!("filtered (id%16==7) nprobe 16: recall@10 {:.3}", hits as f64 / 80.0);
+        println!(
+            "filtered (id%16==7) nprobe 16: recall@10 {:.3}",
+            hits as f64 / 80.0
+        );
     }
 }
 
@@ -237,7 +283,12 @@ fn hnsw_main() {
     let t = Instant::now();
     let idx = HnswIndex::build(
         &col,
-        HnswParams { m: 16, ef_construction: 200, seed: 0x4E57_5EED, metric: VectorMetric::L2Squared },
+        HnswParams {
+            m: 16,
+            ef_construction: 200,
+            seed: 0x4E57_5EED,
+            metric: VectorMetric::L2Squared,
+        },
     )
     .unwrap();
     let build_s = t.elapsed().as_secs_f64();
@@ -247,24 +298,45 @@ fn hnsw_main() {
         .map(|i| {
             nearest_k(
                 &col,
-                &NearestK { vector_col: 0, query: queries.row(i).to_vec(), k: 10, metric: VectorMetric::L2Squared, filter: None },
+                &NearestK {
+                    vector_col: 0,
+                    query: queries.row(i).to_vec(),
+                    k: 10,
+                    metric: VectorMetric::L2Squared,
+                    filter: None,
+                },
             )
             .unwrap()
         })
         .collect();
     let qps_exact = median_qps(&col, &query0, VectorMetric::L2Squared, 10, 21);
-    println!("exact L2 q/s (median 21, query 0): {qps_exact:.2} -> same-session 5x bar: {:.1} q/s", qps_exact * 5.0);
+    println!(
+        "exact L2 q/s (median 21, query 0): {qps_exact:.2} -> same-session 5x bar: {:.1} q/s",
+        qps_exact * 5.0
+    );
 
     for ef in [50usize, 200, 800] {
         let mut hits = 0usize;
-        for i in 0..32 {
-            let q = NearestK { vector_col: 0, query: queries.row(i).to_vec(), k: 10, metric: VectorMetric::L2Squared, filter: None };
+        for (i, exact_q) in exact.iter().enumerate().take(32) {
+            let q = NearestK {
+                vector_col: 0,
+                query: queries.row(i).to_vec(),
+                k: 10,
+                metric: VectorMetric::L2Squared,
+                filter: None,
+            };
             let ann = idx.search(&col, &q, ef).unwrap();
-            let want: std::collections::HashSet<u32> = exact[i].iter().map(|nb| nb.row).collect();
+            let want: std::collections::HashSet<u32> = exact_q.iter().map(|nb| nb.row).collect();
             hits += ann.iter().filter(|nb| want.contains(&nb.row)).count();
         }
         let recall = hits as f64 / 320.0;
-        let q0 = NearestK { vector_col: 0, query: query0.clone(), k: 10, metric: VectorMetric::L2Squared, filter: None };
+        let q0 = NearestK {
+            vector_col: 0,
+            query: query0.clone(),
+            k: 10,
+            metric: VectorMetric::L2Squared,
+            filter: None,
+        };
         let mut times = Vec::new();
         for _ in 0..21 {
             let t = Instant::now();
@@ -274,18 +346,30 @@ fn hnsw_main() {
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let qps = 1.0 / times[times.len() / 2];
-        println!("ef {ef:>4}: recall@10 {recall:.3} | {qps:.1} q/s ({:.1}x exact)", qps / qps_exact);
+        println!(
+            "ef {ef:>4}: recall@10 {recall:.3} | {qps:.1} q/s ({:.1}x exact)",
+            qps / qps_exact
+        );
     }
 
     // Filtered recall at ef 200.
     let sel: Vec<u32> = (0..n as u32).filter(|r| r % 16 == 7).collect();
     let mut hits = 0usize;
     for i in 0..8 {
-        let qf = NearestK { vector_col: 0, query: queries.row(i).to_vec(), k: 10, metric: VectorMetric::L2Squared, filter: Some(sel.clone()) };
+        let qf = NearestK {
+            vector_col: 0,
+            query: queries.row(i).to_vec(),
+            k: 10,
+            metric: VectorMetric::L2Squared,
+            filter: Some(sel.clone()),
+        };
         let want = nearest_k(&col, &qf).unwrap();
         let ann = idx.search(&col, &qf, 200).unwrap();
         let wset: std::collections::HashSet<u32> = want.iter().map(|nb| nb.row).collect();
         hits += ann.iter().filter(|nb| wset.contains(&nb.row)).count();
     }
-    println!("filtered (id%16==7) ef 200: recall@10 {:.3}", hits as f64 / 80.0);
+    println!(
+        "filtered (id%16==7) ef 200: recall@10 {:.3}",
+        hits as f64 / 80.0
+    );
 }

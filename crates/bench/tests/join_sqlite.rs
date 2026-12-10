@@ -27,8 +27,11 @@ fn sqlite_conn() -> Connection {
     )
     .expect("schema");
     for i in 0..L_KEY.len() {
-        conn.execute("INSERT INTO l(id, k, amount) VALUES (?1, ?2, ?3)", params![i as i64, L_KEY[i], L_AMT[i]])
-            .expect("insert l");
+        conn.execute(
+            "INSERT INTO l(id, k, amount) VALUES (?1, ?2, ?3)",
+            params![i as i64, L_KEY[i], L_AMT[i]],
+        )
+        .expect("insert l");
     }
     for i in 0..R_KEY.len() {
         conn.execute(
@@ -41,7 +44,12 @@ fn sqlite_conn() -> Connection {
 }
 
 fn sorted_pairs(p: &JoinPairs) -> Vec<(u32, u32)> {
-    let mut v: Vec<(u32, u32)> = p.left.iter().copied().zip(p.right.iter().copied()).collect();
+    let mut v: Vec<(u32, u32)> = p
+        .left
+        .iter()
+        .copied()
+        .zip(p.right.iter().copied())
+        .collect();
     v.sort_unstable();
     v
 }
@@ -49,9 +57,13 @@ fn sorted_pairs(p: &JoinPairs) -> Vec<(u32, u32)> {
 #[test]
 fn pair_multiset_exact_incl_cross_product() {
     let conn = sqlite_conn();
-    let mut stmt = conn.prepare("SELECT l.id, r.rowid - 1 FROM l JOIN r ON r.k = l.k").expect("prep");
+    let mut stmt = conn
+        .prepare("SELECT l.id, r.rowid - 1 FROM l JOIN r ON r.k = l.k")
+        .expect("prep");
     let mut sq: Vec<(u32, u32)> = stmt
-        .query_map([], |row| Ok((row.get::<_, i64>(0)? as u32, row.get::<_, i64>(1)? as u32)))
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)? as u32, row.get::<_, i64>(1)? as u32))
+        })
         .expect("q")
         .collect::<Result<_, _>>()
         .expect("rows");
@@ -60,7 +72,11 @@ fn pair_multiset_exact_incl_cross_product() {
     let pairs = hash_join_pairs(&L_KEY, &R_KEY);
     // key 2: left rows {1,2} × right rows {0,1} = 4; key 5: {4} × {3,4,5} = 3
     assert_eq!(pairs.len(), 7);
-    assert_eq!(sorted_pairs(&pairs), sq, "joined pair multiset must equal SQLite's exactly");
+    assert_eq!(
+        sorted_pairs(&pairs),
+        sq,
+        "joined pair multiset must equal SQLite's exactly"
+    );
     // build side is the smaller table (left, 5 < 6)
     assert!(pairs.build_on_left);
 }
@@ -103,7 +119,10 @@ fn group_by_over_join_exact_both_sides() {
     drop(stmt);
     let gk = gather_f64(&pairs.left, &L_KEY);
     let gv = gather_f64(&pairs.right, &R_SCORE);
-    let got: Vec<(f64, i64, f64)> = group_by_multi(&[&gk], &gv).into_iter().map(|(k, c, s)| (k[0], c, s)).collect();
+    let got: Vec<(f64, i64, f64)> = group_by_multi(&[&gk], &gv)
+        .into_iter()
+        .map(|(k, c, s)| (k[0], c, s))
+        .collect();
     assert_eq!(got, sq, "group by left key over join");
     // GROUP BY a right-side attribute (region), value from the left
     let mut stmt = conn
@@ -117,16 +136,25 @@ fn group_by_over_join_exact_both_sides() {
     drop(stmt);
     let gk = gather_f64(&pairs.right, &R_REGION);
     let gv = gather_f64(&pairs.left, &L_AMT);
-    let got: Vec<(f64, i64, f64)> = group_by_multi(&[&gk], &gv).into_iter().map(|(k, c, s)| (k[0], c, s)).collect();
+    let got: Vec<(f64, i64, f64)> = group_by_multi(&[&gk], &gv)
+        .into_iter()
+        .map(|(k, c, s)| (k[0], c, s))
+        .collect();
     assert_eq!(got, sq, "group by right attribute over join");
 }
 
 #[test]
 fn empty_side_and_no_match_edges() {
     let conn = sqlite_conn();
-    let cnt = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).expect("cnt");
+    let cnt = |sql: &str| {
+        conn.query_row(sql, [], |r| r.get::<_, i64>(0))
+            .expect("cnt")
+    };
     // no-match key sets: SQLite inner join is empty, and so is ours
-    assert_eq!(cnt("SELECT COUNT(*) FROM l JOIN r ON r.k = l.k WHERE l.k = 1"), 0);
+    assert_eq!(
+        cnt("SELECT COUNT(*) FROM l JOIN r ON r.k = l.k WHERE l.k = 1"),
+        0
+    );
     let p = hash_join_pairs(&[1.0, 3.0], &[4.0]);
     assert!(p.is_empty());
     let agg = agg_over_indices(&p.left, &L_AMT);
@@ -137,6 +165,10 @@ fn empty_side_and_no_match_edges() {
     assert!(hash_join_pairs(&L_KEY, &[]).is_empty());
     assert!(hash_join_pairs(&[], &[]).is_empty());
     // empty-table join in SQLite agrees (count 0)
-    conn.execute_batch("CREATE TABLE empty_t(k REAL NOT NULL, v REAL NOT NULL);").expect("empty schema");
-    assert_eq!(cnt("SELECT COUNT(*) FROM l JOIN empty_t ON empty_t.k = l.k"), 0);
+    conn.execute_batch("CREATE TABLE empty_t(k REAL NOT NULL, v REAL NOT NULL);")
+        .expect("empty schema");
+    assert_eq!(
+        cnt("SELECT COUNT(*) FROM l JOIN empty_t ON empty_t.k = l.k"),
+        0
+    );
 }

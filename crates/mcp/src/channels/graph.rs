@@ -5,17 +5,15 @@
 
 use std::path::Path;
 
-use rulite_codegraph::rul_host::{
-    expand_rul, report_json_rul, semantic_blast_radius_rul, RulHost,
-};
+use rulite_codegraph::rul_host::{expand_rul, report_json_rul, semantic_blast_radius_rul, RulHost};
 use rulite_codegraph::{ingest_dir, CodeGraph, EdgeKind, NodeKind};
 
 use super::{neighbor_json, node_json, MAX_K};
 
+use crate::channels::GraphEntry;
 use crate::json;
 use crate::json::Value;
 use crate::McpServer;
-use crate::channels::GraphEntry;
 
 impl McpServer {
     // Graph channel: registry
@@ -187,7 +185,10 @@ impl McpServer {
         let head_report = self.with_graph(head, |e| {
             rulite_codegraph::rul_host::build_report_rul_fast(&mut e.host, &e.graph)
         })?;
-        Ok(rulite_codegraph::delta::delta_json(&base_report, &head_report))
+        Ok(rulite_codegraph::delta::delta_json(
+            &base_report,
+            &head_report,
+        ))
     }
 
     /// the `graph_lookup` operation — find nodes by id, by exact name, or
@@ -206,12 +207,8 @@ impl McpServer {
             let g = &e.graph;
             let mut ids: Vec<u32> = Vec::new();
             match (name, id) {
-                (Some(_), Some(_)) => {
-                    return Err("give exactly one of name / id".to_string())
-                }
-                (None, None) => {
-                    return Err("missing argument: name or id".to_string())
-                }
+                (Some(_), Some(_)) => return Err("give exactly one of name / id".to_string()),
+                (None, None) => return Err("missing argument: name or id".to_string()),
                 (None, Some(i)) => {
                     if (i as usize) >= g.node_count() {
                         return Err(format!(
@@ -229,9 +226,7 @@ impl McpServer {
                     } else {
                         let needle = n.to_lowercase();
                         ids = (0..g.node_count() as u32)
-                            .filter(|&i| {
-                                g.name_of(i).to_lowercase().contains(&needle)
-                            })
+                            .filter(|&i| g.name_of(i).to_lowercase().contains(&needle))
                             .collect();
                     }
                 }
@@ -242,10 +237,7 @@ impl McpServer {
                 ("handle", Value::Str(handle.to_string())),
                 ("graph_epoch", json::num(e.epoch as f64)),
                 ("matches", json::num(total as f64)),
-                (
-                    "truncated",
-                    Value::Bool(total > ids.len()),
-                ),
+                ("truncated", Value::Bool(total > ids.len())),
                 (
                     "nodes",
                     Value::Arr(
@@ -255,14 +247,8 @@ impl McpServer {
                                     Value::Obj(m) => m,
                                     _ => unreachable!(),
                                 };
-                                v.push((
-                                    "fan_in".to_string(),
-                                    json::num(g.fan_in(i) as f64),
-                                ));
-                                v.push((
-                                    "fan_out".to_string(),
-                                    json::num(g.fan_out(i) as f64),
-                                ));
+                                v.push(("fan_in".to_string(), json::num(g.fan_in(i) as f64)));
+                                v.push(("fan_out".to_string(), json::num(g.fan_out(i) as f64)));
                                 Value::Obj(v)
                             })
                             .collect(),

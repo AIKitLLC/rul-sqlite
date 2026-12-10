@@ -21,9 +21,7 @@
 //! whose `cg_nodes` table already holds rows.
 
 use rulite_columns::{Dictionary, VectorColumn};
-use rulite_store::{
-    ColKind, Column, ColumnBatch, ColumnDef, Store, StoreError,
-};
+use rulite_store::{ColKind, Column, ColumnBatch, ColumnDef, Store, StoreError};
 
 use crate::{CodeGraph, Edge, Node, EMBED_DIM};
 
@@ -123,9 +121,9 @@ pub fn save_graph(store: &Store, g: &CodeGraph) -> Result<u64, StoreError> {
 
 fn load_dict(store: &Store, id: u64) -> Result<Dictionary, StoreError> {
     let r = store.reader();
-    let t = r.table(id).ok_or_else(|| {
-        StoreError::Schema(format!("missing dictionary table {id}"))
-    })?;
+    let t = r
+        .table(id)
+        .ok_or_else(|| StoreError::Schema(format!("missing dictionary table {id}")))?;
     let mut d = Dictionary::new();
     match &t.columns[0] {
         Column::Text(tc) => {
@@ -154,9 +152,9 @@ pub fn load_graph(store: &Store) -> Result<Option<CodeGraph>, StoreError> {
     if nodes_t.rows() == 0 {
         return Ok(None);
     }
-    let edges_t = r.table(T_EDGES).ok_or_else(|| {
-        StoreError::Schema("cg_nodes present but cg_edges missing".to_string())
-    })?;
+    let edges_t = r
+        .table(T_EDGES)
+        .ok_or_else(|| StoreError::Schema("cg_nodes present but cg_edges missing".to_string()))?;
 
     let kind_dict = load_dict(store, T_DICT_KIND)?;
     let name_dict = load_dict(store, T_DICT_NAME)?;
@@ -221,10 +219,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn tmp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rulite-cg-store-{}-{tag}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("rulite-cg-store-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

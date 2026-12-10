@@ -18,9 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use rulite_codegraph::delta::delta_json;
-use rulite_codegraph::rul_host::{
-    report_json_rul, semantic_blast_radius_rul, RulHost,
-};
+use rulite_codegraph::rul_host::{report_json_rul, semantic_blast_radius_rul, RulHost};
 use rulite_codegraph::{build_report, ingest_dir, CodeGraph};
 use rulite_mcp::json::{self, Value};
 
@@ -44,7 +42,12 @@ impl Client {
             .expect("spawn rulite-mcp server");
         let stdin = child.stdin.take().expect("stdin");
         let stdout = child.stdout.take().expect("stdout");
-        Client { child, stdin, out: BufReader::new(stdout), next_id: 0 }
+        Client {
+            child,
+            stdin,
+            out: BufReader::new(stdout),
+            next_id: 0,
+        }
     }
 
     fn call(&mut self, method: &str, params: Value) -> Value {
@@ -76,10 +79,7 @@ impl Client {
                 ("name", Value::Str("rulite.execute".into())),
                 (
                     "arguments",
-                    json::obj(vec![
-                        ("op", Value::Str(op.into())),
-                        ("arguments", args),
-                    ]),
+                    json::obj(vec![("op", Value::Str(op.into())), ("arguments", args)]),
                 ),
             ]),
         );
@@ -149,7 +149,11 @@ fn git(root: &Path, args: &[&str]) -> String {
         .args(args)
         .output()
         .expect("git command");
-    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
@@ -207,10 +211,17 @@ fn full_mcp_flow_on_this_repo() {
     // ingest THIS repo (the dogfood tree) + direct oracle
     let res = c.tool(
         "graph_ingest",
-        json::obj(vec![("path", Value::Str(root.to_string_lossy().into_owned()))]),
+        json::obj(vec![(
+            "path",
+            Value::Str(root.to_string_lossy().into_owned()),
+        )]),
     );
     let sc = structured(&res);
-    let handle = sc.get("handle").and_then(|h| h.as_str()).expect("handle").to_string();
+    let handle = sc
+        .get("handle")
+        .and_then(|h| h.as_str())
+        .expect("handle")
+        .to_string();
     let direct = ingest_dir(&root).expect("direct ingest");
     assert_eq!(
         sc.get("nodes").and_then(|n| n.as_f64()) as Option<f64>,
@@ -237,7 +248,10 @@ fn full_mcp_flow_on_this_repo() {
         .map(|n| n.get("id").and_then(|i| i.as_f64()).expect("neighbor id") as u32)
         .collect();
     let want_rows: Vec<u32> = want.iter().map(|n| n.row).collect();
-    assert_eq!(got_rows, want_rows, "vector_search rows must equal direct nearest");
+    assert_eq!(
+        got_rows, want_rows,
+        "vector_search rows must equal direct nearest"
+    );
 
     // blast_radius vs the direct Rul path
     let br = c.tool(
@@ -250,8 +264,7 @@ fn full_mcp_flow_on_this_repo() {
         ]),
     );
     let mut host = RulHost::new();
-    let want_br =
-        semantic_blast_radius_rul(&mut host, &direct, &q, 3, 1).expect("direct blast");
+    let want_br = semantic_blast_radius_rul(&mut host, &direct, &q, 3, 1).expect("direct blast");
     let got_nodes: Vec<u32> = structured(&br)
         .get("nodes")
         .and_then(|n| n.as_arr())
@@ -259,7 +272,10 @@ fn full_mcp_flow_on_this_repo() {
         .iter()
         .map(|n| n.as_f64().expect("node id") as u32)
         .collect();
-    assert_eq!(got_nodes, want_br.nodes, "blast_radius nodes must equal the direct Rul path");
+    assert_eq!(
+        got_nodes, want_br.nodes,
+        "blast_radius nodes must equal the direct Rul path"
+    );
 
     // arcade_report: byte-equal to the direct report
     let ar = c.tool(
@@ -268,7 +284,11 @@ fn full_mcp_flow_on_this_repo() {
     );
     let mut host = RulHost::new();
     let want_report = report_json_rul(&mut host, &direct).expect("direct report");
-    assert_eq!(text_content(&ar), want_report, "arcade_report must byte-equal the direct report");
+    assert_eq!(
+        text_content(&ar),
+        want_report,
+        "arcade_report must byte-equal the direct report"
+    );
 
     // arcade_delta between two REAL commits of this repo
     let sha_head = git(&root, &["rev-parse", "HEAD"]);
@@ -276,8 +296,26 @@ fn full_mcp_flow_on_this_repo() {
     let pid = std::process::id();
     let wt_old = std::env::temp_dir().join(format!("rulite-dogfood-old-{pid}"));
     let wt_head = std::env::temp_dir().join(format!("rulite-dogfood-head-{pid}"));
-    git(&root, &["worktree", "add", "--detach", wt_old.to_str().unwrap(), &sha_old]);
-    git(&root, &["worktree", "add", "--detach", wt_head.to_str().unwrap(), &sha_head]);
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_old.to_str().unwrap(),
+            &sha_old,
+        ],
+    );
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_head.to_str().unwrap(),
+            &sha_head,
+        ],
+    );
 
     let ingest_at = |c: &mut Client, p: &Path| -> String {
         let r = c.tool(
@@ -303,8 +341,18 @@ fn full_mcp_flow_on_this_repo() {
         &build_report(&ingest_dir(&wt_old).expect("ingest old")),
         &build_report(&ingest_dir(&wt_head).expect("ingest head")),
     );
-    assert_eq!(text_content(&delta), want_delta, "arcade_delta must byte-equal the direct delta");
+    assert_eq!(
+        text_content(&delta),
+        want_delta,
+        "arcade_delta must byte-equal the direct delta"
+    );
 
-    git(&root, &["worktree", "remove", "--force", wt_old.to_str().unwrap()]);
-    git(&root, &["worktree", "remove", "--force", wt_head.to_str().unwrap()]);
+    git(
+        &root,
+        &["worktree", "remove", "--force", wt_old.to_str().unwrap()],
+    );
+    git(
+        &root,
+        &["worktree", "remove", "--force", wt_head.to_str().unwrap()],
+    );
 }

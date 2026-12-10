@@ -46,7 +46,12 @@ pub struct IvfParams {
 
 impl Default for IvfParams {
     fn default() -> Self {
-        IvfParams { nlist: 1024, seed: 0x1BF0_5EED, max_iters: 20, train_sample: 30_000 }
+        IvfParams {
+            nlist: 1024,
+            seed: 0x1BF0_5EED,
+            max_iters: 20,
+            train_sample: 30_000,
+        }
     }
 }
 
@@ -120,7 +125,12 @@ impl IvfIndex {
         let n = col.len();
         let dim = col.dim();
         if n == 0 {
-            return Ok(IvfIndex { dim, centroids: Vec::new(), cells: Vec::new(), assignments: Vec::new() });
+            return Ok(IvfIndex {
+                dim,
+                centroids: Vec::new(),
+                cells: Vec::new(),
+                assignments: Vec::new(),
+            });
         }
         let nlist = params.nlist.max(1).min(n);
         let mut rng = SplitMix64(params.seed);
@@ -130,7 +140,9 @@ impl IvfIndex {
             (0..n as u32).collect()
         } else {
             let stride = n as f64 / params.train_sample as f64;
-            (0..params.train_sample).map(|i| (i as f64 * stride) as u32).collect()
+            (0..params.train_sample)
+                .map(|i| (i as f64 * stride) as u32)
+                .collect()
         };
 
         // --- k-means++ seeding over the sample
@@ -215,7 +227,12 @@ impl IvfIndex {
             cells[c].push(r as u32);
         }
 
-        Ok(IvfIndex { dim, centroids, cells, assignments })
+        Ok(IvfIndex {
+            dim,
+            centroids,
+            cells,
+            assignments,
+        })
     }
 
     pub fn nlist(&self) -> usize {
@@ -251,7 +268,10 @@ impl IvfIndex {
             return Ok(Vec::new());
         }
         if col.dim() != self.dim {
-            return Err(VectorError::DimMismatch { expected: self.dim, got: col.dim() });
+            return Err(VectorError::DimMismatch {
+                expected: self.dim,
+                got: col.dim(),
+            });
         }
         // Rank cells by centroid distance under the query metric.
         let mut cell_rank: Vec<(f64, usize)> = (0..self.cells.len())
@@ -290,7 +310,12 @@ mod tests {
     use rulite_columns::{gen_embeddings, EMBED_SEED};
 
     fn params(nlist: usize) -> IvfParams {
-        IvfParams { nlist, seed: 42, max_iters: 10, train_sample: 5_000 }
+        IvfParams {
+            nlist,
+            seed: 42,
+            max_iters: 10,
+            train_sample: 5_000,
+        }
     }
 
     /// Determinism gate (#34): two builds, same seed → identical
@@ -317,7 +342,13 @@ mod tests {
         let idx = IvfIndex::build(&col, params(32)).unwrap();
         let query = gen_embeddings(1, 128, EMBED_SEED ^ 0x51EED).row(0).to_vec();
         for metric in [Metric::L2Squared, Metric::Cosine] {
-            let q = NearestK { vector_col: 0, query: query.clone(), k: 10, metric, filter: None };
+            let q = NearestK {
+                vector_col: 0,
+                query: query.clone(),
+                k: 10,
+                metric,
+                filter: None,
+            };
             let exact = crate::vector::nearest_k(&col, &q).unwrap();
             let ann = idx.search(&col, &q, 32).unwrap();
             assert_eq!(ann, exact, "full-probe IVF must equal exact ({metric:?})");
@@ -345,7 +376,13 @@ mod tests {
         let col = gen_embeddings(5_000, 128, EMBED_SEED);
         let idx = IvfIndex::build(&col, params(32)).unwrap();
         let query = gen_embeddings(1, 128, EMBED_SEED ^ 0x51EED).row(0).to_vec();
-        let q = NearestK { vector_col: 0, query, k: 10, metric: Metric::L2Squared, filter: None };
+        let q = NearestK {
+            vector_col: 0,
+            query,
+            k: 10,
+            metric: Metric::L2Squared,
+            filter: None,
+        };
         let out = idx.search(&col, &q, 4).unwrap();
         assert_eq!(out.len(), 10);
         for w in out.windows(2) {
@@ -354,7 +391,10 @@ mod tests {
         for nb in &out {
             assert!((nb.row as usize) < col.len());
             let d = distance(Metric::L2Squared, col.row(nb.row as usize), &q.query);
-            assert_eq!(d, nb.distance, "returned distances must be exact-path distances");
+            assert_eq!(
+                d, nb.distance,
+                "returned distances must be exact-path distances"
+            );
         }
     }
 }

@@ -139,10 +139,7 @@ impl Server {
                         ("op", json::Value::Str("run_frame".into())),
                         (
                             "arguments",
-                            json::obj(vec![(
-                                "frames_b64",
-                                json::Value::Str(frames_b64(q)),
-                            )]),
+                            json::obj(vec![("frames_b64", json::Value::Str(frames_b64(q)))]),
                         ),
                     ]),
                 ),
@@ -210,11 +207,11 @@ fn main() {
 
     println!("| Query | BEFORE direct (ms) | AFTER MCP stdio (ms) | MCP overhead | exact |");
     println!("|---|---:|---:|---:|---|");
-    for set in 0..sets.len() {
+    for (set, set_data) in sets.iter().enumerate() {
         // exactness gate first: AFTER must equal BEFORE bit-for-bit
         let before_vals = run_direct(set);
         let after_vals = run_mcp(&mut server, set);
-        assert_eq!(before_vals, after_vals, "{} results differ", sets[set].0);
+        assert_eq!(before_vals, after_vals, "{} results differ", set_data.0);
         for _ in 0..3 {
             let _ = run_direct(set);
             let _ = run_mcp(&mut server, set);
@@ -232,7 +229,7 @@ fn main() {
         let (mb, ma) = (median(tb), median(ta));
         println!(
             "| {} | {mb:.3} | {ma:.3} | {:.1}x | PASS |",
-            sets[set].0,
+            set_data.0,
             ma / mb
         );
     }

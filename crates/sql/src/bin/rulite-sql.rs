@@ -34,7 +34,9 @@ fn main() {
             });
         }
         None => {
-            std::io::stdin().read_to_string(&mut input).expect("read stdin");
+            std::io::stdin()
+                .read_to_string(&mut input)
+                .expect("read stdin");
         }
     }
     let mut db = SqlDb::new();

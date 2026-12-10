@@ -210,7 +210,10 @@ impl FtsIndex {
                     }
                     prev = r as i64;
                 }
-                Posting { deltas: CompressedColumn::compress(&series), len: rows.len() }
+                Posting {
+                    deltas: CompressedColumn::compress(&series),
+                    len: rows.len(),
+                }
             })
             .collect();
 
@@ -253,8 +256,8 @@ impl FtsIndex {
     /// token-id sequences (4 bytes per token occurrence).
     pub fn index_bytes(&self) -> usize {
         let postings: usize = self.postings.iter().map(|p| p.deltas.framed_bytes()).sum();
-        let dict: usize = self.vocab.iter().map(|v| v.len() + 32).sum::<usize>()
-            + self.token_id.len() * 16;
+        let dict: usize =
+            self.vocab.iter().map(|v| v.len() + 32).sum::<usize>() + self.token_id.len() * 16;
         let docs: usize = self.doc_tokens.len() * 4 + self.doc_offsets.len() * 4;
         postings + dict + docs
     }
@@ -285,7 +288,9 @@ impl FtsIndex {
         if toks.len() != 1 {
             return 0;
         }
-        self.token_id.get(&toks[0]).map_or(0, |&id| self.postings[id as usize].len)
+        self.token_id
+            .get(&toks[0])
+            .map_or(0, |&id| self.postings[id as usize].len)
     }
 
     /// Run a [`TextMatch`] query: matching row ids, sorted ascending,
@@ -313,8 +318,10 @@ impl FtsIndex {
                 }
                 let ids: Vec<u32> = ids.into_iter().map(Option::unwrap).collect();
                 // Intersect posting lists, shortest first.
-                let mut lists: Vec<Vec<u32>> =
-                    ids.iter().map(|&id| self.postings[id as usize].decode()).collect();
+                let mut lists: Vec<Vec<u32>> = ids
+                    .iter()
+                    .map(|&id| self.postings[id as usize].decode())
+                    .collect();
                 lists.sort_by_key(|l| l.len());
                 let mut cand = lists.remove(0);
                 for other in &lists {
@@ -351,14 +358,24 @@ mod tests {
     }
 
     fn q(terms: &str, mode: MatchMode) -> TextMatch {
-        TextMatch { text_col: 0, terms: terms.to_string(), mode }
+        TextMatch {
+            text_col: 0,
+            terms: terms.to_string(),
+            mode,
+        }
     }
 
     #[test]
     fn tokenisation_rules() {
         assert_eq!(tokenize("Hello, World!"), vec!["hello", "world"]);
-        assert_eq!(tokenize("São Paulo — Đà Nẵng"), vec!["são", "paulo", "đà", "nẵng"]);
-        assert_eq!(tokenize("foo_bar baz42 42baz"), vec!["foo", "bar", "baz42", "42baz"]);
+        assert_eq!(
+            tokenize("São Paulo — Đà Nẵng"),
+            vec!["são", "paulo", "đà", "nẵng"]
+        );
+        assert_eq!(
+            tokenize("foo_bar baz42 42baz"),
+            vec!["foo", "bar", "baz42", "42baz"]
+        );
         assert_eq!(tokenize(""), Vec::<String>::new());
         assert_eq!(tokenize(" — ☕ "), Vec::<String>::new());
         assert_eq!(tokenize("Zürich"), vec!["zürich"]);
@@ -377,19 +394,36 @@ mod tests {
 
     #[test]
     fn any_all_phrase_modes() {
-        let ix = idx(&["the quick brown fox", "quick brown", "brown quick fox", "the fox"]);
+        let ix = idx(&[
+            "the quick brown fox",
+            "quick brown",
+            "brown quick fox",
+            "the fox",
+        ]);
         assert_eq!(ix.search(&q("quick fox", MatchMode::Any)), vec![0, 1, 2, 3]);
         assert_eq!(ix.search(&q("quick fox", MatchMode::All)), vec![0, 2]);
         assert_eq!(ix.search(&q("quick brown", MatchMode::Phrase)), vec![0, 1]);
         assert_eq!(ix.search(&q("brown quick", MatchMode::Phrase)), vec![2]);
-        assert_eq!(ix.search(&q("quick absent", MatchMode::All)), Vec::<u32>::new());
-        assert_eq!(ix.search(&q("quick absent", MatchMode::Phrase)), Vec::<u32>::new());
+        assert_eq!(
+            ix.search(&q("quick absent", MatchMode::All)),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            ix.search(&q("quick absent", MatchMode::Phrase)),
+            Vec::<u32>::new()
+        );
         assert_eq!(ix.search(&q("quick absent", MatchMode::Any)), vec![0, 1, 2]);
         assert_eq!(ix.search(&q("", MatchMode::Any)), Vec::<u32>::new());
         // case/punctuation in the query are normalised away
-        assert_eq!(ix.search(&q("QUICK, Brown!", MatchMode::Phrase)), vec![0, 1]);
+        assert_eq!(
+            ix.search(&q("QUICK, Brown!", MatchMode::Phrase)),
+            vec![0, 1]
+        );
         // single-term phrase == term lookup
-        assert_eq!(ix.search(&q("fox", MatchMode::Phrase)), ix.postings_for("fox"));
+        assert_eq!(
+            ix.search(&q("fox", MatchMode::Phrase)),
+            ix.postings_for("fox")
+        );
     }
 
     #[test]
@@ -403,14 +437,24 @@ mod tests {
     fn compressed_postings_roundtrip_on_long_lists() {
         // One token in every row + a sparse token: exercises the F1
         // delta codec across tile boundaries (>1024 postings).
-        let docs: Vec<String> =
-            (0..5_000).map(|i| if i % 97 == 0 { "common rare".to_string() } else { "common".to_string() }).collect();
+        let docs: Vec<String> = (0..5_000)
+            .map(|i| {
+                if i % 97 == 0 {
+                    "common rare".to_string()
+                } else {
+                    "common".to_string()
+                }
+            })
+            .collect();
         let refs: Vec<&str> = docs.iter().map(String::as_str).collect();
         let ix = FtsIndex::build_from_strs(&refs);
         let want_common: Vec<u32> = (0..5_000).collect();
         assert_eq!(ix.postings_for("common"), want_common);
         let want_rare: Vec<u32> = (0..5_000).step_by(97).map(|i| i as u32).collect();
         assert_eq!(ix.postings_for("rare"), want_rare);
-        assert!(ix.posting_bytes() < want_common.len() * 4, "delta codec must beat raw u32 postings");
+        assert!(
+            ix.posting_bytes() < want_common.len() * 4,
+            "delta codec must beat raw u32 postings"
+        );
     }
 }

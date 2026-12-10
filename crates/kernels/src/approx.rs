@@ -65,7 +65,11 @@
 /// its exact bits. Duplicated here (not imported) only because the
 /// parent module's helper is private; the two MUST stay in sync.
 fn canon_bits(v: f64) -> u64 {
-    if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() }
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
 }
 
 /// splitmix64 finaliser: a strong 64-bit avalanche hash. This is the
@@ -107,7 +111,9 @@ impl Default for HyperLogLog {
 
 impl HyperLogLog {
     pub fn new() -> HyperLogLog {
-        HyperLogLog { registers: vec![0u8; HLL_REGISTERS] }
+        HyperLogLog {
+            registers: vec![0u8; HLL_REGISTERS],
+        }
     }
 
     /// Serialised state size in bytes (constant 16,384).
@@ -125,7 +131,9 @@ impl HyperLogLog {
         if bytes.len() != HLL_REGISTERS {
             return None;
         }
-        Some(HyperLogLog { registers: bytes.to_vec() })
+        Some(HyperLogLog {
+            registers: bytes.to_vec(),
+        })
     }
 
     /// Add one value. Deterministic: the hash is a fixed function of
@@ -324,7 +332,11 @@ impl Default for QuantileSketch {
 
 impl QuantileSketch {
     pub fn new() -> QuantileSketch {
-        QuantileSketch { centroids: Vec::new(), buffer: Vec::new(), n: 0 }
+        QuantileSketch {
+            centroids: Vec::new(),
+            buffer: Vec::new(),
+            n: 0,
+        }
     }
 
     /// Total number of values added.
@@ -373,12 +385,17 @@ impl QuantileSketch {
         if self.buffer.is_empty() {
             return;
         }
-        self.buffer.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let mut merged: Vec<Centroid> = Vec::with_capacity(self.centroids.len() + self.buffer.len());
+        self.buffer
+            .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut merged: Vec<Centroid> =
+            Vec::with_capacity(self.centroids.len() + self.buffer.len());
         let mut i = 0;
         let mut j = 0;
         let buf = std::mem::take(&mut self.buffer);
-        let singles: Vec<Centroid> = buf.iter().map(|&v| Centroid { mean: v, count: 1 }).collect();
+        let singles: Vec<Centroid> = buf
+            .iter()
+            .map(|&v| Centroid { mean: v, count: 1 })
+            .collect();
         while i < self.centroids.len() && j < singles.len() {
             if self.centroids[i].mean <= singles[j].mean {
                 merged.push(self.centroids[i]);
@@ -414,7 +431,11 @@ impl QuantileSketch {
         other.flush();
         let mut merged = std::mem::take(&mut self.centroids);
         merged.extend_from_slice(&other.centroids);
-        merged.sort_by(|a, b| a.mean.partial_cmp(&b.mean).unwrap_or(std::cmp::Ordering::Equal));
+        merged.sort_by(|a, b| {
+            a.mean
+                .partial_cmp(&b.mean)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         // Coalesce equal means (exact for duplicate-heavy unions).
         let mut coalesced: Vec<Centroid> = Vec::with_capacity(merged.len());
         for c in merged {
@@ -474,7 +495,9 @@ impl QuantileSketch {
         }
         let n = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
         let k = u64::from_le_bytes(bytes[8..16].try_into().ok()?) as usize;
-        if bytes.len() != TDIGEST_HEADER_BYTES + k * TDIGEST_CENTROID_BYTES || k > TDIGEST_MAX_CENTROIDS {
+        if bytes.len() != TDIGEST_HEADER_BYTES + k * TDIGEST_CENTROID_BYTES
+            || k > TDIGEST_MAX_CENTROIDS
+        {
             return None;
         }
         let mut centroids = Vec::with_capacity(k);
@@ -484,7 +507,11 @@ impl QuantileSketch {
             let count = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().ok()?);
             centroids.push(Centroid { mean, count });
         }
-        Some(QuantileSketch { centroids, buffer: Vec::new(), n })
+        Some(QuantileSketch {
+            centroids,
+            buffer: Vec::new(),
+            n,
+        })
     }
 }
 
@@ -562,7 +589,7 @@ mod tests {
 
     /// Only 16 distinct values, uniform.
     fn dist_16_distinct(n: usize) -> Vec<f64> {
-        let mut rng = Rng(0x16D1_57_0000_0001);
+        let mut rng = Rng(0x0016_D157_0000_0001);
         (0..n).map(|_| (rng.next() % 16) as f64).collect()
     }
 
@@ -572,7 +599,11 @@ mod tests {
         let mut rng = Rng(0x5CE0_0000_0000_0001);
         (0..n)
             .map(|_| {
-                if rng.next() % 10 < 9 { 42.0 } else { (1 + rng.next() % 10_000) as f64 }
+                if rng.next() % 10 < 9 {
+                    42.0
+                } else {
+                    (1 + rng.next() % 10_000) as f64
+                }
             })
             .collect()
     }
@@ -638,8 +669,16 @@ mod tests {
             sk.state_bytes(),
         );
         assert!(rel < 0.02, "{name}: HLL rel error {rel} >= 2%");
-        assert!(rank_errs[0] <= 0.01, "{name}: p50 rank error {} > 1%", rank_errs[0]);
-        assert!(rank_errs[2] <= 0.01, "{name}: p99 rank error {} > 1%", rank_errs[2]);
+        assert!(
+            rank_errs[0] <= 0.01,
+            "{name}: p50 rank error {} > 1%",
+            rank_errs[0]
+        );
+        assert!(
+            rank_errs[2] <= 0.01,
+            "{name}: p99 rank error {} > 1%",
+            rank_errs[2]
+        );
         (rel, rank_errs[0], rank_errs[1], rank_errs[2])
     }
 
@@ -659,7 +698,11 @@ mod tests {
             let mut h = HyperLogLog::from_column(a);
             h.merge(&HyperLogLog::from_column(b));
             let full = HyperLogLog::from_column(&col);
-            assert_eq!(h.to_bytes(), full.to_bytes(), "{name}: merged HLL != full HLL");
+            assert_eq!(
+                h.to_bytes(),
+                full.to_bytes(),
+                "{name}: merged HLL != full HLL"
+            );
             // Quantile: merged sketch meets the same error bounds.
             let mut sorted = col.to_vec();
             sorted.sort_by(|x, y| x.partial_cmp(y).unwrap());
@@ -671,8 +714,15 @@ mod tests {
                 let e = merged.quantile(q).unwrap();
                 let err = rank_error(&sorted, e, q);
                 let _ = n;
-                eprintln!("F4 merge {name}: q={q} est={e} rank_err={:.4}%", err * 100.0);
-                assert!(err <= 0.01, "{name}: merged p{} rank error {err} > 1%", q * 100.0);
+                eprintln!(
+                    "F4 merge {name}: q={q} est={e} rank_err={:.4}%",
+                    err * 100.0
+                );
+                assert!(
+                    err <= 0.01,
+                    "{name}: merged p{} rank error {err} > 1%",
+                    q * 100.0
+                );
             }
         }
     }
@@ -684,7 +734,12 @@ mod tests {
         assert_eq!(h.state_bytes(), 16_384);
         assert_eq!(h.to_bytes().len(), 16_384);
         assert_eq!(HyperLogLog::from_bytes(h.to_bytes()).unwrap(), h);
-        assert!(TDIGEST_MAX_STATE_BYTES <= 16_384, "quantile worst case {TDIGEST_MAX_STATE_BYTES}");
+        const {
+            assert!(
+                TDIGEST_MAX_STATE_BYTES <= 16_384,
+                "quantile worst case exceeds 16 KiB"
+            )
+        };
         let mut sk = QuantileSketch::from_column(&dist_all_distinct(200_000));
         assert!(sk.state_bytes() <= TDIGEST_MAX_STATE_BYTES);
         let bytes = sk.to_bytes();
@@ -710,18 +765,31 @@ mod tests {
         let mut sk = QuantileSketch::from_column(&col);
         assert_eq!(sk.quantile(0.5), Some(7.5));
         assert_eq!(sk.quantile(0.99), Some(7.5));
-        assert_eq!(sk.centroid_count(), 1, "constant column collapses to one centroid");
+        assert_eq!(
+            sk.centroid_count(),
+            1,
+            "constant column collapses to one centroid"
+        );
         // small distinct counts: linear counting keeps HLL near-exact
         let small: Vec<f64> = (0..100).map(|i| (i % 10) as f64).collect();
         let est = approx_count_distinct(&small);
-        assert!((est - 10.0).abs() / 10.0 < 0.02, "small-cardinality est {est}");
+        assert!(
+            (est - 10.0).abs() / 10.0 < 0.02,
+            "small-cardinality est {est}"
+        );
         // -0.0 and 0.0 are ONE distinct value, as in the exact kernel
         let z: Vec<f64> = vec![-0.0, 0.0, -0.0, 0.0];
         assert_eq!(count_distinct(&z), 1);
         assert!((approx_count_distinct(&z) - 1.0).abs() < 0.01);
         // determinism: identical input -> identical registers/centroids
         let col = dist_benchmark(50_000);
-        assert_eq!(HyperLogLog::from_column(&col).to_bytes(), HyperLogLog::from_column(&col).to_bytes());
-        assert_eq!(QuantileSketch::from_column(&col).to_bytes(), QuantileSketch::from_column(&col).to_bytes());
+        assert_eq!(
+            HyperLogLog::from_column(&col).to_bytes(),
+            HyperLogLog::from_column(&col).to_bytes()
+        );
+        assert_eq!(
+            QuantileSketch::from_column(&col).to_bytes(),
+            QuantileSketch::from_column(&col).to_bytes()
+        );
     }
 }

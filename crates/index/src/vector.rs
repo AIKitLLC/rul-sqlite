@@ -111,7 +111,9 @@ impl PartialOrd for Cand {
 }
 impl Ord for Cand {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.dist.total_cmp(&other.dist).then(self.row.cmp(&other.row))
+        self.dist
+            .total_cmp(&other.dist)
+            .then(self.row.cmp(&other.row))
     }
 }
 
@@ -147,7 +149,10 @@ pub(crate) fn distance(metric: Metric, row: &[f32], query: &[f32]) -> f64 {
 
 pub(crate) fn validate(col: &VectorColumn, q: &NearestK) -> Result<(), VectorError> {
     if q.query.len() != col.dim() {
-        return Err(VectorError::DimMismatch { expected: col.dim(), got: q.query.len() });
+        return Err(VectorError::DimMismatch {
+            expected: col.dim(),
+            got: q.query.len(),
+        });
     }
     for (i, &v) in q.query.iter().enumerate() {
         if !v.is_finite() {
@@ -170,7 +175,13 @@ pub(crate) fn validate(col: &VectorColumn, q: &NearestK) -> Result<(), VectorErr
 /// Top-k over an explicit candidate row iterator (single pass,
 /// bounded heap). The shared core of the unfiltered, filtered and
 /// chunked paths.
-pub(crate) fn topk<'a>(col: &VectorColumn, query: &[f32], metric: Metric, k: usize, rows: impl Iterator<Item = u32>) -> Vec<Neighbor> {
+pub(crate) fn topk(
+    col: &VectorColumn,
+    query: &[f32],
+    metric: Metric,
+    k: usize,
+    rows: impl Iterator<Item = u32>,
+) -> Vec<Neighbor> {
     if k == 0 {
         return Vec::new();
     }
@@ -185,7 +196,13 @@ pub(crate) fn topk<'a>(col: &VectorColumn, query: &[f32], metric: Metric, k: usi
             heap.push(cand);
         }
     }
-    let mut out: Vec<Neighbor> = heap.into_iter().map(|c| Neighbor { row: c.row, distance: c.dist }).collect();
+    let mut out: Vec<Neighbor> = heap
+        .into_iter()
+        .map(|c| Neighbor {
+            row: c.row,
+            distance: c.dist,
+        })
+        .collect();
     out.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
     out
 }
@@ -226,7 +243,10 @@ pub fn nearest_k(col: &VectorColumn, q: &NearestK) -> Result<Vec<Neighbor>, Vect
         return Ok(topk(col, &q.query, q.metric, q.k, rows.into_iter()));
     }
     let n = col.len();
-    let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1).min(4);
+    let threads = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1)
+        .min(4);
     if threads <= 1 || n < 16_384 {
         return Ok(topk(col, &q.query, q.metric, q.k, 0..n as u32));
     }
@@ -255,7 +275,13 @@ mod tests {
     /// truncates. No heap, no chunking, no shared code with the
     /// production path beyond the normative distance definitions
     /// restated below from the module docs.
-    fn reference(col: &VectorColumn, query: &[f32], metric: Metric, k: usize, filter: Option<&[u32]>) -> Vec<Neighbor> {
+    fn reference(
+        col: &VectorColumn,
+        query: &[f32],
+        metric: Metric,
+        k: usize,
+        filter: Option<&[u32]>,
+    ) -> Vec<Neighbor> {
         let rows: Vec<u32> = match filter {
             Some(f) => {
                 let mut v = f.to_vec();
@@ -287,10 +313,17 @@ mod tests {
                             na += (row[i] as f64) * (row[i] as f64);
                             nb += (query[i] as f64) * (query[i] as f64);
                         }
-                        if na == 0.0 || nb == 0.0 { 1.0 } else { 1.0 - dot / (na.sqrt() * nb.sqrt()) }
+                        if na == 0.0 || nb == 0.0 {
+                            1.0
+                        } else {
+                            1.0 - dot / (na.sqrt() * nb.sqrt())
+                        }
                     }
                 };
-                Neighbor { row: r, distance: d }
+                Neighbor {
+                    row: r,
+                    distance: d,
+                }
             })
             .collect();
         scored.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
@@ -299,7 +332,13 @@ mod tests {
     }
 
     fn q(query: Vec<f32>, k: usize, metric: Metric) -> NearestK {
-        NearestK { vector_col: 0, query, k, metric, filter: None }
+        NearestK {
+            vector_col: 0,
+            query,
+            k,
+            metric,
+            filter: None,
+        }
     }
 
     #[test]
@@ -326,15 +365,24 @@ mod tests {
         let col = VectorColumn::from_rows(3, &[a, a, b, a, c]).unwrap();
         for metric in [Metric::L2Squared, Metric::Cosine] {
             let got = nearest_k(&col, &q(a.to_vec(), 3, metric)).unwrap();
-            assert_eq!(got.iter().map(|n| n.row).collect::<Vec<_>>(), vec![0, 1, 3], "{metric:?}");
-            assert!(got.iter().all(|n| n.distance == 0.0), "{metric:?} distances {got:?}");
+            assert_eq!(
+                got.iter().map(|n| n.row).collect::<Vec<_>>(),
+                vec![0, 1, 3],
+                "{metric:?}"
+            );
+            assert!(
+                got.iter().all(|n| n.distance == 0.0),
+                "{metric:?} distances {got:?}"
+            );
             let got5 = nearest_k(&col, &q(a.to_vec(), 5, metric)).unwrap();
             assert_eq!(got5, reference(&col, a, metric, 5, None));
             // k > n returns all rows, sorted; k = 0 returns none.
             let got9 = nearest_k(&col, &q(a.to_vec(), 9, metric)).unwrap();
             assert_eq!(got9.len(), 5);
             assert_eq!(got9, reference(&col, a, metric, 9, None));
-            assert!(nearest_k(&col, &q(a.to_vec(), 0, metric)).unwrap().is_empty());
+            assert!(nearest_k(&col, &q(a.to_vec(), 0, metric))
+                .unwrap()
+                .is_empty());
         }
     }
 
@@ -354,8 +402,15 @@ mod tests {
                 let mut nq = q(query.clone(), 10, metric);
                 nq.filter = Some(f.clone());
                 let got = nearest_k(&col, &nq).unwrap();
-                assert_eq!(got, reference(&col, &query, metric, 10, Some(&f)), "{metric:?}");
-                assert!(got.iter().all(|n| n.row % 7 == 0), "results must come from the selection only");
+                assert_eq!(
+                    got,
+                    reference(&col, &query, metric, 10, Some(&f)),
+                    "{metric:?}"
+                );
+                assert!(
+                    got.iter().all(|n| n.row % 7 == 0),
+                    "results must come from the selection only"
+                );
             }
         }
         // empty filter = empty result, not an error
@@ -370,24 +425,51 @@ mod tests {
         // query dimension mismatch
         assert_eq!(
             nearest_k(&col, &q(vec![0.0; 7], 10, Metric::L2Squared)),
-            Err(VectorError::DimMismatch { expected: 8, got: 7 })
+            Err(VectorError::DimMismatch {
+                expected: 8,
+                got: 7
+            })
         );
         // non-finite query component
         let mut bad = vec![0.0f32; 8];
         bad[3] = f32::NAN;
-        assert_eq!(nearest_k(&col, &q(bad, 10, Metric::L2Squared)), Err(VectorError::NonFinite { index: 3 }));
+        assert_eq!(
+            nearest_k(&col, &q(bad, 10, Metric::L2Squared)),
+            Err(VectorError::NonFinite { index: 3 })
+        );
         // filter row out of range
         let mut nq = q(vec![0.0; 8], 10, Metric::L2Squared);
         nq.filter = Some(vec![0, 100]);
-        assert!(matches!(nearest_k(&col, &nq), Err(VectorError::DimMismatch { .. })));
+        assert!(matches!(
+            nearest_k(&col, &nq),
+            Err(VectorError::DimMismatch { .. })
+        ));
     }
 
     #[test]
     fn zero_vectors_have_defined_cosine_distance() {
         let col = VectorColumn::from_rows(2, &[&[0.0, 0.0], &[1.0, 0.0], &[0.0, 0.0]]).unwrap();
         let got = nearest_k(&col, &q(vec![1.0, 0.0], 3, Metric::Cosine)).unwrap();
-        assert_eq!(got[0], Neighbor { row: 1, distance: 0.0 });
-        assert_eq!(got[1..], [Neighbor { row: 0, distance: 1.0 }, Neighbor { row: 2, distance: 1.0 }]);
+        assert_eq!(
+            got[0],
+            Neighbor {
+                row: 1,
+                distance: 0.0
+            }
+        );
+        assert_eq!(
+            got[1..],
+            [
+                Neighbor {
+                    row: 0,
+                    distance: 1.0
+                },
+                Neighbor {
+                    row: 2,
+                    distance: 1.0
+                }
+            ]
+        );
         // zero query: every distance is the defined 1.0, order by row
         let got = nearest_k(&col, &q(vec![0.0, 0.0], 3, Metric::Cosine)).unwrap();
         assert_eq!(got.iter().map(|n| n.row).collect::<Vec<_>>(), vec![0, 1, 2]);
@@ -411,6 +493,9 @@ mod tests {
         let sel: Vec<u32> = (0..100_000u32).filter(|r| r % 16 == 7).collect();
         let mut nq = q(query.clone(), 10, Metric::L2Squared);
         nq.filter = Some(sel.clone());
-        assert_eq!(nearest_k(&col, &nq).unwrap(), reference(&col, &query, Metric::L2Squared, 10, Some(&sel)));
+        assert_eq!(
+            nearest_k(&col, &nq).unwrap(),
+            reference(&col, &query, Metric::L2Squared, 10, Some(&sel))
+        );
     }
 }

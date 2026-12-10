@@ -274,7 +274,8 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
                 }
                 let mut by_kind = [0usize; 4];
                 for (k, slot) in by_kind.iter_mut().enumerate() {
-                    *slot = host.count3(&cols.edge_smod, &cols.edge_dmod, &cols.edge_kind, a, b, k)?;
+                    *slot =
+                        host.count3(&cols.edge_smod, &cols.edge_dmod, &cols.edge_kind, a, b, k)?;
                 }
                 if by_kind.iter().sum::<usize>() != total {
                     return Err(format!(
@@ -303,7 +304,11 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
     }
     let mut modules: Vec<ModuleStats> = Vec::with_capacity(m);
     for (i, name) in cols.module_names.iter().enumerate() {
-        let nodes = if v > 0 { host.count1(&cols.node_module, i)? } else { 0 };
+        let nodes = if v > 0 {
+            host.count1(&cols.node_module, i)?
+        } else {
+            0
+        };
         let a = afferent.get(name).copied().unwrap_or(0);
         let ef = efferent.get(name).copied().unwrap_or(0);
         let instability = if a + ef == 0 {
@@ -349,10 +354,7 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
 /// is checked per family; the first family that violates it
 /// aborts the whole grouped build with Err and the caller falls
 /// back — a report is never mixed from two paths.
-pub fn build_report_rul_grouped(
-    host: &mut RulHost,
-    g: &CodeGraph,
-) -> Result<Report, String> {
+pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Report, String> {
     let oracle = crate::arcade::build_report(g);
     let cols = columns_of(g);
     let v = g.node_count();
@@ -597,7 +599,7 @@ fn stats_json(r: &Report) -> String {
 /// data, so ARCADE consumers see the cost next to the numbers.
 /// V = nodes, E = edges, M = modules, K = edge kinds (4),
 /// D = embedding dim, F = BFS frontier, H = BFS hops.
-
+///
 /// Summary-mode report JSON (#108 P5): the full report's
 /// headline blocks (summary / modules / coupling / stats /
 /// complexity / provenance) plus only the TOP 50 nodes by
@@ -678,7 +680,10 @@ pub fn report_summary_json_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Stri
         by_kind_json(&f.fan_out_by_kind, &mut out);
         out.push('}');
     }
-    out.push_str(&format!("],\n\"node_fans_total\":{}", report.node_fans.len()));
+    out.push_str(&format!(
+        "],\n\"node_fans_total\":{}",
+        report.node_fans.len()
+    ));
     let mut sizes: Vec<usize> = report.sccs.iter().map(|c| c.nodes.len()).collect();
     sizes.sort_unstable_by(|a, b| b.cmp(a));
     out.push_str(",\n\"scc_sizes\":[");
@@ -946,15 +951,8 @@ mod tests {
             let got = nearest_rul(&mut host, &g, &q, 4, None, metric).unwrap();
             let want = g.nearest_with_metric(&q, 4, None, metric).unwrap();
             assert_eq!(got, want, "metric {metric:?}");
-            let got_f = nearest_rul(
-                &mut host,
-                &g,
-                &q,
-                3,
-                Some(&[NodeKind::Function]),
-                metric,
-            )
-            .unwrap();
+            let got_f =
+                nearest_rul(&mut host, &g, &q, 3, Some(&[NodeKind::Function]), metric).unwrap();
             let want_f = g
                 .nearest_with_metric(&q, 3, Some(&[NodeKind::Function]), metric)
                 .unwrap();
@@ -996,7 +994,11 @@ mod tests {
     fn rul_report_and_nearest_exact_vs_oracle_dogfood() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let g = ingest_dir(&root).unwrap();
-        assert!(g.node_count() > 100, "dogfood graph too small: {}", g.node_count());
+        assert!(
+            g.node_count() > 100,
+            "dogfood graph too small: {}",
+            g.node_count()
+        );
         let mut host = RulHost::new();
         let rul = build_report_rul(&mut host, &g).unwrap();
         let oracle = crate::arcade::build_report(&g);
@@ -1041,7 +1043,10 @@ mod tests {
                     b.distance
                 );
             }
-            eprintln!("dogfood {metric:?}: {exact}/{} distances bit-exact", got.len());
+            eprintln!(
+                "dogfood {metric:?}: {exact}/{} distances bit-exact",
+                got.len()
+            );
         }
 
         // One bounded BFS check on the dogfood graph: a single
@@ -1065,7 +1070,10 @@ mod tests {
         let json = report_json_rul(&mut host, &g).unwrap();
         let oracle_json = crate::arcade::build_report(&g).to_json();
         let head = oracle_json.strip_suffix("}\n").unwrap();
-        assert!(json.starts_with(head), "oracle-schema prefix must be byte-identical");
+        assert!(
+            json.starts_with(head),
+            "oracle-schema prefix must be byte-identical"
+        );
         assert!(json.contains("\"stats\":{\"degree\":{\"fan_in\":{"));
         assert!(json.contains("\"complexity\":{"));
         assert!(json.contains("\"fan_in_out\":{\"time\":\"O(E) grouped\""));

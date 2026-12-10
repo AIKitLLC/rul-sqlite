@@ -43,7 +43,12 @@ pub struct HnswParams {
 
 impl Default for HnswParams {
     fn default() -> Self {
-        HnswParams { m: 16, ef_construction: 200, seed: 0x4E57_5EED, metric: Metric::L2Squared }
+        HnswParams {
+            m: 16,
+            ef_construction: 200,
+            seed: 0x4E57_5EED,
+            metric: Metric::L2Squared,
+        }
     }
 }
 
@@ -91,7 +96,9 @@ impl PartialOrd for Scored {
 }
 impl Ord for Scored {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.dist.total_cmp(&other.dist).then(self.row.cmp(&other.row))
+        self.dist
+            .total_cmp(&other.dist)
+            .then(self.row.cmp(&other.row))
     }
 }
 
@@ -181,12 +188,14 @@ impl HnswIndex {
                     let rows_now: Vec<u32> = self.layers[nb as usize][layer].clone();
                     let mut scored: Vec<Scored> = rows_now
                         .iter()
-                        .map(|&r| Scored { dist: self.dist(col, &nq, r), row: r })
+                        .map(|&r| Scored {
+                            dist: self.dist(col, &nq, r),
+                            row: r,
+                        })
                         .collect();
                     scored.sort();
                     scored.truncate(m_max);
-                    self.layers[nb as usize][layer] =
-                        scored.iter().map(|s| s.row).collect();
+                    self.layers[nb as usize][layer] = scored.iter().map(|s| s.row).collect();
                 }
             }
         }
@@ -215,9 +224,15 @@ impl HnswIndex {
         let mut best: BinaryHeap<Scored> = BinaryHeap::new(); // max-heap, worst on top
         let d0 = self.dist(col, query, entry);
         visited.insert(entry);
-        cand.push(Reverse(Scored { dist: d0, row: entry }));
+        cand.push(Reverse(Scored {
+            dist: d0,
+            row: entry,
+        }));
         if in_filter(entry) {
-            best.push(Scored { dist: d0, row: entry });
+            best.push(Scored {
+                dist: d0,
+                row: entry,
+            });
         }
         while let Some(Reverse(c)) = cand.pop() {
             if best.len() >= ef {
@@ -251,8 +266,13 @@ impl HnswIndex {
                 }
             }
         }
-        let mut out: Vec<Neighbor> =
-            best.into_iter().map(|s| Neighbor { row: s.row, distance: s.dist }).collect();
+        let mut out: Vec<Neighbor> = best
+            .into_iter()
+            .map(|s| Neighbor {
+                row: s.row,
+                distance: s.dist,
+            })
+            .collect();
         out.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
         out
     }
@@ -270,7 +290,10 @@ impl HnswIndex {
             return Ok(Vec::new());
         }
         if col.dim() != self.dim {
-            return Err(VectorError::DimMismatch { expected: self.dim, got: col.dim() });
+            return Err(VectorError::DimMismatch {
+                expected: self.dim,
+                got: col.dim(),
+            });
         }
         if q.metric != self.metric {
             return Err(VectorError::DimMismatch {
@@ -309,7 +332,12 @@ mod tests {
     use rulite_columns::{gen_embeddings, EMBED_SEED};
 
     fn params() -> HnswParams {
-        HnswParams { m: 16, ef_construction: 100, seed: 7, metric: Metric::L2Squared }
+        HnswParams {
+            m: 16,
+            ef_construction: 100,
+            seed: 7,
+            metric: Metric::L2Squared,
+        }
     }
 
     #[test]
@@ -317,7 +345,11 @@ mod tests {
         let col = gen_embeddings(3_000, 128, EMBED_SEED);
         let a = HnswIndex::build(&col, params()).unwrap();
         let b = HnswIndex::build(&col, params()).unwrap();
-        assert_eq!(a.layers(), b.layers(), "same seed must give the identical graph");
+        assert_eq!(
+            a.layers(),
+            b.layers(),
+            "same seed must give the identical graph"
+        );
     }
 
     #[test]
@@ -325,19 +357,31 @@ mod tests {
         let col = gen_embeddings(5_000, 128, EMBED_SEED);
         let idx = HnswIndex::build(&col, params()).unwrap();
         let query = gen_embeddings(1, 128, EMBED_SEED ^ 0x51EED).row(0).to_vec();
-        let q = NearestK { vector_col: 0, query: query.clone(), k: 10, metric: Metric::L2Squared, filter: None };
+        let q = NearestK {
+            vector_col: 0,
+            query: query.clone(),
+            k: 10,
+            metric: Metric::L2Squared,
+            filter: None,
+        };
         let exact = crate::vector::nearest_k(&col, &q).unwrap();
         let ann = idx.search(&col, &q, 800).unwrap();
         let want: HashSet<u32> = exact.iter().map(|n| n.row).collect();
         let hits = ann.iter().filter(|n| want.contains(&n.row)).count();
-        assert!(hits >= 9, "ef=800 recall@10 on 5k rows must be >= 0.9, got {hits}/10");
+        assert!(
+            hits >= 9,
+            "ef=800 recall@10 on 5k rows must be >= 0.9, got {hits}/10"
+        );
         for nb in &ann {
             let d = distance(Metric::L2Squared, col.row(nb.row as usize), &query);
             assert_eq!(d, nb.distance);
         }
         // Filtered search returns only selected rows.
         let sel: Vec<u32> = (0..5_000u32).filter(|r| r % 7 == 3).collect();
-        let qf = NearestK { filter: Some(sel.clone()), ..q };
+        let qf = NearestK {
+            filter: Some(sel.clone()),
+            ..q
+        };
         let out = idx.search(&col, &qf, 400).unwrap();
         assert!(out.iter().all(|n| sel.binary_search(&n.row).is_ok()));
     }
@@ -347,7 +391,13 @@ mod tests {
         let col = gen_embeddings(200, 128, EMBED_SEED);
         let idx = HnswIndex::build(&col, params()).unwrap();
         let query = gen_embeddings(1, 128, EMBED_SEED ^ 0x51EED).row(0).to_vec();
-        let q = NearestK { vector_col: 0, query, k: 5, metric: Metric::Cosine, filter: None };
+        let q = NearestK {
+            vector_col: 0,
+            query,
+            k: 5,
+            metric: Metric::Cosine,
+            filter: None,
+        };
         assert!(idx.search(&col, &q, 50).is_err());
     }
 }

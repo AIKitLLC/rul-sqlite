@@ -46,7 +46,6 @@ pub mod vector;
 pub use sql::{build_snapshot_sqldb, sql_result_json};
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use rulite_codegraph::rul_host::RulHost;
 use rulite_codegraph::{CodeGraph, EdgeKind, NodeKind, EMBED_DIM};
@@ -109,20 +108,11 @@ pub fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing string argument {key}"))
 }
 
-pub fn arg_usize(
-    args: &Value,
-    key: &str,
-    default: usize,
-    max: usize,
-) -> Result<usize, String> {
+pub fn arg_usize(args: &Value, key: &str, default: usize, max: usize) -> Result<usize, String> {
     match args.get(key) {
         None => Ok(default),
-        Some(Value::Num(v)) if *v >= 0.0 && v.fract() == 0.0 && *v <= max as f64 => {
-            Ok(*v as usize)
-        }
-        Some(_) => Err(format!(
-            "argument {key} must be an integer in 0..={max}"
-        )),
+        Some(Value::Num(v)) if *v >= 0.0 && v.fract() == 0.0 && *v <= max as f64 => Ok(*v as usize),
+        Some(_) => Err(format!("argument {key} must be an integer in 0..={max}")),
     }
 }
 
@@ -229,7 +219,7 @@ mod tests {
     use rulite_codegraph::ingest_dir;
     use rulite_codegraph::rul_host::{expand_rul, report_json_rul, semantic_blast_radius_rul};
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const N: usize = 100_000;
 
@@ -306,10 +296,7 @@ mod tests {
                 Value::Str("SELECT SUM(amount) FROM events".into()),
             )]),
         ));
-        let sql_sum = sql_sum
-            .get("rows")
-            .and_then(Value::as_arr)
-            .unwrap()[0]
+        let sql_sum = sql_sum.get("rows").and_then(Value::as_arr).unwrap()[0]
             .as_arr()
             .unwrap()[0]
             .as_f64()
@@ -319,10 +306,7 @@ mod tests {
     }
 
     pub(super) fn write_fixture(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rulite-mcp-p1-{}-{tag}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("rulite-mcp-p1-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("crates/aa/src")).unwrap();
         fs::create_dir_all(dir.join("crates/bb/src")).unwrap();
@@ -386,10 +370,7 @@ mod tests {
             let got_nb = got.get("neighbors").and_then(Value::as_arr).unwrap();
             assert_eq!(got_nb.len(), want.len());
             for (gn, wn) in got_nb.iter().zip(want.iter()) {
-                assert_eq!(
-                    gn.get("id").and_then(Value::as_f64),
-                    Some(wn.row as f64)
-                );
+                assert_eq!(gn.get("id").and_then(Value::as_f64), Some(wn.row as f64));
                 assert_eq!(
                     gn.get("distance").and_then(Value::as_f64),
                     Some(wn.distance)
@@ -406,10 +387,7 @@ mod tests {
             "rulite.graph_expand",
             json::obj(vec![
                 ("handle", Value::Str(handle.clone())),
-                (
-                    "seeds",
-                    Value::Arr(vec![json::num(entry as f64)]),
-                ),
+                ("seeds", Value::Arr(vec![json::num(entry as f64)])),
                 ("hops", json::num(2.0)),
             ]),
         ));
@@ -465,10 +443,7 @@ mod tests {
             "rulite.arcade_report",
             json::obj(vec![("handle", Value::Str(handle.clone()))]),
         );
-        let text = res
-            .get("content")
-            .and_then(Value::as_arr)
-            .unwrap()[0]
+        let text = res.get("content").and_then(Value::as_arr).unwrap()[0]
             .get("text")
             .and_then(Value::as_str)
             .unwrap()
@@ -492,10 +467,7 @@ mod tests {
             "rulite.graph_expand",
             json::obj(vec![
                 ("handle", Value::Str(handle.clone())),
-                (
-                    "seeds",
-                    Value::Arr(vec![json::num(999_999.0)]),
-                ),
+                ("seeds", Value::Arr(vec![json::num(999_999.0)])),
             ]),
         );
         assert_eq!(err.get("isError"), Some(&Value::Bool(true)));
@@ -505,10 +477,7 @@ mod tests {
             json::obj(vec![
                 ("handle", Value::Str(handle.clone())),
                 ("query_text", Value::Str("x".into())),
-                (
-                    "kind",
-                    Value::Arr(vec![Value::Str("widget".into())]),
-                ),
+                ("kind", Value::Arr(vec![Value::Str("widget".into())])),
             ]),
         );
         assert_eq!(err.get("isError"), Some(&Value::Bool(true)));
@@ -536,10 +505,7 @@ mod tests {
             "rulite.arcade_report",
             json::obj(vec![("handle", Value::Str(handle.clone()))]),
         );
-        let text = res
-            .get("content")
-            .and_then(Value::as_arr)
-            .unwrap()[0]
+        let text = res.get("content").and_then(Value::as_arr).unwrap()[0]
             .get("text")
             .and_then(Value::as_str)
             .unwrap()
@@ -556,9 +522,7 @@ mod tests {
                 ("handle", Value::Str(handle)),
                 (
                     "query_text",
-                    Value::Str(
-                        "exact nearest neighbour vector search distance".into(),
-                    ),
+                    Value::Str("exact nearest neighbour vector search distance".into()),
                 ),
                 ("k", json::num(5.0)),
                 ("hops", json::num(2.0)),
@@ -575,11 +539,7 @@ mod tests {
             .collect();
         assert_eq!(got_nodes, want.nodes);
         let nat = g
-            .semantic_blast_radius_text(
-                "exact nearest neighbour vector search distance",
-                5,
-                2,
-            )
+            .semantic_blast_radius_text("exact nearest neighbour vector search distance", 5, 2)
             .unwrap();
         assert_eq!(got_nodes, nat.nodes);
     }
@@ -590,7 +550,6 @@ mod lookup_tests {
     use super::tests::*;
     use super::*;
     use crate::McpServer;
-    use rulite_codegraph::rul_host::report_json_rul;
     use rulite_codegraph::{build_report, ingest_dir};
 
     #[test]
@@ -736,7 +695,11 @@ mod p4_tests {
             &build_report(&ingest_dir(&base_dir).unwrap()),
             &build_report(&ingest_dir(&head_dir).unwrap()),
         );
-        assert_eq!(text_of(&got), want, "MCP delta must byte-equal the direct delta");
+        assert_eq!(
+            text_of(&got),
+            want,
+            "MCP delta must byte-equal the direct delta"
+        );
 
         // TS ingest through the MCP frontend selector.
         let ts_dir = std::env::temp_dir().join(format!("rulite-mcp-ts-{}", std::process::id()));
