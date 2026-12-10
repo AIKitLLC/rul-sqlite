@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Community contribution program (master issue)
+    url: https://github.com/AIKitLLC/rul-sqlite/issues?q=is%3Aissue+is%3Aopen+label%3Allm-friendly
+    about: Rolling batches of ~10 LLM-friendly issues — start here to find work.
+  - name: Upstream rul language discussion
+    url: https://github.com/rul-lang/rul/discussions/68
+    about: Gaps in the rul language itself are tracked upstream in Discussion #68.
