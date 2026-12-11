@@ -25,10 +25,13 @@
   .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px;margin:16px 0}
   .caveat{background:#1d1810;border:1px solid #3a2f1a;border-left:3px solid var(--warn);
     padding:10px 16px;border-radius:8px;margin:14px 0;font-size:14px;max-width:920px}
+  .licence{background:#101d16;border:1px solid #1e3a28;border-left:3px solid var(--ok);
+    padding:10px 16px;border-radius:8px;margin:14px 0;font-size:14px;max-width:920px}
   button{background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:8px;
     padding:8px 14px;font-size:14px;cursor:pointer;margin:3px 4px 3px 0}
   button:hover{border-color:var(--acc)} button:disabled{opacity:.45;cursor:default}
   button.primary{background:#123a4d;border-color:#1f5b78}
+  button.dataset.active{border-color:var(--acc2);color:var(--acc2)}
   textarea{width:100%;background:var(--panel2);color:var(--txt);border:1px solid var(--line);
     border-radius:8px;padding:10px 12px;font-size:13px;font-family:ui-monospace,Menlo,Consolas,monospace;
     word-break:break-all}
@@ -77,9 +80,49 @@
   manifest, same tiles, same BLAKE3 verification, same snapshot bytes.
 </div>
 
+<h2>FlyWire — a whole fruit-fly brain, from one link</h2>
 <div class="panel">
-  <label for="magnet"><b>Magnet link</b> (prefilled with the recorded seed snapshot —
-  table <code>events</code>, epoch&nbsp;2, 100,000 rows):</label>
+  <p><b>WHY:</b> the complete <b>FlyWire FAFB v783</b> connectome — <b>139,255 neurons</b> and
+  their strongest connections — as a single magnet link. No server, no account, no trust:
+  your browser downloads 60 hash-verified tiles, reassembles the snapshot, and
+  queries it locally in the rulite WASM engine. If a single byte differs from the link's
+  hash, the load fails — the link <i>is</i> the dataset's identity.</p>
+  <p><b>What is in the snapshot:</b> table <code>neurons</code> (139,255 rows — position,
+  super-class, neuropil group, neurotransmitter type) and table <code>connections</code>
+  (246,962 neuron→neuron pairs with <b>≥&nbsp;25 total synapses</b> — the strong backbone of
+  the 15,091,983 aggregated pairs in the full release, labelled honestly: weaker pairs are
+  not in this web-sized snapshot). Total 13.7&nbsp;MB, epoch&nbsp;3.</p>
+  <p><b>Measured on this snapshot</b> (shipped WASM engine, Node verify harness,
+  median of 15 runs — reproduce with <code>docs/magnet/verify-flywire.mjs</code>):
+  GROUP&nbsp;BY super-class over all neurons <b>0.528&nbsp;ms</b>;
+  hub scan (GROUP&nbsp;BY source neuron over connections) <b>1.825&nbsp;ms</b>;
+  hub lookup via PK index <b>0.01&nbsp;ms</b>;
+  full fetch + BLAKE3-verify of all 60 tiles <b>461&nbsp;ms</b> on the
+  harness machine. The hub neuron (idx 91,297) has 853 partners and 25,724 synapses in this
+  backbone — the player checks exactly that below.</p>
+  <p><button class="primary" id="btn-flywire">Load the FlyWire brain snapshot</button>
+  <a href="https://github.com/AIKitLLC/rul-sqlite/releases/tag/magnet-flywire-e3">Download the store archive (GitHub Release)</a></p>
+</div>
+<div class="licence">
+  <b>Data licence — CC BY-NC 4.0.</b> The FlyWire snapshot data (Codex snapshot 783) and
+  this derived snapshot are licensed under
+  <a href="https://creativecommons.org/licenses/by-nc/4.0/">CC BY-NC 4.0</a>:
+  attribution required, <b>non-commercial use only</b>. Data © the FlyWire consortium and
+  contributors; source: <a href="https://codex.flywire.ai/">FlyWire Codex</a>, FAFB v783.
+  (The two official channels conflict — FlyWire's guidelines state CC BY-NC 4.0 while the
+  Zenodo archive record states CC BY 4.0; this project follows the stricter reading, see
+  <code>nebula-wasm/flybrain/adr/DATA_LICENCE.md</code> in the fly-brain line.)
+  The player and engine <b>code</b> is MIT — the licence split is data vs code, never mixed.
+</div>
+
+<div class="panel">
+  <div>
+    <b>Dataset:</b>
+    <button class="dataset active" id="ds-events">Demo — events (100,000 rows)</button>
+    <button class="dataset" id="ds-flywire">FlyWire brain (139,255 neurons)</button>
+  </div>
+  <label for="magnet"><b>Magnet link</b> — <span id="magnet-desc">prefilled with the recorded
+  seed snapshot (table <code>events</code>, epoch&nbsp;2, 100,000 rows)</span>:</label>
   <textarea id="magnet" rows="4" spellcheck="false">magnet:?xt=urn:blake3:57c3ad1d80a7cd59603164605fd5cebb7dab837034bd2738f8d229b4a61e9d42&amp;dn=rulite-events-e2&amp;epoch=2&amp;rows=100000&amp;bytes=2400293&amp;ticket=blobaa55gvbe7w7ekia3m2wadp5xokqc3vvwliszylzveryja3nmfljwwaiwnb2hi4b2f4xtcmrxfyyc4mboge5dgmzugaxqcaggcmaafvwramafpq5ndwakptkzmaywiyc72xhlw7nlqnydjpjhhd4neknuuypj2qq</textarea>
   <div>
     <button id="btn-load" class="primary">Load snapshot</button>
@@ -94,19 +137,17 @@
 <div class="panel">
   <div class="verdict" id="verdict">—</div>
   <table>
-    <tr><th>Check</th><th>From snapshot</th><th>Expected (reference)</th><th>Result</th></tr>
-    <tr><td>Manifest BLAKE3 == link <code>xt</code></td><td class="num" id="v-manifest-got">—</td><td class="num" id="v-manifest-exp">—</td><td id="v-manifest-res">—</td></tr>
-    <tr><td>All tiles BLAKE3-verified</td><td class="num" id="v-tiles-got">—</td><td class="num">13 tiles</td><td id="v-tiles-res">—</td></tr>
-    <tr><td>Table checksum (FNV-1a over column values)</td><td class="num" id="v-ck-got">—</td><td class="num" id="v-ck-exp">—</td><td id="v-ck-res">—</td></tr>
-    <tr><td>Q1 — COUNT(*)</td><td class="num" id="v-q1c-got">—</td><td class="num" id="v-q1c-exp">—</td><td id="v-q1c-res">—</td></tr>
-    <tr><td>Q1 — SUM(amount)</td><td class="num" id="v-q1s-got">—</td><td class="num" id="v-q1s-exp">—</td><td id="v-q1s-res">—</td></tr>
-    <tr><td>Q5 — GROUP BY category (groups, counts, sums)</td><td class="num" id="v-q5-got">—</td><td class="num" id="v-q5-exp">—</td><td id="v-q5-res">—</td></tr>
+    <thead><tr><th>Check</th><th>From snapshot</th><th>Expected (reference)</th><th>Result</th></tr></thead>
+    <tbody id="checks">
+      <tr><td colspan="4" style="color:var(--mut)">Load a snapshot — its checks appear here.</td></tr>
+    </tbody>
   </table>
-  <div class="status" id="q5-detail">Q5 detail will appear here.</div>
-  <p style="color:var(--mut);font-size:13px">Reference values are the prototype's recorded
-  source-side results for this exact snapshot hash (<code>integrations/magnet-iroh/results_2026-12-09.json</code>).
-  For any other magnet link, the reference column shows “no reference” and only the hash
-  verification chain (manifest → tiles → files) applies.</p>
+  <div class="status" id="detail">Query detail will appear here.</div>
+  <p style="color:var(--mut);font-size:13px">Reference values are the recorded source-side
+  results for each snapshot hash (events: <code>integrations/magnet-iroh/results_2026-12-09.json</code>;
+  FlyWire: <code>integrations/magnet-iroh/flywire-results-2026-12-11.json</code>, computed from
+  the public Codex flat files). For any other magnet link, the reference column shows
+  “no reference” and only the hash verification chain (manifest → tiles → files) applies.</p>
 </div>
 
 <h2>Chrome extension</h2>
@@ -121,14 +162,18 @@
   <code>chrome://extensions</code> and enable <i>Developer mode</i>, <b>3.</b> click
   <i>Load unpacked</i>, select the folder, and use the 🧲 toolbar button.
   Source &amp; build/verify scripts:
-  <a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/extensions/magnet-player">extensions/magnet-player</a>.</p>
+  <a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/extensions/magnet-player">extensions/magnet-player</a>.
+  (The extension ships with the events demo seed; FlyWire opens in this web player.)</p>
 </div>
 
 <div class="foot">
-  Seed snapshot: <code>seed/manifest.json</code> + <code>seed/tiles/&lt;blake3&gt;</code> (13 tiles, 2,402,872 B served),
-  mirrored untrusted-but-hash-verified via <a href="https://cdn.jsdelivr.net/gh/AIKitLLC/rul-sqlite@main/docs/magnet/seed/manifest.json">jsDelivr</a>
-  and downloadable as a store archive from the
-  <a href="https://github.com/AIKitLLC/rul-sqlite/releases/tag/magnet-events-e2">magnet-events-e2 GitHub Release</a>.
+  Seed snapshots: <code>seed/</code> (events demo: 13 tiles, 2,402,872 B served) and
+  <code>seed-flywire/</code> (FlyWire: 60 tiles, 13,736,269 B served), each with a
+  <code>manifest.json</code> + <code>tiles/&lt;blake3&gt;</code>, mirrored untrusted-but-hash-verified
+  via jsDelivr and downloadable as store archives from the
+  <a href="https://github.com/AIKitLLC/rul-sqlite/releases/tag/magnet-events-e2">magnet-events-e2</a> and
+  <a href="https://github.com/AIKitLLC/rul-sqlite/releases/tag/magnet-flywire-e3">magnet-flywire-e3</a>
+  GitHub Releases. FlyWire data: CC BY-NC 4.0 (see the licence box above); all code MIT.
   BLAKE3 in this page: vendored <a href="./blake3.umd.min.js">hash-wasm</a> build (MIT, WASM inlined — no CDN).
   Format &amp; regeneration: <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/magnet/README.md">docs/magnet/README.md</a>.
   Built by <b>AI Kit LLC</b> · <a href="https://github.com/AIKitLLC/rul-sqlite">AIKitLLC/rul-sqlite</a>
@@ -143,9 +188,31 @@ import init, { Engine } from "../wasm/rul_sqlite_wasm.js";
 const $ = id => document.getElementById(id);
 const blake3hex = async (u8) => await window.hashwasm.blake3(u8, 256);
 
-// Reference results, keyed by manifest xt hash (recorded 2026-12-09 run).
+// ---------------- datasets ---------------------------------------------------
+const EVENTS_LINK = "magnet:?xt=urn:blake3:57c3ad1d80a7cd59603164605fd5cebb7dab837034bd2738f8d229b4a61e9d42&dn=rulite-events-e2&epoch=2&rows=100000&bytes=2400293&ticket=blobaa55gvbe7w7ekia3m2wadp5xokqc3vvwliszylzveryja3nmfljwwaiwnb2hi4b2f4xtcmrxfyyc4mboge5dgmzugaxqcaggcmaafvwramafpq5ndwakptkzmaywiyc72xhlw7nlqnydjpjhhd4neknuuypj2qq";
+const FLYWIRE_LINK = "magnet:?xt=urn:blake3:c6365baba79047a52570263da4dd159845d92df227dc2bf45124a2030f8d74b8&dn=rulite-flywire-e3&epoch=3&rows=139255&bytes=13726267";
+const DATASETS = {
+  events: {
+    xt: "57c3ad1d80a7cd59603164605fd5cebb7dab837034bd2738f8d229b4a61e9d42",
+    seedDir: "seed/",
+    link: EVENTS_LINK,
+    desc: 'prefilled with the recorded seed snapshot (table <code>events</code>, epoch&nbsp;2, 100,000 rows)',
+  },
+  flywire: {
+    xt: "c6365baba79047a52570263da4dd159845d92df227dc2bf45124a2030f8d74b8",
+    seedDir: "seed-flywire/",
+    link: FLYWIRE_LINK,
+    desc: 'the FlyWire FAFB v783 connectome (tables <code>neurons</code> + <code>connections</code>, epoch&nbsp;3) — data CC BY-NC 4.0',
+  },
+};
+const datasetByXt = {};
+for (const d of Object.values(DATASETS)) datasetByXt[d.xt] = d;
+
+// Reference results, keyed by manifest xt hash.
 const REFERENCE = {
+  // events demo (recorded 2026-12-09 run)
   "57c3ad1d80a7cd59603164605fd5cebb7dab837034bd2738f8d229b4a61e9d42": {
+    kind: "events",
     rows: 100000, epoch: 2, tiles: 13,
     q1_count: 100000, q1_sum: 500508033,
     checksum: "14529752754679203314",
@@ -153,14 +220,22 @@ const REFERENCE = {
          [4,6367,31707667],[5,6314,31688293],[6,6202,31610090],[7,6319,31649181],
          [8,6345,31565654],[9,6242,31770852],[10,6252,31178898],[11,6236,30994024],
          [12,6155,30587483],[13,6244,31009307],[14,6340,31746130],[15,6207,31199191]],
-  }
+  },
+  // FlyWire (source-side, from the public Codex flat files, 2026-12-11)
+  "c6365baba79047a52570263da4dd159845d92df227dc2bf45124a2030f8d74b8": {
+    kind: "flywire",
+    epoch: 3, tiles: 60,
+    neurons_rows: 139255, neurons_checksum: "3152068384834483089",
+    super_class_names: ["optic","sensory_ascending","central","sensory","descending",
+                        "visual_projection","visual_centrifugal","ascending","endocrine","motor"],
+    super_class: [[0,77873],[1,612],[2,32381],[3,16938],[4,1305],[5,7684],[6,522],[7,1750],[8,80],[9,110]],
+    connections_rows: 246962, connections_checksum: "8972974146954334079",
+    connections_synapse_sum: 11799971,
+    hub: { neuron_idx: 91297, root_id: "720575940628908500", out_partners: 853, out_synapses: 25724 },
+  },
 };
 
 function status(msg) { $("status").textContent = msg; }
-function setRes(id, ok) {
-  const el = $(id);
-  el.innerHTML = ok === null ? "—" : (ok ? '<span class="pass">PASS</span>' : '<span class="fail">FAIL</span>');
-}
 function pctDecode(s) {
   const out = [];
   for (let i = 0; i < s.length; i++) {
@@ -180,6 +255,20 @@ function parseMagnet(link) {
   if (!p.xt || !p.xt.startsWith("urn:blake3:")) throw new Error("link has no xt=urn:blake3: parameter");
   return { hash: p.xt.slice("urn:blake3:".length), dn: p.dn || "", epoch: p.epoch || "?",
            rows: p.rows || "?", bytes: p.bytes || "?", ticket: p.ticket || null };
+}
+
+// ---------------- check table -------------------------------------------------
+function resetChecks() { $("checks").innerHTML = ""; }
+function addCheck(label, got, exp, ok) {
+  const tr = document.createElement("tr");
+  const res = ok === null ? "—" : (ok ? '<span class="pass">PASS</span>' : '<span class="fail">FAIL</span>');
+  tr.innerHTML = `<td></td><td class="num"></td><td class="num"></td><td></td>`;
+  tr.children[0].textContent = label;
+  tr.children[1].textContent = got;
+  tr.children[2].textContent = exp;
+  tr.children[3].innerHTML = res;
+  $("checks").appendChild(tr);
+  return ok;
 }
 
 // ---------------- IndexedDB tile/snapshot cache (keyed by xt) --------------
@@ -246,20 +335,39 @@ function tableChecksum(columns) {
   }
   return h.toString();
 }
+// Parse the store MANIFEST into { tid -> { ci -> {file, enc} } }.
+function parseStoreTables(storeManifestText) {
+  const tables = {};
+  for (const line of storeManifestText.split("\n")) {
+    const p = line.split(/\s+/);
+    if (p[0] === "col") {
+      const tid = Number(p[1]);
+      (tables[tid] ||= {})[Number(p[2])] = { file: p[4], enc: Number(p[8]) };
+    }
+  }
+  const out = {};
+  for (const [tid, cols] of Object.entries(tables)) {
+    out[tid] = Object.keys(cols).map(Number).sort((a, b) => a - b)
+      .map(ci => ({ ci, file: cols[ci].file, enc: cols[ci].enc }));
+  }
+  return out;
+}
 
 // ---------------- seed sources (primary + untrusted mirror) ----------------
 // Every byte from any source is BLAKE3-verified (manifest vs the link's xt,
 // then every tile), so sources after the first are pure availability
 // fallbacks — a mirror can serve the exact right bytes or fail, never
-// substitute different data.
-const SEED_SOURCES = [
-  { name: "GitHub Pages (this site)", base: "./seed/" },
-  { name: "jsDelivr mirror (GitHub main)", base: "https://cdn.jsdelivr.net/gh/AIKitLLC/rul-sqlite@main/docs/magnet/seed/" },
-];
+// substitute different data. Each dataset has its own seed directory.
+function seedSources(seedDir) {
+  return [
+    { name: "GitHub Pages (this site)", base: "./" + seedDir },
+    { name: "jsDelivr mirror (GitHub main)", base: "https://cdn.jsdelivr.net/gh/AIKitLLC/rul-sqlite@main/docs/magnet/" + seedDir },
+  ];
+}
 let servedBy = null; // name of the source that served the most recent file
-async function fetchSeed(rel) {
+async function fetchSeed(sources, rel) {
   let lastErr = null;
-  for (const s of SEED_SOURCES) {
+  for (const s of sources) {
     try {
       const r = await fetch(s.base + rel);
       if (!r.ok) { lastErr = new Error(`${s.name}: HTTP ${r.status}`); continue; }
@@ -276,29 +384,32 @@ async function loadSnapshot() {
   const btn = $("btn-load");
   btn.disabled = true;
   $("verdict").textContent = "—";
+  resetChecks();
+  const t0 = performance.now();
   try {
     const mag = parseMagnet($("magnet").value);
     $("meta").textContent =
       `link: xt=${mag.hash}\n      dn=${mag.dn} epoch=${mag.epoch} rows=${mag.rows} bytes=${mag.bytes}\n` +
       `      ticket: ${mag.ticket ? "present — IGNORED in web mode (Iroh transport only)" : "absent (fine for web mode)"}`;
     const ref = REFERENCE[mag.hash] || null;
+    const dataset = datasetByXt[mag.hash] || DATASETS.events;
+    const sources = seedSources(dataset.seedDir);
 
     // 1) snapshot bytes: local cache first, else HTTPS seed peer.
     let record = await cacheGet(mag.hash);
     let fromCache = !!record;
+    let manifest = null;
     if (!record) {
       status("fetching manifest from seed sources (Pages, then jsDelivr mirror)…");
-      const mbytes = await fetchSeed("manifest.json");
+      const mbytes = await fetchSeed(sources, "manifest.json");
       status(`manifest served by: ${servedBy}. verifying its BLAKE3 against the link's xt…`);
 
       // 2) verify manifest hash BEFORE trusting its contents.
       const mhash = await blake3hex(mbytes);
-      $("v-manifest-got").textContent = mhash.slice(0, 16) + "…";
-      $("v-manifest-exp").textContent = mag.hash.slice(0, 16) + "…";
       const mok = mhash === mag.hash;
-      setRes("v-manifest-res", mok);
+      addCheck("Manifest BLAKE3 == link xt", mhash.slice(0, 16) + "…", mag.hash.slice(0, 16) + "…", mok);
       if (!mok) throw new Error(`manifest BLAKE3 ${mhash} != link xt ${mag.hash} — refusing to trust it`);
-      const manifest = JSON.parse(new TextDecoder().decode(mbytes));
+      manifest = JSON.parse(new TextDecoder().decode(mbytes));
       if (manifest.format !== "rulite-magnet/1") throw new Error(`unknown format ${manifest.format}`);
 
       // 3) tiles: fetch by hash, verify EVERY tile, reassemble files.
@@ -316,7 +427,7 @@ async function loadSnapshot() {
       for (const f of ordered) {
         const parts = [];
         for (const t of f.tiles) {
-          const tb = await fetchSeed(`tiles/${t.hash}`);
+          const tb = await fetchSeed(sources, `tiles/${t.hash}`);
           const th = await blake3hex(tb);
           if (th !== t.hash || tb.length !== t.size) {
             cells[ti].className = "tile bad";
@@ -333,80 +444,108 @@ async function loadSnapshot() {
         if (fh !== f.blake3) throw new Error(`file ${f.name} BLAKE3 mismatch after reassembly`);
         files[f.name] = data;
       }
-      $("v-tiles-got").textContent = `${totalTiles} tiles, all verified`;
-      setRes("v-tiles-res", true);
+      addCheck("All tiles BLAKE3-verified", `${totalTiles} tiles, all verified`,
+               ref ? `${ref.tiles} tiles` : "no reference", ref ? totalTiles === ref.tiles : null);
       record = { manifest: mbytes, files };
       await cachePut(mag.hash, record);
       status(`snapshot reassembled & cached locally (${manifest.total_bytes.toLocaleString()} B, epoch ${manifest.snapshot_epoch}, seed source: ${servedBy}). running queries…`);
     } else {
-      $("v-manifest-got").textContent = mag.hash.slice(0, 16) + "… (cached)";
-      $("v-manifest-exp").textContent = mag.hash.slice(0, 16) + "…";
-      setRes("v-manifest-res", true);
-      $("v-tiles-got").textContent = "verified at first load, served from IndexedDB";
-      setRes("v-tiles-res", true);
+      manifest = JSON.parse(new TextDecoder().decode(record.manifest));
+      addCheck("Manifest BLAKE3 == link xt", mag.hash.slice(0, 16) + "… (cached)", mag.hash.slice(0, 16) + "…", true);
+      addCheck("All tiles BLAKE3-verified", "verified at first load, served from IndexedDB", ref ? `${ref.tiles} tiles` : "no reference", null);
       status("loaded from local cache (IndexedDB, keyed by xt hash) — no downloads. running queries…");
     }
 
-    // 4) parse the store MANIFEST + raw columns out of the reassembled files.
+    // 4) parse the store MANIFEST + raw columns, grouped by table id.
     const storeManifest = new TextDecoder().decode(record.files["MANIFEST"]);
-    const colFiles = {}; // col index -> {file, enc} from the store MANIFEST "col" lines
-    for (const line of storeManifest.split("\n")) {
-      const p = line.split(/\s+/);
-      if (p[0] === "col") colFiles[Number(p[2])] = { file: p[4], enc: Number(p[8]) };
+    const tables = parseStoreTables(storeManifest); // tid -> [{ci, file, enc}]
+    const tableCols = {}; // tid -> [Float64Array] in column order
+    for (const [tid, cols] of Object.entries(tables)) {
+      tableCols[tid] = cols.map(({ ci, file, enc }) => {
+        if (enc !== 0) throw new Error(`table ${tid} column ${ci} uses enc=${enc} (compressed) — web player v1 reads raw (enc 0) columns only`);
+        return parseRawColumn(record.files[file]);
+      });
     }
-    const colIdx = Object.keys(colFiles).map(Number).sort((a, b) => a - b);
-    const columns = colIdx.map(ci => {
-      const cf = colFiles[ci];
-      if (cf.enc !== 0) throw new Error(`column ${ci} uses enc=${cf.enc} (compressed) — web player v1 reads raw (enc 0) columns only`);
-      return parseRawColumn(record.files[cf.file]);
-    });
 
-    // 5) checksum (same FNV-1a the store computes natively).
-    const ck = tableChecksum(columns);
-    $("v-ck-got").textContent = ck;
-    if (ref) {
-      $("v-ck-exp").textContent = ref.checksum;
-      setRes("v-ck-res", ck === ref.checksum);
-    } else { $("v-ck-exp").textContent = "no reference"; setRes("v-ck-res", null); }
-
-    // 6) WASM engine queries: table "events", Q1 = count_sum(amount=col 2), Q5 = group_by(category=1, amount=2).
     if (!engineReady) { engineReady = init(); }
     await engineReady;
     const engine = new Engine();
-    engine.create_table("events");
-    for (const c of columns) engine.add_column("events", c);
-    const [q1count, q1sum] = engine.count_sum("events", 2);
-    $("v-q1c-got").textContent = q1count.toLocaleString();
-    $("v-q1s-got").textContent = q1sum.toLocaleString();
-    const g = engine.group_by("events", 1, 2);
-    const q5 = [];
-    for (let i = 0; i < g.keys.length; i++) {
-      if (!Number.isFinite(g.keys[i])) continue;
-      q5.push([g.keys[i], g.counts[i], g.sums[i]]);
-    }
-    $("v-q5-got").textContent = `${q5.length} groups`;
-    $("q5-detail").textContent = "Q5 groups (key: count, sum):\n" +
-      q5.map(([k, c, s]) => `${k}: ${c.toLocaleString()}, ${s.toLocaleString()}`).join("\n");
-
     let exact = null;
+
+    if (ref && ref.kind === "flywire") {
+      // ---- FlyWire: two tables -------------------------------------------
+      const ckN = tableChecksum(tableCols[1]);
+      addCheck("Neurons table checksum (FNV-1a)", ckN, ref.neurons_checksum, ckN === ref.neurons_checksum);
+      const ckC = tableChecksum(tableCols[2]);
+      addCheck("Connections table checksum (FNV-1a)", ckC, ref.connections_checksum, ckC === ref.connections_checksum);
+      engine.create_table("neurons");
+      for (const c of tableCols[1]) engine.add_column("neurons", c);
+      engine.create_table("connections");
+      for (const c of tableCols[2]) engine.add_column("connections", c);
+      const nRows = engine.row_count("neurons");
+      addCheck("Neurons — COUNT(*)", nRows.toLocaleString(), ref.neurons_rows.toLocaleString(), nRows === ref.neurons_rows);
+      const gb = engine.group_by("neurons", 4, 0);
+      const sc = [];
+      for (let i = 0; i < gb.keys.length; i++) if (Number.isFinite(gb.keys[i])) sc.push([gb.keys[i], gb.counts[i]]);
+      const scOk = JSON.stringify(sc) === JSON.stringify(ref.super_class);
+      addCheck("Neurons — GROUP BY super_class", `${sc.length} classes`, `${ref.super_class.length} classes`, scOk);
+      const [cc, cs] = engine.count_sum("connections", 2);
+      addCheck("Connections — COUNT(*)", cc.toLocaleString(), ref.connections_rows.toLocaleString(), cc === ref.connections_rows);
+      addCheck("Connections — SUM(synapses)", cs.toLocaleString(), ref.connections_synapse_sum.toLocaleString(), cs === ref.connections_synapse_sum);
+      const gc = engine.group_by("connections", 0, 2);
+      let hub = -1, hubSum = -1, hubCount = 0;
+      for (let i = 0; i < gc.keys.length; i++) if (gc.sums[i] > hubSum) { hubSum = gc.sums[i]; hub = gc.keys[i]; hubCount = gc.counts[i]; }
+      const hubOk = hub === ref.hub.neuron_idx && hubSum === ref.hub.out_synapses && hubCount === ref.hub.out_partners;
+      addCheck("Hub neuron (max out-synapses)",
+        `idx ${hub.toLocaleString()}: ${hubCount.toLocaleString()} partners, ${hubSum.toLocaleString()} synapses`,
+        `idx ${ref.hub.neuron_idx.toLocaleString()}: ${ref.hub.out_partners.toLocaleString()} partners, ${ref.hub.out_synapses.toLocaleString()} synapses`,
+        hubOk);
+      $("detail").textContent =
+        "Neurons by super-class:\n" +
+        sc.map(([k, c]) => `${ref.super_class_names[k] || k}: ${c.toLocaleString()}`).join("\n") +
+        `\n\nHub neuron: idx ${hub} = root_id ${ref.hub.root_id} (optic) — ${hubCount.toLocaleString()} partners, ${hubSum.toLocaleString()} synapses in the ≥25-synapse backbone.`;
+      exact = scOk && hubOk && nRows === ref.neurons_rows && cc === ref.connections_rows &&
+              cs === ref.connections_synapse_sum && ckN === ref.neurons_checksum && ckC === ref.connections_checksum;
+    } else {
+      // ---- events demo / unknown link: table 1, original flow ------------
+      const columns = tableCols[1] || [];
+      const ck = tableChecksum(columns);
+      if (ref) addCheck("Table checksum (FNV-1a over column values)", ck, ref.checksum, ck === ref.checksum);
+      else addCheck("Table checksum (FNV-1a over column values)", ck, "no reference", null);
+      engine.create_table("events");
+      for (const c of columns) engine.add_column("events", c);
+      const [q1count, q1sum] = engine.count_sum("events", 2);
+      const g = engine.group_by("events", 1, 2);
+      const q5 = [];
+      for (let i = 0; i < g.keys.length; i++) {
+        if (!Number.isFinite(g.keys[i])) continue;
+        q5.push([g.keys[i], g.counts[i], g.sums[i]]);
+      }
+      $("detail").textContent = "Q5 groups (key: count, sum):\n" +
+        q5.map(([k, c, s]) => `${k}: ${c.toLocaleString()}, ${s.toLocaleString()}`).join("\n");
+      if (ref) {
+        const q5ok = q5.length === ref.q5.length &&
+          q5.every((r, i) => r[0] === ref.q5[i][0] && r[1] === ref.q5[i][1] && r[2] === ref.q5[i][2]);
+        addCheck("Q1 — COUNT(*)", q1count.toLocaleString(), ref.q1_count.toLocaleString(), q1count === ref.q1_count);
+        addCheck("Q1 — SUM(amount)", q1sum.toLocaleString(), ref.q1_sum.toLocaleString(), q1sum === ref.q1_sum);
+        addCheck("Q5 — GROUP BY category (groups, counts, sums)", `${q5.length} groups`, `${ref.q5.length} groups`, q5ok);
+        exact = q1count === ref.q1_count && q1sum === ref.q1_sum && q5ok && ck === ref.checksum;
+      } else {
+        addCheck("Q1 — COUNT(*)", q1count.toLocaleString(), "no reference", null);
+        addCheck("Q1 — SUM(col 2)", q1sum.toLocaleString(), "no reference", null);
+        addCheck("Q5 — GROUP BY col 1", `${q5.length} groups`, "no reference", null);
+      }
+    }
+
     if (ref) {
-      const q5ok = q5.length === ref.q5.length &&
-        q5.every((r, i) => r[0] === ref.q5[i][0] && r[1] === ref.q5[i][1] && r[2] === ref.q5[i][2]);
-      $("v-q1c-exp").textContent = ref.q1_count.toLocaleString();
-      $("v-q1s-exp").textContent = ref.q1_sum.toLocaleString();
-      $("v-q5-exp").textContent = `${ref.q5.length} groups`;
-      setRes("v-q1c-res", q1count === ref.q1_count);
-      setRes("v-q1s-res", q1sum === ref.q1_sum);
-      setRes("v-q5-res", q5ok);
-      exact = q1count === ref.q1_count && q1sum === ref.q1_sum && q5ok && ck === ref.checksum;
       $("verdict").innerHTML = exact
-        ? '<span class="pass">VERDICT: EXACT-EQUAL</span> — hash-verified snapshot, checksum &amp; queries match the source'
+        ? '<span class="pass">VERDICT: EXACT-EQUAL</span> — hash-verified snapshot, checksums &amp; queries match the source'
         : '<span class="fail">VERDICT: MISMATCH</span> — see per-check results above';
     } else {
-      $("v-q1c-exp").textContent = $("v-q1s-exp").textContent = $("v-q5-exp").textContent = "no reference";
       $("verdict").innerHTML = '<span style="color:var(--warn)">Hash chain verified</span> — no reference values for this snapshot hash';
     }
-    status(`done${fromCache ? " (from local cache)" : ` (seed source: ${servedBy})`}. epoch and rows are in the manifest; queries ran in the WASM engine on this machine.`);
+    const elapsed = Math.round(performance.now() - t0);
+    status(`done in ${elapsed.toLocaleString()} ms${fromCache ? " (from local cache)" : ` (seed source: ${servedBy})`}. epoch and rows are in the manifest; queries ran in the WASM engine on this machine.`);
   } catch (e) {
     status("ERROR: " + e.message);
     $("verdict").innerHTML = '<span class="fail">LOAD FAILED</span> — ' + e.message;
@@ -415,6 +554,17 @@ async function loadSnapshot() {
   }
 }
 
+// ---------------- dataset picker ---------------------------------------------
+function selectDataset(key) {
+  const d = DATASETS[key];
+  $("magnet").value = d.link;
+  $("magnet-desc").innerHTML = d.desc;
+  $("ds-events").classList.toggle("active", key === "events");
+  $("ds-flywire").classList.toggle("active", key === "flywire");
+}
+$("ds-events").addEventListener("click", () => selectDataset("events"));
+$("ds-flywire").addEventListener("click", () => selectDataset("flywire"));
+$("btn-flywire").addEventListener("click", () => { selectDataset("flywire"); loadSnapshot(); });
 $("btn-load").addEventListener("click", loadSnapshot);
 $("btn-clear-cache").addEventListener("click", async () => { await cacheClear(); status("local cache cleared."); });
 </script>
