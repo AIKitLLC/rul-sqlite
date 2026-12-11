@@ -8,6 +8,11 @@
 //!   once a column is numeric in an earlier row is *not* an error —
 //!   inference is whole-column; wrong field count and unterminated
 //!   quotes are) fail with the 1-based file row number (header = 1).
+//! - **TSV ingest** — PostgreSQL COPY-style TSV (the NHTSA vPIC
+//!   dump dialect): `#`-prefixed header line, plain tab split, **no
+//!   quote handling and no escape decoding** — field text is stored
+//!   verbatim (a literal `\N` stays `\N`; a `"` is data, not
+//!   quoting). See the `tsv` module docs for WHY/WHAT/HOW.
 //! - **JSONL ingest** — one flat JSON object per line, numeric or
 //!   string values only. Keys come from the first line; every later
 //!   line must have exactly the same keys: a **missing field is an
@@ -42,6 +47,9 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, DictionaryArray, Float64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use rulite_store::{ColKind, Column, ColumnBatch, ColumnDef, Store, TableData};
+
+pub mod tsv;
+pub use tsv::{ingest_tsv_file, ingest_tsv_str};
 
 // ---------------------------------------------------------------------------
 // Errors
