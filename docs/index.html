@@ -194,26 +194,22 @@ Only the live row measures your browser. The timer may round short lookups to ze
   <div class="scroll" id="browser-table"></div>
 </div>
 
-<h2>Project visibility — modules, ARCADE scores, roadmap, tests</h2>
+<h2>Project visibility — modules, roadmap, tests</h2>
 
-<h3>Module map (Cargo workspace, one-directional dependencies, 0 cycles)</h3>
+<h3>Module map</h3>
 <div class="mods">
-  <div class="mod"><b>rulite-bench</b> <span class="loc">796 LOC</span><p>Harness binaries + helpers. The <i>only</i> crate with rusqlite.</p></div>
+  <div class="mod"><b>rulite-bench</b><p>Harness binaries + helpers. The <i>only</i> crate with rusqlite.</p></div>
   <div class="arrow">↓</div>
-  <div class="mod"><b>rulite-engine</b> <span class="loc">146 LOC</span><p>Thin facade: Engine, inputs_for, curated re-exports.</p></div>
+  <div class="mod"><b>rulite-engine</b><p>Thin facade: Engine, inputs_for, curated re-exports.</p></div>
   <div class="arrow">↓</div>
-  <div class="mod"><b>rulite-index</b> <span class="loc">104 LOC</span><p>v2 PK sorted-array index → depends on columns.</p></div>
-  <div class="mod"><b>rulite-kernels</b> <span class="loc">117 LOC</span><p>Group-by single-pass + threaded chunks, on raw slices. Depends on nothing.</p></div>
-  <div class="mod"><b>rulite-rul</b> <span class="loc">210 LOC</span><p>The <i>only</i> native crate depending on rul: frame→program, verify, Tier-2, zone maps → depends on frames.</p></div>
+  <div class="mod"><b>rulite-index</b><p>v2 PK sorted-array index → depends on columns.</p></div>
+  <div class="mod"><b>rulite-kernels</b><p>Group-by single-pass + threaded chunks, on raw slices. Depends on nothing.</p></div>
+  <div class="mod"><b>rulite-rul</b><p>The <i>only</i> native crate depending on rul: frame→program, verify, Tier-2, zone maps → depends on frames.</p></div>
   <div class="arrow">↓</div>
-  <div class="mod"><b>rulite-columns</b> <span class="loc">152 LOC</span><p>SoA storage, splitmix64 generation, column-file IO. Depends on nothing.</p></div>
-  <div class="mod"><b>rulite-frames</b> <span class="loc">294 LOC</span><p>Query/Pred shapes, the real 16-byte frame codec, arena rules. Depends on nothing.</p></div>
-  <div class="mod"><b>rul-sqlite-wasm</b> <span class="loc">354 LOC</span><p>Standalone workspace: wasm-bindgen frame API (the module this page runs). Depends on vendored patched rul, not on engine — see smell S1.</p></div>
+  <div class="mod"><b>rulite-columns</b><p>SoA storage, splitmix64 generation, column-file IO. Depends on nothing.</p></div>
+  <div class="mod"><b>rulite-frames</b><p>Query/Pred shapes, the real 16-byte frame codec, arena rules. Depends on nothing.</p></div>
+  <div class="mod"><b>rul-sqlite-wasm</b><p>Standalone workspace: wasm-bindgen frame API (the module this page runs). Depends on vendored patched rul, not on engine.</p></div>
 </div>
-<p class="cap">8 internal dependency edges in the native workspace. Instability rises monotonically
-0.00 (frames / columns / kernels) → 0.50 (index, rul) → 0.83 (engine) → 1.00 (bench);
-no Stable-Dependencies-Principle violations.</p>
-
 <p class="cap">For historical module scores and methodology see the
 <a href="https://github.com/AIKitLLC/rul-sqlite/tree/6a2fa09/docs">project archive</a>.</p>
 

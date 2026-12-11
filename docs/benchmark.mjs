@@ -13,8 +13,9 @@ function table(dataset) {
     th.textContent = label;
     head.append(th);
   }
+  const body = table.createTBody();
   for (const [name, samples] of Object.entries(dataset)) {
-    const row = table.insertRow();
+    const row = body.insertRow();
     row.insertCell().textContent = name;
     for (let i = 1; i <= 5; i++) {
       const values = samples["Q"+i];

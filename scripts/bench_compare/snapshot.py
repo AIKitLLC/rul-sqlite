@@ -71,6 +71,16 @@ def checked(rows, expected):
     return samples
 
 
+def cpu_name():
+    if sys.platform == "darwin":
+        return run("sysctl", "-n", "machdep.cpu.brand_string")
+    if sys.platform == "linux":
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    return platform.processor() or platform.machine()
+
+
 def build(work):
     import duckdb
     run("cargo", "build", "--release", "--locked", "--bin", "compare_native")
@@ -117,7 +127,7 @@ def build(work):
     wasm = json.loads(run("node", HERE / "wasm.mjs"))
     samples["WASM (Node.js)"] = checked(wasm, expected)
     return dict(schema=1, startedUTC=start, load1m=load, logicalCPUs=os.cpu_count(), machine=platform.machine(), os=platform.system(),
-                cpu=run("sysctl", "-n", "machdep.cpu.brand_string") if sys.platform == "darwin" else platform.processor() or platform.machine(),
+                cpu=cpu_name(),
                 versions=dict(DuckDB=duckdb.__version__, Polars=version, SQLite=native[0]["sqlite"],
                               Node=run("node", "-v"), Rust=run("rustc", "--version"), Python=platform.python_version()),
                 revision=run("git", "rev-parse", "HEAD"),
@@ -151,6 +161,7 @@ if __name__ == "__main__":
                     times = published["samplesNS"][engine][query]
                     if len(times) != 15 or not all(type(t) is int and t > 0 for t in times):
                         raise ValueError(f"invalid published timings for {engine} {query}")
+            (ROOT / "target/benchmark.json").write_text(json.dumps(result, indent=2) + "\n")
             sys.exit(0)
         OUT.with_suffix(".tmp").write_text(json.dumps(result, indent=2) + "\n")
         OUT.with_suffix(".tmp").replace(OUT)
