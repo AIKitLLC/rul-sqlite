@@ -29,7 +29,9 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: llm-pr-insight-${{ github.event.pull_request.number || inputs.pr_number || 'dispatch' }}
+  # Keyed by event too: a dispatch run and a PR run for the same PR number
+  # must not cancel each other (observed on PR #133, run 48806626985).
+  group: llm-pr-insight-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr_number || 'dispatch' }}
   cancel-in-progress: true
 
 env:

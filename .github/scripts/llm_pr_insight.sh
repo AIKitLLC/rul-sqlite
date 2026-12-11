@@ -104,7 +104,9 @@ fi
   echo "never blocks a merge. Design + evidence: #132._"
   echo
   echo "- PR: #$PR_NUMBER — $TITLE"
-  echo "- Diff analysed: $DIFF_CHAR_BUDGET of $DIFF_TOTAL chars (truncated: $TRUNCATED)"
+  ANALYSED=$DIFF_TOTAL
+  if [ "$DIFF_TOTAL" -gt "$DIFF_CHAR_BUDGET" ]; then ANALYSED=$DIFF_CHAR_BUDGET; fi
+  echo "- Diff analysed: $ANALYSED of $DIFF_TOTAL chars (truncated: $TRUNCATED)"
   echo "- Mechanical flags: Rust source changed: $SRC_CHANGED · test/bench files changed: $TEST_CHANGED"
   echo
   echo "$MODEL_TEXT"
