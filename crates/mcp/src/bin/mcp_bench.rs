@@ -15,7 +15,17 @@
 //! Server startup (dataset generation + PK index build) is
 //! one-time and NOT timed, on either side.
 //!
-//! Run: `cargo run --release -p rulite-mcp --bin mcp_bench`
+//! Re-measurement extension (2026-12-11, PR #105 debt): a third
+//! path, `run_rul` over the same stdio transport — the client
+//! sends the `.rls` source (decompiled from the same frame-built
+//! program, authored ONCE before timing, like a hand-written
+//! query a real client would resend) plus its arena column names;
+//! the server pays assemble + verify + run per call. Dataset size
+//! is selectable with `--rows N` (default 1,000,000, the original
+//! measurement). All three paths are interleaved per round and
+//! gated bit-exact against each other before any timing counts.
+//!
+//! Run: `cargo run --release -p rulite-mcp --bin mcp_bench [-- --rows N]`
 //! (the server binary must sit next to this one — cargo run builds
 //! both bins of the package into the same target dir).
 
@@ -23,11 +33,35 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
-use rulite_engine::{gen_dataset, run_scalar, Engine, Pred, Query};
+use rulite_engine::{build_program, gen_dataset, program_to_rls, run_scalar, Engine, Pred, Query};
 use rulite_mcp::{base64, json};
 
-const N: usize = 1_000_000;
 const ROUNDS: usize = 15;
+
+fn rows_arg() -> usize {
+    let args: Vec<String> = std::env::args().collect();
+    let mut rows = 1_000_000usize;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--rows" {
+            if let Some(v) = args.get(i + 1) {
+                rows = v.parse().expect("--rows value");
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    rows
+}
+
+/// Arena column names for a query's `.rls` form, in arena order —
+/// the same mapping the lib.rs exact-gate tests use.
+fn rul_columns(q: &Query) -> Vec<String> {
+    match q {
+        Query::GroupAgg { .. } => vec!["category".to_string(), "amount".to_string()],
+        _ => vec!["amount".to_string()],
+    }
+}
 
 fn q1() -> Vec<Query> {
     vec![
@@ -89,12 +123,12 @@ struct Server {
 }
 
 impl Server {
-    fn spawn() -> Server {
+    fn spawn(rows: usize) -> Server {
         let exe = std::env::current_exe().expect("current exe");
         let server_exe = exe.with_file_name("rulite-mcp");
         let mut child = Command::new(&server_exe)
             .arg("--rows")
-            .arg(N.to_string())
+            .arg(rows.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -157,6 +191,47 @@ impl Server {
             .and_then(json::Value::as_f64)
             .expect("numeric value")
     }
+
+    fn run_rul(&mut self, source: &str, columns: &[String]) -> f64 {
+        let resp = self.request(
+            "tools/call",
+            json::obj(vec![
+                ("name", json::Value::Str("rulite.execute".into())),
+                (
+                    "arguments",
+                    json::obj(vec![
+                        ("op", json::Value::Str("run_rul".into())),
+                        (
+                            "arguments",
+                            json::obj(vec![
+                                ("source", json::Value::Str(source.to_string())),
+                                (
+                                    "columns",
+                                    json::Value::Arr(
+                                        columns
+                                            .iter()
+                                            .map(|c| json::Value::Str(c.clone()))
+                                            .collect(),
+                                    ),
+                                ),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+        let result = resp.get("result").expect("result");
+        assert_ne!(
+            result.get("isError"),
+            Some(&json::Value::Bool(true)),
+            "tool error: {resp:?}"
+        );
+        result
+            .get("structuredContent")
+            .and_then(|sc| sc.get("value"))
+            .and_then(json::Value::as_f64)
+            .expect("numeric value")
+    }
 }
 
 impl Drop for Server {
@@ -166,12 +241,20 @@ impl Drop for Server {
     }
 }
 
+fn spread(xs: &[f64]) -> (f64, f64, f64) {
+    let med = median(xs.to_vec());
+    let min = xs.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    (med, min, max)
+}
+
 fn main() {
-    println!("# rulite-mcp BEFORE/AFTER bench (issue #93)");
-    println!("dataset: gen_dataset({N}) deterministic; rounds: median of {ROUNDS} after 3 warmup rounds\n");
+    let n = rows_arg();
+    println!("# rulite-mcp BEFORE/AFTER bench (issue #93, re-measured 2026-12-11)");
+    println!("dataset: gen_dataset({n}) deterministic; rounds: median of {ROUNDS} after 3 warmup rounds\n");
 
     // ---------------- BEFORE: direct engine path ----------------
-    let engine = Engine::new(gen_dataset(N));
+    let engine = Engine::new(gen_dataset(n));
     let sets: Vec<(&str, Vec<Query>)> = vec![
         ("Q1 COUNT+SUM(amount)", q1()),
         ("Q2 amount>9900 COUNT+SUM", q2()),
@@ -199,40 +282,70 @@ fn main() {
         out
     };
 
-    // ---------------- AFTER: MCP stdio path ----------------
-    let mut server = Server::spawn();
+    // ---------------- AFTER: MCP stdio paths ----------------
+    let mut server = Server::spawn(n);
     let run_mcp = |server: &mut Server, set: usize| -> Vec<f64> {
         sets[set].1.iter().map(|q| server.run_frame(q)).collect()
     };
+    // run_rul client payloads, authored once (decompile of the same
+    // frame-built programs), resent verbatim every call.
+    let rul_payloads: Vec<Vec<(String, Vec<String>)>> = sets
+        .iter()
+        .map(|(_, qs)| {
+            qs.iter()
+                .map(|q| {
+                    let (s, c) = build_program(n, q, false);
+                    let prog = s.or(c).expect("program");
+                    (program_to_rls(&prog), rul_columns(q))
+                })
+                .collect()
+        })
+        .collect();
+    let run_mcp_rul = |server: &mut Server, set: usize| -> Vec<f64> {
+        rul_payloads[set]
+            .iter()
+            .map(|(src, cols)| server.run_rul(src, cols))
+            .collect()
+    };
 
-    println!("| Query | BEFORE direct (ms) | AFTER MCP stdio (ms) | MCP overhead | exact |");
-    println!("|---|---:|---:|---:|---|");
+    println!("| Query | direct (ms) med [min–max] | run_frame (ms) med [min–max] | run_rul (ms) med [min–max] | overhead frame | overhead rul | exact |");
+    println!("|---|---|---|---|---:|---:|---|");
     for (set, set_data) in sets.iter().enumerate() {
-        // exactness gate first: AFTER must equal BEFORE bit-for-bit
+        // exactness gate first: both AFTER paths must equal BEFORE bit-for-bit
         let before_vals = run_direct(set);
-        let after_vals = run_mcp(&mut server, set);
-        assert_eq!(before_vals, after_vals, "{} results differ", set_data.0);
+        let frame_vals = run_mcp(&mut server, set);
+        assert_eq!(before_vals, frame_vals, "{} run_frame results differ", set_data.0);
+        let rul_vals = run_mcp_rul(&mut server, set);
+        assert_eq!(before_vals, rul_vals, "{} run_rul results differ", set_data.0);
         for _ in 0..3 {
             let _ = run_direct(set);
             let _ = run_mcp(&mut server, set);
+            let _ = run_mcp_rul(&mut server, set);
         }
         let mut tb = Vec::new();
-        let mut ta = Vec::new();
+        let mut tf = Vec::new();
+        let mut tr = Vec::new();
         for _ in 0..ROUNDS {
             let t = Instant::now();
             let _ = run_direct(set);
             tb.push(t.elapsed().as_secs_f64() * 1e3);
             let t = Instant::now();
             let _ = run_mcp(&mut server, set);
-            ta.push(t.elapsed().as_secs_f64() * 1e3);
+            tf.push(t.elapsed().as_secs_f64() * 1e3);
+            let t = Instant::now();
+            let _ = run_mcp_rul(&mut server, set);
+            tr.push(t.elapsed().as_secs_f64() * 1e3);
         }
-        let (mb, ma) = (median(tb), median(ta));
+        let (mb, bmin, bmax) = spread(&tb);
+        let (mf, fmin, fmax) = spread(&tf);
+        let (mr, rmin, rmax) = spread(&tr);
         println!(
-            "| {} | {mb:.3} | {ma:.3} | {:.1}x | PASS |",
+            "| {} | {mb:.3} [{bmin:.3}–{bmax:.3}] | {mf:.3} [{fmin:.3}–{fmax:.3}] | {mr:.3} [{rmin:.3}–{rmax:.3}] | {:.2}x | {:.2}x | PASS |",
             set_data.0,
-            ma / mb
+            mf / mb,
+            mr / mb
         );
     }
-    println!("\nexact-equality gate (AFTER == BEFORE, every program): PASS");
-    println!("note: AFTER pays JSON + base64 + pipe round-trip per call on top of the same engine execution; BEFORE is the unchanged frame path (prepare_cached + run_scalar).");
+    println!("\nexact-equality gate (run_frame == direct == run_rul, every program, bit-exact): PASS");
+    println!("note: MCP paths pay JSON + pipe round-trip per call on top of the same engine execution (run_frame adds base64 + frame decode; run_rul adds server-side assemble + verify of the resent .rls source); BEFORE is the unchanged frame path (prepare_cached + run_scalar).");
 }
