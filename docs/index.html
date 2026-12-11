@@ -161,6 +161,7 @@ machine — expect them to differ from the server-VM numbers in the tables below
       <button data-q="q5" disabled>Run Q5</button>
       <button data-q="q5js" disabled>Run Q5 in plain JS</button>
       <div class="res" id="r-q5">—</div>
+      <div class="res" id="r-q5js"></div>
       <div id="q5-chart" style="margin-top:8px"></div>
     </div>
     <div class="qcard">
@@ -615,6 +616,10 @@ function loadIntoEngine(c, label) {
   setQueryButtons(true);
   status(`${label}: ${fmt(curN)} rows loaded into WASM engine in ${loadMs.toFixed(1)} ms; ` +
          `PK index built in ${idxMs.toFixed(1)} ms. Ready — run the queries below.`);
+  checkQ1 = checkQ5 = null;
+  for (let i = 1; i <= 5; i++) $("#r-q" + i).textContent = "—";
+  $("#r-q5js").textContent = "";
+  $("#q5-chart").innerHTML = "";
   $("#r-check").textContent = "run Q1 and Q5 to verify";
 }
 
@@ -703,12 +708,29 @@ function jsRef() { // independent plain-JS references over the same arrays
   let sum = 0; for (let i = 0; i < curN; i++) sum += cols.amount[i];
   return sum;
 }
+function jsGroups() {
+  const counts = new Float64Array(16), sums = new Float64Array(16);
+  for (let i = 0; i < curN; i++) {
+    const c = cols.category[i];
+    counts[c]++;
+    sums[c] += cols.amount[i];
+  }
+  return { counts, sums };
+}
+
+function groupsMatch(groups, ref) {
+  return groups.length === ref.counts.length &&
+    new Set(groups.map(g => g.k)).size === groups.length &&
+    groups.every(({ k, c, s }) => Number.isInteger(k) &&
+      c === ref.counts[k] && s === ref.sums[k]);
+}
+
 let checkQ1 = null, checkQ5 = null;
 function updateCheck() {
   if (checkQ1 === null || checkQ5 === null) return;
   const parts = [];
   parts.push(`Q1 sum vs JS reference: ${checkQ1 ? "PASS" : "FAIL"}`);
-  parts.push(`Q5 totals (Σ counts = rows, Σ sums = Q1 sum) vs JS reference: ${checkQ5 ? "PASS" : "FAIL"}`);
+  parts.push(`Q5 count and sum for each category vs JS reference: ${checkQ5 ? "PASS" : "FAIL"}`);
   $("#r-check").innerHTML = parts.map(p =>
     `<span class="${p.includes("PASS") ? "pass" : "fail"}">${p}</span>`).join("\n");
 }
@@ -748,30 +770,26 @@ const handlers = {
   q5() {
     let g;
     const ms = medianMs(() => { g = engine.group_by("events", 1, 2); });
-    let totC = 0, totS = 0, rows = [];
+    const rows = [];
     const groups = [];
     for (let i = 0; i < g.keys.length; i++) {
       if (!Number.isFinite(g.keys[i]) || !Number.isFinite(g.counts[i]) || !Number.isFinite(g.sums[i])) continue;
       groups.push({ k: g.keys[i], c: g.counts[i], s: g.sums[i] });
     }
-    for (const gr of groups) { totC += gr.c; totS += gr.s; rows.push(`cat ${gr.k}: count=${fmt(gr.c)} sum=${fmt(gr.s)}`); }
-    $("#r-q5").textContent = `${groups.length} groups in median ${ms.toFixed(3)} ms\n` + rows.join("\n");
+    for (const gr of groups) { rows.push(`cat ${gr.k}: count=${fmt(gr.c)} sum=${fmt(gr.s)}`); }
+    $("#r-q5").textContent = `WASM: ${groups.length} groups in median ${ms.toFixed(3)} ms\n` + rows.join("\n");
     const max = Math.max(...groups.map(gr => gr.s));
     $("#q5-chart").innerHTML = groups.map(gr =>
       `<div class="bar-row"><span class="lab">cat ${gr.k} · ${fmt(gr.c)}</span>` +
       `<div class="bar" style="width:${Math.max(2, (gr.s / max) * 55)}%"></div>` +
       `<span class="val">${fmt(gr.s)}</span></div>`).join("");
-    checkQ5 = (totC === curN && totS === jsRef()); updateCheck();
+    checkQ5 = groupsMatch(groups, jsGroups()); updateCheck();
   },
   q5js() {
-    let counts, sums;
-    const ms = medianMs(() => {
-      counts = new Float64Array(16); sums = new Float64Array(16);
-      for (let i = 0; i < curN; i++) { const c = cols.category[i]; counts[c]++; sums[c] += cols.amount[i]; }
-    });
-    let tot = 0; for (let i = 0; i < 16; i++) tot += sums[i];
-    $("#r-q5").textContent = `plain JS: 16 groups, Σ sums = ${fmt(tot)}\nmedian ${ms.toFixed(3)} ms`;
-    $("#q5-chart").innerHTML = "";
+    let ref;
+    const ms = medianMs(() => { ref = jsGroups(); });
+    const tot = ref.sums.reduce((sum, value) => sum + value, 0);
+    $("#r-q5js").textContent = `plain JS: 16 groups, Σ sums = ${fmt(tot)}\nmedian ${ms.toFixed(3)} ms`;
   },
 };
 document.querySelectorAll("[data-q]").forEach(b =>
