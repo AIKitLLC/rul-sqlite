@@ -42,3 +42,11 @@ the interactive demo and IndexedDB untouched.
 - CI reruns the workloads and compares deterministic fields, engine versions
   and the WASM digest. Latency and machine load vary. The page displays medians
   and makes no cross-machine speed claims.
+
+Each successful CI benchmark job uploads target/benchmark.json as the
+verified-benchmark artifact. The [first published run](https://github.com/AIKitLLC/rul-sqlite/actions/runs/48892537675/job/150362557798)
+used the PR merge revision on a GitHub-hosted Linux runner. To refresh the site,
+review a successful run for the intended source revision and copy its artifact
+unchanged into docs/benchmark.json. The browser download contains live timings
+from the reader's device. A zero in that download means the browser timer did
+not resolve the elapsed interval.

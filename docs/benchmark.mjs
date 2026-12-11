@@ -49,6 +49,12 @@ export async function showMeasurements() {
     const v = data.versions;
     $("#measured").textContent = [data.startedUTC, data.cpu, data.os, "1 min load "+data.load1m.toFixed(1)+" / "+data.logicalCPUs+" logical CPUs", v.Rust,
       "SQLite "+v.SQLite, "DuckDB "+v.DuckDB, "Polars "+v.Polars, "Python "+v.Python].join(" · ");
+    if (/^[a-f0-9]{40}$/.test(data.revision)) {
+      const source = document.createElement("a");
+      source.href = "https://github.com/AIKitLLC/rul-sqlite/commit/"+data.revision;
+      source.textContent = data.revision.slice(0, 8);
+      $("#measured").append(" · Source ", source);
+    }
     $("#native-table").replaceChildren(table(native));
     $("#wasm-version").textContent = "Recorded with Node.js "+v.Node+" on the same machine. Module SHA-256 "+data.wasmSHA256;
     $("#node-table").replaceChildren(table(wasm));
@@ -66,6 +72,9 @@ export function enableLive(Engine, data) {
   button.disabled = false;
   button.onclick = async () => {
     button.disabled = true;
+    const download = $("#download-run");
+    if (download.href) URL.revokeObjectURL(download.href);
+    download.hidden = true;
     status.textContent = "Generating one million rows and running WebAssembly…";
     $("#browser-table").replaceChildren();
     try {
@@ -80,6 +89,14 @@ export function enableLive(Engine, data) {
         }
         samples[q] = ns;
       });
+      const report = {
+        runtime: "WebAssembly in browser", measuredUTC: new Date().toISOString(),
+        rows: data.rows, seed: data.seed, keys: data.keys, warmups: data.warmups,
+        expected: data.expected, samplesNS: samples,
+        timer: "performance.now() rounded to ns. Zero means below clock resolution."
+      };
+      download.href = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], {type:"application/json"}));
+      download.hidden = false;
       $("#browser-table").replaceChildren(table({"WASM (this browser)":samples}));
       status.textContent = "All 75 results matched the reference. Measured locally at "+new Date().toLocaleTimeString();
     } catch (err) {
