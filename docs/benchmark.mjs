@@ -1,0 +1,90 @@
+import {runWasm} from "./workload.mjs";
+
+const labels = ["Q1 · Full scan", "Q2 · Filter", "Q3 · Range", "Q4 · Point", "Q5 · Group"];
+const $ = selector => document.querySelector(selector);
+const names = ["rul-sqlite", "SQLite", "DuckDB memory t1", "DuckDB memory t4",
+  "DuckDB Parquet t1", "DuckDB Parquet t4", "Polars Parquet t1", "Polars Parquet t4", "WASM (Node.js)"];
+
+function table(dataset) {
+  const table = document.createElement("table");
+  const head = table.createTHead().insertRow();
+  for (const label of ["Execution", ...labels]) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    head.append(th);
+  }
+  for (const [name, samples] of Object.entries(dataset)) {
+    const row = table.insertRow();
+    row.insertCell().textContent = name;
+    for (let i = 1; i <= 5; i++) {
+      const values = samples["Q"+i];
+      const ns = [...values].sort((a,b) => a-b)[7];
+      const cell = row.insertCell();
+      cell.className = "num";
+      cell.textContent = ns === 0 ? "Below timer resolution" :
+        ns < 1000 ? ns+" ns" : ns < 1e6 ? (ns/1e3).toFixed(2)+" µs" : (ns/1e6).toFixed(3)+" ms";
+      cell.title = "Samples in ns: " + values.join(", ");
+    }
+  }
+  return table;
+}
+
+export async function showMeasurements() {
+  try {
+    const response = await fetch("./benchmark.json", {cache:"no-cache"});
+    if (!response.ok) throw Error("Missing measurement file");
+    const data = await response.json();
+    if (data.schema !== 1 || data.rows !== 1e6 || data.warmups !== 3) throw Error("Unknown benchmark protocol");
+    const native = {}, wasm = {};
+    for (const name of names) {
+      const samples = data.samplesNS[name];
+      for (let i = 1; i <= 5; i++) {
+        const values = samples["Q"+i];
+        if (!Array.isArray(values) || values.length !== 15 ||
+            !values.every(x => Number.isSafeInteger(x) && x > 0)) throw Error("Incomplete samples for " + name);
+      }
+      (name === "WASM (Node.js)" ? wasm : native)[name] = samples;
+    }
+    const v = data.versions;
+    $("#measured").textContent = [data.startedUTC, data.cpu, data.os, "1 min load "+data.load1m.toFixed(1)+" / "+data.logicalCPUs+" logical CPUs", v.Rust,
+      "SQLite "+v.SQLite, "DuckDB "+v.DuckDB, "Polars "+v.Polars, "Python "+v.Python].join(" · ");
+    $("#native-table").replaceChildren(table(native));
+    $("#wasm-version").textContent = "Recorded with Node.js "+v.Node+" on the same machine. Module SHA-256 "+data.wasmSHA256;
+    $("#node-table").replaceChildren(table(wasm));
+    return data;
+  } catch (err) {
+    $("#measured").textContent = "Benchmark unavailable. " + err.message;
+    return null;
+  }
+}
+
+export function enableLive(Engine, data) {
+  if (!data) return;
+  const button = $("#run-all");
+  const status = $("#live-status");
+  button.disabled = false;
+  button.onclick = async () => {
+    button.disabled = true;
+    status.textContent = "Generating one million rows and running WebAssembly…";
+    $("#browser-table").replaceChildren();
+    try {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      const rows = runWasm(Engine, () => Math.round(performance.now()*1e6));
+      const samples = {};
+      rows.forEach(({ns,results}, i) => {
+        const q = "Q"+(i+1), want = data.expected[q];
+        if (results.length !== 15 || results.some((result,j) =>
+          JSON.stringify(result) !== JSON.stringify(i === 3 ? [want[j]] : want))) {
+          throw Error(q+" result mismatch");
+        }
+        samples[q] = ns;
+      });
+      $("#browser-table").replaceChildren(table({"WASM (this browser)":samples}));
+      status.textContent = "All 75 results matched the reference. Measured locally at "+new Date().toLocaleTimeString();
+    } catch (err) {
+      status.textContent = "No results published. "+err.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
+}
