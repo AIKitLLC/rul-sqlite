@@ -1,0 +1,128 @@
+name: LLM PR Insight (local model, advisory)
+
+# A LOCAL LLM (Ollama on the GitHub-hosted runner itself) checks a PR's
+# description against its diff and posts an advisory report. It is NOT a
+# required check and never blocks a merge. Research, pattern catalog and
+# design rationale: #132.
+#
+# Triggers:
+# - workflow_dispatch: primary use. Input pr_number, or blank = latest
+#   merged PR. (GitHub only allows dispatching workflows that exist on the
+#   default branch, so this activates once this file lands on main.)
+# - pull_request: SELF-TEST ONLY — fires when a PR touches this workflow or
+#   its script, so changes to the job are proven by the job itself.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number to analyse (blank = latest merged PR)"
+        required: false
+        type: string
+  pull_request:
+    paths:
+      - ".github/workflows/llm-pr-insight.yml"
+      - ".github/scripts/llm_pr_insight.sh"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  # Keyed by event too: a dispatch run and a PR run for the same PR number
+  # must not cancel each other (observed on PR #133, run 48806626985).
+  group: llm-pr-insight-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr_number || 'dispatch' }}
+  cancel-in-progress: true
+
+env:
+  OLLAMA_VERSION: "0.40.13"
+  OLLAMA_INSTALL_SHA256: "25f64b810b947145095956533e1bdf56eacea2673c55a7e586be4515fc882c9f"
+  MODEL: "qwen2.5-coder:3b"
+
+jobs:
+  pr-insight:
+    name: PR Insight (local LLM, advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve target PR
+        id: target
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_PR: ${{ inputs.pr_number }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+        run: |
+          PR="${INPUT_PR:-$EVENT_PR}"
+          if [ -z "$PR" ]; then
+            PR="$(gh pr list --state merged --limit 1 --json number --jq '.[0].number')"
+          fi
+          echo "Target PR: #$PR"
+          echo "pr=$PR" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Ollama models
+        uses: actions/cache@v4
+        with:
+          path: ~/.ollama/models
+          key: ollama-${{ env.MODEL }}-${{ runner.os }}
+
+      - name: Install Ollama (pinned + checksum-verified)
+        run: |
+          curl -fsSL --retry 3 \
+            -o "$RUNNER_TEMP/ollama-install.sh" \
+            "https://github.com/ollama/ollama/releases/download/v${OLLAMA_VERSION}/install.sh"
+          echo "${OLLAMA_INSTALL_SHA256}  $RUNNER_TEMP/ollama-install.sh" | sha256sum --check
+          sh "$RUNNER_TEMP/ollama-install.sh"
+
+      - name: Start Ollama and pull model
+        env:
+          OLLAMA_HOST: 127.0.0.1:11434
+          OLLAMA_NO_CLOUD: "1"
+        run: |
+          nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:11434/api/tags > /dev/null; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:11434/api/tags > /dev/null
+          ollama pull "$MODEL"
+
+      - name: Run PR Insight (local model)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.target.outputs.pr }}
+        run: bash .github/scripts/llm_pr_insight.sh
+
+      - name: Publish report (summary + artifact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: llm-pr-insight-${{ steps.target.outputs.pr }}-${{ github.run_id }}
+          path: llm-pr-insight.md
+          if-no-files-found: ignore
+
+      - name: Append report to job summary
+        if: always()
+        run: |
+          if [ -f llm-pr-insight.md ]; then cat llm-pr-insight.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Post or update PR comment (advisory)
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.target.outputs.pr }}
+        run: |
+          if [ ! -f llm-pr-insight.md ]; then echo "No report to post."; exit 0; fi
+          EXISTING="$(gh pr view "$PR_NUMBER" --json comments \
+            --jq '.comments[] | select(.body | contains("<!-- llm-pr-insight -->")) | .id' | head -1)"
+          if [ -n "$EXISTING" ]; then
+            gh api "repos/${{ github.repository }}/issues/comments/$EXISTING" \
+              -X PATCH -F body=@llm-pr-insight.md > /dev/null
+            echo "Updated existing PR Insight comment $EXISTING."
+          else
+            gh pr comment "$PR_NUMBER" --body-file llm-pr-insight.md
+            echo "Posted new PR Insight comment."
+          fi
