@@ -73,6 +73,79 @@ integrations/magnet-iroh/target/release/magnet-rulite publish \
 # and <work-dir>/tiles/* -> seed/tiles/
 ```
 
+## FlyWire seed snapshot (`seed-flywire/`)
+
+The first **real** dataset published in `rulite-magnet/1` format: the
+**FlyWire FAFB v783** fruit-fly brain connectome (Codex snapshot 783),
+materialised as one `rulite-store` snapshot with two tables:
+
+- `neurons` — 139,255 rows × 7 f64 columns
+  (`idx, x_nm, y_nm, z_nm, super_class_id, group_id, nt_id`): every
+  neuron with both a classification and coordinates.
+- `connections` — 246,962 rows × 3 f64 columns
+  (`pre_idx, post_idx, synapses`): aggregated (pre, post) pairs with
+  **≥ 25 total synapses** — the strong backbone of the connectome
+  (11,799,971 of the 54,492,922 synapses across all 15,091,983 pairs in
+  the unthresholded source). The threshold is a stated property of this
+  snapshot, not a silent cut: weaker pairs are in the public source
+  files, not in this web-sized seed.
+
+Magnet link:
+
+```
+magnet:?xt=urn:blake3:c6365baba79047a52570263da4dd159845d92df227dc2bf45124a2030f8d74b8&dn=rulite-flywire-e3&epoch=3&rows=139255&bytes=13726267
+```
+
+- `seed-flywire/manifest.json` — the magnet manifest; its BLAKE3 is the
+  link's `xt`: `c6365baba79047a52570263da4dd159845d92df227dc2bf45124a2030f8d74b8`
+- `seed-flywire/tiles/<blake3>` — 60 tiles of 256 KiB
+  (13726267 B of snapshot files; 13,736,269 B served including
+  the manifest)
+
+Reference results for this snapshot (source side, computed from the
+public Codex flat files through the shipped WASM engine, recorded
+2026-12-11 in `integrations/magnet-iroh/flywire-results-2026-12-11.json`):
+neurons checksum 3152068384834483089; GROUP BY super_class = 10 classes
+(optic 77,873; central 32,381; sensory 16,938; …); connections checksum
+8972974146954334079; SUM(synapses) 11,799,971; hub neuron idx 91,297
+(root 720575940628908500) with 853 partners / 25,724 synapses.
+Measured on the published snapshot (Node verify harness, median of 15):
+GROUP BY super_class 0.528 ms; hub scan 1.825 ms;
+hub PK lookup 0.01 ms; fetch + verify of the full snapshot
+461 ms on the harness machine.
+
+**Data licence: CC BY-NC 4.0.** The FlyWire data and this derived
+snapshot are CC BY-NC 4.0 (attribution required, non-commercial use
+only) — FlyWire's guidelines state CC BY-NC 4.0 for the public release
+while the Zenodo archive record states CC BY 4.0; this project follows
+the stricter reading (ruling: `nebula-wasm/flybrain/adr/DATA_LICENCE.md`
+in the fly-brain line). All code here is MIT; the licence split is data
+vs code.
+
+Regenerate:
+
+```sh
+cargo build --release --manifest-path integrations/magnet-iroh/Cargo.toml
+# 1. materialise the store from the fly-brain column binaries
+#    (nebula-wasm/flybrain/data/{neurons,edges}_cols.bin, produced by
+#    prep.py from the Codex flat files)
+integrations/magnet-iroh/target/release/build_flywire_store \
+  --neurons-bin <neurons_cols.bin> --edges-bin <edges_cols.bin> \
+  --out <store-dir> --min-synapses 25
+# 2. tile it (manifest names the primary table, neurons)
+integrations/magnet-iroh/target/release/magnet-rulite publish-store \
+  --store-dir <store-dir> --work <work-dir> \
+  --table-id 1 --table-name neurons
+# then copy <work-dir>/magnet-manifest.json -> seed-flywire/manifest.json
+# and <work-dir>/tiles/* -> seed-flywire/tiles/
+```
+
+Verify (also a CI gate, same workflow as the events seed):
+
+```sh
+node docs/magnet/verify-flywire.mjs [original-store-dir]
+```
+
 ## Chrome extension
 
 The same player also ships as an MV3 Chrome extension —
