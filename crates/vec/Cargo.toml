@@ -1,0 +1,16 @@
+[package]
+name = "rulite-vec"
+version = "0.1.0"
+edition = "2021"
+description = "Embeddable vector database on rulite (issue #102): collections of f32 vectors + f64 metadata in rulite-store snapshots, filter-then-search with the filter evaluated by a CAP_NONE Rul program and the distance/top-k in the rulite-index kernel."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rulite-columns = { path = "../columns" }
+rulite-frames = { path = "../frames" }
+rulite-index = { path = "../index" }
+rulite-rul = { path = "../rul-adapter" }
+rulite-store = { path = "../store" }
+
+[dev-dependencies]
+rulite-kernels = { path = "../kernels" }

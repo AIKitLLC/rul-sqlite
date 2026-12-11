@@ -79,3 +79,25 @@ to the table above — only the within-session BEFORE→AFTER
 relationship is. Full report: `docs/mcp_frame_extension_2026-12-10.md`.
 Frame-path gate: no frame-path code changed (additive diff only);
 a quiet-VM re-run is owed before any absolute MCP number is quoted.
+
+## Addendum — rulite-vec Slice 1 (issue #102, 2026-12-10)
+
+New crate `rulite-vec`: embeddable vector collections on
+rulite-store snapshots; filter-then-search with the filter as a
+CAP_NONE Rul mask program and `rulite-index::nearest_k` as the
+distance kernel. BEFORE (raw NearestK frame path; filtered =
+`rulite_kernels::select_indices` + `nearest_k`) vs AFTER
+(rulite-vec search), `gen_embeddings` dataset, k = 10, medians
+of 11, AFTER asserted bit-exact vs BEFORE per round. At 1M×128
+(two same-session runs): L2 unfiltered +4.5…+8.4% overhead,
+L2 filtered −3.2…+9.9% — inside the spec's ≤10% target and
+inside this VM's noise; cosine rows not interpretable (BEFORE
+medians swung 175–289 ms across runs). At 1M×768 the AFTER side
+is blocked on this VM by rulite-store's ~2×-column commit/open
+memory peaks (OOM-killed repeatedly; quantified in the full
+report); substitute 500k×768 measurement: −9.9% / −5.8%
+(no measurable overhead beyond noise). Exact gates: 6/6 +
+kill -9 recovery PASS. Full report:
+`docs/rulite_vec_slice1_2026-12-10.md`. Frame-path gate: no
+frame-path code changed (rul-adapter additive only); the full
+bench_compare harness run remains the issue close-out step.

@@ -839,6 +839,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rulite-vec"
+version = "0.1.0"
+dependencies = [
+ "rulite-columns",
+ "rulite-frames",
+ "rulite-index",
+ "rulite-kernels",
+ "rulite-rul",
+ "rulite-store",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.32.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
