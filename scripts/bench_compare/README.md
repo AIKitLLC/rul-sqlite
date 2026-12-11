@@ -50,3 +50,14 @@ review a successful run for the intended source revision and copy its artifact
 unchanged into docs/benchmark.json. The browser download contains live timings
 from the reader's device. A zero in that download means the browser timer did
 not resolve the elapsed interval.
+
+## Browser timer resolution
+
+The live browser run calibrates Q3 and Q4 separately, doubling the batch
+until it reaches 2 ms or 4096 complete cycles. Each Q3 cycle repeats the
+range once. Each Q4 cycle visits all 15 keys. Every output is checked
+outside the timer. The browser reports the median of 15 per-call batch
+averages after three warmup batches. This includes JS loop and result
+storage costs and measures warm throughput. The single-query demo repeats
+the selected key or range for five batches after one warmup. Native and
+Node.js timings still use individual calls.

@@ -23,7 +23,7 @@ function table(dataset) {
       const cell = row.insertCell();
       cell.className = "num";
       cell.textContent = ns === 0 ? "Below timer resolution" :
-        ns < 1000 ? ns+" ns" : ns < 1e6 ? (ns/1e3).toFixed(2)+" µs" : (ns/1e6).toFixed(3)+" ms";
+        ns < 1000 ? ns.toFixed(1)+" ns" : ns < 1e6 ? (ns/1e3).toFixed(2)+" µs" : (ns/1e6).toFixed(3)+" ms";
       cell.title = "Samples in ns: " + values.join(", ");
     }
   }
@@ -79,8 +79,8 @@ export function enableLive(Engine, data) {
     $("#browser-table").replaceChildren();
     try {
       await new Promise(resolve => setTimeout(resolve, 50));
-      const rows = runWasm(Engine, () => Math.round(performance.now()*1e6));
-      const samples = {};
+      const rows = runWasm(Engine, () => Math.round(performance.now()*1e6), data);
+      const samples = {}, batches = {};
       rows.forEach(({ns,results}, i) => {
         const q = "Q"+(i+1), want = data.expected[q];
         if (results.length !== 15 || results.some((result,j) =>
@@ -88,17 +88,21 @@ export function enableLive(Engine, data) {
           throw Error(q+" result mismatch");
         }
         samples[q] = ns;
+        const {calls, elapsedNS} = rows[i];
+        if (calls) batches[q] = {callsPerSample:calls, elapsedNS};
       });
       const report = {
         runtime: "WebAssembly in browser", measuredUTC: new Date().toISOString(),
         rows: data.rows, seed: data.seed, keys: data.keys, warmups: data.warmups,
-        expected: data.expected, samplesNS: samples,
+        expected: data.expected, samplesNS: samples, batches,
+        method: "Q3 and Q4 use elapsedNS / callsPerSample. Q4 cycles all 15 keys, rotating by one key per sample.",
         timer: "performance.now() rounded to ns. Zero means below clock resolution."
       };
       download.href = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], {type:"application/json"}));
       download.hidden = false;
       $("#browser-table").replaceChildren(table({"WASM (this browser)":samples}));
-      status.textContent = "All 75 results matched the reference. Measured locally at "+new Date().toLocaleTimeString();
+      status.textContent = "All 75 results matched the reference. Measured locally at "+new Date().toLocaleTimeString()+
+        ". Calls per sample: Q3 × "+batches.Q3.callsPerSample+", Q4 × "+batches.Q4.callsPerSample+".";
     } catch (err) {
       status.textContent = "No results published. "+err.message;
     } finally {

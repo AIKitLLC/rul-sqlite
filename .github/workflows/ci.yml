@@ -90,6 +90,7 @@ jobs:
           node-version: '24'
       - uses: Swatinem/rust-cache@v2
       - run: python -m pip install -r scripts/bench_compare/requirements.txt
+      - run: node --test scripts/bench_compare/batches.test.mjs
       - run: python scripts/bench_compare/snapshot.py --verify
       - uses: actions/upload-artifact@v4
         with:
