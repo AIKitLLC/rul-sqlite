@@ -365,6 +365,13 @@ improvement) and with the *caveat* (the 51 GB/s-style figure only appears
 when tiles are skipped, i.e. it is not DRAM bandwidth; on random data the
 zone map contributes nothing). We did not reproduce rul's exact benchmark
 and do not claim to have verified its absolute numbers.
+*[2026-12-11: the Tier-1 harness re-measured the claim's workload
+shape — see `docs/bench_t1_harness_2026-12-11.md`. Verdict: the
+figure is a skip-rate-dependent "logical" bandwidth (≈25–26 GB/s
+logical at ≈51% tile skip on this project's shared VM, ≈119–125
+GB/s at 90% skip, 1.3–2.8 GB/s effective with no skipping); it
+stays UNVERIFIED as an absolute number, with the mechanism
+confirmed.]*
 
 Against SQLite specifically: v1 showed rul is not a database and doesn't
 beat one at database things. v2 shows the gap was never the query kernel —

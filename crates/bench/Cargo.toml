@@ -8,5 +8,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 rulite-columns = { path = "../columns" }
 rulite-engine = { path = "../engine" }
+rulite-index = { path = "../index" }
+rulite-kernels = { path = "../kernels" }
 rulite-store = { path = "../store" }
 rusqlite = { workspace = true }
