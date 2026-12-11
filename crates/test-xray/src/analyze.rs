@@ -50,10 +50,18 @@ fn summarise(snap: &TraceSnapshot, row: usize, sig: EventSig) -> EventSummary {
     EventSummary {
         seq: snap.logical_seq[row],
         thread_id: sig.thread_id,
-        kind: snap.kind_dict.value(sig.event_kind).unwrap_or("").to_string(),
+        kind: snap
+            .kind_dict
+            .value(sig.event_kind)
+            .unwrap_or("")
+            .to_string(),
         object_id: sig.object_id,
         field_id: sig.field_id,
-        loc: snap.loc_dict.value(sig.location_id).unwrap_or("").to_string(),
+        loc: snap
+            .loc_dict
+            .value(sig.location_id)
+            .unwrap_or("")
+            .to_string(),
         vc_hash: sig.vc_hash,
         payload_i64: sig.payload_i64,
     }
@@ -64,7 +72,12 @@ fn summarise(snap: &TraceSnapshot, row: usize, sig: EventSig) -> EventSummary {
 /// snapshot's prebuilt `order` index and compares signatures —
 /// dictionary codes and exact integer columns only. An unknown
 /// run/test simply has an empty stream.
-pub fn first_divergence(snap: &TraceSnapshot, test_id: &str, run_a: &str, run_b: &str) -> Divergence {
+pub fn first_divergence(
+    snap: &TraceSnapshot,
+    test_id: &str,
+    run_a: &str,
+    run_b: &str,
+) -> Divergence {
     let rows_of = |run: &str| -> Vec<u32> {
         match (snap.run_code_of(run), snap.test_code_of(test_id)) {
             (Some(rc), Some(tc)) => snap.run_rows(rc, tc),
@@ -87,7 +100,12 @@ pub fn first_divergence(snap: &TraceSnapshot, test_id: &str, run_a: &str, run_b:
         }
     }
     if rows_a.len() == rows_b.len() {
-        Divergence { kind: DivergenceKind::Identical, position: n, a: None, b: None }
+        Divergence {
+            kind: DivergenceKind::Identical,
+            position: n,
+            a: None,
+            b: None,
+        }
     } else {
         let (a, b) = if rows_a.len() > n {
             let r = rows_a[n] as usize;
@@ -96,7 +114,12 @@ pub fn first_divergence(snap: &TraceSnapshot, test_id: &str, run_a: &str, run_b:
             let r = rows_b[n] as usize;
             (None, Some(summarise(snap, r, snap.sig(r))))
         };
-        Divergence { kind: DivergenceKind::LengthMismatch, position: n, a, b }
+        Divergence {
+            kind: DivergenceKind::LengthMismatch,
+            position: n,
+            a,
+            b,
+        }
     }
 }
 
@@ -137,7 +160,11 @@ pub fn flake_stats(snap: &TraceSnapshot) -> Vec<FlakeStat> {
         .map(|(code, [passes, fails])| {
             let runs = passes + fails;
             let flaky = *passes > 0 && *fails > 0;
-            let flip_rate = if flaky { 2.0 * (*passes).min(*fails) as f64 / runs as f64 } else { 0.0 };
+            let flip_rate = if flaky {
+                2.0 * (*passes).min(*fails) as f64 / runs as f64
+            } else {
+                0.0
+            };
             FlakeStat {
                 test_id: snap.test_dict.value(code as u32).unwrap_or("").to_string(),
                 runs,

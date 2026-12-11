@@ -147,9 +147,12 @@ impl TraceSnapshot {
         };
         for e in &trace.events {
             snap.run_code.push(snap.run_dict.intern(&e.run_id) as f64);
-            snap.test_code.push(snap.test_dict.intern(&e.test_id) as f64);
-            snap.kind_code.push(snap.kind_dict.intern(&e.event_kind) as f64);
-            snap.loc_code.push(snap.loc_dict.intern(&e.location_id) as f64);
+            snap.test_code
+                .push(snap.test_dict.intern(&e.test_id) as f64);
+            snap.kind_code
+                .push(snap.kind_dict.intern(&e.event_kind) as f64);
+            snap.loc_code
+                .push(snap.loc_dict.intern(&e.location_id) as f64);
             snap.thread_id.push(e.thread_id);
             snap.logical_seq.push(e.logical_seq);
             snap.object_id.push(e.object_id);
@@ -158,12 +161,19 @@ impl TraceSnapshot {
             snap.payload_i64.push(e.payload_i64);
         }
         for r in &trace.results {
-            snap.res_run_code.push(snap.run_dict.intern(&r.run_id) as f64);
-            snap.res_test_code.push(snap.test_dict.intern(&r.test_id) as f64);
+            snap.res_run_code
+                .push(snap.run_dict.intern(&r.run_id) as f64);
+            snap.res_test_code
+                .push(snap.test_dict.intern(&r.test_id) as f64);
             snap.res_passed.push(r.passed);
         }
         let mut order: Vec<u32> = (0..snap.rows as u32).collect();
-        order.sort_by_key(|&i| (snap.run_code[i as usize] as u32, snap.logical_seq[i as usize]));
+        order.sort_by_key(|&i| {
+            (
+                snap.run_code[i as usize] as u32,
+                snap.logical_seq[i as usize],
+            )
+        });
         snap.order = order;
         snap
     }
@@ -191,7 +201,8 @@ impl TraceSnapshot {
             .iter()
             .copied()
             .filter(|&i| {
-                self.run_code[i as usize] as u32 == run_code && self.test_code[i as usize] as u32 == test_code
+                self.run_code[i as usize] as u32 == run_code
+                    && self.test_code[i as usize] as u32 == test_code
             })
             .collect()
     }
@@ -241,24 +252,35 @@ pub fn parse_jsonl(input: &str) -> Result<Trace, LoadError> {
             continue;
         }
         let lineno = idx + 1;
-        let err = |m: &str| LoadError { line: lineno, message: m.to_string() };
+        let err = |m: &str| LoadError {
+            line: lineno,
+            message: m.to_string(),
+        };
         if !line.starts_with('{') || !line.ends_with('}') {
             return Err(err("not a flat JSON object"));
         }
         if get_string(line, "type").as_deref() == Some("result") {
-            let run_id = get_string(line, "run").ok_or_else(|| err("result line missing \"run\""))?;
-            let test_id = get_string(line, "test").ok_or_else(|| err("result line missing \"test\""))?;
-            let outcome = get_string(line, "outcome").ok_or_else(|| err("result line missing \"outcome\""))?;
+            let run_id =
+                get_string(line, "run").ok_or_else(|| err("result line missing \"run\""))?;
+            let test_id =
+                get_string(line, "test").ok_or_else(|| err("result line missing \"test\""))?;
+            let outcome = get_string(line, "outcome")
+                .ok_or_else(|| err("result line missing \"outcome\""))?;
             let passed = match outcome.as_str() {
                 "pass" => true,
                 "fail" => false,
                 other => return Err(err(&format!("unknown outcome {other:?}"))),
             };
-            trace.results.push(TestResult { run_id, test_id, passed });
+            trace.results.push(TestResult {
+                run_id,
+                test_id,
+                passed,
+            });
         } else {
             trace.events.push(Event {
                 run_id: get_string(line, "run").ok_or_else(|| err("event line missing \"run\""))?,
-                test_id: get_string(line, "test").ok_or_else(|| err("event line missing \"test\""))?,
+                test_id: get_string(line, "test")
+                    .ok_or_else(|| err("event line missing \"test\""))?,
                 thread_id: get_i64(line, "thread").unwrap_or(0),
                 logical_seq: get_i64(line, "seq").unwrap_or(0) as u64,
                 event_kind: get_string(line, "kind").unwrap_or_default(),
@@ -333,9 +355,16 @@ fn get_i64(line: &str, key: &str) -> Option<i64> {
     let at = line.find(&pat)? + pat.len();
     let rest = line[at..].trim_start();
     let rest = rest.strip_prefix(':')?.trim_start();
-    let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '.' || *c == 'e' || *c == 'E' || *c == '+').collect();
+    let num: String = rest
+        .chars()
+        .take_while(|c| {
+            c.is_ascii_digit() || *c == '-' || *c == '.' || *c == 'e' || *c == 'E' || *c == '+'
+        })
+        .collect();
     if num.is_empty() {
         return None;
     }
-    num.parse::<i64>().ok().or_else(|| num.parse::<f64>().ok().map(|v| v as i64))
+    num.parse::<i64>()
+        .ok()
+        .or_else(|| num.parse::<f64>().ok().map(|v| v as i64))
 }

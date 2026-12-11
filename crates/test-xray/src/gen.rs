@@ -73,7 +73,12 @@ pub fn synthetic_trace(n_runs: usize, n_tests: usize, events_per_test: usize, se
 /// `source_run`'s stream (same seq/kind/object/... — only the run
 /// id differs). Returns the stream length.
 pub fn clone_run_stream(trace: &mut Trace, source_run: &str, target_run: &str) -> usize {
-    let src: Vec<Event> = trace.events.iter().filter(|e| e.run_id == source_run).cloned().collect();
+    let src: Vec<Event> = trace
+        .events
+        .iter()
+        .filter(|e| e.run_id == source_run)
+        .cloned()
+        .collect();
     trace.events.retain(|e| e.run_id != target_run);
     let n = src.len();
     for mut e in src {

@@ -49,7 +49,12 @@ fn main() {
     // planted divergence in test 0 at the middle position.
     clone_run_stream(&mut trace, "run-0", "run-b");
     clone_run_stream(&mut trace, "run-0", "run-c");
-    plant_divergence(&mut trace, "run-c", "com.xray.Fixture0#test_0", events_per_test / 2);
+    plant_divergence(
+        &mut trace,
+        "run-c",
+        "com.xray.Fixture0#test_0",
+        events_per_test / 2,
+    );
     let jsonl = to_jsonl(&trace);
     let test0 = "com.xray.Fixture0#test_0";
     println!(
@@ -87,14 +92,23 @@ fn main() {
                 .unwrap();
             for e in &parsed.events {
                 st.execute(rusqlite::params![
-                    e.run_id, e.test_id, e.logical_seq as i64, e.thread_id, e.event_kind,
-                    e.object_id, e.field_id, e.location_id, e.vc_hash as i64, e.payload_i64
+                    e.run_id,
+                    e.test_id,
+                    e.logical_seq as i64,
+                    e.thread_id,
+                    e.event_kind,
+                    e.object_id,
+                    e.field_id,
+                    e.location_id,
+                    e.vc_hash as i64,
+                    e.payload_i64
                 ])
                 .unwrap();
             }
             let mut st2 = tx.prepare("INSERT INTO results VALUES (?1,?2,?3)").unwrap();
             for r in &parsed.results {
-                st2.execute(rusqlite::params![r.run_id, r.test_id, r.passed as i64]).unwrap();
+                st2.execute(rusqlite::params![r.run_id, r.test_id, r.passed as i64])
+                    .unwrap();
             }
         }
         tx.commit().unwrap();
@@ -126,22 +140,32 @@ fn main() {
     };
 
     println!("\n-- D1 first-divergence, identical streams (full walk) --");
-    bench("AFTER frame", 7, || first_divergence(&snap, test0, "run-0", "run-b"));
+    bench("AFTER frame", 7, || {
+        first_divergence(&snap, test0, "run-0", "run-b")
+    });
     bench("BEFORE reference (naive rows)", 7, || {
         reference_first_divergence(&parsed, test0, "run-0", "run-b")
     });
-    bench("BEFORE SQLite self-join", 7, || sqlite_divergence("run-0", "run-b"));
+    bench("BEFORE SQLite self-join", 7, || {
+        sqlite_divergence("run-0", "run-b")
+    });
 
     println!("\n-- D2 first-divergence, planted at middle event --");
-    bench("AFTER frame", 7, || first_divergence(&snap, test0, "run-0", "run-c"));
+    bench("AFTER frame", 7, || {
+        first_divergence(&snap, test0, "run-0", "run-c")
+    });
     bench("BEFORE reference (naive rows)", 7, || {
         reference_first_divergence(&parsed, test0, "run-0", "run-c")
     });
-    bench("BEFORE SQLite self-join", 7, || sqlite_divergence("run-0", "run-c"));
+    bench("BEFORE SQLite self-join", 7, || {
+        sqlite_divergence("run-0", "run-c")
+    });
 
     println!("\n-- F1 flake statistics (all tests, all runs) --");
     bench("AFTER frame", 7, || flake_stats(&snap));
-    bench("BEFORE reference (naive HashMap)", 7, || reference_flake_stats(&parsed));
+    bench("BEFORE reference (naive HashMap)", 7, || {
+        reference_flake_stats(&parsed)
+    });
     bench("BEFORE SQLite GROUP BY", 7, sqlite_flake);
 
     // sanity: all three engines agree (the bench is not a gate, but
@@ -149,7 +173,10 @@ fn main() {
     let d_frame = first_divergence(&snap, test0, "run-0", "run-c");
     let d_ref = reference_first_divergence(&parsed, test0, "run-0", "run-c");
     assert_eq!(d_frame, d_ref, "frame vs reference divergence");
-    assert_eq!(sqlite_divergence("run-0", "run-c"), Some((events_per_test / 2) as i64));
+    assert_eq!(
+        sqlite_divergence("run-0", "run-c"),
+        Some((events_per_test / 2) as i64)
+    );
     assert_eq!(flake_stats(&snap), reference_flake_stats(&parsed));
     assert_eq!(sqlite_flake().len(), flake_stats(&snap).len());
     println!("\ncross-check: frame == reference == SQLite on D2/F1 outputs: OK");

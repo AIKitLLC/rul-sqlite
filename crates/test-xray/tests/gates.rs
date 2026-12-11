@@ -17,10 +17,18 @@ fn snap(trace: &Trace) -> TraceSnapshot {
     TraceSnapshot::from_trace(trace)
 }
 
-fn assert_divergence_agrees(trace: &Trace, test: &str, a: &str, b: &str) -> rulite_test_xray::analyze::Divergence {
+fn assert_divergence_agrees(
+    trace: &Trace,
+    test: &str,
+    a: &str,
+    b: &str,
+) -> rulite_test_xray::analyze::Divergence {
     let frame = first_divergence(&snap(trace), test, a, b);
     let oracle = reference_first_divergence(trace, test, a, b);
-    assert_eq!(frame, oracle, "frame vs reference divergence for {a} vs {b}");
+    assert_eq!(
+        frame, oracle,
+        "frame vs reference divergence for {a} vs {b}"
+    );
     frame
 }
 
@@ -43,7 +51,11 @@ fn gate_divergence_at_known_positions() {
         assert_eq!(d.kind, DivergenceKind::EventMismatch, "pos {pos}");
         assert_eq!(d.position, pos, "pos {pos}");
         // the planted change is payload +1 on the b side
-        assert_eq!(d.b.unwrap().payload_i64, d.a.unwrap().payload_i64 + 1, "pos {pos}");
+        assert_eq!(
+            d.b.unwrap().payload_i64,
+            d.a.unwrap().payload_i64 + 1,
+            "pos {pos}"
+        );
     }
 }
 
@@ -112,7 +124,11 @@ fn gate_flake_stats_exact_counts() {
     assert_eq!(frame, oracle);
     assert_eq!(frame.len(), 10);
     let t0 = frame.iter().find(|s| s.test_id == TEST0).unwrap();
-    assert_eq!((t0.runs, t0.passes, t0.fails), (14, 12, 2), "t0 fails at r=3,10");
+    assert_eq!(
+        (t0.runs, t0.passes, t0.fails),
+        (14, 12, 2),
+        "t0 fails at r=3,10"
+    );
     assert!(t0.flaky);
     assert_eq!(t0.flip_rate, 4.0 / 14.0);
     // every test flips exactly twice in 14 runs under this pattern
@@ -163,7 +179,10 @@ fn gate_unknown_run_is_empty_stream() {
 #[test]
 fn gate_loader_rejects_malformed_lines() {
     assert!(parse_jsonl("{\"run\":\"r\"}\nnot json\n").is_err());
-    assert!(parse_jsonl("{\"type\":\"result\",\"run\":\"r\",\"test\":\"t\",\"outcome\":\"maybe\"}\n").is_err());
+    assert!(parse_jsonl(
+        "{\"type\":\"result\",\"run\":\"r\",\"test\":\"t\",\"outcome\":\"maybe\"}\n"
+    )
+    .is_err());
     // blank lines are fine, missing optional fields default
     let t = parse_jsonl("\n{\"run\":\"r\",\"test\":\"t\",\"kind\":\"WAIT\"}\n\n").unwrap();
     assert_eq!(t.events.len(), 1);
