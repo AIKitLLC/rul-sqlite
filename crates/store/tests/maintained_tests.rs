@@ -241,7 +241,16 @@ fn latency_under_10us_at_100k_and_1m() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Timing-sensitive perf assertion: split out of the gating test job
+// (owner decision 2026-12-10, issue #123). Wall-clock ratios on shared
+// CI runners flaked red on main (261.43 vs 194.49 ns/row, ratio 1.34)
+// while the underlying costs were unchanged. It still runs — and can
+// still fail — in the dedicated non-gating `perf-timing` workflow
+// (.github/workflows/perf-timing.yml); run locally with:
+//   cargo test --release -p rulite-store --test maintained_tests \
+//     incremental_cost_per_row_vs_scan_cost -- --ignored --exact
 #[test]
+#[ignore = "timing-sensitive: runs in the non-gating perf-timing workflow, not the PR gate (issue #123)"]
 fn incremental_cost_per_row_vs_scan_cost() {
     // Direct measurement on the maintenance primitive: folding a
     // batch into an existing GROUP BY state (what the append path
