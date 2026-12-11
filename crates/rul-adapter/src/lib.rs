@@ -527,10 +527,20 @@ pub fn run_assembled(prog: &RulProgram, inputs: &[&[f64]]) -> Result<f64, String
 /// Complexity: the program is O(N · P) row work for P predicates
 /// (one comparison pass per predicate plus the AND chain), O(N)
 /// mask output; the program itself is O(P) nodes.
-pub fn build_filter_mask_program(n: usize, layout_cols: &[usize], preds: &[(usize, Pred, f64)]) -> RulProgram {
-    assert!(!preds.is_empty(), "mask program needs at least one predicate");
+pub fn build_filter_mask_program(
+    n: usize,
+    layout_cols: &[usize],
+    preds: &[(usize, Pred, f64)],
+) -> RulProgram {
+    assert!(
+        !preds.is_empty(),
+        "mask program needs at least one predicate"
+    );
     for &(col, _, _) in preds {
-        assert!(layout_cols.contains(&col), "predicate column {col} not in layout {layout_cols:?}");
+        assert!(
+            layout_cols.contains(&col),
+            "predicate column {col} not in layout {layout_cols:?}"
+        );
     }
     let (mut b, s) = builder(n as u32, layout_cols.len(), false);
     let sym = |col: usize| format!("$in{col}");
@@ -547,7 +557,8 @@ pub fn build_filter_mask_program(n: usize, layout_cols: &[usize], preds: &[(usiz
             None => m,
             Some(prev) => {
                 let a = format!("$mand{i}");
-                b.emit_binary_op(&a, Opcode::MaskAnd, TypeLane::MASKX8, &prev, &m, s).expect("mask and");
+                b.emit_binary_op(&a, Opcode::MaskAnd, TypeLane::MASKX8, &prev, &m, s)
+                    .expect("mask and");
                 a
             }
         });

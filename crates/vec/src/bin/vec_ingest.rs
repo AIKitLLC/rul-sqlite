@@ -26,9 +26,15 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut store = VecStore::open(&dir).expect("open");
-    let coll = store.create_collection("bench", dim, Metric::L2Squared, &["cat", "score"]).expect("create");
+    let coll = store
+        .create_collection("bench", dim, Metric::L2Squared, &["cat", "score"])
+        .expect("create");
     let coll_cos = if dim == 128 {
-        Some(store.create_collection("bench_cos", dim, Metric::Cosine, &["cat", "score"]).expect("create cos"))
+        Some(
+            store
+                .create_collection("bench_cos", dim, Metric::Cosine, &["cat", "score"])
+                .expect("create cos"),
+        )
     } else {
         None
     };

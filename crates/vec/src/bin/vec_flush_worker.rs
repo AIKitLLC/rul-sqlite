@@ -20,9 +20,15 @@ fn main() {
     let mut store = VecStore::open(&dir).expect("open store");
     let col = match store.collection("kill") {
         Some(c) => c,
-        None => store.create_collection("kill", dim, Metric::L2Squared, &["m0"]).expect("create collection"),
+        None => store
+            .create_collection("kill", dim, Metric::L2Squared, &["m0"])
+            .expect("create collection"),
     };
-    assert_eq!(col.dim(), dim, "existing collection dim differs from worker arg");
+    assert_eq!(
+        col.dim(),
+        dim,
+        "existing collection dim differs from worker arg"
+    );
     let base = col.len() as u64;
     let stdout = std::io::stdout();
     for b in 0..batches {

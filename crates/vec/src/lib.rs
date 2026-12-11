@@ -117,11 +117,15 @@ impl std::fmt::Display for VecError {
 impl std::error::Error for VecError {}
 
 impl From<StoreError> for VecError {
-    fn from(e: StoreError) -> Self { VecError::Store(e) }
+    fn from(e: StoreError) -> Self {
+        VecError::Store(e)
+    }
 }
 
 impl From<VectorError> for VecError {
-    fn from(e: VectorError) -> Self { VecError::Vector(e) }
+    fn from(e: VectorError) -> Self {
+        VecError::Vector(e)
+    }
 }
 
 pub type Result<T> = std::result::Result<T, VecError>;
@@ -138,7 +142,9 @@ fn metric_tag(m: Metric) -> &'static str {
 }
 
 fn valid_collection_name(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn split_id(id: u64) -> (f64, f64) {
@@ -170,7 +176,11 @@ pub fn splitmix_vector(seed: u64, dim: usize) -> Vec<f32> {
 /// the flush worker and the kill-recovery test so both sides
 /// regenerate the identical dataset from indices alone.
 pub fn gen_row(g: u64, dim: usize) -> (u64, Vec<f32>, f64) {
-    (g + 1, splitmix_vector(0x5EED_0001u64.wrapping_add(g), dim), (g % 7) as f64)
+    (
+        g + 1,
+        splitmix_vector(0x5EED_0001u64.wrapping_add(g), dim),
+        (g % 7) as f64,
+    )
 }
 
 /// An open vector store: a `rulite-store` directory plus the
@@ -190,8 +200,12 @@ impl VecStore {
         let reader = store.reader();
         let mut collections = HashMap::new();
         for table_id in store.table_ids() {
-            let Some(td) = reader.table(table_id) else { continue };
-            let Some((metric, name)) = parse_table_name(&td.name) else { continue };
+            let Some(td) = reader.table(table_id) else {
+                continue;
+            };
+            let Some((metric, name)) = parse_table_name(&td.name) else {
+                continue;
+            };
             if !has_vec_layout(&td.defs) {
                 continue; // a foreign table sharing the directory
             }
@@ -200,7 +214,15 @@ impl VecStore {
                 _ => continue,
             };
             let meta_names: Vec<String> = td.defs[3..].iter().map(|d| d.name.clone()).collect();
-            let col = Collection::from_snapshot(store.clone(), table_id, name.clone(), dim, metric, meta_names, &td);
+            let col = Collection::from_snapshot(
+                store.clone(),
+                table_id,
+                name.clone(),
+                dim,
+                metric,
+                meta_names,
+                &td,
+            );
             collections.insert(name, Arc::new(col));
         }
         Ok(VecStore { store, collections })
@@ -224,28 +246,48 @@ impl VecStore {
             )));
         }
         if self.collections.contains_key(name) {
-            return Err(VecError::Schema(format!("collection {name:?} already exists")));
+            return Err(VecError::Schema(format!(
+                "collection {name:?} already exists"
+            )));
         }
         if dim == 0 {
             return Err(VecError::Vector(VectorError::ZeroDim));
         }
         let mut seen = HashSet::new();
         for m in meta_names {
-            if !valid_collection_name(m) || [COL_ID_HI, COL_ID_LO, COL_VEC].contains(m) || !seen.insert(*m) {
-                return Err(VecError::Schema(format!("invalid or duplicate metadata column name {m:?}")));
+            if !valid_collection_name(m)
+                || [COL_ID_HI, COL_ID_LO, COL_VEC].contains(m)
+                || !seen.insert(*m)
+            {
+                return Err(VecError::Schema(format!(
+                    "invalid or duplicate metadata column name {m:?}"
+                )));
             }
         }
         let mut defs = vec![
-            ColumnDef { name: COL_ID_HI.to_string(), kind: ColKind::F64 },
-            ColumnDef { name: COL_ID_LO.to_string(), kind: ColKind::F64 },
-            ColumnDef { name: COL_VEC.to_string(), kind: ColKind::Vector(dim as u32) },
+            ColumnDef {
+                name: COL_ID_HI.to_string(),
+                kind: ColKind::F64,
+            },
+            ColumnDef {
+                name: COL_ID_LO.to_string(),
+                kind: ColKind::F64,
+            },
+            ColumnDef {
+                name: COL_VEC.to_string(),
+                kind: ColKind::Vector(dim as u32),
+            },
         ];
         for m in meta_names {
-            defs.push(ColumnDef { name: m.to_string(), kind: ColKind::F64 });
+            defs.push(ColumnDef {
+                name: m.to_string(),
+                kind: ColKind::F64,
+            });
         }
         let table_id = self.store.table_ids().into_iter().max().unwrap_or(0) + 1;
         let table_name = format!("vec_{}_{}", metric_tag(metric), name);
-        self.store.create_table(table_id, &table_name, defs, Vec::new())?;
+        self.store
+            .create_table(table_id, &table_name, defs, Vec::new())?;
         let col = Collection::empty(
             self.store.clone(),
             table_id,
@@ -356,7 +398,10 @@ impl Collection {
             dim,
             metric,
             meta_names,
-            inner: Mutex::new(Inner { staged_meta, ..Inner::default() }),
+            inner: Mutex::new(Inner {
+                staged_meta,
+                ..Inner::default()
+            }),
         }
     }
 
@@ -383,14 +428,28 @@ impl Collection {
             dim,
             metric,
             meta_names,
-            inner: Mutex::new(Inner { staged_ids: Vec::new(), staged_flat: Vec::new(), staged_meta, ids, programs: HashMap::new() }),
+            inner: Mutex::new(Inner {
+                staged_ids: Vec::new(),
+                staged_flat: Vec::new(),
+                staged_meta,
+                ids,
+                programs: HashMap::new(),
+            }),
         }
     }
 
-    pub fn name(&self) -> &str { &self.name }
-    pub fn dim(&self) -> usize { self.dim }
-    pub fn metric(&self) -> Metric { self.metric }
-    pub fn meta_names(&self) -> &[String] { &self.meta_names }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+    pub fn metric(&self) -> Metric {
+        self.metric
+    }
+    pub fn meta_names(&self) -> &[String] {
+        &self.meta_names
+    }
 
     /// Rows in the flushed snapshot (staged rows not included).
     /// O(1) beyond pinning the reader.
@@ -398,7 +457,9 @@ impl Collection {
         self.store.reader().rows(self.table).unwrap_or(0)
     }
 
-    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 
     /// Rows staged but not yet flushed.
     pub fn staged_len(&self) -> usize {
@@ -411,7 +472,10 @@ impl Collection {
     /// after [`Collection::flush`]. O(D + M).
     pub fn insert(&self, id: u64, vector: &[f32], meta: &[f64]) -> Result<()> {
         if vector.len() != self.dim {
-            return Err(VecError::Vector(VectorError::DimMismatch { expected: self.dim, got: vector.len() }));
+            return Err(VecError::Vector(VectorError::DimMismatch {
+                expected: self.dim,
+                got: vector.len(),
+            }));
         }
         for (i, &v) in vector.iter().enumerate() {
             if !v.is_finite() {
@@ -477,13 +541,19 @@ impl Collection {
             id_hi.push(hi);
             id_lo.push(lo);
         }
-        let cur = self.store.reader().table(self.table).expect("collection table must exist");
+        let cur = self
+            .store
+            .reader()
+            .table(self.table)
+            .expect("collection table must exist");
         let committed = if cur.rows() == 0 {
             // Bulk path: replace the empty snapshot wholesale.
             let mut columns = Vec::with_capacity(3 + meta_cols.len());
             columns.push(rulite_store::Column::F64(id_hi));
             columns.push(rulite_store::Column::F64(id_lo));
-            columns.push(rulite_store::Column::Vector(VectorColumn::from_flat(self.dim, flat)?));
+            columns.push(rulite_store::Column::Vector(VectorColumn::from_flat(
+                self.dim, flat,
+            )?));
             for mc in meta_cols {
                 columns.push(rulite_store::Column::F64(mc));
             }
@@ -526,10 +596,19 @@ impl Collection {
     /// filtered by metadata predicates (filter-then-search, one
     /// pinned epoch). See the crate docs for the Rul-first split
     /// and the complexity table.
-    pub fn search(&self, query: &[f32], k: usize, filter: Option<&[MetaFilter]>) -> Result<Vec<Hit>> {
+    pub fn search(
+        &self,
+        query: &[f32],
+        k: usize,
+        filter: Option<&[MetaFilter]>,
+    ) -> Result<Vec<Hit>> {
         let reader = self.store.reader();
-        let td = reader.table(self.table).expect("collection table must exist");
-        let vec_col = td.columns[2].as_vector().expect("layout checked at open/create");
+        let td = reader
+            .table(self.table)
+            .expect("collection table must exist");
+        let vec_col = td.columns[2]
+            .as_vector()
+            .expect("layout checked at open/create");
         let n = td.rows();
 
         let selection: Option<Vec<u32>> = match filter {
@@ -539,13 +618,22 @@ impl Collection {
 
         let neighbours = nearest_k(
             vec_col,
-            &NearestK { vector_col: 2, query: query.to_vec(), k, metric: self.metric, filter: selection },
+            &NearestK {
+                vector_col: 2,
+                query: query.to_vec(),
+                k,
+                metric: self.metric,
+                filter: selection,
+            },
         )?;
         let hi = td.columns[0].as_f64();
         let lo = td.columns[1].as_f64();
         Ok(neighbours
             .iter()
-            .map(|nb| Hit { id: join_id(hi[nb.row as usize], lo[nb.row as usize]), distance: nb.distance })
+            .map(|nb| Hit {
+                id: join_id(hi[nb.row as usize], lo[nb.row as usize]),
+                distance: nb.distance,
+            })
             .collect())
     }
 
@@ -553,7 +641,12 @@ impl Collection {
     /// predicates to a Rul mask program (cached per (N, preds)),
     /// gate it through `assemble_rul`, run it, and materialise the
     /// mask as row ids. O(N·P) program work + O(N) gather.
-    fn run_filter(&self, td: &rulite_store::TableData, n: usize, preds: &[MetaFilter]) -> Result<Vec<u32>> {
+    fn run_filter(
+        &self,
+        td: &rulite_store::TableData,
+        n: usize,
+        preds: &[MetaFilter],
+    ) -> Result<Vec<u32>> {
         // Resolve names to table column indices (3 + schema ordinal).
         let mut layout_cols: Vec<usize> = Vec::new();
         let mut resolved: Vec<(usize, Pred, f64)> = Vec::with_capacity(preds.len());
@@ -570,7 +663,11 @@ impl Collection {
         let key = format!(
             "{}|{}",
             n,
-            resolved.iter().map(|(c, p, t)| format!("{c}:{p:?}:{}", t.to_bits())).collect::<Vec<_>>().join(",")
+            resolved
+                .iter()
+                .map(|(c, p, t)| format!("{c}:{p:?}:{}", t.to_bits()))
+                .collect::<Vec<_>>()
+                .join(",")
         );
         let prog = {
             let mut inner = self.inner.lock().unwrap();
@@ -585,11 +682,21 @@ impl Collection {
                 }
             }
         };
-        let inputs: Vec<&[f64]> = layout_cols.iter().map(|&ci| td.columns[ci].as_f64()).collect();
+        let inputs: Vec<&[f64]> = layout_cols
+            .iter()
+            .map(|&ci| td.columns[ci].as_f64())
+            .collect();
         let mask = rulite_rul::run_assembled_mask(&prog, &inputs).map_err(VecError::Rul)?;
         if mask.len() != n {
-            return Err(VecError::Rul(format!("mask length {} != row count {n}", mask.len())));
+            return Err(VecError::Rul(format!(
+                "mask length {} != row count {n}",
+                mask.len()
+            )));
         }
-        Ok(mask.iter().enumerate().filter_map(|(i, &m)| m.then_some(i as u32)).collect())
+        Ok(mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &m)| m.then_some(i as u32))
+            .collect())
     }
 }

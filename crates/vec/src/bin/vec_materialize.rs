@@ -28,7 +28,9 @@ use rulite_columns::{SplitMix64, EMBED_SEED};
 
 struct Fnv(u64);
 impl Fnv {
-    fn new() -> Fnv { Fnv(0xcbf29ce484222325) }
+    fn new() -> Fnv {
+        Fnv(0xcbf29ce484222325)
+    }
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.0 ^= b as u64;
@@ -38,7 +40,10 @@ impl Fnv {
 }
 
 fn writer(dir: &PathBuf, name: &str) -> BufWriter<std::fs::File> {
-    BufWriter::with_capacity(1 << 20, std::fs::File::create(dir.join(name)).expect("create file"))
+    BufWriter::with_capacity(
+        1 << 20,
+        std::fs::File::create(dir.join(name)).expect("create file"),
+    )
 }
 
 fn main() {

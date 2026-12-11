@@ -55,7 +55,11 @@ fn median_ms(mut times: Vec<f64>) -> f64 {
     times[times.len() / 2]
 }
 
-fn time_rounds<T: PartialEq + std::fmt::Debug>(rounds: usize, mut f: impl FnMut() -> T, expect: &T) -> f64 {
+fn time_rounds<T: PartialEq + std::fmt::Debug>(
+    rounds: usize,
+    mut f: impl FnMut() -> T,
+    expect: &T,
+) -> f64 {
     for _ in 0..2 {
         assert_eq!(&f(), expect, "warmup result diverged");
     }
@@ -77,16 +81,27 @@ fn dir_size(dir: &PathBuf) -> u64 {
     total
 }
 
-fn fmt_qps(ms: f64) -> String { format!("{:.2}", 1e3 / ms) }
+fn fmt_qps(ms: f64) -> String {
+    format!("{:.2}", 1e3 / ms)
+}
 
 fn bench_dir(dim: usize, n: usize) -> PathBuf {
-    let suffix = if n == N { String::new() } else { format!("-{n}") };
+    let suffix = if n == N {
+        String::new()
+    } else {
+        format!("-{n}")
+    };
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/vec-bench-{dim}{suffix}"))
 }
 
 fn ref_path(dim: usize, n: usize) -> PathBuf {
-    let suffix = if n == N { String::new() } else { format!("-{n}") };
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/vec-bench-{dim}{suffix}-ref.txt"))
+    let suffix = if n == N {
+        String::new()
+    } else {
+        format!("-{n}")
+    };
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../target/vec-bench-{dim}{suffix}-ref.txt"))
 }
 
 /// BEFORE results + reference neighbour lists, serialised as
@@ -106,7 +121,10 @@ fn pairs(ns: &[Neighbor]) -> Vec<(u32, u64)> {
 }
 
 fn fmt_pairs(p: &[(u32, u64)]) -> String {
-    p.iter().map(|(r, b)| format!("{r}:{b}")).collect::<Vec<_>>().join(",")
+    p.iter()
+        .map(|(r, b)| format!("{r}:{b}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn parse_pairs(s: &str) -> Vec<(u32, u64)> {
@@ -121,15 +139,29 @@ fn parse_pairs(s: &str) -> Vec<(u32, u64)> {
 
 impl BeforeData {
     fn save(&self, dim: usize, n: usize) {
-        let mut s = format!("plain_ms {}\nfilt_ms {}\nplain {}\nfilt {}\n", self.plain_ms, self.filt_ms, fmt_pairs(&self.plain), fmt_pairs(&self.filt));
+        let mut s = format!(
+            "plain_ms {}\nfilt_ms {}\nplain {}\nfilt {}\n",
+            self.plain_ms,
+            self.filt_ms,
+            fmt_pairs(&self.plain),
+            fmt_pairs(&self.filt)
+        );
         if let (Some(ms), Some(p)) = (self.cos_ms, &self.cos) {
             s.push_str(&format!("cos_ms {ms}\ncos {}\n", fmt_pairs(p)));
         }
         std::fs::write(ref_path(dim, n), s).unwrap();
     }
     fn load(dim: usize, n: usize) -> BeforeData {
-        let text = std::fs::read_to_string(ref_path(dim, n)).expect("ref file missing — run `before` first");
-        let mut d = BeforeData { plain_ms: 0.0, filt_ms: 0.0, cos_ms: None, plain: vec![], filt: vec![], cos: None };
+        let text = std::fs::read_to_string(ref_path(dim, n))
+            .expect("ref file missing — run `before` first");
+        let mut d = BeforeData {
+            plain_ms: 0.0,
+            filt_ms: 0.0,
+            cos_ms: None,
+            plain: vec![],
+            filt: vec![],
+            cos: None,
+        };
         for line in text.lines() {
             let (k, v) = line.split_once(' ').unwrap();
             match k {
@@ -158,25 +190,57 @@ fn before_phase(dim: usize, n: usize, with_cosine: bool) -> BeforeData {
         filter,
     };
     let plain_ref = nearest_k(&col, &frame(VectorMetric::L2Squared, None)).unwrap();
-    let plain_ms = time_rounds(ROUNDS, || nearest_k(&col, &frame(VectorMetric::L2Squared, None)).unwrap(), &plain_ref);
-    let sel = select_indices(&[PredSpec { col: &cat, cmp: cmp_eq, thr: 3.0 }], n);
+    let plain_ms = time_rounds(
+        ROUNDS,
+        || nearest_k(&col, &frame(VectorMetric::L2Squared, None)).unwrap(),
+        &plain_ref,
+    );
+    let sel = select_indices(
+        &[PredSpec {
+            col: &cat,
+            cmp: cmp_eq,
+            thr: 3.0,
+        }],
+        n,
+    );
     assert_eq!(sel.len(), n / 16);
     let filt_ref = nearest_k(&col, &frame(VectorMetric::L2Squared, Some(sel.clone()))).unwrap();
     let filt_ms = time_rounds(
         ROUNDS,
         || {
-            let s = select_indices(&[PredSpec { col: &cat, cmp: cmp_eq, thr: 3.0 }], n);
+            let s = select_indices(
+                &[PredSpec {
+                    col: &cat,
+                    cmp: cmp_eq,
+                    thr: 3.0,
+                }],
+                n,
+            );
             nearest_k(&col, &frame(VectorMetric::L2Squared, Some(s))).unwrap()
         },
         &filt_ref,
     );
     let (cos_ms, cos) = if with_cosine {
         let r = nearest_k(&col, &frame(VectorMetric::Cosine, None)).unwrap();
-        (Some(time_rounds(ROUNDS, || nearest_k(&col, &frame(VectorMetric::Cosine, None)).unwrap(), &r)), Some(pairs(&r)))
+        (
+            Some(time_rounds(
+                ROUNDS,
+                || nearest_k(&col, &frame(VectorMetric::Cosine, None)).unwrap(),
+                &r,
+            )),
+            Some(pairs(&r)),
+        )
     } else {
         (None, None)
     };
-    BeforeData { plain_ms, filt_ms, cos_ms, plain: pairs(&plain_ref), filt: pairs(&filt_ref), cos }
+    BeforeData {
+        plain_ms,
+        filt_ms,
+        cos_ms,
+        plain: pairs(&plain_ref),
+        filt: pairs(&filt_ref),
+        cos,
+    }
 }
 
 fn after_phase(dim: usize, n: usize, with_cosine: bool, before: &BeforeData) {
@@ -186,27 +250,63 @@ fn after_phase(dim: usize, n: usize, with_cosine: bool, before: &BeforeData) {
     let store = VecStore::open(&dir).unwrap();
     let coll = store.collection("bench").expect("bench collection");
     assert_eq!(coll.len(), n, "bench store row count");
-    let coll_cos = if with_cosine { Some(store.collection("bench_cos").expect("bench_cos collection")) } else { None };
+    let coll_cos = if with_cosine {
+        Some(store.collection("bench_cos").expect("bench_cos collection"))
+    } else {
+        None
+    };
     let bytes = dir_size(&dir);
 
     // AFTER external id = BEFORE row + 1 by construction of both
     // store builders; distances must match bit-for-bit.
-    let expect = |p: &[(u32, u64)]| -> Vec<(u64, u64)> { p.iter().map(|&(r, b)| (r as u64 + 1, b)).collect() };
-    let as_pairs = |hits: &[rulite_vec::Hit]| -> Vec<(u64, u64)> { hits.iter().map(|h| (h.id, h.distance.to_bits())).collect() };
+    let expect = |p: &[(u32, u64)]| -> Vec<(u64, u64)> {
+        p.iter().map(|&(r, b)| (r as u64 + 1, b)).collect()
+    };
+    let as_pairs = |hits: &[rulite_vec::Hit]| -> Vec<(u64, u64)> {
+        hits.iter().map(|h| (h.id, h.distance.to_bits())).collect()
+    };
 
     let expect_plain = expect(&before.plain);
-    assert_eq!(as_pairs(&coll.search(&query, K, None).unwrap()), expect_plain, "AFTER unfiltered != BEFORE");
-    let after_plain = time_rounds(ROUNDS, || as_pairs(&coll.search(&query, K, None).unwrap()), &expect_plain);
+    assert_eq!(
+        as_pairs(&coll.search(&query, K, None).unwrap()),
+        expect_plain,
+        "AFTER unfiltered != BEFORE"
+    );
+    let after_plain = time_rounds(
+        ROUNDS,
+        || as_pairs(&coll.search(&query, K, None).unwrap()),
+        &expect_plain,
+    );
 
-    let filter = [MetaFilter { column: "cat".into(), pred: Predicate::Eq, threshold: 3.0 }];
+    let filter = [MetaFilter {
+        column: "cat".into(),
+        pred: Predicate::Eq,
+        threshold: 3.0,
+    }];
     let expect_filt = expect(&before.filt);
-    assert_eq!(as_pairs(&coll.search(&query, K, Some(&filter)).unwrap()), expect_filt, "AFTER filtered != BEFORE");
-    let after_filt = time_rounds(ROUNDS, || as_pairs(&coll.search(&query, K, Some(&filter)).unwrap()), &expect_filt);
+    assert_eq!(
+        as_pairs(&coll.search(&query, K, Some(&filter)).unwrap()),
+        expect_filt,
+        "AFTER filtered != BEFORE"
+    );
+    let after_filt = time_rounds(
+        ROUNDS,
+        || as_pairs(&coll.search(&query, K, Some(&filter)).unwrap()),
+        &expect_filt,
+    );
 
     let after_cos = coll_cos.as_ref().map(|c| {
         let expect_cos = expect(before.cos.as_ref().unwrap());
-        assert_eq!(as_pairs(&c.search(&query, K, None).unwrap()), expect_cos, "AFTER cosine != BEFORE");
-        time_rounds(ROUNDS, || as_pairs(&c.search(&query, K, None).unwrap()), &expect_cos)
+        assert_eq!(
+            as_pairs(&c.search(&query, K, None).unwrap()),
+            expect_cos,
+            "AFTER cosine != BEFORE"
+        );
+        time_rounds(
+            ROUNDS,
+            || as_pairs(&c.search(&query, K, None).unwrap()),
+            &expect_cos,
+        )
     });
 
     drop(coll);
@@ -216,17 +316,39 @@ fn after_phase(dim: usize, n: usize, with_cosine: bool, before: &BeforeData) {
     let store2 = VecStore::open(&dir).unwrap();
     let open_s = t_open.elapsed().as_secs_f64();
     let coll2 = store2.collection("bench").unwrap();
-    assert_eq!(as_pairs(&coll2.search(&query, K, None).unwrap()), expect_plain, "post-reopen search diverged");
+    assert_eq!(
+        as_pairs(&coll2.search(&query, K, None).unwrap()),
+        expect_plain,
+        "post-reopen search diverged"
+    );
     drop(store2);
 
     let ovh = |b: f64, a: f64| format!("{:+.1}%", (a / b - 1.0) * 100.0);
     println!("\n## dim {dim} (N = {n}, k = {K})");
     println!("| path | BEFORE ms | BEFORE q/s | AFTER ms | AFTER q/s | overhead |");
     println!("|---|---:|---:|---:|---:|---:|");
-    println!("| L2 unfiltered | {:.3} | {} | {after_plain:.3} | {} | {} |", before.plain_ms, fmt_qps(before.plain_ms), fmt_qps(after_plain), ovh(before.plain_ms, after_plain));
-    println!("| L2 filtered (cat=3, {} rows) | {:.3} | {} | {after_filt:.3} | {} | {} |", n / 16, before.filt_ms, fmt_qps(before.filt_ms), fmt_qps(after_filt), ovh(before.filt_ms, after_filt));
+    println!(
+        "| L2 unfiltered | {:.3} | {} | {after_plain:.3} | {} | {} |",
+        before.plain_ms,
+        fmt_qps(before.plain_ms),
+        fmt_qps(after_plain),
+        ovh(before.plain_ms, after_plain)
+    );
+    println!(
+        "| L2 filtered (cat=3, {} rows) | {:.3} | {} | {after_filt:.3} | {} | {} |",
+        n / 16,
+        before.filt_ms,
+        fmt_qps(before.filt_ms),
+        fmt_qps(after_filt),
+        ovh(before.filt_ms, after_filt)
+    );
     if let (Some(b), Some(a)) = (before.cos_ms, after_cos) {
-        println!("| Cosine unfiltered | {b:.3} | {} | {a:.3} | {} | {} |", fmt_qps(b), fmt_qps(a), ovh(b, a));
+        println!(
+            "| Cosine unfiltered | {b:.3} | {} | {a:.3} | {} | {} |",
+            fmt_qps(b),
+            fmt_qps(a),
+            ovh(b, a)
+        );
     }
     println!("store on disk: {bytes} bytes · reopen (verify + load): {open_s:.2} s");
 }
@@ -238,12 +360,21 @@ fn main() {
     let n: usize = args.get(3).map(|s| s.parse().expect("n")).unwrap_or(N);
     let with_cosine = dim == 128;
     println!("# rulite-vec Slice 1 bench — BEFORE (raw NearestK frame) vs AFTER (rulite-vec)");
-    println!("medians of {ROUNDS} rounds after 2 warmups; AFTER asserted bit-exact vs BEFORE per round");
+    println!(
+        "medians of {ROUNDS} rounds after 2 warmups; AFTER asserted bit-exact vs BEFORE per round"
+    );
     match mode {
         "before" => {
             let d = before_phase(dim, n, with_cosine);
             d.save(dim, n);
-            println!("BEFORE dim {dim}: plain {:.3} ms · filtered {:.3} ms · cosine {} · ref saved", d.plain_ms, d.filt_ms, d.cos_ms.map(|m| format!("{m:.3} ms")).unwrap_or_else(|| "n/a".into()));
+            println!(
+                "BEFORE dim {dim}: plain {:.3} ms · filtered {:.3} ms · cosine {} · ref saved",
+                d.plain_ms,
+                d.filt_ms,
+                d.cos_ms
+                    .map(|m| format!("{m:.3} ms"))
+                    .unwrap_or_else(|| "n/a".into())
+            );
         }
         "after" => {
             let d = BeforeData::load(dim, n);
