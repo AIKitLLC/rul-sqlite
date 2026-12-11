@@ -185,7 +185,10 @@ Setup, loading and index construction are excluded. The interfaces and physical 
 
 <h2 id="wasm-live">WebAssembly · recorded and live</h2>
 <p>Both rows execute the compiled WASM engine through its JavaScript bindings.
-Only the live row measures your browser. The timer may round short lookups to zero.</p>
+Only the live row measures your browser. For Q3 and Q4 it reports the median of 15
+batch averages per call, including loop and binding overhead. Q3 repeats the range.
+Q4 rotates through the same 15 keys each batch. These are warm throughput measurements,
+not isolated request latencies.</p>
 <p class="cap" id="wasm-version"></p>
 <div class="scroll" id="node-table"></div>
 <div class="panel">
@@ -256,7 +259,7 @@ execution (that <i>is</i> Tier-2) and MVCC (that <i>is</i> the L4 snapshot + com
 <script type="module">
 import init, { Engine } from "./wasm/rul_sqlite_wasm.js";
 
-import { genColumns, runWasm } from "./workload.mjs";
+import { genColumns, timeBatches } from "./workload.mjs";
 
 // ---------------- state ---------------------------------------------------
 let engine = null;          // wasm Engine with table "events" loaded
@@ -275,6 +278,13 @@ function medianMs(fn) {
   }
   ts.sort((a, b) => a - b);
   return ts[2];
+}
+function timedLookup(fn) {
+  const {first, ns, calls} = timeBatches(fn, () => Math.round(performance.now()*1e6), [0], 5, 1);
+  const median = ns.sort((a,b) => a-b)[2];
+  const value = median === 0 ? "Below timer resolution" :
+    median < 1000 ? median.toFixed(1)+" ns" : (median / 1000).toFixed(2)+" µs";
+  return [first[0], value+" per call (median of 5 batches × "+calls+" repeats)"];
 }
 function setQueryButtons(on) {
   document.querySelectorAll("[data-q]").forEach(b => b.disabled = !on);
@@ -442,18 +452,16 @@ const handlers = {
   },
   q3() {
     const [lo, hi] = rangeFor(curN);
-    let out;
-    const ms = medianMs(() => { out = engine.range_count_sum("events", lo, hi, 2); });
-    $("#r-q3").textContent = `count = ${fmt(out[0])}\nsum(amount) = ${fmt(out[1])}\nmedian ${ms.toFixed(3)} ms`;
+    const [out, timing] = timedLookup(() => engine.range_count_sum("events", lo, hi, 2));
+    $("#r-q3").textContent = `count = ${fmt(out[0])}\nsum(amount) = ${fmt(out[1])}\n${timing}`;
   },
   q4() {
     const idWanted = Number($("#q4-id").value);
-    let v;
-    const ms = medianMs(() => { v = engine.point("events", idWanted, 2); });
+    const [v, timing] = timedLookup(() => engine.point("events", idWanted, 2));
     const ref = (idWanted >= 0 && idWanted < curN) ? cols.amount[idWanted] : NaN;
     const ok = (Number.isNaN(v) && Number.isNaN(ref)) || v === ref;
     $("#r-q4").innerHTML =
-      `amount(id=${fmt(idWanted)}) = ${Number.isNaN(v) ? "not found (NaN)" : fmt(v)}\nmedian ${ms.toFixed(3)} ms · JS reference: ${Number.isNaN(ref) ? "not found" : fmt(ref)} · <span class="${ok ? "pass" : "fail"}">${ok ? "MATCH" : "MISMATCH"}</span>`;
+      `amount(id=${fmt(idWanted)}) = ${Number.isNaN(v) ? "not found (NaN)" : fmt(v)}\n${timing} · JS reference: ${Number.isNaN(ref) ? "not found" : fmt(ref)} · <span class="${ok ? "pass" : "fail"}">${ok ? "MATCH" : "MISMATCH"}</span>`;
   },
   q5() {
     let g;

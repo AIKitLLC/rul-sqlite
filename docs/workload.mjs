@@ -22,7 +22,7 @@ export function genColumns(n) {
 
 // Each call measures the actual WASM API, including its JS bindings.
 // The browser may round very short calls to zero. Never invent a duration.
-export function runWasm(Engine, nowNS) {
+export function runWasm(Engine, nowNS, browserReference = null) {
   const data = genColumns(1_000_000);
   const db = new Engine();
   try {
@@ -37,6 +37,14 @@ export function runWasm(Engine, nowNS) {
       () => db.group_by("events", 1, 2),
     ];
     return queries.map((fn, q) => {
+      if (browserReference && (q === 2 || q === 3)) {
+        const {keys, expected} = browserReference;
+        const point = q === 3;
+        const batch = timeBatches(fn, nowNS, point ? keys : [0], 15, 3, (row, index) =>
+          point ? row === expected.Q4[index] :
+            row.length === 2 && row[0] === expected.Q3[0] && row[1] === expected.Q3[1]);
+        return {...batch, results: batch.first.map(row => point ? [row] : Array.from(row))};
+      }
       const ns = [], results = [];
       for (let i = 0; i < 18; i++) {
         const key = (731947 + i * 104729) % 1_000_000;
@@ -54,4 +62,35 @@ export function runWasm(Engine, nowNS) {
   } finally {
     db.free();
   }
+}
+
+// Calibrate outside the samples. Each point batch traverses the entire key
+// sequence, rotating its starting key. Validate stored outputs off the clock.
+export function timeBatches(fn, nowNS, keys, samples, warmups, matches) {
+  let calls = keys.length;
+  const ns = [], elapsedNS = [], first = [];
+  const batch = offset => {
+    const outputs = new Array(calls);
+    const t = nowNS();
+    for (let j = 0; j < calls; j++) {
+      outputs[j] = fn(keys[(j + offset) % keys.length]);
+    }
+    const elapsed = Number(nowNS() - t);
+    if (matches) {
+      for (let j = 0; j < calls; j++) {
+        if (!matches(outputs[j], (j + offset) % keys.length)) throw Error("Batch result mismatch");
+      }
+    }
+    return {elapsed, value:outputs[0]};
+  };
+  // Bound work even if the browser clamps the clock to a constant.
+  while (calls < 4096 * keys.length && batch(0).elapsed < 2_000_000) calls *= 2;
+  for (let i = 0; i < warmups; i++) batch(i);
+  for (let i = 0; i < samples; i++) {
+    const {elapsed, value} = batch(i);
+    elapsedNS.push(elapsed);
+    ns.push(elapsed / calls);
+    first.push(value);
+  }
+  return {ns, calls, elapsedNS, first};
 }
