@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Single local+CI parity check for rul-sqlite (modeled on Hermes Agent's scripts/check).
+
+Usage:
+  python3 scripts/check --guards-only            # fast (<1s) repo, boundary & claim guards
+  python3 scripts/check --pr-body-file body.md   # also verify BEFORE/AFTER section in PR body
+  python3 scripts/check                          # guards + cargo test --workspace
+  python3 scripts/check --release                # guards + cargo test --workspace --release
+  python3 scripts/check --self-test              # run internal unit assertions
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+AGENTS_MAX_CHARS = 12_000
+MAX_NON_WASM_BLOB_BYTES = 2 * 1024 * 1024  # 2 MiB
+
+TEXT_EXTS = {
+    ".rs", ".toml", ".md", ".yml", ".yaml", ".py", ".sh", ".mjs", ".js",
+    ".ts", ".json", ".sql", ".html", ".css", ".txt",
+}
+
+
+def git_tracked_files(root: Path = ROOT) -> list[str]:
+    out = subprocess.check_output(["git", "ls-files", "-z"], cwd=root)
+    return [p for p in out.decode("utf-8", errors="replace").split("\0") if p]
+
+
+def check_crate_boundaries(root: Path = ROOT) -> list[str]:
+    """Enforce sacred workspace boundaries:
+    - only crates/rul-adapter may depend on `rul` (any section)
+    - only crates/bench may have a runtime `[dependencies]` on `rusqlite` (`[dev-dependencies]` allowed for parity oracles)
+    """
+    errors: list[str] = []
+    crates_dir = root / "crates"
+    if not crates_dir.is_dir():
+        return errors
+
+    for cargo_toml in sorted(crates_dir.glob("*/Cargo.toml")):
+        crate_dir = cargo_toml.parent.name
+        text = cargo_toml.read_text(encoding="utf-8", errors="replace")
+        section = ""
+        for lineno, raw in enumerate(text.splitlines(), 1):
+            line = raw.strip()
+            if line.startswith("["):
+                section = line.strip("[]").strip()
+                continue
+            if "dependencies" not in section or line.startswith("#") or not line:
+                continue
+            m = re.match(r"^([A-Za-z0-9_-]+)\s*=", line)
+            if not m:
+                continue
+            dep = m.group(1)
+            is_dev = "dev-dependencies" in section
+            if dep == "rul" and crate_dir != "rul-adapter":
+                errors.append(
+                    f"boundary: {cargo_toml.relative_to(root)}:{lineno} depends on `rul` "
+                    f"(only `crates/rul-adapter` may depend on `rul`)"
+                )
+            if dep == "rusqlite" and not is_dev and crate_dir != "bench":
+                errors.append(
+                    f"boundary: {cargo_toml.relative_to(root)}:{lineno} has runtime dep on `rusqlite` "
+                    f"(only `crates/bench` may have a runtime dep; `[dev-dependencies]` is fine for parity tests)"
+                )
+    return errors
+
+
+def check_repo_hygiene(root: Path = ROOT, tracked: list[str] | None = None) -> list[str]:
+    errors: list[str] = []
+    files = tracked if tracked is not None else git_tracked_files(root)
+
+    # 1. Case-collision guard (macOS/Windows checkout safety)
+    seen_lower: dict[str, str] = {}
+    for rel in files:
+        low = rel.lower()
+        if low in seen_lower and seen_lower[low] != rel:
+            errors.append(f"case-collision: `{seen_lower[low]}` vs `{rel}`")
+        seen_lower[low] = rel
+
+    # 2. Never track runtime benchmark data/ or oversized non-WASM blobs
+    for rel in files:
+        if rel.startswith("data/"):
+            errors.append(f"hygiene: generated runtime file tracked under data/: `{rel}`")
+        full = root / rel
+        if not full.is_file():
+            continue
+        if not rel.startswith(("docs/wasm/", "wasm/")) and full.stat().st_size > MAX_NON_WASM_BLOB_BYTES:
+            errors.append(f"blob-size: `{rel}` is {full.stat().st_size} bytes (>2 MiB limit)")
+
+        # 3. CRLF guard on tracked text files
+        if full.suffix.lower() in TEXT_EXTS or full.name in {"CODEOWNERS", "check"}:
+            raw = full.read_bytes()
+            if b"\r\n" in raw:
+                errors.append(f"line-endings: CRLF detected in `{rel}` (convert to LF)")
+
+    # 4. AGENTS.md size cap (keeps agent boot context tight)
+    agents_md = root / "AGENTS.md"
+    if agents_md.is_file():
+        size = len(agents_md.read_text(encoding="utf-8"))
+        if size > AGENTS_MAX_CHARS:
+            errors.append(f"agents-md: AGENTS.md is {size} chars (cap {AGENTS_MAX_CHARS})")
+
+    return errors
+
+
+def check_claim_links(root: Path = ROOT) -> list[str]:
+    """Verify every docs/bench_compare_*.md linked from README.md or docs/index.html exists."""
+    errors: list[str] = []
+    pattern = re.compile(r"(?:docs/)?(bench_compare_\d{4}-\d{2}-\d{2}\.(?:md|json))")
+    for rel in ("README.md", "docs/index.html"):
+        p = root / rel
+        if not p.is_file():
+            continue
+        text = p.read_text(encoding="utf-8", errors="replace")
+        for match in sorted(set(pattern.findall(text))):
+            target = root / "docs" / match
+            if not target.is_file():
+                errors.append(f"claim-link: `{rel}` references missing `docs/{match}`")
+    return errors
+
+
+def check_pr_body(body_text: str) -> list[str]:
+    """Enforce CONTRIBUTING.md BEFORE/AFTER requirement on pull requests."""
+    if not re.search(r"(?im)^#{1,4}\s*before\s*/\s*after\b|\bbefore\s*/\s*after\b", body_text):
+        return [
+            "pr-template: PR body is missing a `## BEFORE/AFTER` section "
+            "(required by CONTRIBUTING.md; docs-only PRs may state 'No perf-relevant change')."
+        ]
+    return []
+
+
+def run_self_test() -> int:
+    # Boundary + PR body parser checks
+    assert check_pr_body("## BEFORE/AFTER\nDocs only") == []
+    assert len(check_pr_body("Fixed a typo")) == 1
+    assert check_repo_hygiene(ROOT, ["README.md", "readme.md"]) != []
+    assert check_repo_hygiene(ROOT, ["data/events.f64"]) != []
+    print("scripts/check --self-test: PASS")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Local+CI parity checks for rul-sqlite")
+    ap.add_argument("--guards-only", action="store_true", help="Run fast guards without cargo test")
+    ap.add_argument("--release", action="store_true", help="Run cargo test in --release mode")
+    ap.add_argument("--pr-body-file", type=Path, help="Validate a PR body file for BEFORE/AFTER")
+    ap.add_argument("--self-test", action="store_true", help="Run built-in assertions")
+    args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    errors: list[str] = []
+    errors.extend(check_crate_boundaries(ROOT))
+    errors.extend(check_repo_hygiene(ROOT))
+    errors.extend(check_claim_links(ROOT))
+    if args.pr_body_file:
+        errors.extend(check_pr_body(args.pr_body_file.read_text(encoding="utf-8", errors="replace")))
+
+    if errors:
+        print("FAILED guards:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    print("guards: PASS (boundaries, hygiene, claim-links" + (", pr-body" if args.pr_body_file else "") + ")")
+
+    if args.guards_only:
+        return 0
+
+    env = os.environ.copy()
+    env.setdefault("RUSTFLAGS", "-C target-cpu=native")
+    cmd = ["cargo", "test", "--workspace"]
+    if args.release:
+        cmd.append("--release")
+    print(f"running: {' '.join(cmd)} (RUSTFLAGS={env['RUSTFLAGS']})")
+    proc = subprocess.run(cmd, cwd=ROOT, env=env)
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
