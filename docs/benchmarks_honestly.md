@@ -17,7 +17,7 @@ table's scope, verbatim from that table's own caption: in-memory,
 single-table `events(id, category, amount)`, 1,000,000 rows,
 deterministic splitmix64 dataset, medians on a shared VM (AMD EPYC
 9D25, ~1.5 effective vCPUs), SQLite 3.46, DuckDB 2.0.1, Polars 2.2.0 —
-evidence: [`bench_compare_2026-12-19.md`](bench_compare_2026-12-19.md).
+evidence: [`bench_compare_2026-12-10_phase6-f2.md`](bench_compare_2026-12-10_phase6-f2.md).
 A number quoted without that scope is not a claim this project makes.
 
 ## The headline, with its scope attached
@@ -29,7 +29,7 @@ A number quoted without that scope is not a claim this project makes.
 | Q5 GROUP BY 16 groups | 1.23 ms | ~347× | ~4.1× |
 
 These are the same numbers, identically, in
-[`bench_compare_2026-12-19.md`](bench_compare_2026-12-19.md) and the
+[`bench_compare_2026-12-10_phase6-f2.md`](bench_compare_2026-12-10_phase6-f2.md) and the
 README. The honest reading of that run, in the bench doc's own terms:
 on scans, rul-sqlite leads the best competitor configuration by
 ~1.2–3.1× at 1M rows, mostly by removing the SQL front door; the

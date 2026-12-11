@@ -61,7 +61,7 @@ now their source.
 | Q13 text group-by city | **32.156 ms** | **2269.152 ms** | ~70.6× faster |
 
 For reference, the closest previous traceable run
-(`docs/bench_compare_2026-12-15.json`) read Q11 2.536 vs 14.78 ms and
+(`docs/bench_compare_2026-12-10_phase6-f5.json`) read Q11 2.536 vs 14.78 ms and
 Q13 21.337 vs 2040.634 ms — same direction and magnitude family as
 this re-run. The old untraceable caption figures (4.78 vs 33.3 ms;
 18.7 vs 4571 ms) are retired and replaced by this doc's medians on

@@ -41,7 +41,7 @@ down before anyone is excited about a headline.
 
 ## Claim sets (the only numbers any article may use)
 
-- **Set A — core bench** (`docs/bench_compare_2026-12-19.md`, 1M rows,
+- **Set A — core bench** (`docs/bench_compare_2026-12-10_phase6-f2.md`, 1M rows,
   shared VM): Q1 0.399 ms (~150× SQLite, ~2.5× best competitor),
   Q2 0.831 ms (~62× / ~2.4×), Q5 1.23 ms (~347× / ~4.1×);
   Q3 2 µs †, Q4-diag 0.334 µs †.

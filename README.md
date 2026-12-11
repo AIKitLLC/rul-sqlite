@@ -11,7 +11,7 @@ same process.
 This is an independent check of rul's self-reported performance claims — not
 marketing. Where SQLite wins, this README says so, with numbers.
 
-## Current results — bench+compare 2026-12-19 (final program run)
+## Current results — bench+compare 2026-12-10 (Phase 6, F2) (final program run)
 
 Scope for every number in this section: **in-memory, single-table
 `events(id, category, amount)`, 1,000,000 rows**, deterministic splitmix64
@@ -21,7 +21,7 @@ within a run). Every engine's results were checked for **exact equality**
 against the generator reference before timing was accepted, and the
 native harness's exact-equality gates vs SQLite PASS. Full table, method
 notes and the delta-vs-previous-baseline section:
-[`docs/bench_compare_2026-12-19.md`](docs/bench_compare_2026-12-19.md).
+[`docs/bench_compare_2026-12-10_phase6-f2.md`](docs/bench_compare_2026-12-10_phase6-f2.md).
 
 | query | SQLite 3.46 | DuckDB 2.0.1 (best) | Polars 2.2.0 (best) | rul-sqlite | vs SQLite | vs best competitor |
 |---|---:|---:|---:|---:|---:|---:|

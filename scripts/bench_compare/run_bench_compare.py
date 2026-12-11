@@ -150,6 +150,23 @@ def main() -> None:
     ap.add_argument("--work", default=None)
     args = ap.parse_args()
 
+    # Date guard: a bench file's date is a claim about when the run happened.
+    # The 2026-12-09/10 runs were filed under label dates up to 2026-12-19 to
+    # keep same-day runs from overwriting each other, and the published series
+    # ended up future-dated (corrected 2026-12-11 by renaming the files to
+    # their actual run dates). Never label a run with a future date again:
+    # fail fast, before any benchmarking, if --date is after today. To file
+    # several runs on the same day, run them sequentially — each run's file
+    # becomes the next run's delta baseline.
+    try:
+        run_date = datetime.date.fromisoformat(args.date)
+    except ValueError:
+        raise SystemExit(f"invalid --date {args.date!r}: expected YYYY-MM-DD")
+    if run_date > datetime.date.today():
+        raise SystemExit(
+            f"refusing future --date {args.date}: bench files must be dated "
+            f"with the actual run date (today is {datetime.date.today().isoformat()})")
+
     work = args.work or tempfile.mkdtemp(prefix="bench_compare_")
     os.makedirs(work, exist_ok=True)
     py = sys.executable
