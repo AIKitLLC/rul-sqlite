@@ -3,6 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta property="og:title" content="Rulite Magnet Player — a whole fly brain from one link">
+<meta property="og:description" content="Open the 139,255-neuron FlyWire connectome from a magnet link: every tile BLAKE3-verified in your browser, then queried locally in WASM. GROUP BY super-class: 0.528 ms.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://aikitllc.github.io/rul-sqlite/magnet/">
+<meta property="og:image" content="https://aikitllc.github.io/rul-sqlite/magnet/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Rulite Magnet Player — a whole fly brain from one link">
+<meta name="twitter:description" content="Open the 139,255-neuron FlyWire connectome from a magnet link: every tile BLAKE3-verified in your browser, then queried locally in WASM. GROUP BY super-class: 0.528 ms.">
 <title>rulite magnet player — open a rulite snapshot from a magnet link</title>
 <style>
   :root{
@@ -52,6 +60,13 @@
   .verdict{font-size:19px;font-weight:700;margin:10px 0}
   code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em;background:#0a0d12;padding:1px 5px;border-radius:4px}
   .foot{color:var(--mut);font-size:13px;margin-top:48px;border-top:1px solid var(--line);padding-top:16px}
+  .deeplink-note{display:none;background:#1d1810;border:1px solid #3a2f1a;border-left:3px solid var(--warn);
+    padding:10px 16px;border-radius:8px;margin:14px 0;font-size:14px;max-width:920px}
+  h3{font-size:16px;margin:22px 0 4px}
+  pre.snippet{background:#0a0d12;border:1px solid var(--line);border-radius:8px;padding:10px 14px;
+    font-size:13px;font-family:ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;
+    word-break:break-all;margin:8px 0}
+  button.copied{border-color:var(--ok);color:var(--ok)}
 </style>
 </head>
 <body>
@@ -67,6 +82,8 @@
   the production rulite WASM engine and runs real queries against them.
   <a href="../">← back to the rul-sqlite site</a></p>
 </header>
+
+<div class="deeplink-note" id="deeplink-note"></div>
 
 <div class="caveat">
   <b>Web mode, honestly:</b> in the browser, tiles are served over <b>HTTPS</b> — first from
@@ -133,6 +150,35 @@
   <div class="status" id="status">idle — press “Load snapshot”.</div>
 </div>
 
+<h2>Embed / Share this dataset</h2>
+<div class="panel">
+  <p>Put the badge in any README — it deep-links straight into this player
+  and auto-loads the dataset (<code>?dataset=flywire</code> or
+  <code>?dataset=events</code>). The snippets are copy-paste ready and use
+  absolute GitHub Pages URLs; the badge SVGs are self-hosted in this
+  directory, no external badge service involved. A custom snapshot can be
+  shared the same way with <code>?magnet=&lt;url-encoded magnet link&gt;</code>,
+  which prefills the magnet box (it never auto-loads on its own).</p>
+
+  <h3>FlyWire brain — 139,255 neurons</h3>
+  <p><a href="https://aikitllc.github.io/rul-sqlite/magnet/?dataset=flywire"><img src="./badge-flywire.svg" alt="FlyWire brain — 139,255 neurons — Open in Magnet Player"></a></p>
+  <p><b>Markdown</b></p>
+  <pre class="snippet" id="snip-flywire-md">[![Open in Magnet Player](https://aikitllc.github.io/rul-sqlite/magnet/badge-flywire.svg)](https://aikitllc.github.io/rul-sqlite/magnet/?dataset=flywire)</pre>
+  <button data-copy="snip-flywire-md">Copy Markdown</button>
+  <p><b>HTML</b></p>
+  <pre class="snippet" id="snip-flywire-html">&lt;a href="https://aikitllc.github.io/rul-sqlite/magnet/?dataset=flywire"&gt;&lt;img src="https://aikitllc.github.io/rul-sqlite/magnet/badge-flywire.svg" alt="FlyWire brain — 139,255 neurons — Open in Magnet Player"&gt;&lt;/a&gt;</pre>
+  <button data-copy="snip-flywire-html">Copy HTML</button>
+
+  <h3>Demo — events (100,000 rows)</h3>
+  <p><a href="https://aikitllc.github.io/rul-sqlite/magnet/?dataset=events"><img src="./badge-events.svg" alt="events demo — 100,000 rows — Open in Magnet Player"></a></p>
+  <p><b>Markdown</b></p>
+  <pre class="snippet" id="snip-events-md">[![Open in Magnet Player](https://aikitllc.github.io/rul-sqlite/magnet/badge-events.svg)](https://aikitllc.github.io/rul-sqlite/magnet/?dataset=events)</pre>
+  <button data-copy="snip-events-md">Copy Markdown</button>
+  <p><b>HTML</b></p>
+  <pre class="snippet" id="snip-events-html">&lt;a href="https://aikitllc.github.io/rul-sqlite/magnet/?dataset=events"&gt;&lt;img src="https://aikitllc.github.io/rul-sqlite/magnet/badge-events.svg" alt="events demo — 100,000 rows — Open in Magnet Player"&gt;&lt;/a&gt;</pre>
+  <button data-copy="snip-events-html">Copy HTML</button>
+</div>
+
 <h2>Verification &amp; queries</h2>
 <div class="panel">
   <div class="verdict" id="verdict">—</div>
@@ -184,6 +230,7 @@
 <script src="./blake3.umd.min.js"></script>
 <script type="module">
 import init, { Engine } from "../wasm/rul_sqlite_wasm.js";
+import { resolveDeepLink, magnetXt } from "./deeplink.mjs";
 
 const $ = id => document.getElementById(id);
 const blake3hex = async (u8) => await window.hashwasm.blake3(u8, 256);
@@ -567,6 +614,45 @@ $("ds-flywire").addEventListener("click", () => selectDataset("flywire"));
 $("btn-flywire").addEventListener("click", () => { selectDataset("flywire"); loadSnapshot(); });
 $("btn-load").addEventListener("click", loadSnapshot);
 $("btn-clear-cache").addEventListener("click", async () => { await cacheClear(); status("local cache cleared."); });
+
+// ---------------- copy buttons (Embed / Share section) -----------------------
+async function copyText(text, btn) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Clipboard API unavailable (non-secure context): textarea fallback.
+    const ta = document.createElement("textarea");
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    document.execCommand("copy"); ta.remove();
+  }
+  const label = btn.textContent;
+  btn.textContent = "Copied ✓"; btn.classList.add("copied");
+  setTimeout(() => { btn.textContent = label; btn.classList.remove("copied"); }, 1500);
+}
+for (const btn of document.querySelectorAll("[data-copy]")) {
+  btn.addEventListener("click", () => copyText($(btn.dataset.copy).textContent, btn));
+}
+
+// ---------------- deep links: ?dataset=…&magnet=… ---------------------------
+// ?dataset=flywire|events selects the dataset and auto-loads it.
+// ?magnet=<url-encoded magnet link> prefills the magnet box (and selects the
+// matching dataset when no dataset param is given). Anything unknown or
+// malformed is shown in the note above and falls back to the events demo —
+// resolveDeepLink() never throws, so a bad link can never break the page.
+const deep = resolveDeepLink(window.location.search);
+if (deep.warnings.length) {
+  const note = $("deeplink-note");
+  note.textContent = deep.warnings.join(" ");
+  note.style.display = "block";
+}
+selectDataset(deep.dataset);
+if (deep.magnet) {
+  $("magnet").value = deep.magnet;
+  if (magnetXt(deep.magnet) !== DATASETS[deep.dataset].xt) {
+    $("magnet-desc").textContent = "custom magnet link from the page URL (?magnet=) — press “Load snapshot” to open it";
+  }
+}
+if (deep.autoload) loadSnapshot();
 </script>
 </body>
 </html>

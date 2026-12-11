@@ -5,6 +5,7 @@
 [![LLM-Friendly Issues](https://img.shields.io/github/issues/AIKitLLC/rul-sqlite/llm-friendly?label=llm-friendly%20issues&color=0e8a16)](https://github.com/AIKitLLC/rul-sqlite/issues?q=is%3Aissue+is%3Aopen+label%3Allm-friendly)
 [![Discussions](https://img.shields.io/github/discussions/AIKitLLC/rul-sqlite?label=Discussions)](https://github.com/AIKitLLC/rul-sqlite/discussions)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
+[![Open in Magnet Player](https://aikitllc.github.io/rul-sqlite/magnet/badge-flywire.svg)](https://aikitllc.github.io/rul-sqlite/magnet/?dataset=flywire)
 
 A minimal, columnar, SQLite-*inspired* query engine built **on top of the real
 [rul](https://github.com/AIKitLLC/rul) binary language** (AI Kit LLC fork of
