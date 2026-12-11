@@ -90,7 +90,9 @@
     <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/bench_compare_2026-12-19.md">docs/bench_compare_2026-12-19.md</a>.</small>
     <small>Every qualifier is load-bearing: in-memory · single-table · numeric · scan/aggregation ·
     1M rows · pre-compiled frames (not SQL) · versioned baselines · same machine · correctness-gated.
-    Unscoped versions of this claim would be misleading — see the caveats under each table.</small>
+    Unscoped versions of this claim would be misleading — see the caveats under each table.
+    The discipline behind these numbers, on one page:
+    <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/benchmarks_honestly.md">benchmarks, honestly</a>.</small>
   </div>
 
   <div class="links">
@@ -98,6 +100,7 @@
     <a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/docs">Docs &amp; raw benchmark files</a>
     <a href="https://github.com/AIKitLLC/rul">AIKitLLC/rul (fork of rul-lang/rul)</a>
     <a href="#demo">▼ Live WASM demo</a>
+    <a href="./magnet/">🧲 Magnet player — open a rulite snapshot from a magnet link</a>
   </div>
 </header>
 
@@ -343,8 +346,10 @@ COUNT/SUM/MIN/MAX/AVG (rul masked-reduce over the code column), IN filter, GROUP
 column returning string keys, and point lookup by text key through a sorted code index — all
 exact-equality gated vs SQLite on 1M rows (new harness gates Q11–Q14; dataset adds a city
 column, ~200 distinct values incl. unicode and the empty string, and a 12-value status
-column). Same-run medians: text equality agg 4.78 ms vs SQLite 33.3 ms (index SEARCH);
-GROUP BY city 18.7 ms vs 4571 ms (SQLite plan: index-ordered scan, index does not cover the
+column). Re-run medians (2026-12-10, median of 3 harness invocations;
+<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/bench_l1_text_2026-12-10.md">docs/bench_l1_text_2026-12-10.md</a>):
+text equality agg 2.251 ms vs SQLite 13.244 ms (index SEARCH);
+GROUP BY city 32.156 ms vs 2269.152 ms (SQLite plan: index-ordered scan, index does not cover the
 payload); point-by-key 0.24 µs vs 26 µs. LIKE/substring/collation/case-insensitive stay out of
 L1 scope and return a typed UNSUPPORTED error. Frame path vs the Phase 1 baseline: Q1 −3.4%,
 Q2 +0.1%, Q5 −25.7% — no regression (an earlier run in a throttled VM window was discarded;

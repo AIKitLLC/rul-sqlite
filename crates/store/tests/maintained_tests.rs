@@ -21,9 +21,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use rulite_frames::Pred;
-use rulite_store::{
-    compute_agg_state, AggSpec, ColKind, Column, ColumnBatch, ColumnDef, Store,
-};
+use rulite_store::{compute_agg_state, AggSpec, ColKind, Column, ColumnBatch, ColumnDef, Store};
 
 fn tmpdir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("rulite-f3-{tag}-{}", std::process::id()));
@@ -35,7 +33,10 @@ fn tmpdir(tag: &str) -> PathBuf {
 fn defs() -> Vec<ColumnDef> {
     ["id", "category", "amount"]
         .iter()
-        .map(|n| ColumnDef { name: n.to_string(), kind: ColKind::F64 })
+        .map(|n| ColumnDef {
+            name: n.to_string(),
+            kind: ColKind::F64,
+        })
         .collect()
 }
 
@@ -44,7 +45,9 @@ fn defs() -> Vec<ColumnDef> {
 /// category = next % 16, amount = 1 + next % 10000.
 struct Gen(u64);
 impl Gen {
-    fn new() -> Gen { Gen(0x0A17_5EED_0000_0001) }
+    fn new() -> Gen {
+        Gen(0x0A17_5EED_0000_0001)
+    }
     fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         rulite_kernels::approx::splitmix64(self.0)
@@ -58,14 +61,31 @@ impl Gen {
             cats.push((self.next_u64() % 16) as f64);
             amts.push((1 + self.next_u64() % 10_000) as f64);
         }
-        vec![ColumnBatch::F64(ids), ColumnBatch::F64(cats), ColumnBatch::F64(amts)]
+        vec![
+            ColumnBatch::F64(ids),
+            ColumnBatch::F64(cats),
+            ColumnBatch::F64(amts),
+        ]
     }
 }
 
 fn register_all(store: &Store) {
-    store.register_aggregate(1, "q5", AggSpec::GroupBy { key_col: 1, value_col: 2 }).unwrap();
-    store.register_aggregate(1, "q1", AggSpec::CountSum { value_col: 2 }).unwrap();
-    store.register_aggregate(1, "dc", AggSpec::ApproxDistinct { col: 1 }).unwrap();
+    store
+        .register_aggregate(
+            1,
+            "q5",
+            AggSpec::GroupBy {
+                key_col: 1,
+                value_col: 2,
+            },
+        )
+        .unwrap();
+    store
+        .register_aggregate(1, "q1", AggSpec::CountSum { value_col: 2 })
+        .unwrap();
+    store
+        .register_aggregate(1, "dc", AggSpec::ApproxDistinct { col: 1 })
+        .unwrap();
 }
 
 fn assert_states_exact(store: &Store) {
@@ -73,7 +93,13 @@ fn assert_states_exact(store: &Store) {
     let t = r.table(1).unwrap();
     for agg in &t.aggs {
         let scratch = compute_agg_state(&agg.spec, &t.columns);
-        assert_eq!(agg.state, scratch, "agg {} diverged from from-scratch at {} rows", agg.name, t.rows());
+        assert_eq!(
+            agg.state,
+            scratch,
+            "agg {} diverged from from-scratch at {} rows",
+            agg.name,
+            t.rows()
+        );
     }
 }
 
@@ -104,9 +130,18 @@ fn exactness_1m_appends_all_kinds() {
         e.1 += amts[i];
     }
     let gb = r.maintained_agg(1, "q5").unwrap();
-    assert_eq!(gb.state.groups().unwrap(), &want, "Q5 maintained group-by != independent scan");
+    assert_eq!(
+        gb.state.groups().unwrap(),
+        &want,
+        "Q5 maintained group-by != independent scan"
+    );
     assert_eq!(want.len(), 16);
-    let (cnt, sum) = r.maintained_agg(1, "q1").unwrap().state.count_sum().unwrap();
+    let (cnt, sum) = r
+        .maintained_agg(1, "q1")
+        .unwrap()
+        .state
+        .count_sum()
+        .unwrap();
     assert_eq!(cnt, 1_000_000);
     assert_eq!(sum, amts.iter().sum::<f64>());
     println!("exactness 1M: group-by (16 groups), count/sum and HLL states all exact");
@@ -136,11 +171,20 @@ fn mixed_appends_and_pinned_epoch_reads() {
     for p in &pins {
         let t = p.table(1).unwrap();
         for agg in &t.aggs {
-            assert_eq!(agg.state, compute_agg_state(&agg.spec, &t.columns), "pinned epoch {} agg {} stale/torn", p.epoch(), agg.name);
+            assert_eq!(
+                agg.state,
+                compute_agg_state(&agg.spec, &t.columns),
+                "pinned epoch {} agg {} stale/torn",
+                p.epoch(),
+                agg.name
+            );
         }
         // And reader_at agrees with the pin.
         let again = store.reader_at(p.epoch()).unwrap();
-        assert_eq!(again.maintained_agg(1, "q1").unwrap().state, p.maintained_agg(1, "q1").unwrap().state);
+        assert_eq!(
+            again.maintained_agg(1, "q1").unwrap().state,
+            p.maintained_agg(1, "q1").unwrap().state
+        );
     }
     assert_eq!(store.reader().rows(1), Some(10_000));
     let _ = std::fs::remove_dir_all(&dir);
@@ -169,21 +213,44 @@ fn latency_under_10us_at_100k_and_1m() {
         let t0 = Instant::now();
         for _ in 0..iters {
             let gb = r.maintained_agg(1, "q5").unwrap();
-            acc += gb.state.groups().unwrap().values().map(|g| g.1).sum::<f64>();
+            acc += gb
+                .state
+                .groups()
+                .unwrap()
+                .values()
+                .map(|g| g.1)
+                .sum::<f64>();
             let cs = r.maintained_agg(1, "q1").unwrap();
             acc += cs.state.count_sum().unwrap().1;
         }
         let per = t0.elapsed().as_nanos() as f64 / (iters as f64 * 1_000.0); // µs per query pair
         assert!(acc.is_finite() && acc > 0.0);
-        println!("latency at {target} rows: {per:.3} µs per maintained-agg query (group-by + count/sum)");
-        assert!(per < 10.0, "maintained query {per:.3} µs must be < 10 µs at {target} rows");
+        println!(
+            "latency at {target} rows: {per:.3} µs per maintained-agg query (group-by + count/sum)"
+        );
+        assert!(
+            per < 10.0,
+            "maintained query {per:.3} µs must be < 10 µs at {target} rows"
+        );
         results.push(per);
     }
-    println!("latency 100k = {:.3} µs, 1M = {:.3} µs (size-independent)", results[0], results[1]);
+    println!(
+        "latency 100k = {:.3} µs, 1M = {:.3} µs (size-independent)",
+        results[0], results[1]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Timing-sensitive perf assertion: split out of the gating test job
+// (owner decision 2026-12-10, issue #123). Wall-clock ratios on shared
+// CI runners flaked red on main (261.43 vs 194.49 ns/row, ratio 1.34)
+// while the underlying costs were unchanged. It still runs — and can
+// still fail — in the dedicated non-gating `perf-timing` workflow
+// (.github/workflows/perf-timing.yml); run locally with:
+//   cargo test --release -p rulite-store --test maintained_tests \
+//     incremental_cost_per_row_vs_scan_cost -- --ignored --exact
 #[test]
+#[ignore = "timing-sensitive: runs in the non-gating perf-timing workflow, not the PR gate (issue #123)"]
 fn incremental_cost_per_row_vs_scan_cost() {
     // Direct measurement on the maintenance primitive: folding a
     // batch into an existing GROUP BY state (what the append path
@@ -192,11 +259,17 @@ fn incremental_cost_per_row_vs_scan_cost() {
     let n = 200_000usize;
     let mut g = Gen::new();
     let batch = g.batch(0, n);
-    let cols: Vec<Column> = batch.into_iter().map(|b| match b {
-        ColumnBatch::F64(v) => Column::F64(v),
-        _ => unreachable!(),
-    }).collect();
-    let spec = AggSpec::GroupBy { key_col: 1, value_col: 2 };
+    let cols: Vec<Column> = batch
+        .into_iter()
+        .map(|b| match b {
+            ColumnBatch::F64(v) => Column::F64(v),
+            _ => unreachable!(),
+        })
+        .collect();
+    let spec = AggSpec::GroupBy {
+        key_col: 1,
+        value_col: 2,
+    };
     let cats = cols[1].as_f64();
     let amts = cols[2].as_f64();
 
@@ -230,7 +303,10 @@ fn incremental_cost_per_row_vs_scan_cost() {
     let scan_ns = scan(7);
     let maint_ns = maint(7);
     println!("per-row cost: incremental maintenance {maint_ns:.2} ns/row vs from-scratch scan {scan_ns:.2} ns/row (ratio {:.2})", maint_ns / scan_ns);
-    assert!(maint_ns <= scan_ns, "incremental {maint_ns:.2} ns/row must be <= scan {scan_ns:.2} ns/row");
+    assert!(
+        maint_ns <= scan_ns,
+        "incremental {maint_ns:.2} ns/row must be <= scan {scan_ns:.2} ns/row"
+    );
 }
 
 #[test]
@@ -249,7 +325,11 @@ fn reopen_persistence_state_intact_and_exact() {
         assert_states_exact(&store);
     }
     let store = Store::open(&dir).unwrap();
-    assert_eq!(store.maintained_aggs(1).len(), 3, "registrations must survive reopen");
+    assert_eq!(
+        store.maintained_aggs(1).len(),
+        3,
+        "registrations must survive reopen"
+    );
     assert_states_exact(&store);
     // And maintenance continues incrementally after reopen.
     let mut g = Gen::new();
@@ -268,7 +348,9 @@ fn update_delete_rebuild_state() {
     register_all(&store);
     let mut g = Gen::new();
     store.append(1, g.batch(0, 10_000)).unwrap();
-    store.update(1, vec![(1, Pred::Eq, 3.0)], vec![(2, 7.0)]).unwrap();
+    store
+        .update(1, vec![(1, Pred::Eq, 3.0)], vec![(2, 7.0)])
+        .unwrap();
     assert_states_exact(&store);
     store.delete(1, vec![(1, Pred::Eq, 5.0)]).unwrap();
     assert_states_exact(&store);
@@ -281,11 +363,24 @@ fn registration_validation() {
     let dir = tmpdir("valid");
     let store = Store::open(&dir).unwrap();
     store.create_table(1, "events", defs(), vec![]).unwrap();
-    assert!(store.register_aggregate(1, "bad name!", AggSpec::CountSum { value_col: 2 }).is_err());
-    assert!(store.register_aggregate(1, "x", AggSpec::CountSum { value_col: 9 }).is_err());
-    store.register_aggregate(1, "x", AggSpec::CountSum { value_col: 2 }).unwrap();
-    assert!(store.register_aggregate(1, "x", AggSpec::CountSum { value_col: 2 }).is_err(), "duplicate name must fail");
-    assert!(store.register_aggregate(99, "y", AggSpec::CountSum { value_col: 2 }).is_err());
+    assert!(store
+        .register_aggregate(1, "bad name!", AggSpec::CountSum { value_col: 2 })
+        .is_err());
+    assert!(store
+        .register_aggregate(1, "x", AggSpec::CountSum { value_col: 9 })
+        .is_err());
+    store
+        .register_aggregate(1, "x", AggSpec::CountSum { value_col: 2 })
+        .unwrap();
+    assert!(
+        store
+            .register_aggregate(1, "x", AggSpec::CountSum { value_col: 2 })
+            .is_err(),
+        "duplicate name must fail"
+    );
+    assert!(store
+        .register_aggregate(99, "y", AggSpec::CountSum { value_col: 2 })
+        .is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -300,7 +395,9 @@ const CRASH_ROUNDS: usize = 12;
 
 #[test]
 fn crash_child_writer_f3() {
-    let Ok(dir) = std::env::var("RULITE_F3_CRASH_DIR") else { return; };
+    let Ok(dir) = std::env::var("RULITE_F3_CRASH_DIR") else {
+        return;
+    };
     let dir = PathBuf::from(dir);
     let store = Store::open(&dir).unwrap();
     if store.reader().table(1).is_none() {
@@ -310,7 +407,9 @@ fn crash_child_writer_f3() {
     let mut g = Gen::new();
     let mut done = store.reader().rows(1).unwrap_or(0);
     // Fast-forward the generator past already-committed rows.
-    if done > 0 { let _ = g.batch(0, done); }
+    if done > 0 {
+        let _ = g.batch(0, done);
+    }
     loop {
         store.append(1, g.batch(done, 50)).unwrap();
         done += 50;
@@ -319,36 +418,68 @@ fn crash_child_writer_f3() {
 
 #[test]
 fn kill9_mid_commit_maintained_consistency() {
-    if std::env::var("RULITE_F3_CRASH_DIR").is_ok() { return; }
+    if std::env::var("RULITE_F3_CRASH_DIR").is_ok() {
+        return;
+    }
     let dir = tmpdir("kill9");
-    // Pre-create table + register all 3 aggregates before SIGKILL rounds so
-    // round 0 tests mid-append crash consistency rather than racing setup fsyncs (#58).
+    // Issue #58: complete the one-time setup (create_table +
+    // register_all, 4 separate commits) HERE, in the parent, before
+    // any child is spawned. Previously the first child performed the
+    // setup, so a SIGKILL landing mid-register_all left a recovered
+    // table with 1–2 of the 3 registrations and the parent asserted
+    // "registrations lost" — the test was racing its own setup
+    // instead of testing mid-append crash consistency. With setup
+    // done up front, every kill lands in the append loop (the child
+    // sees the table exists and skips setup), which is the window
+    // this test exists to exercise.
     {
-        let init = Store::open(&dir).unwrap();
-        init.create_table(1, "events", defs(), vec![]).unwrap();
-        register_all(&init);
+        let store = Store::open(&dir).unwrap();
+        store.create_table(1, "events", defs(), vec![]).unwrap();
+        register_all(&store);
     }
     let exe = std::env::current_exe().unwrap();
     let mut seed = 0xdead_beef_cafe_f00du64;
-    let mut next_rand = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+    let mut next_rand = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
     for round in 0..CRASH_ROUNDS {
         let mut child = std::process::Command::new(&exe)
             .args(["crash_child_writer_f3", "--exact", "--nocapture"])
             .env("RULITE_F3_CRASH_DIR", &dir)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn().unwrap();
+            .spawn()
+            .unwrap();
         let delay_ms = 5 + (next_rand() % 75);
         std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         child.kill().unwrap(); // SIGKILL on unix
         child.wait().unwrap();
-        let store = Store::open(&dir).unwrap_or_else(|e| panic!("round {round}: store must open after kill -9, got {e}"));
+        let store = Store::open(&dir)
+            .unwrap_or_else(|e| panic!("round {round}: store must open after kill -9, got {e}"));
         if let Some(t) = store.reader().table(1) {
-            assert_eq!(t.rows() % 50, 0, "round {round}: torn batch, rows={}", t.rows());
-            assert_eq!(t.aggs.len(), 3, "round {round}: registrations lost after crash");
+            assert_eq!(
+                t.rows() % 50,
+                0,
+                "round {round}: torn batch, rows={}",
+                t.rows()
+            );
+            assert_eq!(
+                t.aggs.len(),
+                3,
+                "round {round}: registrations lost after crash"
+            );
             for agg in &t.aggs {
                 let scratch = compute_agg_state(&agg.spec, &t.columns);
-                assert_eq!(agg.state, scratch, "round {round}: agg {} disagrees with recovered data at {} rows", agg.name, t.rows());
+                assert_eq!(
+                    agg.state,
+                    scratch,
+                    "round {round}: agg {} disagrees with recovered data at {} rows",
+                    agg.name,
+                    t.rows()
+                );
             }
         }
         drop(store);

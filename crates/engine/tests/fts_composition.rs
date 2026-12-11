@@ -9,7 +9,11 @@ use rulite_engine::{gen_text_dataset, MatchMode, TextEngine, TextMatch, COL_CITY
 
 fn ref_tokenize(text: &str) -> Vec<String> {
     let lowered: String = text.chars().flat_map(char::to_lowercase).collect();
-    lowered.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).map(str::to_string).collect()
+    lowered
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn ref_match(raw: &[String], query: &str, mode: MatchMode) -> Vec<u32> {
@@ -24,7 +28,8 @@ fn ref_match(raw: &[String], query: &str, mode: MatchMode) -> Vec<u32> {
             MatchMode::Any => qtoks.iter().any(|t| toks.contains(t)),
             MatchMode::All => qtoks.iter().all(|t| toks.contains(t)),
             MatchMode::Phrase => {
-                qtoks.len() <= toks.len() && toks.windows(qtoks.len()).any(|w| w == qtoks.as_slice())
+                qtoks.len() <= toks.len()
+                    && toks.windows(qtoks.len()).any(|w| w == qtoks.as_slice())
             }
         };
         if hit {
@@ -40,23 +45,33 @@ fn search_then_sum_matches_brute_force_over_raw_text() {
     let amounts = tds.base.amount.clone();
     let engine = TextEngine::new(tds);
 
-    for (col, raw) in [(COL_CITY, engine.text_dataset().city.decode_all()), (COL_STATUS, engine.text_dataset().status.decode_all())] {
+    for (col, raw) in [
+        (COL_CITY, engine.text_dataset().city.decode_all()),
+        (COL_STATUS, engine.text_dataset().status.decode_all()),
+    ] {
         let ix = engine.build_fts(col);
         let queries = [
-            ("york", MatchMode::Any),          // token inside "New York"
-            ("new york", MatchMode::Phrase),   // phrase over a multi-word value
-            ("york new", MatchMode::Phrase),   // wrong order → no phrase hits
+            ("york", MatchMode::Any),        // token inside "New York"
+            ("new york", MatchMode::Phrase), // phrase over a multi-word value
+            ("york new", MatchMode::Phrase), // wrong order → no phrase hits
             ("san francisco", MatchMode::All),
-            ("completed", MatchMode::Any),     // status value (single token)
-            ("on hold", MatchMode::Phrase),    // status "on_hold" tokenises to [on, hold]
-            ("zürich", MatchMode::Any),        // unicode value
-            ("absenttoken", MatchMode::Any),   // absent
+            ("completed", MatchMode::Any), // status value (single token)
+            ("on hold", MatchMode::Phrase), // status "on_hold" tokenises to [on, hold]
+            ("zürich", MatchMode::Any),    // unicode value
+            ("absenttoken", MatchMode::Any), // absent
         ];
         for (terms, mode) in queries {
-            let m = TextMatch { text_col: col, terms: terms.to_string(), mode };
+            let m = TextMatch {
+                text_col: col,
+                terms: terms.to_string(),
+                mode,
+            };
             let rows = engine.text_match(&ix, &m);
             let want_rows = ref_match(&raw, terms, mode);
-            assert_eq!(rows, want_rows, "rows mismatch col {col} query {terms:?} mode {mode:?}");
+            assert_eq!(
+                rows, want_rows,
+                "rows mismatch col {col} query {terms:?} mode {mode:?}"
+            );
 
             let agg = engine.text_match_agg(&ix, &m);
             let want_count = want_rows.len() as i64;
@@ -66,7 +81,10 @@ fn search_then_sum_matches_brute_force_over_raw_text() {
                 assert_eq!(agg.sum, 0.0);
                 assert_eq!(agg.min, None);
             } else {
-                assert_eq!(agg.sum, want_sum, "search-then-sum mismatch query {terms:?}");
+                assert_eq!(
+                    agg.sum, want_sum,
+                    "search-then-sum mismatch query {terms:?}"
+                );
             }
         }
     }

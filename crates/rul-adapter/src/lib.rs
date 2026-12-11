@@ -35,7 +35,9 @@ pub fn build_zone_map(col: &[f64]) -> ArenaZoneMap {
 
 /// Verify a built program with rul's verifier.
 pub fn verify_program(prog: &RulProgram) -> Result<(), String> {
-    rul::verifier::verify_program(prog).map(|_| ()).map_err(|e| format!("{e:?}"))
+    rul::verifier::verify_program(prog)
+        .map(|_| ())
+        .map_err(|e| format!("{e:?}"))
 }
 
 /// Serialised `.rl` size of a built program, in bytes.
@@ -56,20 +58,33 @@ pub fn program_size_bytes(prog: &RulProgram) -> usize {
 /// is shape-dependent — see docs/parallel_and_wasm_2026-12-09.md — the
 /// gate stays as the conservative default.)
 pub fn mc_allowed(n: usize) -> bool {
-    let cores = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
+    let cores = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1);
     n >= 4_000_000 && cores >= 4
 }
 
 fn sched_mc() -> ScheduleHint {
-    ScheduleHint { fusion_group: 1, policy: ExecPolicy::MultiCore }
+    ScheduleHint {
+        fusion_group: 1,
+        policy: ExecPolicy::MultiCore,
+    }
 }
 
-fn builder(n: u32, ncols: usize, mc: bool) -> (rul::transpiler::SymbolicGraphBuilder, ScheduleHint) {
+fn builder(
+    n: u32,
+    ncols: usize,
+    mc: bool,
+) -> (rul::transpiler::SymbolicGraphBuilder, ScheduleHint) {
     let mut b = rul::transpiler::SymbolicGraphBuilder::new(CAP_NONE);
     for _ in 0..ncols {
         b.add_arena(n, TypeLane::F64X8, false);
     }
-    let s = if mc { sched_mc() } else { ScheduleHint::fused_simd(1) };
+    let s = if mc {
+        sched_mc()
+    } else {
+        ScheduleHint::fused_simd(1)
+    };
     (b, s)
 }
 
@@ -94,16 +109,24 @@ fn emit_cmp(
         Pred::Lt => Opcode::CmpLt,
         Pred::Eq => Opcode::CmpEq,
         Pred::Ge | Pred::Le => {
-            let strict = if pred == Pred::Ge { Opcode::CmpGt } else { Opcode::CmpLt };
+            let strict = if pred == Pred::Ge {
+                Opcode::CmpGt
+            } else {
+                Opcode::CmpLt
+            };
             let a = format!("{label}_s");
             let e = format!("{label}_e");
-            b.emit_binary_op(&a, strict, TypeLane::MASKX8, col_sym, thr_sym, s).expect("cmp strict");
-            b.emit_binary_op(&e, Opcode::CmpEq, TypeLane::MASKX8, col_sym, thr_sym, s).expect("cmp eq");
-            b.emit_binary_op(label, Opcode::MaskOr, TypeLane::MASKX8, &a, &e, s).expect("mask or");
+            b.emit_binary_op(&a, strict, TypeLane::MASKX8, col_sym, thr_sym, s)
+                .expect("cmp strict");
+            b.emit_binary_op(&e, Opcode::CmpEq, TypeLane::MASKX8, col_sym, thr_sym, s)
+                .expect("cmp eq");
+            b.emit_binary_op(label, Opcode::MaskOr, TypeLane::MASKX8, &a, &e, s)
+                .expect("mask or");
             return;
         }
     };
-    b.emit_binary_op(label, op, TypeLane::MASKX8, col_sym, thr_sym, s).expect("cmp");
+    b.emit_binary_op(label, op, TypeLane::MASKX8, col_sym, thr_sym, s)
+        .expect("cmp");
 }
 
 /// Which reduction tail a reduce program ends in.
@@ -141,7 +164,8 @@ fn build_masked_reduce(
             None => m,
             Some(prev) => {
                 let a = format!("$mand{i}");
-                b.emit_binary_op(&a, Opcode::MaskAnd, TypeLane::MASKX8, &prev, &m, s).expect("mask and");
+                b.emit_binary_op(&a, Opcode::MaskAnd, TypeLane::MASKX8, &prev, &m, s)
+                    .expect("mask and");
                 a
             }
         });
@@ -151,12 +175,16 @@ fn build_masked_reduce(
     match tail {
         Tail::Count => {
             b.emit_const_f64("$one", 1.0, s).expect("one");
-            b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, &m, "$one", s).expect("sel");
-            b.emit_unary_op("$out", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
+            b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, &m, "$one", s)
+                .expect("sel");
+            b.emit_unary_op("$out", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s)
+                .expect("reduce");
         }
         Tail::Sum => {
-            b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, &m, &amt, s).expect("sel");
-            b.emit_unary_op("$out", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
+            b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, &m, &amt, s)
+                .expect("sel");
+            b.emit_unary_op("$out", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s)
+                .expect("reduce");
         }
         Tail::Min | Tail::Max => {
             // sel = selected values (0 elsewhere); sel1 = 1.0 on selected
@@ -164,17 +192,38 @@ fn build_masked_reduce(
             // ±SENTINEL on excluded rows, 0 on selected; masked = sel +
             // comp is exactly the value on selected rows and ±SENTINEL
             // on excluded rows, so ReduceMin/ReduceMax ignore them.
-            b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, &m, &amt, s).expect("sel");
+            b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, &m, &amt, s)
+                .expect("sel");
             b.emit_const_f64("$one", 1.0, s).expect("one");
-            b.emit_binary_op("$sel1", Opcode::SelectZero, TypeLane::F64X8, &m, "$one", s).expect("sel1");
+            b.emit_binary_op("$sel1", Opcode::SelectZero, TypeLane::F64X8, &m, "$one", s)
+                .expect("sel1");
             b.emit_const_f64("$zero", 0.0, s).expect("zero");
-            b.emit_binary_op("$cm", Opcode::CmpEq, TypeLane::MASKX8, "$sel1", "$zero", s).expect("cm");
-            let sentinel = if tail == Tail::Min { MINMAX_SENTINEL } else { -MINMAX_SENTINEL };
+            b.emit_binary_op("$cm", Opcode::CmpEq, TypeLane::MASKX8, "$sel1", "$zero", s)
+                .expect("cm");
+            let sentinel = if tail == Tail::Min {
+                MINMAX_SENTINEL
+            } else {
+                -MINMAX_SENTINEL
+            };
             b.emit_const_f64("$sent", sentinel, s).expect("sent");
-            b.emit_binary_op("$comp", Opcode::SelectZero, TypeLane::F64X8, "$cm", "$sent", s).expect("comp");
-            b.emit_binary_op("$masked", Opcode::Add, TypeLane::F64X8, "$sel", "$comp", s).expect("masked");
-            let op = if tail == Tail::Min { Opcode::ReduceMin } else { Opcode::ReduceMax };
-            b.emit_unary_op("$out", op, TypeLane::F64_SCALAR, "$masked", s).expect("reduce");
+            b.emit_binary_op(
+                "$comp",
+                Opcode::SelectZero,
+                TypeLane::F64X8,
+                "$cm",
+                "$sent",
+                s,
+            )
+            .expect("comp");
+            b.emit_binary_op("$masked", Opcode::Add, TypeLane::F64X8, "$sel", "$comp", s)
+                .expect("masked");
+            let op = if tail == Tail::Min {
+                Opcode::ReduceMin
+            } else {
+                Opcode::ReduceMax
+            };
+            b.emit_unary_op("$out", op, TypeLane::F64_SCALAR, "$masked", s)
+                .expect("reduce");
         }
     }
     b.finish("$out").expect("finish")
@@ -187,11 +236,20 @@ fn build_masked_reduce(
 /// (minmax, count); Avg → (sum, count), divided by the caller.
 fn build_reduce_pair(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Option<RulProgram>) {
     let (preds, agg): (Vec<(usize, Pred, f64)>, Agg) = match q {
-        Query::FilterReduce { filter_col, pred, thr, agg } => (vec![(*filter_col, *pred, *thr)], *agg),
+        Query::FilterReduce {
+            filter_col,
+            pred,
+            thr,
+            agg,
+        } => (vec![(*filter_col, *pred, *thr)], *agg),
         Query::MultiFilterAgg { preds, agg } => (preds.clone(), *agg),
         // L1: text equality IS code equality — the same masked-reduce
         // program over the code column, no text anywhere in the engine.
-        Query::TextEqAgg { text_col, code, agg } => (vec![(*text_col, Pred::Eq, *code)], *agg),
+        Query::TextEqAgg {
+            text_col,
+            code,
+            agg,
+        } => (vec![(*text_col, Pred::Eq, *code)], *agg),
         _ => unreachable!("reduce pair only for reduce shapes"),
     };
     let cols = layout(q);
@@ -214,7 +272,13 @@ fn build_reduce_pair(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Opti
 /// program by design and are executed by rulite-kernels.
 pub fn build_program(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Option<RulProgram>) {
     let n32 = n as u32;
-    let wrap = |p: RulProgram, count: bool| if count { (None, Some(p)) } else { (Some(p), None) };
+    let wrap = |p: RulProgram, count: bool| {
+        if count {
+            (None, Some(p))
+        } else {
+            (Some(p), None)
+        }
+    };
     // Vec-carrying shapes first (cannot be matched out of *q).
     if matches!(q, Query::MultiFilterAgg { .. }) {
         return build_reduce_pair(n, q, mc);
@@ -336,7 +400,10 @@ pub fn run_scalar(prog: &RulProgram, inputs: &[&[f64]]) -> f64 {
 /// Execute and return the full report (output + rul telemetry, incl.
 /// the verifier/executor nanosecond split). Used by the F8 plan-cache
 /// work to attribute per-execute overhead honestly.
-pub fn run_scalar_report(prog: &RulProgram, inputs: &[&[f64]]) -> (f64, rul::engine::ExecutionReport) {
+pub fn run_scalar_report(
+    prog: &RulProgram,
+    inputs: &[&[f64]],
+) -> (f64, rul::engine::ExecutionReport) {
     let rep = execute_tier2_fused(prog, inputs).expect("rul tier2 execution");
     match rep.output {
         rul::engine::RuntimeValue::Scalar(v) => (v, rep),
@@ -344,9 +411,132 @@ pub fn run_scalar_report(prog: &RulProgram, inputs: &[&[f64]]) -> (f64, rul::eng
     }
 }
 
+/// Decompile a program to its canonical `.rls` text (lossless:
+/// `assemble_rls(program_to_rls(p)) == p` upstream). Exposed so
+/// hand-written `.rl` program files can be checked against the
+/// canonical form of builder-made programs, and so tests can
+/// obtain the `.rls` form of a frame-built program.
+pub fn program_to_rls(prog: &RulProgram) -> String {
+    rul::transpiler::program_to_rls(prog)
+}
+
+/// The CAP_NONE gate for externally supplied (hand-written)
+/// programs: a program may run on a rulite snapshot ONLY if it
+/// declares no capability at all (`capability_mask == CAP_NONE`)
+/// and carries no FFI import table and no C-ABI export table.
+/// Anything else is rejected before verification and before
+/// execution — a snapshot is data, and a program that can touch
+/// the host is not a query.
+pub fn check_cap_none(prog: &RulProgram) -> Result<(), String> {
+    if prog.capability_mask != CAP_NONE {
+        return Err(format!(
+            "rejected: capability_mask {:#x} != CAP_NONE ({:#x}); only CAP_NONE programs may run on a snapshot",
+            prog.capability_mask, CAP_NONE
+        ));
+    }
+    if !prog.ffi_meta.is_empty() {
+        return Err(
+            "rejected: program carries an FFI import table (ffi_meta); FFI is not CAP_NONE"
+                .to_string(),
+        );
+    }
+    if !prog.export_meta.is_empty() {
+        return Err("rejected: program carries a C-ABI export table (export_meta); exports are not CAP_NONE".to_string());
+    }
+    Ok(())
+}
+
+/// Assemble hand-written `.rls` source into a program that is
+/// allowed to run on a snapshot: assemble → CAP_NONE gate →
+/// [`verify_program`]. Every failure is a clean `Err` (never a
+/// panic): malformed source, a non-CAP_NONE request, or a program
+/// the verifier refuses. This is the entry point for the
+/// owner-directive Rul ports (issue #104): logic authored as
+/// `.rl` source files, executed by the rul engine, with Rust as
+/// a thin host only.
+pub fn assemble_rul(source: &str) -> Result<RulProgram, String> {
+    let prog =
+        rul::transpiler::assemble_rls(source).map_err(|e| format!("assemble failed: {e}"))?;
+    check_cap_none(&prog)?;
+    verify_program(&prog)?;
+    Ok(prog)
+}
+
+/// Execute a program obtained from [`assemble_rul`] against
+/// explicit column inputs (one slice per declared arena, in
+/// arena order) and return the full runtime value (scalar OR
+/// column — a program whose output node is a vector yields
+/// `RuntimeValue::ColumnF64`). Re-checks the CAP_NONE gate,
+/// checks arena lengths against the inputs, and converts any
+/// engine panic into a clean `Err`.
+pub fn run_assembled_value(
+    prog: &RulProgram,
+    inputs: &[&[f64]],
+) -> Result<rul::engine::RuntimeValue, String> {
+    check_cap_none(prog)?;
+    if inputs.len() != prog.arenas.len() {
+        return Err(format!(
+            "input count {} does not match program arena count {}",
+            inputs.len(),
+            prog.arenas.len()
+        ));
+    }
+    for (i, (arena, col)) in prog.arenas.iter().zip(inputs.iter()).enumerate() {
+        if arena.element_count as usize != col.len() {
+            return Err(format!(
+                "arena {i} expects {} rows, input column has {}",
+                arena.element_count,
+                col.len()
+            ));
+        }
+    }
+    let inputs_owned: Vec<&[f64]> = inputs.to_vec();
+    let prog_ref = prog;
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rul::engine::execute_tier2_fused(prog_ref, &inputs_owned)
+    }));
+    match out {
+        Ok(Ok(rep)) => Ok(rep.output),
+        Ok(Err(e)) => Err(format!("rul execution failed: {e}")),
+        Err(_) => Err("rul execution panicked (caught at the host boundary)".to_string()),
+    }
+}
+
+/// Scalar form of [`run_assembled_value`]: the program's output
+/// must be a scalar, anything else is a clean `Err`.
+pub fn run_assembled(prog: &RulProgram, inputs: &[&[f64]]) -> Result<f64, String> {
+    match run_assembled_value(prog, inputs)? {
+        rul::engine::RuntimeValue::Scalar(v) => Ok(v),
+        other => Err(format!("expected scalar output, got {other:?}")),
+    }
+}
+
+/// The rul CAS builtin `std::group_by_bucket_sum_i64` (issue #108
+/// P2c prototype): sums `vals` into `bucket_count` buckets indexed
+/// by `key.rem_euclid(bucket_count)`, in ONE pass over the input.
+///
+/// Exactness contract: the bucket mapping is the identity — and
+/// the result therefore an exact per-key group sum — IFF every key
+/// satisfies `0 <= key < bucket_count`. Upstream clamps
+/// `bucket_count` to 65,536, so exact grouping is available for at
+/// most 65,536 dense groups. Callers must check the precondition
+/// themselves; this wrapper adds nothing over the upstream exec
+/// function beyond a single documented home.
+///
+/// Honest status: at the pinned rul rev this intrinsic is a
+/// host-side CAS catalog function — no `.rl` program can invoke it
+/// yet (no opcode / assembler syntax / executor dispatch), which
+/// is exactly what upstream RFC Discussion #78 asks to fix. Using
+/// it does not touch the CAP_NONE program gate: no program is
+/// involved.
+pub fn group_by_bucket_sum_i64(keys: &[i64], vals: &[i64], bucket_count: usize) -> Vec<i64> {
+    rul::cas::exec_group_by_bucket_sum_i64(keys, vals, bucket_count)
+}
+
 /// Execute with a zone map (tile skipping) over the arena-0 column.
 pub fn run_scalar_zm(prog: &RulProgram, inputs: &[&[f64]], zm: &ArenaZoneMap) -> f64 {
-    let rep = rul::engine::execute_tier2_with_zonemap(prog, inputs, Some(zm)).expect("rul tier2+zonemap");
+    let rep =
+        rul::engine::execute_tier2_with_zonemap(prog, inputs, Some(zm)).expect("rul tier2+zonemap");
     match rep.output {
         rul::engine::RuntimeValue::Scalar(v) => v,
         other => panic!("expected scalar output, got {other:?}"),
@@ -476,8 +666,18 @@ mod tests {
         let thr = 90.0;
         let want_count = amt.iter().filter(|&&v| v > thr).count() as f64;
         let want_sum: f64 = amt.iter().filter(|&&v| v > thr).sum();
-        let qs = Query::FilterAgg { filter_col: 2, pred: Pred::Gt, thr, count: false };
-        let qc = Query::FilterAgg { filter_col: 2, pred: Pred::Gt, thr, count: true };
+        let qs = Query::FilterAgg {
+            filter_col: 2,
+            pred: Pred::Gt,
+            thr,
+            count: false,
+        };
+        let qc = Query::FilterAgg {
+            filter_col: 2,
+            pred: Pred::Gt,
+            thr,
+            count: true,
+        };
         let (ps, _) = build_program(amt.len(), &qs, false);
         let (_, pc) = build_program(amt.len(), &qc, false);
         assert_eq!(run_scalar(&ps.unwrap(), &[&amt]), want_sum);
@@ -489,12 +689,19 @@ mod tests {
         // negative values included: ReduceMin/ReduceMax are genuine
         // rul reductions, not the SelectZero trick (which would clamp
         // at 0 and fail here).
-        let col: Vec<f64> = (0..2_000).map(|i| ((i * 37 % 500) as f64) - 250.0).collect();
+        let col: Vec<f64> = (0..2_000)
+            .map(|i| ((i * 37 % 500) as f64) - 250.0)
+            .collect();
         for max in [false, true] {
             let q = Query::MinMaxAll { value_col: 2, max };
             let (p, _) = build_program(col.len(), &q, false);
             let got = run_scalar(&p.unwrap(), &[&col]);
-            let want = if max { col.iter().copied().reduce(f64::max) } else { col.iter().copied().reduce(f64::min) }.unwrap();
+            let want = if max {
+                col.iter().copied().reduce(f64::max)
+            } else {
+                col.iter().copied().reduce(f64::min)
+            }
+            .unwrap();
             assert_eq!(got, want, "max={max}");
         }
     }
@@ -505,7 +712,10 @@ mod tests {
         let n = 3_000;
         let cat: Vec<f64> = (0..n).map(|i| ((i * 7 + 3) % 16) as f64).collect();
         let amt: Vec<f64> = (0..n).map(|i| ((i * 13) % 10_000 + 1) as f64).collect();
-        let sel: Vec<f64> = (0..n).filter(|&i| amt[i] > 5000.0 && cat[i] == 7.0).map(|i| amt[i]).collect();
+        let sel: Vec<f64> = (0..n)
+            .filter(|&i| amt[i] > 5000.0 && cat[i] == 7.0)
+            .map(|i| amt[i])
+            .collect();
         let preds_q = |agg: Agg| Query::MultiFilterAgg {
             preds: vec![(2, Pred::Gt, 5000.0), (1, Pred::Eq, 7.0)],
             agg,
@@ -513,7 +723,10 @@ mod tests {
         let inputs: Vec<&[f64]> = vec![&amt, &cat]; // layout = [2, 1]
         let run = |q: &Query| {
             let (sum_p, cnt_p) = build_program(n, q, false);
-            (sum_p.map(|p| run_scalar(&p, &inputs)), cnt_p.map(|p| run_scalar(&p, &inputs)))
+            (
+                sum_p.map(|p| run_scalar(&p, &inputs)),
+                cnt_p.map(|p| run_scalar(&p, &inputs)),
+            )
         };
         let (s, c) = run(&preds_q(Agg::Sum));
         assert_eq!(c, Some(sel.len() as f64));
@@ -523,14 +736,25 @@ mod tests {
         let (mx, _) = run(&preds_q(Agg::Max));
         assert_eq!(mx, sel.iter().copied().reduce(f64::max));
         let (sum2, c2) = run(&preds_q(Agg::Avg));
-        assert_eq!(sum2.unwrap() / c2.unwrap(), sel.iter().sum::<f64>() / sel.len() as f64);
+        assert_eq!(
+            sum2.unwrap() / c2.unwrap(),
+            sel.iter().sum::<f64>() / sel.len() as f64
+        );
         // single-predicate FilterReduce with Ge (composed opcode path)
-        let q = Query::FilterReduce { filter_col: 2, pred: Pred::Ge, thr: 9900.0, agg: Agg::Min };
+        let q = Query::FilterReduce {
+            filter_col: 2,
+            pred: Pred::Ge,
+            thr: 9900.0,
+            agg: Agg::Min,
+        };
         let (p, c) = build_program(n, &q, false);
         let want: Vec<f64> = amt.iter().copied().filter(|&v| v >= 9900.0).collect();
         assert!(!want.is_empty());
         assert_eq!(run_scalar(&c.unwrap(), &[&amt]), want.len() as f64);
-        assert_eq!(run_scalar(&p.unwrap(), &[&amt]), want.iter().copied().reduce(f64::min).unwrap());
+        assert_eq!(
+            run_scalar(&p.unwrap(), &[&amt]),
+            want.iter().copied().reduce(f64::min).unwrap()
+        );
         // BETWEEN via Ge + Lt on id, Le variant too
         let q = Query::MultiFilterAgg {
             preds: vec![(0, Pred::Ge, 100.0), (0, Pred::Le, 199.0)],
@@ -551,10 +775,21 @@ mod tests {
         let amt: Vec<f64> = (0..n).map(|i| ((i * 13) % 10_000 + 1) as f64).collect();
         let inputs: Vec<&[f64]> = vec![&codes, &amt]; // layout = [text_col, amount]
         for agg in [Agg::Count, Agg::Sum, Agg::Min, Agg::Max, Agg::Avg] {
-            let q = Query::TextEqAgg { text_col: 3, code: 4.0, agg };
+            let q = Query::TextEqAgg {
+                text_col: 3,
+                code: 4.0,
+                agg,
+            };
             let (sum_p, cnt_p) = build_program(n, &q, false);
-            let sel: Vec<f64> = (0..n).filter(|&i| codes[i] == 4.0).map(|i| amt[i]).collect();
-            assert_eq!(run_scalar(&cnt_p.unwrap(), &inputs), sel.len() as f64, "agg {agg:?} count");
+            let sel: Vec<f64> = (0..n)
+                .filter(|&i| codes[i] == 4.0)
+                .map(|i| amt[i])
+                .collect();
+            assert_eq!(
+                run_scalar(&cnt_p.unwrap(), &inputs),
+                sel.len() as f64,
+                "agg {agg:?} count"
+            );
             if agg != Agg::Count {
                 let primary = run_scalar(&sum_p.unwrap(), &inputs);
                 let want = match agg {
@@ -575,7 +810,11 @@ mod tests {
     fn plan_cache_verifies_once_and_keys_correctly() {
         let q = Query::SumAll { value_col: 2 };
         let key = |n: u32, epoch: u64, ver: u64| PlanKey {
-            frame_hash: frame_hash(&q), n, mc: false, schema_epoch: epoch, dataset_version: ver,
+            frame_hash: frame_hash(&q),
+            n,
+            mc: false,
+            schema_epoch: epoch,
+            dataset_version: ver,
         };
         let mut cache = PlanCache::new();
         let col: Vec<f64> = (1..=100).map(|i| i as f64).collect();
@@ -599,10 +838,60 @@ mod tests {
         let _ = build(&mut cache, key(50, 1, 7));
         assert_eq!(cache.misses, 4);
         // different threshold → different frame hash → miss
-        let q2 = Query::FilterAgg { filter_col: 2, pred: Pred::Gt, thr: 5.0, count: false };
+        let q2 = Query::FilterAgg {
+            filter_col: 2,
+            pred: Pred::Gt,
+            thr: 5.0,
+            count: false,
+        };
         assert_ne!(frame_hash(&q), frame_hash(&q2));
         cache.invalidate();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn assemble_rul_roundtrip_runs_exactly() {
+        // A frame-built program decompiled to .rls and re-assembled
+        // through the external-program gate runs bit-exactly.
+        let col: Vec<f64> = (1..=1_000).map(|i| i as f64).collect();
+        let q = Query::SumAll { value_col: 2 };
+        let (built, _) = build_program(col.len(), &q, false);
+        let built = built.unwrap();
+        let src = program_to_rls(&built);
+        let prog = assemble_rul(&src).expect("round-tripped .rls must assemble + verify");
+        assert_eq!(prog, built);
+        assert_eq!(run_assembled(&prog, &[&col]), Ok(500_500.0));
+    }
+
+    #[test]
+    fn assemble_rul_rejects_garbage_and_capabilities() {
+        // malformed source: clean Err, no panic
+        assert!(assemble_rul("this is not rls at all $$$").is_err());
+        assert!(assemble_rul("").is_err());
+        // a real program that asks for a capability: the .rls `cap`
+        // directive carries the mask — flip it to CAP_FS_READ (0x10).
+        let col: Vec<f64> = (1..=100).map(|i| i as f64).collect();
+        let q = Query::SumAll { value_col: 2 };
+        let (built, _) = build_program(col.len(), &q, false);
+        let src = program_to_rls(&built.unwrap());
+        assert!(
+            src.contains("cap 0x0"),
+            "built programs are CAP_NONE: {src}"
+        );
+        let cap_src = src.replacen("cap 0x0", "cap 0x10", 1);
+        let err = assemble_rul(&cap_src).expect_err("CAP_FS_READ program must be rejected");
+        assert!(err.contains("CAP_NONE"), "gate message: {err}");
+        // FFI meta on an otherwise CAP_NONE program: also rejected,
+        // at both the assemble gate and the run gate.
+        let (built2, _) = build_program(col.len(), &q, false);
+        let mut ffi_prog = built2.unwrap();
+        ffi_prog.ffi_meta = b"RLFF".to_vec();
+        assert!(check_cap_none(&ffi_prog).is_err());
+        assert!(run_assembled(&ffi_prog, &[&col]).is_err());
+        // arena/input mismatch is a clean error too
+        let ok_prog = assemble_rul(&src).unwrap();
+        assert!(run_assembled(&ok_prog, &[]).is_err());
+        assert!(run_assembled(&ok_prog, &[&col[..50]]).is_err());
     }
 
     #[test]

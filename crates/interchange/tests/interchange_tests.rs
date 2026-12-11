@@ -30,29 +30,56 @@ fn tmpdir(tag: &str) -> PathBuf {
 
 fn events_defs() -> Vec<ColumnDef> {
     vec![
-        ColumnDef { name: "id".into(), kind: ColKind::F64 },
-        ColumnDef { name: "category".into(), kind: ColKind::F64 },
-        ColumnDef { name: "amount".into(), kind: ColKind::F64 },
-        ColumnDef { name: "city".into(), kind: ColKind::Text },
-        ColumnDef { name: "status".into(), kind: ColKind::Text },
+        ColumnDef {
+            name: "id".into(),
+            kind: ColKind::F64,
+        },
+        ColumnDef {
+            name: "category".into(),
+            kind: ColKind::F64,
+        },
+        ColumnDef {
+            name: "amount".into(),
+            kind: ColKind::F64,
+        },
+        ColumnDef {
+            name: "city".into(),
+            kind: ColKind::Text,
+        },
+        ColumnDef {
+            name: "status".into(),
+            kind: ColKind::Text,
+        },
     ]
 }
 
 fn fill_events(store: &Store, n: usize) {
     let ds = gen_text_dataset(n);
-    store.create_table(1, "events", events_defs(), vec![]).unwrap();
-    store.append(1, vec![
-        ColumnBatch::F64(ds.base.id.clone()),
-        ColumnBatch::F64(ds.base.category.clone()),
-        ColumnBatch::F64(ds.base.amount.clone()),
-        ColumnBatch::Text(ds.city.decode_all()),
-        ColumnBatch::Text(ds.status.decode_all()),
-    ]).unwrap();
+    store
+        .create_table(1, "events", events_defs(), vec![])
+        .unwrap();
+    store
+        .append(
+            1,
+            vec![
+                ColumnBatch::F64(ds.base.id.clone()),
+                ColumnBatch::F64(ds.base.category.clone()),
+                ColumnBatch::F64(ds.base.amount.clone()),
+                ColumnBatch::Text(ds.city.decode_all()),
+                ColumnBatch::Text(ds.status.decode_all()),
+            ],
+        )
+        .unwrap();
 }
 
 fn agg(t: &rulite_store::TableData, col: usize) -> (i64, f64, f64, f64) {
     let v = t.columns[col].as_f64();
-    (v.len() as i64, v.iter().sum(), v.iter().cloned().fold(f64::INFINITY, f64::min), v.iter().cloned().fold(f64::NEG_INFINITY, f64::max))
+    (
+        v.len() as i64,
+        v.iter().sum(),
+        v.iter().cloned().fold(f64::INFINITY, f64::min),
+        v.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+    )
 }
 
 // (a) -----------------------------------------------------------------
@@ -75,15 +102,31 @@ fn arrow_ipc_round_trip_1m_exact() {
     import_arrow_ipc(&dst, 7, "events_copy", Cursor::new(bytes)).unwrap();
     let after = dst.reader().table(7).unwrap();
     assert_eq!(after.rows(), n);
-    assert_eq!(after.checksum(), checksum_before, "round-trip must be bit-exact incl. TEXT dictionaries");
+    assert_eq!(
+        after.checksum(),
+        checksum_before,
+        "round-trip must be bit-exact incl. TEXT dictionaries"
+    );
     assert_eq!(agg(&after, 2), agg_before, "aggregates exact");
     // Spot rows: first, middle, last — f64 bits and TEXT values.
     let ds = gen_text_dataset(n);
     for &i in &[0usize, 1, 499_999, 999_999] {
-        assert_eq!(after.columns[0].as_f64()[i].to_bits(), ds.base.id[i].to_bits());
-        assert_eq!(after.columns[2].as_f64()[i].to_bits(), ds.base.amount[i].to_bits());
-        match &after.columns[3] { Column::Text(tc) => assert_eq!(tc.value_at(i), ds.city.value_at(i)), _ => panic!("city must be TEXT") }
-        match &after.columns[4] { Column::Text(tc) => assert_eq!(tc.value_at(i), ds.status.value_at(i)), _ => panic!("status must be TEXT") }
+        assert_eq!(
+            after.columns[0].as_f64()[i].to_bits(),
+            ds.base.id[i].to_bits()
+        );
+        assert_eq!(
+            after.columns[2].as_f64()[i].to_bits(),
+            ds.base.amount[i].to_bits()
+        );
+        match &after.columns[3] {
+            Column::Text(tc) => assert_eq!(tc.value_at(i), ds.city.value_at(i)),
+            _ => panic!("city must be TEXT"),
+        }
+        match &after.columns[4] {
+            Column::Text(tc) => assert_eq!(tc.value_at(i), ds.status.value_at(i)),
+            _ => panic!("status must be TEXT"),
+        }
     }
     // Column names survive.
     let names: Vec<&str> = after.defs.iter().map(|d| d.name.as_str()).collect();
@@ -93,8 +136,11 @@ fn arrow_ipc_round_trip_1m_exact() {
 }
 
 // (b) -----------------------------------------------------------------
+/// Rows of one logical dataset: (id, category, amount, city).
+type LogicalRows = Vec<(i64, i64, i64, String)>;
+
 /// One logical dataset as CSV text, JSONL text and rusqlite rows.
-fn logical_dataset(n: usize) -> (String, String, Vec<(i64, i64, i64, String)>) {
+fn logical_dataset(n: usize) -> (String, String, LogicalRows) {
     let mut csv = String::from("id,category,amount,city\n");
     let mut jsonl = String::new();
     let mut rows = Vec::new();
@@ -104,7 +150,9 @@ fn logical_dataset(n: usize) -> (String, String, Vec<(i64, i64, i64, String)>) {
         let amt = ((i * 37) % 10_000 + 1) as i64;
         let city = cities[i % cities.len()].to_string();
         csv.push_str(&format!("{i},{cat},{amt},\"{city}\"\n"));
-        jsonl.push_str(&format!("{{\"id\": {i}, \"category\": {cat}, \"amount\": {amt}, \"city\": \"{city}\"}}\n"));
+        jsonl.push_str(&format!(
+            "{{\"id\": {i}, \"category\": {cat}, \"amount\": {amt}, \"city\": \"{city}\"}}\n"
+        ));
         rows.push((i as i64, cat, amt, city));
     }
     (csv, jsonl, rows)
@@ -112,13 +160,28 @@ fn logical_dataset(n: usize) -> (String, String, Vec<(i64, i64, i64, String)>) {
 
 fn sqlite_ref(rows: &[(i64, i64, i64, String)]) -> (i64, i64, i64, i64) {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE e (id INTEGER, category INTEGER, amount INTEGER, city TEXT);").unwrap();
-    let mut stmt = conn.prepare("INSERT INTO e VALUES (?1, ?2, ?3, ?4)").unwrap();
-    for r in rows { stmt.execute(rusqlite::params![r.0, r.1, r.2, r.3]).unwrap(); }
+    conn.execute_batch("CREATE TABLE e (id INTEGER, category INTEGER, amount INTEGER, city TEXT);")
+        .unwrap();
+    let mut stmt = conn
+        .prepare("INSERT INTO e VALUES (?1, ?2, ?3, ?4)")
+        .unwrap();
+    for r in rows {
+        stmt.execute(rusqlite::params![r.0, r.1, r.2, r.3]).unwrap();
+    }
     drop(stmt);
-    conn.query_row("SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM e", [], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
-    }).unwrap()
+    conn.query_row(
+        "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM e",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        },
+    )
+    .unwrap()
 }
 
 #[test]
@@ -128,13 +191,25 @@ fn csv_and_jsonl_match_sqlite_aggregates() {
     for (tag, ingest) in [("csv", 0), ("jsonl", 1)] {
         let dir = tmpdir(tag);
         let store = Store::open(&dir).unwrap();
-        if ingest == 0 { ingest_csv_str(&store, 1, "e", &csv).unwrap(); } else { ingest_jsonl_str(&store, 1, "e", &jsonl).unwrap(); }
+        if ingest == 0 {
+            ingest_csv_str(&store, 1, "e", &csv).unwrap();
+        } else {
+            ingest_jsonl_str(&store, 1, "e", &jsonl).unwrap();
+        }
         let t = store.reader().table(1).unwrap();
         let (cnt, sum, min, max) = agg(&t, 2);
-        assert_eq!((cnt, sum as i64, min as i64, max as i64), (scnt, ssum, smin, smax), "{tag} aggregates vs SQLite");
+        assert_eq!(
+            (cnt, sum as i64, min as i64, max as i64),
+            (scnt, ssum, smin, smax),
+            "{tag} aggregates vs SQLite"
+        );
         // TEXT column exact vs the logical rows.
         match &t.columns[3] {
-            Column::Text(tc) => for (i, r) in rows.iter().enumerate() { assert_eq!(tc.value_at(i), r.3, "{tag} row {i} city"); },
+            Column::Text(tc) => {
+                for (i, r) in rows.iter().enumerate() {
+                    assert_eq!(tc.value_at(i), r.3, "{tag} row {i} city");
+                }
+            }
             _ => panic!("{tag}: city must be TEXT"),
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -149,8 +224,13 @@ fn csv_malformed_row_error_names_row() {
     let err = ingest_csv_str(&store, 1, "e", csv).unwrap_err().to_string();
     assert!(err.contains("row 4"), "error must name row 4, got: {err}");
     let csv2 = "id,amount\n1,\"unterminated\n";
-    let err2 = ingest_csv_str(&store, 1, "e", csv2).unwrap_err().to_string();
-    assert!(err2.contains("row 2"), "unterminated quote must name its row, got: {err2}");
+    let err2 = ingest_csv_str(&store, 1, "e", csv2)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err2.contains("row 2"),
+        "unterminated quote must name its row, got: {err2}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -159,8 +239,13 @@ fn jsonl_missing_field_is_error_with_row() {
     let dir = tmpdir("jsonlbad");
     let store = Store::open(&dir).unwrap();
     let jsonl = "{\"id\": 1, \"amount\": 10}\n{\"id\": 2}\n";
-    let err = ingest_jsonl_str(&store, 1, "e", jsonl).unwrap_err().to_string();
-    assert!(err.contains("row 2") && err.contains("missing field"), "got: {err}");
+    let err = ingest_jsonl_str(&store, 1, "e", jsonl)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("row 2") && err.contains("missing field"),
+        "got: {err}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -185,18 +270,33 @@ fn parquet_fixture_aggregate_exact_and_export_round_trip() {
     import_parquet(&dst, 3, "events", Cursor::new(bytes)).unwrap();
     let t = dst.reader().table(3).unwrap();
     assert_eq!(t.rows(), n);
-    assert_eq!(t.checksum(), t0.checksum(), "parquet round-trip exact incl. TEXT");
+    assert_eq!(
+        t.checksum(),
+        t0.checksum(),
+        "parquet round-trip exact incl. TEXT"
+    );
 
     // Reference aggregate in rusqlite over the same logical data.
     let ds = gen_text_dataset(n);
     let conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE e (amount INTEGER);").unwrap();
+    conn.execute_batch("CREATE TABLE e (amount INTEGER);")
+        .unwrap();
     let mut stmt = conn.prepare("INSERT INTO e VALUES (?1)").unwrap();
-    for i in 0..n { stmt.execute(rusqlite::params![ds.base.amount[i] as i64]).unwrap(); }
+    for amount in &ds.base.amount {
+        stmt.execute(rusqlite::params![*amount as i64]).unwrap();
+    }
     drop(stmt);
-    let (scnt, ssum): (i64, i64) = conn.query_row("SELECT COUNT(*), SUM(amount) FROM e", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let (scnt, ssum): (i64, i64) = conn
+        .query_row("SELECT COUNT(*), SUM(amount) FROM e", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
     let (cnt, sum, _, _) = agg(&t, 2);
-    assert_eq!((cnt, sum as i64), (scnt, ssum), "parquet fixture aggregate vs SQLite");
+    assert_eq!(
+        (cnt, sum as i64),
+        (scnt, ssum),
+        "parquet fixture aggregate vs SQLite"
+    );
     let _ = std::fs::remove_dir_all(&dir0);
     let _ = std::fs::remove_dir_all(&dir1);
 }

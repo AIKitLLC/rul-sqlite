@@ -1,0 +1,110 @@
+# Rul program manifest — codegraph + ARCADE (issue #104)
+
+Owner directive (Tony, 2026-12-10): all logic authored in the
+Rul language and run by the rul engine; Rust is a thin host
+only. The Rust implementation in `../src/` (PR #95) is the
+exact-equality **oracle** for these programs, not the
+destination.
+
+Every program below is hand-written `.rls` source in this
+directory. The host (`../src/rul_host.rs`) assembles each one
+through `rulite_rul::assemble_rul` (assemble → CAP_NONE gate →
+`verify_program`) and executes it on the Tier-2 fused columnar
+engine (`execute_tier2_fused`). One program run yields exactly
+one scalar — the kernel's known shape — so per-group metrics
+are computed as one program run per group.
+
+**Placeholders.** Count programs contain `__N__` (arena
+length = row count) and `__A__` / `__B__` / `__C__` (the group
+constants compared against). The host substitutes these DATA
+constants only — the same role thresholds play when
+`rulite-rul`'s builder bakes them into generated programs. No
+logic lives in the substitution. The row programs have no
+placeholders: their arena length is `EMBED_DIM` (128), written
+literally and asserted by the host.
+
+Notation: V = node count, E = edge count, M = module count,
+K = edge-kind count (4), D = embedding dim (128), F = BFS
+frontier size, H = BFS hops.
+
+## Programs
+
+| Program | Computes (one run) | Inputs (arenas) | Time | Space |
+|---|---|---|---:|---:|
+| `count_eq1.rl` | count of rows where col == A | 1 column, len N | O(N) | O(N) |
+| `count_eq2.rl` | count of rows where col0 == A ∧ col1 == B | 2 columns, len N | O(N) | O(N) |
+| `count_eq3.rl` | count of rows where col0 == A ∧ col1 == B ∧ col2 == C | 3 columns, len N | O(N) | O(N) |
+| `dot_row.rl` | dot(row, query) over D dims | 2 rows, len D | O(D) | O(D) |
+| `sumsq_row.rl` | Σ row_d² over D dims | 1 row, len D | O(D) | O(D) |
+| `dist_l2_row.rl` | Σ (row_d − query_d)² over D dims | 2 rows, len D | O(D) | O(D) |
+
+## Program → metric mapping
+
+| ARCADE / query metric | Program(s) | Host runs | Total time | Total space |
+|---|---|---:|---:|---:|
+| fan-in total per node | `count_eq1` over edge-dst column | V | O(V·E) | O(E) |
+| fan-out total per node | `count_eq1` over edge-src column | V | O(V·E) | O(E) |
+| fan-in/out per kind per node | `count_eq2` over (dst or src, kind) | 2·V·K | O(V·K·E) | O(E) |
+| edges per kind (summary) | `count_eq1` over edge-kind column | K | O(K·E) | O(E) |
+| module node counts | `count_eq1` over node-module column | M | O(M·V) | O(V) |
+| coupling total per ordered module pair | `count_eq2` over (src-module, dst-module) | M·(M−1) | O(M²·E) | O(E) |
+| coupling per kind per pair | `count_eq3` over (src-module, dst-module, kind) | ≤ M·(M−1)·K (only pairs with total > 0) | O(M²·K·E) | O(E) |
+| afferent / efferent per module | host sums of the Rul coupling counts above | 0 | O(M²) | O(M²) |
+| instability per module | host scalar division of Rul counts (same caller-side assembly as the frame engine's AVG) | 0 | O(M) | O(M) |
+| NearestK, cosine | `dot_row` + `sumsq_row` per candidate row (+ `sumsq_row` once for the query); host combines into 1 − dot/(|a||b|) and sorts | 2·V + 1 | O(V·D) | O(V + D) |
+
+> Nearest precision caveat: top-k rows are exact vs the
+> oracle, but distances are not guaranteed bit-identical —
+> the Tier-2 `ReduceSum` association differs from the
+> oracle's sequential loop (squared-norm sums diverged on
+> ~1/3 of dogfood rows, final cosine distances on ~2%,
+> observed deltas ≤ 1 ulp). This is upstream gap G3 in the
+> ADR. Integer counts (fan / coupling) are exact in f64 and
+> carry no such caveat.
+| NearestK, L2² | `dist_l2_row` per candidate row; host sorts / top-k | V | O(V·D) | O(V + D) |
+| BFS expand, per hop | `count_eq2` per (frontier node, candidate) — or `count_eq3` summed over allowed kinds when a kind filter is set | F·V (·K filtered) | O(F·V·E) per hop, O(H·F·V·E) total | O(V) |
+| SCC / self-loops | **no program — GAP** (Rust oracle; see ADR) | — | O(V + E) (oracle) | O(V + E) |
+| lexical embedding (FNV-1a + splitmix) | **no program — GAP** (host ingest glue; see ADR) | — | O(total tokens · token bytes) (host) | O(D) |
+
+## Host steps (the ONLY Rust logic, per the directive)
+
+1. Ingest / IO: parse sources, build the graph tables
+   (explicitly host glue in issue #104). O(input bytes).
+2. Column extraction: edge src/dst/kind and per-edge module
+   ids as f64 columns; per-node module ids. O(E + V). The
+   module-of-path rule itself is shared with the oracle
+   (`arcade::module_of_path`) — string handling, host glue.
+3. Program assembly + verification per distinct instantiated
+   program; row programs are assembled once and reused.
+4. Collecting scalars, sorting / top-k (NearestK), driving
+   the BFS iteration (each step is Rul programs), and the
+   scalar assembly of instability / cosine distance from Rul
+   outputs.
+5. JSON presentation: the report struct is filled with
+   Rul-computed values and serialised by the oracle's
+   deterministic writer; the additive `stats` / `complexity` /
+   `provenance` blocks are appended by the host.
+
+## Bottleneck headline (full analysis in the ADR)
+
+The per-group scalar shape makes fan-in/out **O(V·E)**: on the
+dogfood graph (V = 864, E = 2,845) that is ≈ 2.46M row-visits
+for one direction's totals, ≈ 24.6M for the full fan block
+(totals + per-kind, both directions). It breaks at product
+scale (V = 100k, E = 1M → 10¹¹ row-visits). The fix — a
+single-pass group-by / count-per-group in the kernel — is not
+expressible in Rul today and is recorded as an upstream gap
+(RFC-first, per the Discussion #68 steer), NOT worked around
+in Rust.
+
+## Update 2026-12-10 (#108 P2c): grouped counting path
+
+The count programs above remain the fallback and the semantic
+reference. The default report path (`build_report_rul_fast`)
+first tries ONE grouped pass per count family via rul's CAS
+builtin `std::group_by_bucket_sum_i64` (dense keys, ≤ 65,536
+groups, precondition checked per family): fan-in/out O(E) per
+family, coupling O(E), module counts O(V) — 8 passes and
+7·E + V row-visits total, report bytes identical. Design,
+measurements and the remaining program-level blocker:
+`docs/rfc_group_by_prototype.md`.

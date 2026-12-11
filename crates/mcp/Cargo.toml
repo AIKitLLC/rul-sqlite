@@ -1,0 +1,13 @@
+[package]
+name = "rulite-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "rul-sqlite MCP frame extension (issue #93, Slice 1): stdio JSON-RPC 2.0 MCP server exposing a rulite snapshot to agents via the rulite.search / rulite.execute meta-tool pair over an operation catalog (core frame engine + SQL / vector / graph channels). Hand-rolled JSON + base64, no new dependencies; all rul contact stays in rulite-rul via the rulite-engine facade."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rulite-engine = { path = "../engine" }
+rulite-frames = { path = "../frames" }
+rulite-sql = { path = "../sql" }
+rulite-codegraph = { path = "../codegraph" }
+rulite-index = { path = "../index" }

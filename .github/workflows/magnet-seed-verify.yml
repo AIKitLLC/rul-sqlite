@@ -1,0 +1,38 @@
+name: magnet-seed-verify
+
+# Refuses to let an unverifiable magnet seed snapshot land: whenever the
+# seed, its verifier, or the WASM engine it runs against changes, the
+# full verify-seed gate must pass — manifest BLAKE3 == the magnet link's
+# xt, every tile BLAKE3-verified, reassembled files hash-checked, and
+# Q1/Q5/checksum exact through the shipped docs/wasm engine.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/magnet/seed/**"
+      - "docs/magnet/verify-seed.mjs"
+      - "docs/magnet/blake3.umd.min.js"
+      - "docs/wasm/**"
+      - ".github/workflows/magnet-seed-verify.yml"
+  pull_request:
+    paths:
+      - "docs/magnet/seed/**"
+      - "docs/magnet/verify-seed.mjs"
+      - "docs/magnet/blake3.umd.min.js"
+      - "docs/wasm/**"
+      - ".github/workflows/magnet-seed-verify.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-seed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Verify magnet seed snapshot (hash chain + engine queries)
+        run: node docs/magnet/verify-seed.mjs

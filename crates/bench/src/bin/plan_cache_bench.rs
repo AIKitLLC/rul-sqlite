@@ -40,7 +40,7 @@ fn bench_us<F: FnMut()>(iters: usize, mut f: F) -> f64 {
 }
 
 fn main() {
-    let mut engine = Engine::new(gen_dataset(1_000_000));
+    let engine = Engine::new(gen_dataset(1_000_000));
     let (s, e) = engine.range_bounds(500_000.0, 501_000.0);
     let slice: Vec<f64> = engine.pk_index().amounts[s..e].to_vec();
     let slice_sum: f64 = slice.iter().sum();
@@ -72,8 +72,14 @@ fn main() {
     let group_queries: Vec<Query> = (0..16)
         .flat_map(|g| {
             [
-                Query::GroupAgg { group: g as f64, count: false },
-                Query::GroupAgg { group: g as f64, count: true },
+                Query::GroupAgg {
+                    group: g as f64,
+                    count: false,
+                },
+                Query::GroupAgg {
+                    group: g as f64,
+                    count: true,
+                },
             ]
         })
         .collect();
@@ -95,7 +101,19 @@ fn main() {
     let (hits, misses, verifs, entries) = engine.plan_cache_stats();
     println!("# F8 plan cache — before/after (same session, medians)");
     println!("Q3-v2 slice query (1,000 rows): BEFORE build+verify+exec {:.3} µs | AFTER cached+exec {:.3} µs | exec-only floor {:.3} µs", before_slice, after_slice, exec_only);
-    println!("Q5 group-by prepare (32 programs): BEFORE {:.1} µs/round | AFTER (cached) {:.1} µs/round", before_gb, after_gb);
+    println!(
+        "Q5 group-by prepare (32 programs): BEFORE {:.1} µs/round | AFTER (cached) {:.1} µs/round",
+        before_gb, after_gb
+    );
     println!("plan cache: {entries} entries, {hits} hits, {misses} misses, {verifs} verifications at our layer");
-    println!("(durations: slice BEFORE {} / AFTER {} / floor {})", fmt_ms(std::time::Duration::from_nanos((before_slice * 1000.0) as u64)), fmt_ms(std::time::Duration::from_nanos((after_slice * 1000.0) as u64)), fmt_ms(std::time::Duration::from_nanos((exec_only * 1000.0) as u64)));
+    println!(
+        "(durations: slice BEFORE {} / AFTER {} / floor {})",
+        fmt_ms(std::time::Duration::from_nanos(
+            (before_slice * 1000.0) as u64
+        )),
+        fmt_ms(std::time::Duration::from_nanos(
+            (after_slice * 1000.0) as u64
+        )),
+        fmt_ms(std::time::Duration::from_nanos((exec_only * 1000.0) as u64))
+    );
 }

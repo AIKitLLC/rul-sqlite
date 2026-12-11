@@ -393,6 +393,23 @@ cargo build --release
 python3 scripts/bench_compare/run_bench_compare.py
 ```
 
+**First 5 minutes — ask a CSV anything** (issue #90): ingest any CSV
+through the F7 path and answer frame aggregates from CLI flags, using
+the sample fixture shipped in the repo:
+
+```bash
+cargo run --release -p rulite-interchange --bin ask_csv -- \
+  crates/interchange/tests/fixtures/sample_events.csv --count --sum amount --avg amount
+cargo run --release -p rulite-interchange --bin ask_csv -- \
+  crates/interchange/tests/fixtures/sample_events.csv --group-by city --sum amount
+cargo run --release -p rulite-interchange --bin ask_csv -- \
+  crates/interchange/tests/fixtures/sample_events.csv --min amount --max amount
+```
+
+Output is one stable line per aggregate (diffable against a
+reference); aggregates the frame path cannot express fail with a
+clear UNSUPPORTED error instead of a silent fallback.
+
 First run inserts 2M rows into SQLite (~1.4 s here) and writes the column
 files; later runs reuse them. The harness panics if any result differs from
 SQLite — a clean run is itself the correctness proof.

@@ -89,7 +89,11 @@ pub fn group_by_parallel(cat_u8: &[u8], amount: &[f64], threads: usize) -> ([i64
 /// GROUP BY); every other value keys by its exact bits, so distinct
 /// counting is exact, never approximate.
 fn canon_bits(v: f64) -> u64 {
-    if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() }
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
 }
 
 /// Exact COUNT DISTINCT over one column (hash-set; O(n) expected).
@@ -118,7 +122,11 @@ pub struct AggSet {
 
 impl AggSet {
     pub fn avg(&self) -> Option<f64> {
-        if self.count == 0 { None } else { Some(self.sum / self.count as f64) }
+        if self.count == 0 {
+            None
+        } else {
+            Some(self.sum / self.count as f64)
+        }
     }
 }
 
@@ -131,17 +139,32 @@ pub struct PredSpec<'a> {
     pub thr: f64,
 }
 
-pub fn cmp_gt(v: f64, t: f64) -> bool { v > t }
-pub fn cmp_lt(v: f64, t: f64) -> bool { v < t }
-pub fn cmp_eq(v: f64, t: f64) -> bool { v == t }
-pub fn cmp_ge(v: f64, t: f64) -> bool { v >= t }
-pub fn cmp_le(v: f64, t: f64) -> bool { v <= t }
+pub fn cmp_gt(v: f64, t: f64) -> bool {
+    v > t
+}
+pub fn cmp_lt(v: f64, t: f64) -> bool {
+    v < t
+}
+pub fn cmp_eq(v: f64, t: f64) -> bool {
+    v == t
+}
+pub fn cmp_ge(v: f64, t: f64) -> bool {
+    v >= t
+}
+pub fn cmp_le(v: f64, t: f64) -> bool {
+    v <= t
+}
 
 /// Multi-predicate AND filter feeding COUNT/SUM/MIN/MAX/AVG in a
 /// single pass over the value column. All predicate columns and the
 /// value column must have the same length.
 pub fn filter_agg_multi(preds: &[PredSpec], value: &[f64]) -> AggSet {
-    let mut out = AggSet { count: 0, sum: 0.0, min: None, max: None };
+    let mut out = AggSet {
+        count: 0,
+        sum: 0.0,
+        min: None,
+        max: None,
+    };
     for (i, &v) in value.iter().enumerate() {
         if preds.iter().all(|p| (p.cmp)(p.col[i], p.thr)) {
             out.count += 1;
@@ -179,8 +202,12 @@ pub fn min_max(col: &[f64]) -> Option<(f64, f64)> {
     let mut mn = first;
     let mut mx = first;
     for &v in it {
-        if v < mn { mn = v; }
-        if v > mx { mx = v; }
+        if v < mn {
+            mn = v;
+        }
+        if v > mx {
+            mx = v;
+        }
     }
     Some((mn, mx))
 }
@@ -204,17 +231,19 @@ pub fn group_by_multi(key_cols: &[&[f64]], value: &[f64]) -> Vec<(Vec<f64>, i64,
         std::collections::HashMap::new();
     for (i, &v) in value.iter().enumerate() {
         let bits: Vec<u64> = key_cols.iter().map(|c| canon_bits(c[i])).collect();
-        let entry = map.entry(bits).or_insert_with(|| {
-            (key_cols.iter().map(|c| c[i]).collect(), 0, 0.0)
-        });
+        let entry = map
+            .entry(bits)
+            .or_insert_with(|| (key_cols.iter().map(|c| c[i]).collect(), 0, 0.0));
         entry.1 += 1;
         entry.2 += v;
     }
     let mut rows: Vec<(Vec<f64>, i64, f64)> = map.into_values().collect();
     rows.sort_by(|a, b| {
-        a.0.iter().zip(b.0.iter()).fold(std::cmp::Ordering::Equal, |ord, (x, y)| {
-            ord.then_with(|| x.partial_cmp(y).unwrap())
-        })
+        a.0.iter()
+            .zip(b.0.iter())
+            .fold(std::cmp::Ordering::Equal, |ord, (x, y)| {
+                ord.then_with(|| x.partial_cmp(y).unwrap())
+            })
     });
     rows
 }
@@ -231,8 +260,17 @@ pub fn group_by_multi(key_cols: &[&[f64]], value: &[f64]) -> Vec<(Vec<f64>, i64,
 /// code is in `code_set` are selected. An empty set selects nothing
 /// (SQLite `IN ()` is never true). Same [`AggSet`] NULL semantics
 /// as [`filter_agg_multi`].
-pub fn filter_agg_in(code_col: &[f64], code_set: &std::collections::HashSet<u32>, value: &[f64]) -> AggSet {
-    let mut out = AggSet { count: 0, sum: 0.0, min: None, max: None };
+pub fn filter_agg_in(
+    code_col: &[f64],
+    code_set: &std::collections::HashSet<u32>,
+    value: &[f64],
+) -> AggSet {
+    let mut out = AggSet {
+        count: 0,
+        sum: 0.0,
+        min: None,
+        max: None,
+    };
     if code_set.is_empty() {
         return out;
     }
@@ -345,14 +383,22 @@ impl std::hash::BuildHasher for CanonBuildHasher {
 /// product for that key, exactly as SQLite does.
 pub fn hash_join_pairs(left_keys: &[f64], right_keys: &[f64]) -> JoinPairs {
     let build_on_left = left_keys.len() <= right_keys.len();
-    let (build_keys, probe_keys) = if build_on_left { (left_keys, right_keys) } else { (right_keys, left_keys) };
+    let (build_keys, probe_keys) = if build_on_left {
+        (left_keys, right_keys)
+    } else {
+        (right_keys, left_keys)
+    };
     let mut table: std::collections::HashMap<u64, Vec<u32>, CanonBuildHasher> =
         std::collections::HashMap::with_hasher(CanonBuildHasher);
     table.reserve(build_keys.len());
     for (row, &k) in build_keys.iter().enumerate() {
         table.entry(canon_bits(k)).or_default().push(row as u32);
     }
-    let mut out = JoinPairs { left: Vec::new(), right: Vec::new(), build_on_left };
+    let mut out = JoinPairs {
+        left: Vec::new(),
+        right: Vec::new(),
+        build_on_left,
+    };
     for (probe_row, &k) in probe_keys.iter().enumerate() {
         if let Some(build_rows) = table.get(&canon_bits(k)) {
             for &build_row in build_rows {
@@ -382,7 +428,12 @@ pub fn gather_f64(indices: &[u32], col: &[f64]) -> Vec<f64> {
 /// NULL semantics as [`filter_agg_multi`]: empty selection →
 /// count 0, sum/min/max `None`.
 pub fn agg_over_indices(indices: &[u32], value: &[f64]) -> AggSet {
-    let mut out = AggSet { count: 0, sum: 0.0, min: None, max: None };
+    let mut out = AggSet {
+        count: 0,
+        sum: 0.0,
+        min: None,
+        max: None,
+    };
     for &i in indices {
         let v = value[i as usize];
         out.count += 1;
@@ -429,7 +480,11 @@ mod tests {
         let (cat, amt) = sample(10_001); // not divisible by any thread count below
         let want = group_by_single_pass(&cat, &amt);
         for threads in [1, 2, 3, 4, 7, 16] {
-            assert_eq!(group_by_parallel(&cat, &amt, threads), want, "threads={threads}");
+            assert_eq!(
+                group_by_parallel(&cat, &amt, threads),
+                want,
+                "threads={threads}"
+            );
         }
     }
 
@@ -439,7 +494,9 @@ mod tests {
         assert_eq!(count_distinct(&[7.0, 7.0, 7.0]), 1);
         let col: Vec<f64> = (0..10_000).map(|i| (i % 16) as f64).collect();
         assert_eq!(count_distinct(&col), 16);
-        let amt: Vec<f64> = (0..10_000).map(|i| ((i * 37) % 10_000 + 1) as f64).collect();
+        let amt: Vec<f64> = (0..10_000)
+            .map(|i| ((i * 37) % 10_000 + 1) as f64)
+            .collect();
         assert_eq!(count_distinct(&amt), 10_000);
         // -0.0 and 0.0 are one distinct value, as in SQLite
         assert_eq!(count_distinct(&[-0.0, 0.0, 1.0]), 2);
@@ -452,10 +509,26 @@ mod tests {
         let amt: Vec<f64> = (0..n).map(|i| ((i * 13) % 10_000 + 1) as f64).collect();
         let id: Vec<f64> = (0..n).map(|i| i as f64).collect();
         let preds = [
-            PredSpec { col: &amt, cmp: cmp_gt, thr: 5000.0 },
-            PredSpec { col: &cat, cmp: cmp_eq, thr: 7.0 },
-            PredSpec { col: &id, cmp: cmp_ge, thr: 1000.0 },
-            PredSpec { col: &id, cmp: cmp_lt, thr: 4000.0 },
+            PredSpec {
+                col: &amt,
+                cmp: cmp_gt,
+                thr: 5000.0,
+            },
+            PredSpec {
+                col: &cat,
+                cmp: cmp_eq,
+                thr: 7.0,
+            },
+            PredSpec {
+                col: &id,
+                cmp: cmp_ge,
+                thr: 1000.0,
+            },
+            PredSpec {
+                col: &id,
+                cmp: cmp_lt,
+                thr: 4000.0,
+            },
         ];
         let got = filter_agg_multi(&preds, &amt);
         // brute-force reference
@@ -467,10 +540,32 @@ mod tests {
         assert_eq!(got.sum, sel.iter().sum::<f64>());
         assert_eq!(got.min, sel.iter().copied().reduce(f64::min));
         assert_eq!(got.max, sel.iter().copied().reduce(f64::max));
-        assert_eq!(got.avg(), if sel.is_empty() { None } else { Some(got.sum / sel.len() as f64) });
+        assert_eq!(
+            got.avg(),
+            if sel.is_empty() {
+                None
+            } else {
+                Some(got.sum / sel.len() as f64)
+            }
+        );
         // empty selection → SQLite NULL semantics
-        let none = filter_agg_multi(&[PredSpec { col: &amt, cmp: cmp_gt, thr: 99_999.0 }], &amt);
-        assert_eq!(none, AggSet { count: 0, sum: 0.0, min: None, max: None });
+        let none = filter_agg_multi(
+            &[PredSpec {
+                col: &amt,
+                cmp: cmp_gt,
+                thr: 99_999.0,
+            }],
+            &amt,
+        );
+        assert_eq!(
+            none,
+            AggSet {
+                count: 0,
+                sum: 0.0,
+                min: None,
+                max: None
+            }
+        );
         assert_eq!(none.avg(), None);
     }
 
@@ -486,7 +581,9 @@ mod tests {
     fn group_by_multi_matches_brute_force() {
         let n = 4_096;
         let cat: Vec<f64> = (0..n).map(|i| ((i * 7 + 3) % 16) as f64).collect();
-        let bucket: Vec<f64> = (0..n).map(|i| (((i * 13) % 10_000) / 1000) as f64).collect();
+        let bucket: Vec<f64> = (0..n)
+            .map(|i| (((i * 13) % 10_000) / 1000) as f64)
+            .collect();
         let amt: Vec<f64> = (0..n).map(|i| ((i * 13) % 10_000 + 1) as f64).collect();
         let got = group_by_multi(&[&cat, &bucket], &amt);
         // brute-force reference, sorted by (cat, bucket)
@@ -517,14 +614,25 @@ mod tests {
         let amt: Vec<f64> = (0..n).map(|i| ((i * 13) % 10_000 + 1) as f64).collect();
         let set: std::collections::HashSet<u32> = [1u32, 4, 6].into_iter().collect();
         let got = filter_agg_in(&codes, &set, &amt);
-        let sel: Vec<f64> = (0..n).filter(|&i| set.contains(&(codes[i] as u32))).map(|i| amt[i]).collect();
+        let sel: Vec<f64> = (0..n)
+            .filter(|&i| set.contains(&(codes[i] as u32)))
+            .map(|i| amt[i])
+            .collect();
         assert_eq!(got.count, sel.len() as i64);
         assert_eq!(got.sum, sel.iter().sum::<f64>());
         assert_eq!(got.min, sel.iter().copied().reduce(f64::min));
         assert_eq!(got.max, sel.iter().copied().reduce(f64::max));
         // empty set selects nothing; a set of absent codes too
         let none = filter_agg_in(&codes, &std::collections::HashSet::new(), &amt);
-        assert_eq!(none, AggSet { count: 0, sum: 0.0, min: None, max: None });
+        assert_eq!(
+            none,
+            AggSet {
+                count: 0,
+                sum: 0.0,
+                min: None,
+                max: None
+            }
+        );
         let absent = filter_agg_in(&codes, &[99u32].into_iter().collect(), &amt);
         assert_eq!(absent.count, 0);
         // group-by over codes
@@ -532,7 +640,10 @@ mod tests {
         assert_eq!(groups.len(), 7);
         assert_eq!(groups.iter().map(|g| g.1).sum::<i64>(), n as i64);
         for (code, cnt, sum) in &groups {
-            let s: Vec<f64> = (0..n).filter(|&i| codes[i] == *code as f64).map(|i| amt[i]).collect();
+            let s: Vec<f64> = (0..n)
+                .filter(|&i| codes[i] == *code as f64)
+                .map(|i| amt[i])
+                .collect();
             assert_eq!(*cnt, s.len() as i64);
             assert_eq!(*sum, s.iter().sum::<f64>());
         }
@@ -559,17 +670,36 @@ mod tests {
         let left: Vec<f64> = (0..2_000).map(|i| ((i * 7 + 3) % 29) as f64).collect();
         let right: Vec<f64> = (0..1_500).map(|i| ((i * 11 + 5) % 31) as f64).collect();
         let pairs = hash_join_pairs(&left, &right);
-        assert!(!pairs.build_on_left, "smaller side (right) must be the build side");
-        let mut got: Vec<(u32, u32)> = pairs.left.iter().copied().zip(pairs.right.iter().copied()).collect();
+        assert!(
+            !pairs.build_on_left,
+            "smaller side (right) must be the build side"
+        );
+        let mut got: Vec<(u32, u32)> = pairs
+            .left
+            .iter()
+            .copied()
+            .zip(pairs.right.iter().copied())
+            .collect();
         got.sort_unstable();
         assert_eq!(got, brute_join(&left, &right));
-        assert!(pairs.len() > left.len(), "fan-out: duplicates on both sides multiply");
+        assert!(
+            pairs.len() > left.len(),
+            "fan-out: duplicates on both sides multiply"
+        );
         // swapped argument order: same multiset, transposed; build side flips
         let swapped = hash_join_pairs(&right, &left);
         assert!(swapped.build_on_left);
-        let mut got2: Vec<(u32, u32)> = swapped.left.iter().copied().zip(swapped.right.iter().copied()).collect();
+        let mut got2: Vec<(u32, u32)> = swapped
+            .left
+            .iter()
+            .copied()
+            .zip(swapped.right.iter().copied())
+            .collect();
         got2.sort_unstable();
-        let mut want2: Vec<(u32, u32)> = brute_join(&left, &right).iter().map(|&(l, r)| (r, l)).collect();
+        let mut want2: Vec<(u32, u32)> = brute_join(&left, &right)
+            .iter()
+            .map(|&(l, r)| (r, l))
+            .collect();
         want2.sort_unstable();
         assert_eq!(got2, want2);
         // -0.0 joins 0.0 (canonical bits), as in SQLite
@@ -594,7 +724,9 @@ mod tests {
     fn gather_and_agg_over_indices_match_selection() {
         let col: Vec<f64> = (0..1_000).map(|i| ((i * 13) % 10_000 + 1) as f64).collect();
         let pairs = hash_join_pairs(
-            &(0..1_000).map(|i| ((i * 7) % 29) as f64).collect::<Vec<_>>(),
+            &(0..1_000)
+                .map(|i| ((i * 7) % 29) as f64)
+                .collect::<Vec<_>>(),
             &(0..700).map(|i| ((i * 11) % 31) as f64).collect::<Vec<_>>(),
         );
         let gathered = gather_f64(&pairs.left, &col);
@@ -605,7 +737,15 @@ mod tests {
         assert_eq!(agg.max, gathered.iter().copied().reduce(f64::max));
         // empty selection → SQLite NULL semantics
         let none = agg_over_indices(&[], &col);
-        assert_eq!(none, AggSet { count: 0, sum: 0.0, min: None, max: None });
+        assert_eq!(
+            none,
+            AggSet {
+                count: 0,
+                sum: 0.0,
+                min: None,
+                max: None
+            }
+        );
         assert_eq!(none.avg(), None);
         assert!(gather_f64(&[], &col).is_empty());
     }

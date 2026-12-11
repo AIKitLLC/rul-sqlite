@@ -1,0 +1,9 @@
+# Pinned toolchain for the whole workspace (CI + local dev).
+# Evidence: the workspace is developed and verified with rustc 1.100.1
+# (stable, 2026-11-25); edition 2021 across all crates. Bump deliberately,
+# in its own PR — never float on "stable" (new clippy lints land silently).
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

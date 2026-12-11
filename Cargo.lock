@@ -732,6 +732,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rulite-codegraph"
+version = "0.1.0"
+dependencies = [
+ "rulite-columns",
+ "rulite-index",
+ "rulite-rul",
+ "rulite-store",
+]
+
+[[package]]
 name = "rulite-columns"
 version = "0.1.0"
 dependencies = [
@@ -771,6 +781,7 @@ dependencies = [
  "bytes",
  "parquet",
  "rulite-columns",
+ "rulite-kernels",
  "rulite-store",
  "rusqlite",
 ]
@@ -778,6 +789,17 @@ dependencies = [
 [[package]]
 name = "rulite-kernels"
 version = "0.1.0"
+
+[[package]]
+name = "rulite-mcp"
+version = "0.1.0"
+dependencies = [
+ "rulite-codegraph",
+ "rulite-engine",
+ "rulite-frames",
+ "rulite-index",
+ "rulite-sql",
+]
 
 [[package]]
 name = "rulite-rul"

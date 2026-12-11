@@ -1,0 +1,47 @@
+name: perf-timing
+
+# Non-gating perf-timing check (issue #123, owner decision 2026-12-10).
+#
+# The timing-sensitive test `incremental_cost_per_row_vs_scan_cost`
+# compares wall-clock ns/row of incremental maintenance vs a from-scratch
+# scan. On shared GitHub runners that ratio flakes (observed 1.34 on
+# main, 2026-12-10) and turned the PR gate red twice in a row with no
+# real regression. The test is therefore #[ignore]d in the gating
+# `cargo test --workspace` job and runs HERE instead:
+#
+#   - on push to main (post-merge signal, never blocks a PR merge)
+#   - on manual dispatch
+#
+# A failure here is a real perf signal to investigate — it just does
+# not gate merges. Do NOT add this workflow to required status checks.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-timing-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  perf-timing:
+    name: perf-timing (non-gating)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the split-out timing test
+        # --release: a wall-clock cost ratio is only meaningful in an
+        # optimised build (debug builds measure optimiser noise — locally
+        # the same test flips around ratio 1.00 in debug and passes at
+        # 0.90 in release).
+        run: >-
+          cargo test --release -p rulite-store --test maintained_tests
+          incremental_cost_per_row_vs_scan_cost
+          -- --ignored --exact --nocapture

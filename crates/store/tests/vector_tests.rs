@@ -15,8 +15,14 @@ fn tmpdir(tag: &str) -> std::path::PathBuf {
 
 fn defs() -> Vec<ColumnDef> {
     vec![
-        ColumnDef { name: "id".into(), kind: ColKind::F64 },
-        ColumnDef { name: "emb".into(), kind: ColKind::Vector(128) },
+        ColumnDef {
+            name: "id".into(),
+            kind: ColKind::F64,
+        },
+        ColumnDef {
+            name: "emb".into(),
+            kind: ColKind::Vector(128),
+        },
     ]
 }
 
@@ -25,14 +31,26 @@ fn vector_roundtrip_exact_and_searchable_after_reopen() {
     let dir = tmpdir("roundtrip");
     let col = gen_embeddings(2_000, 128, EMBED_SEED);
     let query = gen_embeddings(1, 128, EMBED_SEED ^ 0x51EED).row(0).to_vec();
-    let frame = NearestK { vector_col: 1, query: query.clone(), k: 10, metric: Metric::L2Squared, filter: None };
+    let frame = NearestK {
+        vector_col: 1,
+        query: query.clone(),
+        k: 10,
+        metric: Metric::L2Squared,
+        filter: None,
+    };
     let want = nearest_k(&col, &frame).unwrap();
     {
         let store = Store::open(&dir).unwrap();
         store.create_table(1, "docs", defs(), vec![]).unwrap();
         let ids: Vec<f64> = (0..2_000).map(|i| i as f64).collect();
         store
-            .append(1, vec![ColumnBatch::F64(ids), ColumnBatch::Vector(col.as_slice().to_vec())])
+            .append(
+                1,
+                vec![
+                    ColumnBatch::F64(ids),
+                    ColumnBatch::Vector(col.as_slice().to_vec()),
+                ],
+            )
             .unwrap();
         assert_eq!(store.epoch(), 2);
     }
@@ -41,13 +59,27 @@ fn vector_roundtrip_exact_and_searchable_after_reopen() {
     let t = reader.table(1).unwrap();
     assert_eq!(t.rows(), 2_000);
     assert_eq!(t.defs[1].kind, ColKind::Vector(128));
-    let vc = t.columns[1].as_vector().expect("vector column survives reopen");
+    let vc = t.columns[1]
+        .as_vector()
+        .expect("vector column survives reopen");
     assert_eq!(vc, &col, "round-trip must be bit-exact (f32 bits)");
-    assert_eq!(nearest_k(vc, &frame).unwrap(), want, "search over reopened snapshot == in-RAM search");
+    assert_eq!(
+        nearest_k(vc, &frame).unwrap(),
+        want,
+        "search over reopened snapshot == in-RAM search"
+    );
     // a second append after reopen lands and stays searchable
     let more = gen_embeddings(500, 128, EMBED_SEED ^ 0xA99E);
     let ids: Vec<f64> = (2_000..2_500).map(|i| i as f64).collect();
-    store.append(1, vec![ColumnBatch::F64(ids), ColumnBatch::Vector(more.as_slice().to_vec())]).unwrap();
+    store
+        .append(
+            1,
+            vec![
+                ColumnBatch::F64(ids),
+                ColumnBatch::Vector(more.as_slice().to_vec()),
+            ],
+        )
+        .unwrap();
     let t2 = store.reader().table(1).unwrap();
     assert_eq!(t2.rows(), 2_500);
     let vc2 = t2.columns[1].as_vector().unwrap();
@@ -63,13 +95,31 @@ fn vector_dim_mismatch_is_a_hard_error_everywhere() {
     let store = Store::open(&dir).unwrap();
     store.create_table(1, "docs", defs(), vec![]).unwrap();
     // flat batch not a multiple of dim
-    let bad = store.append(1, vec![ColumnBatch::F64(vec![1.0]), ColumnBatch::Vector(vec![0.0; 100])]);
-    assert!(bad.is_err(), "100 components into a dim-128 column must error");
+    let bad = store.append(
+        1,
+        vec![
+            ColumnBatch::F64(vec![1.0]),
+            ColumnBatch::Vector(vec![0.0; 100]),
+        ],
+    );
+    assert!(
+        bad.is_err(),
+        "100 components into a dim-128 column must error"
+    );
     // batch kind mismatch
-    let bad2 = store.append(1, vec![ColumnBatch::F64(vec![1.0]), ColumnBatch::F64(vec![1.0])]);
+    let bad2 = store.append(
+        1,
+        vec![ColumnBatch::F64(vec![1.0]), ColumnBatch::F64(vec![1.0])],
+    );
     assert!(bad2.is_err());
     // row counts disagree across columns
-    let bad3 = store.append(1, vec![ColumnBatch::F64(vec![1.0, 2.0]), ColumnBatch::Vector(vec![0.0; 128])]);
+    let bad3 = store.append(
+        1,
+        vec![
+            ColumnBatch::F64(vec![1.0, 2.0]),
+            ColumnBatch::Vector(vec![0.0; 128]),
+        ],
+    );
     assert!(bad3.is_err());
     // nothing was committed by the failed appends
     assert_eq!(store.reader().table(1).unwrap().rows(), 0);
@@ -89,14 +139,28 @@ fn vector_delete_rebuild_keeps_rows_aligned() {
     store.create_table(1, "docs", defs(), vec![]).unwrap();
     let col = gen_embeddings(100, 128, EMBED_SEED);
     let ids: Vec<f64> = (0..100).map(|i| i as f64).collect();
-    store.append(1, vec![ColumnBatch::F64(ids), ColumnBatch::Vector(col.as_slice().to_vec())]).unwrap();
+    store
+        .append(
+            1,
+            vec![
+                ColumnBatch::F64(ids),
+                ColumnBatch::Vector(col.as_slice().to_vec()),
+            ],
+        )
+        .unwrap();
     // DELETE id >= 90 via snapshot rebuild: vectors must follow rows
-    store.delete(1, vec![(0, rulite_frames::Pred::Ge, 90.0)]).unwrap();
+    store
+        .delete(1, vec![(0, rulite_frames::Pred::Ge, 90.0)])
+        .unwrap();
     let t = store.reader().table(1).unwrap();
     assert_eq!(t.rows(), 90);
     let vc = t.columns[1].as_vector().unwrap();
     for r in 0..90 {
-        assert_eq!(vc.row(r), col.row(r), "row {r} vector must travel with its id");
+        assert_eq!(
+            vc.row(r),
+            col.row(r),
+            "row {r} vector must travel with its id"
+        );
     }
     if let Column::F64(ids) = &t.columns[0] {
         assert_eq!(ids.len(), 90);
