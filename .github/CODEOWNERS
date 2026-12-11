@@ -1,0 +1,8 @@
+# Paths controlling CI execution, dependencies, crate boundaries, and claim rules.
+/.github/                      @tony-aikit @tuannx
+/scripts/check                 @tony-aikit @tuannx
+/scripts/community_ops.py      @tony-aikit @tuannx
+/Cargo.toml                    @tony-aikit @tuannx
+/Cargo.lock                    @tony-aikit @tuannx
+/CONTRIBUTING.md               @tony-aikit @tuannx
+/docs/benchmark_protocol.md    @tony-aikit @tuannx
