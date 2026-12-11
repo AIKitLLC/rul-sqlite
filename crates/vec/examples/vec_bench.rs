@@ -38,7 +38,7 @@
 //! this VM inside the store's commit serialisation; both facts
 //! are documented in the bench doc).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rulite_columns::{gen_embeddings, VectorColumn, EMBED_SEED};
@@ -73,7 +73,7 @@ fn time_rounds<T: PartialEq + std::fmt::Debug>(
     median_ms(times)
 }
 
-fn dir_size(dir: &PathBuf) -> u64 {
+fn dir_size(dir: &Path) -> u64 {
     let mut total = 0;
     for e in std::fs::read_dir(dir).unwrap() {
         total += e.unwrap().metadata().unwrap().len();

@@ -22,7 +22,7 @@
 //! commit writer) is recorded as a follow-up in the bench doc.
 
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rulite_columns::{SplitMix64, EMBED_SEED};
 
@@ -39,7 +39,7 @@ impl Fnv {
     }
 }
 
-fn writer(dir: &PathBuf, name: &str) -> BufWriter<std::fs::File> {
+fn writer(dir: &Path, name: &str) -> BufWriter<std::fs::File> {
     BufWriter::with_capacity(
         1 << 20,
         std::fs::File::create(dir.join(name)).expect("create file"),
