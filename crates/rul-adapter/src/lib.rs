@@ -7,7 +7,7 @@
 //! (`execute_tier2_fused` / `execute_tier2_with_zonemap`). If rul's API
 //! changes, this is the only crate that has to move.
 //!
-//! One rul columnar program has exactly ONE scalar output, so COUNT+SUM
+//! Each scalar aggregation has one output, so COUNT+SUM
 //! in one SQL statement becomes TWO rul programs here. That asymmetry
 //! is part of the findings — see the project README.
 
@@ -499,6 +499,14 @@ pub fn run_assembled_value(
         Ok(Ok(rep)) => Ok(rep.output),
         Ok(Err(e)) => Err(format!("rul execution failed: {e}")),
         Err(_) => Err("rul execution panicked (caught at the host boundary)".to_string()),
+    }
+}
+
+/// Execute a verified vector program with the same capability and shape checks as scalar runs.
+pub fn run_assembled_column(prog: &RulProgram, inputs: &[&[f64]]) -> Result<Vec<f64>, String> {
+    match run_assembled_value(prog, inputs)? {
+        rul::engine::RuntimeValue::ColumnF64(values) => Ok(values),
+        _ => Err("expected f64 column output".into()),
     }
 }
 

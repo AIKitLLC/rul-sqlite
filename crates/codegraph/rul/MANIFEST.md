@@ -7,12 +7,10 @@ exact-equality **oracle** for these programs, not the
 destination.
 
 Every program below is hand-written `.rls` source in this
-directory. The host (`../src/rul_host.rs`) assembles each one
+directory. The host (`../src/rul_host.rs` or `../src/bm25.rs`) assembles each one
 through `rulite_rul::assemble_rul` (assemble → CAP_NONE gate →
 `verify_program`) and executes it on the Tier-2 fused columnar
-engine (`execute_tier2_fused`). One program run yields exactly
-one scalar — the kernel's known shape — so per-group metrics
-are computed as one program run per group.
+engine (`execute_tier2_fused`). The aggregate programs yield one scalar per group. BM25 yields an f64 column of updated scores.
 
 **Placeholders.** Count programs contain `__N__` (arena
 length = row count) and `__A__` / `__B__` / `__C__` (the group
@@ -31,6 +29,7 @@ frontier size, H = BFS hops.
 
 | Program | Computes (one run) | Inputs (arenas) | Time | Space |
 |---|---|---|---:|---:|
+| `bm25.rl` | BM25 score update per posting | 6 columns, len N | O(N) | O(N) |
 | `count_eq1.rl` | count of rows where col == A | 1 column, len N | O(N) | O(N) |
 | `count_eq2.rl` | count of rows where col0 == A ∧ col1 == B | 2 columns, len N | O(N) | O(N) |
 | `count_eq3.rl` | count of rows where col0 == A ∧ col1 == B ∧ col2 == C | 3 columns, len N | O(N) | O(N) |
@@ -108,3 +107,18 @@ family, coupling O(E), module counts O(V) — 8 passes and
 7·E + V row-visits total, report bytes identical. Design,
 measurements and the remaining program-level blocker:
 `docs/rfc_group_by_prototype.md`.
+
+## BM25 file search
+
+Use `rulite_codegraph::bm25::Bm25Index::new()`, then `push(path, source)` for each document and `search(query, k)` to obtain up to k matching row IDs and scores. Insert paths in sorted order for deterministic path ties. IDs follow insertion order. Empty and unknown terms produce no hits. This optional index lives in memory. It does not change the existing graph store, SQL surface or retrieval defaults.
+
+~~~sh
+cargo test --locked -p rulite-codegraph --lib bm25
+cargo run --locked --release -p rulite-codegraph --example bm25 -- crates 'parser error' 'manifest snapshot'
+~~~
+
+The example reads UTF-8 Rust files, skips symlinks and hidden or target directories, then prints the build time, 20 warm timings in milliseconds after three warmups and the top ten paths. Query timing includes gathering, engine verification and execution, scattering and top-k selection. It excludes printing and path conversion.
+
+The tokenizer lowercases paths and source, then keeps ASCII alphanumeric runs of length at least two, matching the benchmark in scripts/codegraph/ranking.py. The host maintains one posting per term and document with its frequency. It sorts and deduplicates query terms. For each term the host fills six columns and discards unused lanes in the final block. The program is assembled once per index with __N__ set to 1024. Rul computes average length, ln((docs + 1)/(df + 0.5)), length normalization, term saturation and addition to the previous score. Constants k1 = 1.2 and b = 0.75 live in the program. No host scoring fallback.
+
+Scoring visits one padded block per 1024 postings per matched term. The host also scans an O(document count) score buffer and partially selects the best k rows before sorting them. For sparse terms the fixed block and full score buffer can dominate. Tests compare against independent scalar arithmetic, including rare terms and a partial last block.
