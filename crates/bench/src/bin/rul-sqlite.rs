@@ -203,6 +203,19 @@ fn setup_sqlite_join(jds: &rulite_engine::JoinDataset, db_path: &Path) -> Connec
     conn
 }
 
+// COUNT stays non-null even when the fixed Q9 range misses every row.
+type MultiAgg = (i64, Option<f64>, Option<f64>, Option<f64>, Option<f64>);
+
+fn sqlite_multi_pred(conn: &Connection) -> MultiAgg {
+    conn.query_row(
+        "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM events_pk \
+             WHERE amount > 5000 AND category = 7 AND id >= 100000 AND id < 200000",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )
+    .expect("sqlite multi-pred")
+}
+
 fn sqlite_count_sum(conn: &Connection, sql: &str, p: &[&dyn rusqlite::ToSql]) -> (i64, f64) {
     conn.query_row(sql, p, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))
         .expect("sqlite count/sum query")
@@ -595,14 +608,7 @@ fn main() {
     // Q9 multi-predicate AND (amount>5000 AND category=7 AND id in
     // [100000, 200000)) feeding COUNT/SUM/MIN/MAX/AVG — rul programs
     // and the single-pass glue AggSet, both vs SQLite.
-    let (sq9_cnt, sq9_sum, sq9_min, sq9_max, sq9_avg): (i64, f64, f64, f64, f64) = conn
-        .query_row(
-            "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM events_pk \
-             WHERE amount > 5000 AND category = 7 AND id >= 100000 AND id < 200000",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .expect("sqlite multi-pred");
+    let (sq9_cnt, sq9_sum, sq9_min, sq9_max, sq9_avg) = sqlite_multi_pred(&conn);
     let mf = |agg: Agg| Query::MultiFilterAgg {
         preds: vec![
             (2, Pred::Gt, 5000.0),
@@ -619,31 +625,35 @@ fn main() {
     );
     assert_eq!(
         engine.filter_reduce(&mf(Agg::Sum)),
-        Some(sq9_sum),
+        sq9_sum,
         "Q9 sum mismatch"
     );
     assert_eq!(
         engine.filter_reduce(&mf(Agg::Min)),
-        Some(sq9_min),
+        sq9_min,
         "Q9 min mismatch"
     );
     assert_eq!(
         engine.filter_reduce(&mf(Agg::Max)),
-        Some(sq9_max),
+        sq9_max,
         "Q9 max mismatch"
     );
     assert_eq!(
         engine.filter_reduce(&mf(Agg::Avg)),
-        Some(sq9_avg),
+        sq9_avg,
         "Q9 avg mismatch"
     );
     let glue9 = engine.filter_agg_glue(&mf(Agg::Count));
     assert_eq!(glue9.count, sq9_cnt, "Q9 glue count mismatch");
-    assert_eq!(glue9.sum, sq9_sum, "Q9 glue sum mismatch");
-    assert_eq!(glue9.min, Some(sq9_min), "Q9 glue min mismatch");
-    assert_eq!(glue9.max, Some(sq9_max), "Q9 glue max mismatch");
-    assert_eq!(glue9.avg(), Some(sq9_avg), "Q9 glue avg mismatch");
-    println!("Q9 PASS multi-pred AND count={sq9_cnt} sum={sq9_sum} min={sq9_min} max={sq9_max} avg={sq9_avg} (rul + glue)");
+    assert_eq!(
+        glue9.sum,
+        sq9_sum.unwrap_or_default(),
+        "Q9 glue sum mismatch"
+    );
+    assert_eq!(glue9.min, sq9_min, "Q9 glue min mismatch");
+    assert_eq!(glue9.max, sq9_max, "Q9 glue max mismatch");
+    assert_eq!(glue9.avg(), sq9_avg, "Q9 glue avg mismatch");
+    println!("Q9 PASS multi-pred AND count={sq9_cnt} sum={sq9_sum:?} min={sq9_min:?} max={sq9_max:?} avg={sq9_avg:?} (rul + glue)");
 
     // Q10 multi-column GROUP BY (single-pass glue): (category, amount)
     // two real columns via the engine, and (category, amount-bucket)
@@ -709,7 +719,7 @@ fn main() {
 
     // Q11 text equality filter feeding COUNT/SUM/MIN/MAX/AVG — rul
     // masked-reduce programs over the code column + glue cross-check.
-    let probe_city = tds.city.value_at(123_456).to_string();
+    let probe_city = tds.city.value_at(123_456 % n).to_string();
     let agg_row = |conn: &Connection,
                    sql: &str,
                    p: &[&dyn rusqlite::ToSql]|
@@ -972,10 +982,14 @@ fn main() {
         sq16_cnt,
         "Q16 joined count mismatch (cross-product semantics)"
     );
-    assert!(
-        pairs16.len() > n,
-        "Q16 must fan out beyond the events row count"
-    );
+    // With n/50 facts across 1200 keys, small fixtures can have more
+    // unmatched events than duplicates. Keep the SQLite gates at every size.
+    if jds.fact_key.len() >= 2 * rulite_columns::FACT_KEY_RANGE as usize {
+        assert!(
+            pairs16.len() > n,
+            "Q16 must fan out beyond the events row count"
+        );
+    }
     let agg16_amt = jengine.join_agg_left(&pairs16, &jds.events.amount);
     let agg16_score = jengine.join_agg_right(&pairs16, &jds.fact_score);
     assert_eq!(agg16_amt.count, sq16_cnt, "Q16 count mismatch");
@@ -1101,7 +1115,7 @@ fn main() {
             assert_eq!(gc[g], sc, "Q18 group {g} count");
             assert_eq!(gs[g], ss, "Q18 group {g} sum");
         }
-        println!("Q18 PASS store round-trip 1M rows bit-exact, count={q18_cnt} sum={q18_sum}, 16 groups exact vs SQLite (epoch {})", store.epoch());
+        println!("Q18 PASS store round-trip {n} rows bit-exact, count={q18_cnt} sum={q18_sum}, 16 groups exact vs SQLite (epoch {})", store.epoch());
 
         // Q19: appends/UPDATE/DELETE on the store-backed dataset,
         // mirrored in a scratch SQLite table; aggregates exact after
@@ -1262,7 +1276,9 @@ fn main() {
                 "Q21 PASS ({label}) category=7 count={c_on} sum={s_on} exact; tiles skipped {}/{}",
                 st.tiles_skipped, st.tiles_total
             );
-            if label.starts_with("clustered") {
+            // A contiguous category can straddle two boundary tiles.
+            // On tiny fixtures those alone can exceed 15% of the table.
+            if label.starts_with("clustered") && st.tiles_total >= 32 {
                 assert!(
                     st.tiles_skipped as f64 / st.tiles_total as f64 > 0.85,
                     "Q21 clustered must skip most tiles"
@@ -1274,7 +1290,7 @@ fn main() {
         assert_eq!(tp.columns.len(), 3);
         let (sq21b_cnt, sq21b_sum) = sqlite_count_sum(
             &conn,
-            "SELECT COUNT(*), SUM(amount) FROM events_pk WHERE id >= 100000 AND id < 200000",
+            "SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM events_pk WHERE id >= 100000 AND id < 200000",
             &[],
         );
         let (c21b, s21b, _) = filter_agg_pruned(
@@ -1310,7 +1326,7 @@ fn main() {
         }
         let (sq22_cnt, sq22_sum) = sqlite_count_sum(
             &conn,
-            "SELECT COUNT(*), SUM(amount) FROM events_pk WHERE id >= 500000 AND id < 501000",
+            "SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM events_pk WHERE id >= 500000 AND id < 501000",
             &[],
         );
         let (s22, e22) = sp.range_bounds(&pk_index.ids, 500_000.0, 501_000.0);
@@ -1345,16 +1361,21 @@ fn main() {
         let trials = 2_000usize;
         let mut zero_byte = 0usize;
         let mut fp_tiles = 0usize;
-        for _ in 0..trials {
-            let missing = (1 + rng.next_u64() % 10_000) as f64 + 0.5;
-            let sq: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM events_pk WHERE amount = ?1",
-                    params![missing],
-                    |r| r.get(0),
-                )
-                .expect("sqlite missing check");
-            assert_eq!(sq, 0, "Q23 trial key must be missing in SQLite too");
+        // One SQLite scan proves every probe is absent, including duplicates.
+        // Avoid adding an index that could change later benchmark plans.
+        let probes: Vec<_> = (0..trials)
+            .map(|_| (1 + rng.next_u64() % 10_000) as f64 + 0.5)
+            .collect();
+        let placeholders = vec!["?"; trials].join(",");
+        let sq: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM events_pk WHERE amount IN ({placeholders})"),
+                rusqlite::params_from_iter(&probes),
+                |r| r.get(0),
+            )
+            .expect("sqlite missing check");
+        assert_eq!(sq, 0, "Q23 trial keys must all be missing in SQLite too");
+        for missing in probes {
             let r = rulite_engine::exists_via_bloom(&ds.amount, &bloom_amt, missing);
             assert!(!r.present, "Q23 bloom path must never invent a row");
             fp_tiles += r.bloom_positive_tiles;
@@ -1363,7 +1384,7 @@ fn main() {
             }
         }
         let rate = zero_byte as f64 / trials as f64;
-        println!("Q23 PASS bloom existence at 1M rows: {zero_byte}/{trials} missing keys answered with 0 column bytes read ({:.2}%), false-positive tiles total={fp_tiles}", 100.0 * rate);
+        println!("Q23 PASS bloom existence at {n} rows: {zero_byte}/{trials} missing keys answered with 0 column bytes read ({:.2}%), false-positive tiles total={fp_tiles}", 100.0 * rate);
         assert!(
             rate >= 0.99,
             "Q23 acceptance: >=99% bloom-only negatives, got {rate}"
@@ -1399,7 +1420,7 @@ fn main() {
             16_384,
             "Q24 HLL state must be exactly 16 KiB"
         );
-        println!("Q24 PASS approx-count-distinct within 2% of SQLite exact on amount+category at 1M rows (HLL state 16384 B)");
+        println!("Q24 PASS approx-count-distinct within 2% of SQLite exact on amount+category at {n} rows (HLL state 16384 B)");
 
         // Q25 approx quantiles (t-digest-style) on amount: rank error
         // vs the exactly sorted column (rank-interval definition —
@@ -1440,7 +1461,7 @@ fn main() {
         }
         let qstate = sk.state_bytes();
         assert!(qstate <= 16_384, "Q25 sketch state {qstate} > 16 KiB");
-        println!("Q25 PASS approx-quantile p50/p90/p99 rank error <=1% at 1M rows, single-pass and merged (sketch state {qstate} B, {} centroids)", sk.centroid_count());
+        println!("Q25 PASS approx-quantile p50/p90/p99 rank error <=1% at {n} rows, single-pass and merged (sketch state {qstate} B, {} centroids)", sk.centroid_count());
 
         // Informational timing (not gated): sketch build over 1M rows.
         let t_hll = median_time(11, || {
@@ -1450,7 +1471,7 @@ fn main() {
             std::hint::black_box(engine.approx_quantile_sketch(2));
         });
         println!(
-            "F4 sketch build over 1M rows (median): HLL {} | quantile sketch {}",
+            "F4 sketch build over {n} rows (median): HLL {} | quantile sketch {}",
             fmt_ms(t_hll),
             fmt_ms(t_q)
         );
@@ -2033,12 +2054,7 @@ fn main() {
         "Q9 multi-pred AND all aggs",
         "SQLite (single pass, 5 aggs)",
         median_time(21, || {
-            std::hint::black_box(conn.query_row(
-            "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM events_pk \
-             WHERE amount > 5000 AND category = 7 AND id >= 100000 AND id < 200000",
-            [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, f64>(4)?)),
-        ).expect("sqlite q9"));
+            std::hint::black_box(sqlite_multi_pred(&conn));
         }),
     );
     add(
@@ -2291,4 +2307,25 @@ fn main() {
     for (q, e, d) in &rows {
         println!("| {q} | {e} | {} |", fmt_ms(*d));
     }
+}
+
+#[test]
+fn multi_pred_handles_empty_and_partial_ranges() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE events_pk(id INTEGER PRIMARY KEY, category INTEGER, amount REAL);
+         INSERT INTO events_pk VALUES (10000, 7, 6000);",
+    )
+    .unwrap();
+    assert_eq!(sqlite_multi_pred(&conn), (0, None, None, None, None));
+
+    conn.execute_batch(
+        "INSERT INTO events_pk VALUES (100000, 7, 6000), (100001, 7, 8000),
+                                      (100002, 7, 5000), (100003, 8, 7000);",
+    )
+    .unwrap();
+    assert_eq!(
+        sqlite_multi_pred(&conn),
+        (2, Some(14000.0), Some(6000.0), Some(8000.0), Some(7000.0))
+    );
 }

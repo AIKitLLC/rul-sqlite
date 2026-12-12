@@ -5,6 +5,7 @@
 [![LLM-Friendly Issues](https://img.shields.io/github/issues/AIKitLLC/rul-sqlite/llm-friendly?label=llm-friendly%20issues&color=0e8a16)](https://github.com/AIKitLLC/rul-sqlite/issues?q=is%3Aissue+is%3Aopen+label%3Allm-friendly)
 [![Discussions](https://img.shields.io/github/discussions/AIKitLLC/rul-sqlite?label=Discussions)](https://github.com/AIKitLLC/rul-sqlite/discussions)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
+[![Open in Magnet Player](https://aikitllc.github.io/rul-sqlite/magnet/badge-flywire.svg)](https://aikitllc.github.io/rul-sqlite/magnet/?dataset=flywire)
 
 A minimal, columnar, SQLite-*inspired* query engine built **on top of the real
 [rul](https://github.com/AIKitLLC/rul) binary language** (AI Kit LLC fork of
@@ -19,49 +20,17 @@ same process.
 This is an independent check of rul's self-reported performance claims — not
 marketing. Where SQLite wins, this README says so, with numbers.
 
-## Current results — bench+compare 2026-12-19 (final program run)
+## Reproducible benchmarks
 
-Scope for every number in this section: **in-memory, single-table
-`events(id, category, amount)`, 1,000,000 rows**, deterministic splitmix64
-dataset, medians on a shared VM (AMD EPYC 9D25, ~1.5 effective vCPUs —
-absolute numbers move ±20–50% between runs on this machine; compare
-within a run). Every engine's results were checked for **exact equality**
-against the generator reference before timing was accepted, and the
-native harness's exact-equality gates vs SQLite PASS. Full table, method
-notes and the delta-vs-previous-baseline section:
-[`docs/bench_compare_2026-12-19.md`](docs/bench_compare_2026-12-19.md).
+[Compare native engines](https://aikitllc.github.io/rul-sqlite/#benchmarks) ·
+[Run real WebAssembly in your browser](https://aikitllc.github.io/rul-sqlite/#wasm-live) ·
+[Inspect raw samples, versions and expected outputs](docs/benchmark.json)
 
-| query | SQLite 3.46 | DuckDB 2.0.1 (best) | Polars 2.2.0 (best) | rul-sqlite | vs SQLite | vs best competitor |
-|---|---:|---:|---:|---:|---:|---:|
-| Q1 full-scan `COUNT, SUM(amount)` | 59.85 ms | 1.00 ms | 2.12 ms | **0.399 ms** | ~150× | ~2.5× |
-| Q2 `WHERE amount > 9900` count+sum (~1% selectivity) | 51.75 ms | 2.00 ms | 2.83 ms | **0.831 ms** | ~62× | ~2.4× |
-| Q3 range on PK, 1,000 rows † | 0.068 ms | 0.836 ms | 2.20 ms | **2 µs** | ~34× | † |
-| Q4 point lookup by PK † (mixed-key diagnostic, 10k random keys) | 0.016 ms | 0.516 ms | 2.06 ms | **0.334 µs** | ~48× | † |
-| Q5 `GROUP BY category` (16 groups) count+sum | 427.0 ms | 5.00 ms | 5.82 ms | **1.23 ms** | ~347× | ~4.1× |
-
-† Q3/Q4 are **overhead-dominated rows**: the DuckDB/Polars figures are
-~entirely per-statement fixed cost, and the rul-sqlite/SQLite Q4 figures
-are mixed-key diagnostic averages. They show the frame API's fixed-cost
-advantage in a many-small-queries regime; they are **not** kernel-speed
-comparisons and must not be quoted as such (the bench doc's footnote
-says the same). An earlier version of this README headlined Q4 as
-"80 ns ≈150×" from a single repeated warm key — that figure is retired;
-the mixed-key diagnostic above is the trustworthy form of the claim.
-
-Also measured in the final program (same evidence standard; details in
-[`docs/compatibility_roadmap.md`](docs/compatibility_roadmap.md) and
-[`docs/feature_matrix_sqlite_2026-12-09.md`](docs/feature_matrix_sqlite_2026-12-09.md)):
-
-* **SQL subset parity:** 228/228 self-built statements exact vs SQLite,
-  24/24 out-of-subset statements return typed UNSUPPORTED.
-* **Crash safety:** kill -9 mid-commit recovery 20/20 rounds consistent
-  (L4 store), 20/20 on the compressed format, 12/12 with maintained
-  aggregates.
-* **Compression:** per-tile codecs store the events columns at
-  0.27–25.24% of raw size, at 1.00–1.08× uncompressed query cost.
-* **Exact vector search:** 9.86 queries/s (squared-L2) and 8.44 q/s
-  (cosine) at 1M × 128, bit-identical to a reference brute force. The
-  ANN stage is **not built** (issue #9).
+The table reads measured samples from a single run on one machine. Inputs and query keys
+are deterministic. Each of the 15 timed calls per query must match the integer reference.
+The page reports medians after three warmups. Native Rust, SQLite, DuckDB and Polars
+use different interfaces. Node.js WASM and live browser WASM are shown separately.
+See the [reproduction instructions](scripts/bench_compare/README.md).
 
 ## Status — what exists now (SQLite-parity program, completed 2026-12-09)
 
@@ -91,7 +60,7 @@ Everything from here to "Run it yourself" is the original v1–v3
 narrative, kept verbatim except where an annotation marked
 *[updated]* corrects a statement that later work superseded. The
 numbers in those sections are the runs they describe — the current
-headline numbers are the bench+compare table above.
+measurements are linked above.
 
 ## The v2 upgrade — PK index layer, in detail
 
@@ -390,7 +359,8 @@ cargo build --release
 # RULITE_N=100000 ./target/release/rul-sqlite   # smaller dataset
 
 # the full competitor comparison (rul-sqlite vs SQLite vs DuckDB vs Polars):
-python3 scripts/bench_compare/run_bench_compare.py
+python3 -m pip install -r scripts/bench_compare/requirements.txt
+python3 scripts/bench_compare/snapshot.py
 ```
 
 **First 5 minutes — ask a CSV anything** (issue #90): ingest any CSV

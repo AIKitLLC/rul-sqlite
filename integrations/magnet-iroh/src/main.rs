@@ -315,6 +315,53 @@ fn cmd_publish(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// publish-store: tile an EXISTING store directory (built by any tool —
+/// e.g. build-flywire-store) without building a dataset or running the
+/// events queries. The magnet manifest names the primary table
+/// (--table-id / --table-name); `snapshot_files` tiles every file the
+/// store MANIFEST references, so multi-table stores are covered whole.
+/// Prints per-table rows + checksums so callers can record reference
+/// values from the source side.
+fn cmd_publish_store(args: &[String]) -> Result<()> {
+    let store_dir = PathBuf::from(get_req(args, "--store-dir")?);
+    let work = PathBuf::from(get_req(args, "--work")?);
+    let table_id: u64 = get_req(args, "--table-id")?.parse()?;
+    let table_name = get_req(args, "--table-name")?;
+    std::fs::create_dir_all(&work)?;
+    let store = Store::open(&store_dir)?;
+    let reader = store.reader();
+    let epoch = reader.epoch();
+    let table = reader
+        .table(table_id)
+        .ok_or_else(|| anyhow!("table {table_id} missing"))?;
+    anyhow::ensure!(table.name == table_name, "table {table_id} is named {}", table.name);
+    let rows = table.rows() as u64;
+    for id in store.table_ids() {
+        let t = reader.table(id).expect("table id from store");
+        println!(
+            "TABLE id={} name={} rows={} checksum={}",
+            t.id,
+            t.name,
+            t.rows(),
+            t.checksum()
+        );
+    }
+    let (m, mbytes, tiles) = build_magnet_manifest(&store_dir, epoch, table_id, table_name, rows)?;
+    std::fs::write(work.join("magnet-manifest.json"), &mbytes)?;
+    let tdir = work.join("tiles");
+    std::fs::create_dir_all(&tdir)?;
+    for (h, b) in &tiles {
+        std::fs::write(tdir.join(h), b)?;
+    }
+    let n_tiles: usize = m.files.iter().map(|f| f.tiles.len()).sum();
+    println!(
+        "PUBLISH store_epoch={} rows={} files={} tiles={} total_bytes={} tile_bytes={}",
+        m.snapshot_epoch, m.rows, m.files.len(), n_tiles, m.total_bytes, m.tile_bytes
+    );
+    println!("PUBLISH manifest_hash={} manifest_bytes={}", blake3_hex(&mbytes), mbytes.len());
+    Ok(())
+}
+
 /// Bind an endpoint. If MAGNET_IROH_RELAY is set (e.g.
 /// http://127.0.0.1:3340 for a local `iroh-relay --dev`), use it as
 /// the only relay — the topology for networks where direct UDP is
@@ -488,8 +535,9 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
         Some("publish") => cmd_publish(&args),
+        Some("publish-store") => cmd_publish_store(&args),
         Some("serve") => cmd_serve(&args).await,
         Some("fetch") => cmd_fetch(&args).await,
-        _ => bail!("usage: magnet-rulite <publish|serve|fetch> [args]"),
+        _ => bail!("usage: magnet-rulite <publish|publish-store|serve|fetch> [args]"),
     }
 }

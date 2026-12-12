@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="232" height="28" role="img" aria-label="Open in Magnet Player">
+  <title>Open in Magnet Player</title>
+  <a xlink:href="https://aikitllc.github.io/rul-sqlite/magnet/" href="https://aikitllc.github.io/rul-sqlite/magnet/" target="_top">
+    <rect width="232" height="28" rx="6" fill="#12161f" stroke="#232b3a"/>
+    <clipPath id="clip"><rect width="232" height="28" rx="6"/></clipPath>
+    <g clip-path="url(#clip)"><rect x="0" y="0" width="72" height="28" fill="#5ec8f2"/></g>
+    <text x="8" y="19" font-family="ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700" fill="#0b0e13" textLength="56" lengthAdjust="spacingAndGlyphs">&#x1F9F2; magnet</text>
+    <text x="80" y="19" font-family="ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" fill="#dbe2ee" textLength="144" lengthAdjust="spacingAndGlyphs">Open in Magnet Player</text>
+  </a>
+</svg>

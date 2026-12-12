@@ -5,6 +5,14 @@ Rule (Tony, 2026-12-09): **after every feature — L-series
 documentation and the competitor comparison are updated. No exceptions,
 no "docs later".**
 
+## Published head-to-head
+
+The live Q1–Q5 comparison uses [the snapshot runner](../scripts/bench_compare/README.md)
+and [raw samples](benchmark.json). Run it in addition to the historical feature-delta
+process below. For the live comparison all engines must run, including the actual
+web module under Node.js. Pages derives the table directly from the JSON.
+Never copy medians or ratios into the HTML. Browser timings are separate live runs.
+
 ## Standing process rule — phases land as PRs with BEFORE/AFTER (Tony, 2026-12-09)
 
 Every phase / F-item lands as **its own pull request** (never direct
