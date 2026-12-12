@@ -490,10 +490,8 @@ pub fn run_assembled_value(
             ));
         }
     }
-    let inputs_owned: Vec<&[f64]> = inputs.to_vec();
-    let prog_ref = prog;
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rul::engine::execute_tier2_fused(prog_ref, &inputs_owned)
+        rul::engine::execute_tier2_fused(prog, inputs)
     }));
     match out {
         Ok(Ok(rep)) => Ok(rep.output),
@@ -599,9 +597,8 @@ pub fn run_assembled_mask(prog: &RulProgram, inputs: &[&[f64]]) -> Result<Vec<bo
             ));
         }
     }
-    let inputs_owned: Vec<&[f64]> = inputs.to_vec();
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rul::engine::execute_tier2_fused(prog, &inputs_owned)
+        rul::engine::execute_tier2_fused(prog, inputs)
     }));
     match out {
         Ok(Ok(rep)) => match rep.output {

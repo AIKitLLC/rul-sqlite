@@ -141,8 +141,14 @@ and a row ID. Each nonempty group of 128 consecutive IDs retains the offset of
 the largest impact for that term. This trades memory and preparation time
 for lower repeated-query cost. No query results are cached.
 
-For queries with multiple matching terms, `bm25_add.rl` sums group maxima
-and candidate impacts in the same lexical term order, 1024 lanes per call.
+For multiple matching terms, `bm25_add4.rl` adds three columns to the
+accumulator per verified invocation. Remaining columns use `bm25_add.rl`.
+Both group maxima and document scores use the same left-to-right lexical
+order, 1024 lanes per call. For T matched terms, each block takes
+floor((T-1)/3) four-input calls plus (T-1) mod 3 two-input calls.
+A max-heap prioritizes groups by bound, then smaller group ID. Heap
+construction is linear in the number of candidate groups, with logarithmic
+cost for each group popped.
 The host visits up to eight groups at once, in descending upper-bound order.
 All impacts are positive, so summing maxima bounds every document's score.
 Once the highest remaining bound drops strictly below the current kth score

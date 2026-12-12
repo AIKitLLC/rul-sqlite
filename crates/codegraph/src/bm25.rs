@@ -1,7 +1,8 @@
 //! In-memory lexical retrieval over code documents. The host builds postings,
 //! gathers/scatters lanes and selects top-k. All score arithmetic lives in Rul.
 use rulite_rul::{assemble_rul, run_assembled_column, RulProgram};
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 const BLOCK: usize = 1024;
 const PROGRAM: &str = include_str!("../rul/bm25.rl");
 
@@ -111,6 +112,7 @@ pub struct FrozenBm25 {
     terms: HashMap<String, Impacts>,
     groups: usize,
     add: RulProgram,
+    add4: RulProgram,
 }
 
 struct Impacts {
@@ -193,23 +195,58 @@ impl Bm25Index {
         Ok(FrozenBm25 {
             terms,
             groups: self.lengths.len().div_ceil(GROUP),
+            add4: assemble_rul(
+                &include_str!("../rul/bm25_add4.rl").replace("__N__", &BLOCK.to_string()),
+            )?,
             add: assemble_rul(&ADD.replace("__N__", &BLOCK.to_string()))?,
         })
     }
 }
 
 impl FrozenBm25 {
-    fn sum(&self, left: &mut [f64], right: &[f64]) -> Result<(), String> {
-        debug_assert_eq!(left.len(), right.len());
-        debug_assert!(left.len().is_multiple_of(BLOCK));
-        for (a, b) in left.chunks_mut(BLOCK).zip(right.chunks(BLOCK)) {
-            let out = run_assembled_column(&self.add, &[a, b])?;
-            if out.len() != BLOCK {
-                return Err("unexpected BM25 sum length".into());
-            }
-            a.copy_from_slice(&out);
+    // Keep the accumulator in the first arena. Each full Add4 call
+    // replaces three verified Add calls without changing summation order.
+    fn accumulate(
+        &self,
+        lists: &[&Impacts],
+        size: usize,
+        mut fill: impl FnMut(&Impacts, &mut [f64]),
+    ) -> Result<Vec<f64>, String> {
+        debug_assert!(size.is_multiple_of(BLOCK));
+        let mut sum = vec![0.; size];
+        fill(lists[0], &mut sum);
+        if lists.len() == 1 {
+            return Ok(sum);
         }
-        Ok(())
+        let mut scratch = vec![0.; size * 3.min(lists.len() - 1)];
+        for batch in lists[1..].chunks(3) {
+            scratch.fill(0.);
+            for (list, col) in batch.iter().zip(scratch.chunks_mut(size)) {
+                fill(list, col);
+            }
+            for (i, col) in sum.chunks_mut(BLOCK).enumerate() {
+                let lane = |j: usize| {
+                    let start = j * size + i * BLOCK;
+                    &scratch[start..start + BLOCK]
+                };
+                if batch.len() == 3 {
+                    let out = run_assembled_column(&self.add4, &[col, lane(0), lane(1), lane(2)])?;
+                    if out.len() != BLOCK {
+                        return Err("unexpected BM25 sum length".into());
+                    }
+                    col.copy_from_slice(&out);
+                } else {
+                    for j in 0..batch.len() {
+                        let out = run_assembled_column(&self.add, &[col, lane(j)])?;
+                        if out.len() != BLOCK {
+                            return Err("unexpected BM25 sum length".into());
+                        }
+                        col.copy_from_slice(&out);
+                    }
+                }
+            }
+        }
+        Ok(sum)
     }
 
     /// Exact block-max search. Upper bounds and scores use the same Rul addition
@@ -228,40 +265,49 @@ impl FrozenBm25 {
             return Ok(vec![]);
         }
         let size = self.groups.next_multiple_of(BLOCK);
-        let mut bounds = vec![0.; size];
-        let mut order: Vec<_> = (0..self.groups).collect();
+        let mut candidates = Vec::with_capacity(self.groups);
         // For a one-batch corpus every row is visited anyway.
         if self.groups > BLOCK / GROUP {
-            let mut scratch = vec![0.; size];
-            for (i, list) in lists.iter().enumerate() {
-                let col = if i == 0 {
-                    &mut bounds
-                } else {
-                    scratch.fill(0.);
-                    &mut scratch
-                };
+            let bounds = self.accumulate(&lists, size, |list, col| {
                 for &offset in &list.maxima {
                     let pos = offset as usize;
                     col[list.rows[pos] as usize / GROUP] = list.values[pos];
                 }
-                if i != 0 {
-                    self.sum(&mut bounds, &scratch)?;
+            })?;
+            // Positive finite f64 values have the same order as their bit
+            // patterns. Prefer smaller group IDs for equal upper bounds.
+            for (id, &bound) in bounds[..self.groups].iter().enumerate() {
+                if bound > 0. {
+                    candidates.push((bound.to_bits(), Reverse(id)));
                 }
             }
-            order.retain(|&i| bounds[i] > 0.);
-            order.sort_unstable_by(|&a, &b| bounds[b].total_cmp(&bounds[a]).then(a.cmp(&b)));
+        } else {
+            candidates.extend((0..self.groups).map(|id| (f64::INFINITY.to_bits(), Reverse(id))));
         }
         let mut hits: Vec<(u32, f64)> = Vec::new();
         let cmp = |a: &(u32, f64), b: &(u32, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
         let mut threshold = 0.;
         // Score up to eight promising groups per verified Rul invocation.
-        for batch in order.chunks(BLOCK / GROUP) {
-            if bounds[batch[0]] < threshold {
+        // Linear heap construction. Only order the groups actually scored.
+        let mut frontier = BinaryHeap::from(candidates);
+        let mut ids = [0usize; BLOCK / GROUP];
+        loop {
+            let mut len = 0;
+            for id in &mut ids {
+                let Some((bits, Reverse(group))) = frontier.pop() else {
+                    break;
+                };
+                if f64::from_bits(bits) < threshold {
+                    break;
+                }
+                *id = group;
+                len += 1;
+            }
+            if len == 0 {
                 break;
             }
-            let mut scores = [0.; BLOCK];
-            for (i, list) in lists.iter().enumerate() {
-                let mut col = [0.; BLOCK];
+            let batch = &ids[..len];
+            let scores = self.accumulate(&lists, BLOCK, |list, col| {
                 for (slot, &group) in batch.iter().enumerate() {
                     let start = group * GROUP;
                     let pos = list.rows.partition_point(|&row| (row as usize) < start);
@@ -273,12 +319,7 @@ impl FrozenBm25 {
                         col[slot * GROUP + lane] = score;
                     }
                 }
-                if i == 0 {
-                    scores = col;
-                } else {
-                    self.sum(&mut scores, &col)?;
-                }
-            }
+            })?;
             for (&group, lanes) in batch.iter().zip(scores.chunks(GROUP)) {
                 for (lane, &score) in lanes.iter().enumerate() {
                     if score > 0. && score >= threshold {
@@ -413,6 +454,34 @@ mod tests {
                     "{q} k={k}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ordered_additions_match_mutable_across_arities() {
+        let mut index = Bm25Index::new().unwrap();
+        let terms: Vec<_> = (0..16).map(|i| format!("term{i:02}")).collect();
+        for row in 0..BLOCK + 17 {
+            let mut text = String::new();
+            for (i, term) in terms.iter().enumerate() {
+                for _ in 0..(row + i) % (i + 2) {
+                    text.push_str(term);
+                    text.push(' ');
+                }
+            }
+            index.push("", &text).unwrap();
+        }
+        let cases: Vec<_> = (1..=16)
+            .map(|n| {
+                let q = terms[..n].join(" ");
+                let hits = index.search(&q, usize::MAX).unwrap();
+                (q, hits)
+            })
+            .collect();
+        let frozen = index.freeze().unwrap();
+        for (q, hits) in cases {
+            assert_eq!(frozen.search(&q, usize::MAX).unwrap(), hits);
+            assert_eq!(frozen.search(&q, 10).unwrap(), hits[..10]);
         }
     }
 
