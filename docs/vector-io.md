@@ -41,3 +41,13 @@ under Python 3.11 or newer from a scratch directory. It uses macOS
 RUSTFLAGS="-C target-cpu=native" cargo build --locked --release -p rulite-store --example vector_io
 python3 /path/to/docs/checks/vector_io.py /path/to/old/vector_io /path/to/new/vector_io 65536
 ```
+
+## Product check at 1,000,000 × 768
+
+The [vector snapshot workflow](../.github/workflows/vector-snapshot.yml)
+runs the raw frame oracle, product ingest and reopened search in separate
+processes. It compares top ten row IDs and exact distance bits with and
+without the Rul metadata filter. The artifact includes the runner,
+reference, query timings, vector file hash and per-process memory reports.
+The reopen process includes searches. Its peak RSS covers both operations.
+This check gates correctness. It does not enforce hardware-dependent times.
