@@ -116,10 +116,113 @@ pub struct FrozenBm25 {
 }
 
 struct Impacts {
-    rows: Vec<u32>,
-    values: Vec<f64>,
-    // One posting offset per nonempty group, pointing at its maximum impact.
-    maxima: Vec<u32>,
+    values: Box<[f64]>,
+    rows: Layout,
+}
+
+// One row per document at most, so both the lane and the relative
+// position of a maximum within a group always fit in seven bits.
+const _: () = assert!(GROUP <= 128);
+enum Layout {
+    Sparse(Box<[u32]>),
+    Grouped {
+        lanes: Box<[u8]>,
+        starts: Box<[u32]>,
+        peaks: Box<[u8]>,
+    },
+}
+
+impl Impacts {
+    fn build(list: &[(u32, u32)], scores: &[f64], groups: usize) -> Result<Self, String> {
+        if scores.iter().any(|s| !s.is_finite() || *s <= 0.) {
+            return Err("invalid BM25 score".into());
+        }
+        // Grouped rows cost one byte each plus five per group and a u32 sentinel.
+        // Require at least two postings per group on average before switching.
+        let rows = if list.len() <= 2 * groups || list.len() > u32::MAX as usize {
+            Layout::Sparse(list.iter().map(|p| p.0).collect())
+        } else {
+            let mut starts = Vec::with_capacity(groups + 1);
+            let mut peaks = vec![0u8; groups];
+            let mut lanes = Vec::with_capacity(list.len());
+            for (i, &(row, _)) in list.iter().enumerate() {
+                let group = row as usize / GROUP;
+                while starts.len() <= group {
+                    starts.push(i as u32);
+                }
+                let start = starts[group] as usize;
+                if scores[i] > scores[start + peaks[group] as usize] {
+                    peaks[group] = (i - start) as u8;
+                }
+                lanes.push((row as usize % GROUP) as u8);
+            }
+            starts.resize(groups + 1, list.len() as u32);
+            Layout::Grouped {
+                lanes: lanes.into_boxed_slice(),
+                starts: starts.into_boxed_slice(),
+                peaks: peaks.into_boxed_slice(),
+            }
+        };
+        Ok(Self {
+            rows,
+            values: scores.into(),
+        })
+    }
+
+    fn bounds(&self, col: &mut [f64]) {
+        match &self.rows {
+            Layout::Sparse(rows) => {
+                for (&row, &value) in rows.iter().zip(&self.values) {
+                    let slot = &mut col[row as usize / GROUP];
+                    *slot = slot.max(value);
+                }
+            }
+            Layout::Grouped { starts, peaks, .. } => {
+                for (group, &peak) in peaks.iter().enumerate() {
+                    if starts[group] != starts[group + 1] {
+                        col[group] = self.values[starts[group] as usize + peak as usize];
+                    }
+                }
+            }
+        }
+    }
+
+    fn gather(&self, batch: &[usize], col: &mut [f64]) {
+        for (&group, block) in batch.iter().zip(col.chunks_mut(GROUP)) {
+            match &self.rows {
+                Layout::Sparse(rows) => {
+                    let start = group * GROUP;
+                    let pos = rows.partition_point(|&row| (row as usize) < start);
+                    for (&row, &score) in rows[pos..].iter().zip(&self.values[pos..]) {
+                        let lane = row as usize - start;
+                        if lane >= GROUP {
+                            break;
+                        }
+                        block[lane] = score;
+                    }
+                }
+                Layout::Grouped { lanes, starts, .. } => {
+                    let range = starts[group] as usize..starts[group + 1] as usize;
+                    for (&lane, &score) in lanes[range.clone()].iter().zip(&self.values[range]) {
+                        block[lane as usize] = score;
+                    }
+                }
+            }
+        }
+    }
+
+    fn payload_bytes(&self) -> usize {
+        use std::mem::size_of_val;
+        size_of_val(&*self.values)
+            + match &self.rows {
+                Layout::Sparse(rows) => size_of_val(&**rows),
+                Layout::Grouped {
+                    lanes,
+                    starts,
+                    peaks,
+                } => lanes.len() + size_of_val(&**starts) + peaks.len(),
+            }
+    }
 }
 
 impl Bm25Index {
@@ -161,35 +264,14 @@ impl Bm25Index {
                 }
                 impacts.extend_from_slice(&out[..len]);
             }
-            let mut scores = impacts.into_iter();
+            let mut scores = impacts.as_slice();
             for (term, list) in batch {
-                let mut rows = Vec::with_capacity(list.len());
-                let mut values = Vec::with_capacity(list.len());
-                let mut maxima: Vec<u32> = Vec::new();
-                for ((row, _), score) in list.into_iter().zip(&mut scores) {
-                    if !score.is_finite() || score <= 0. {
-                        return Err("invalid BM25 score".into());
-                    }
-                    let offset = rows.len() as u32;
-                    match maxima.last_mut() {
-                        Some(i) if rows[*i as usize] / GROUP as u32 == row / GROUP as u32 => {
-                            if score > values[*i as usize] {
-                                *i = offset;
-                            }
-                        }
-                        _ => maxima.push(offset),
-                    }
-                    rows.push(row);
-                    values.push(score);
-                }
+                let (current, rest) = scores.split_at(list.len());
                 terms.insert(
                     term,
-                    Impacts {
-                        rows,
-                        values,
-                        maxima,
-                    },
+                    Impacts::build(&list, current, self.lengths.len().div_ceil(GROUP))?,
                 );
+                scores = rest;
             }
         }
         Ok(FrozenBm25 {
@@ -203,7 +285,17 @@ impl Bm25Index {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ADD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl FrozenBm25 {
+    /// Retained posting arrays only. Excludes vocabulary, map, programs and allocator overhead.
+    pub fn posting_bytes(&self) -> usize {
+        self.terms.values().map(Impacts::payload_bytes).sum()
+    }
+
     // Keep the accumulator in the first arena. Each full Add4 call
     // replaces three verified Add calls without changing summation order.
     fn accumulate(
@@ -230,6 +322,8 @@ impl FrozenBm25 {
                     &scratch[start..start + BLOCK]
                 };
                 if batch.len() == 3 {
+                    #[cfg(test)]
+                    ADD_CALLS.set(ADD_CALLS.get() + 1);
                     let out = run_assembled_column(&self.add4, &[col, lane(0), lane(1), lane(2)])?;
                     if out.len() != BLOCK {
                         return Err("unexpected BM25 sum length".into());
@@ -237,6 +331,8 @@ impl FrozenBm25 {
                     col.copy_from_slice(&out);
                 } else {
                     for j in 0..batch.len() {
+                        #[cfg(test)]
+                        ADD_CALLS.set(ADD_CALLS.get() + 1);
                         let out = run_assembled_column(&self.add, &[col, lane(j)])?;
                         if out.len() != BLOCK {
                             return Err("unexpected BM25 sum length".into());
@@ -268,12 +364,7 @@ impl FrozenBm25 {
         let mut candidates = Vec::with_capacity(self.groups);
         // For a one-batch corpus every row is visited anyway.
         if self.groups > BLOCK / GROUP {
-            let bounds = self.accumulate(&lists, size, |list, col| {
-                for &offset in &list.maxima {
-                    let pos = offset as usize;
-                    col[list.rows[pos] as usize / GROUP] = list.values[pos];
-                }
-            })?;
+            let bounds = self.accumulate(&lists, size, Impacts::bounds)?;
             // Positive finite f64 values have the same order as their bit
             // patterns. Prefer smaller group IDs for equal upper bounds.
             for (id, &bound) in bounds[..self.groups].iter().enumerate() {
@@ -307,19 +398,7 @@ impl FrozenBm25 {
                 break;
             }
             let batch = &ids[..len];
-            let scores = self.accumulate(&lists, BLOCK, |list, col| {
-                for (slot, &group) in batch.iter().enumerate() {
-                    let start = group * GROUP;
-                    let pos = list.rows.partition_point(|&row| (row as usize) < start);
-                    for (&row, &score) in list.rows[pos..].iter().zip(&list.values[pos..]) {
-                        let lane = row as usize - start;
-                        if lane >= GROUP {
-                            break;
-                        }
-                        col[slot * GROUP + lane] = score;
-                    }
-                }
-            })?;
+            let scores = self.accumulate(&lists, BLOCK, |list, col| list.gather(batch, col))?;
             for (&group, lanes) in batch.iter().zip(scores.chunks(GROUP)) {
                 for (lane, &score) in lanes.iter().enumerate() {
                     if score > 0. && score >= threshold {
@@ -526,5 +605,62 @@ mod tests {
             index.freeze().unwrap().search("foo bar", 1).unwrap(),
             reference
         );
+    }
+
+    #[test]
+    fn gate_posting_bytes_and_verified_work() {
+        // Top ten occur in the first group. The other groups must be pruned.
+        let mut index = Bm25Index::new().unwrap();
+        let n = 16 * BLOCK;
+        for i in 0..n {
+            index
+                .push(
+                    "",
+                    if i < 10 {
+                        "alpha beta gamma delta"
+                    } else {
+                        "alpha beta gamma delta pad pad pad pad"
+                    },
+                )
+                .unwrap();
+        }
+        let query = "alpha beta gamma delta";
+        let expected = index.search(query, 10).unwrap();
+        let frozen = index.freeze().unwrap();
+        // At most ten retained bytes per dense posting including group metadata.
+        assert!(frozen.posting_bytes() <= 10 * (5 * n - 10));
+        ADD_CALLS.set(0);
+        assert_eq!(frozen.search(query, 10).unwrap(), expected);
+        // One four-input Rul call for bounds, one for the winning batch.
+        assert_eq!(ADD_CALLS.get(), 2);
+        ADD_CALLS.set(0);
+        assert!(frozen.search("absent", 10).unwrap().is_empty());
+        assert_eq!(ADD_CALLS.get(), 0);
+    }
+
+    #[test]
+    fn gate_sparse_dense_boundary_and_empty_groups() {
+        let groups = 12;
+        for count in [1, 2 * groups, 2 * groups + 1, GROUP, GROUP + 1] {
+            // Empty first, middle and trailing groups, peak at lane 127.
+            let rows: Vec<_> = (0..count)
+                .map(|i| ((i + GROUP + if i >= GROUP { GROUP } else { 0 }) as u32, 1))
+                .collect();
+            let scores: Vec<_> = (1..=count).map(|i| i as f64).collect();
+            let impacts = Impacts::build(&rows, &scores, groups).unwrap();
+            assert!(impacts.payload_bytes() <= 12 * count);
+            let mut bounds = vec![0.; groups];
+            impacts.bounds(&mut bounds);
+            let mut actual = vec![0.; groups * GROUP];
+            impacts.gather(&(0..groups).collect::<Vec<_>>(), &mut actual);
+            let mut expected = vec![0.; actual.len()];
+            for ((row, _), score) in rows.into_iter().zip(scores) {
+                expected[row as usize] = score;
+            }
+            assert_eq!(actual, expected);
+            for (bound, block) in bounds.iter().zip(expected.chunks(GROUP)) {
+                assert_eq!(*bound, block.iter().copied().fold(0., f64::max));
+            }
+        }
     }
 }

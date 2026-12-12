@@ -136,10 +136,20 @@ cargo run --locked --release -p rulite-codegraph --example bm25 -- --freeze crat
 
 The example reports preparation time on stderr separately from ingestion.
 Freezing runs `bm25.rl` with zero prior scores and a per-lane document
-frequency. It packs short lists together. Each posting retains an f64 impact
-and a row ID. Each nonempty group of 128 consecutive IDs retains the offset of
-the largest impact for that term. This trades memory and preparation time
-for lower repeated-query cost. No query results are cached.
+frequency. It packs short lists together. All impacts stay in f64. Terms with at most
+two postings per group on average store u32 row IDs and compute group
+maxima during search. Denser lists store a byte per row within its group
+of 128 documents, a u32 offset and a byte for the maximum's local position
+per group, plus a final u32 offset. Lists exceeding u32 offsets use row IDs.
+No query results are cached.
+
+The example prints `posting_bytes()` for retained posting arrays only.
+Measure peak RSS separately to include ingestion, temporary buffers,
+the vocabulary and runtime. The BM25 unit tests gate exact results,
+payload size and verified sum calls on fixed fixtures. The dense four-term
+fixture allows ten bytes per posting and requires two calls, one for bounds
+and one for the winning batch. These limits apply to that fixture only.
+Timing comparisons belong in paired release runs on the same machine.
 
 For multiple matching terms, `bm25_add4.rl` adds three columns to the
 accumulator per verified invocation. Remaining columns use `bm25_add.rl`.
