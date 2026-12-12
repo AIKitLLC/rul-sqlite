@@ -79,6 +79,7 @@ jobs:
           cargo run --locked --release --bin range_pairs > ranges.json
           cargo run --locked --release --bin point_pairs > points.json
           cargo build --locked --release --bin rss_probe
+          timeout 120s cargo run --locked --release -p rulite-store --example readers -- "$RUNNER_TEMP/readers" 4 3 4000 > readers.json
           python3 scripts/bench_compare/test_rss.py
           python3 scripts/bench_compare/rss.py target/release/rss_probe --pairs 2 > rss.json
           cargo run --locked --release -p rulite-codegraph --example scale_bench > graph.log
@@ -92,6 +93,7 @@ jobs:
             ranges.json
             points.json
             rss.json
+            readers.json
             graph.log
             recall.tsv
           if-no-files-found: error

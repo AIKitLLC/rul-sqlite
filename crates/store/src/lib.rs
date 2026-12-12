@@ -230,7 +230,34 @@ impl AggState {
             (AggSpec::GroupBy { key_col, value_col }, AggState::GroupBy(groups)) => {
                 let keys = columns[*key_col].as_f64();
                 let vals = columns[*value_col].as_f64();
-                for i in start..keys.len() {
+                // Large categorical batches avoid a hash lookup per row.
+                // Seed each touched slot from the existing state to preserve
+                // the exact order of floating-point additions across commits.
+                let mut i = start;
+                if keys.len().saturating_sub(start) >= 128 {
+                    let mut slots = [None; 16];
+                    while i < keys.len() {
+                        let key = keys[i];
+                        let k = key as usize;
+                        // Bit identity matters for -0.0, NaNs and fractional keys.
+                        if k >= slots.len() || (k as f64).to_bits() != key.to_bits() {
+                            break;
+                        }
+                        let e = slots[k].get_or_insert_with(|| {
+                            groups.get(&key.to_bits()).copied().unwrap_or((0, 0.0))
+                        });
+                        e.0 += 1;
+                        e.1 += vals[i];
+                        i += 1;
+                    }
+                    for (k, entry) in slots.into_iter().enumerate() {
+                        if let Some(e) = entry {
+                            groups.insert((k as f64).to_bits(), e);
+                        }
+                    }
+                }
+                // Resume at the first non-dense key without reprocessing rows.
+                for i in i..keys.len() {
                     let e = groups.entry(keys[i].to_bits()).or_insert((0, 0.0));
                     e.0 += 1;
                     e.1 += vals[i];
@@ -558,11 +585,14 @@ fn col_checksum(col: &Column) -> u64 {
 // Store
 // ---------------------------------------------------------------------------
 
+// Pin a whole published epoch with one reference count, even for wide catalogs.
+type PublishedTables = Arc<BTreeMap<u64, Arc<TableData>>>;
+
 struct State {
     epoch: u64,
-    tables: BTreeMap<u64, Arc<TableData>>,
+    tables: PublishedTables,
     /// epoch -> tables snapshot, for pinned-epoch readers (session).
-    history: BTreeMap<u64, BTreeMap<u64, Arc<TableData>>>,
+    history: BTreeMap<u64, PublishedTables>,
     /// Per-table manifest metadata for the files the current epoch
     /// references (unchanged tables keep their original epoch files).
     metas: BTreeMap<u64, TableMeta>,
@@ -990,6 +1020,7 @@ impl Store {
             .keys()
             .map(|&id| (id, Arc::new(Mutex::new(()))))
             .collect();
+        let tables = Arc::new(tables);
         let mut history = BTreeMap::new();
         history.insert(epoch, tables.clone());
         Ok(Store {
@@ -1273,7 +1304,8 @@ impl Store {
         // The FK check and publication share the same immutable tables.
         // Cloning TableData here would duplicate every column until commit.
         let news: Vec<_> = news.into_iter().map(Arc::new).collect();
-        let mut post: BTreeMap<u64, Arc<TableData>> = self.state.read().unwrap().tables.clone();
+        let mut post: BTreeMap<u64, Arc<TableData>> =
+            self.state.read().unwrap().tables.as_ref().clone();
         for t in &news {
             post.insert(t.id, Arc::clone(t));
         }
@@ -1397,7 +1429,7 @@ impl Store {
         crash_gate::checkpoint(&self.dir, "synced");
         // Publish: swap all tables, then bump epoch + record history.
         let mut st = self.state.write().unwrap();
-        st.tables = post;
+        st.tables = Arc::new(post);
         st.epoch = new_epoch;
         st.metas = all_map;
         let snap = st.tables.clone();
@@ -1614,7 +1646,7 @@ fn build_filter(cur: &TableData, preds: &Predicates, keep_matches: bool) -> Resu
 #[derive(Clone)]
 pub struct Reader {
     epoch: u64,
-    tables: BTreeMap<u64, Arc<TableData>>,
+    tables: PublishedTables,
 }
 impl Reader {
     pub fn epoch(&self) -> u64 {
