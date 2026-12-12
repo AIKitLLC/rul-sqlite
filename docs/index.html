@@ -172,6 +172,7 @@ calls after three warmups. Every measured result must match the integer referenc
 counts and sums for all 16 groups. Hover over a cell for the individual samples.</p>
 <p id="measured" class="status" aria-live="polite">Loading recorded samples…</p>
 <div class="scroll" id="native-table"></div>
+<p class="note">Vs best divides the fastest competing native median by the rul-sqlite median for each query. Above 1× favors rul-sqlite. Below 1× favors the named competitor.</p>
 <p class="cap">Q1 counts rows and sums amounts. Q2 applies amount &gt; 9900. Q3 covers IDs
 [500000, 501000). Q4 looks up 15 different keys, one per sample. Q5 groups by category.
 Q3 and Q4 include substantial API overhead. Shorter times are better.</p>

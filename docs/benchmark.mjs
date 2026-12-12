@@ -5,7 +5,16 @@ const $ = selector => document.querySelector(selector);
 const names = ["rul-sqlite", "SQLite", "DuckDB memory t1", "DuckDB memory t4",
   "DuckDB Parquet t1", "DuckDB Parquet t4", "Polars Parquet t1", "Polars Parquet t4", "WASM (Node.js)"];
 
-function table(dataset) {
+const median = values => [...values].sort((a,b) => a-b)[7];
+
+export function vsBest(native, query) {
+  const rivals = Object.entries(native).filter(([name]) => name !== "rul-sqlite");
+  const best = Math.min(...rivals.map(([, samples]) => median(samples[query])));
+  const winners = rivals.filter(([, samples]) => median(samples[query]) === best);
+  return {ratio: best / median(native["rul-sqlite"][query]), names: winners.map(([name]) => name)};
+}
+
+function table(dataset, compare = false) {
   const table = document.createElement("table");
   const head = table.createTHead().insertRow();
   for (const label of ["Execution", ...labels]) {
@@ -19,12 +28,30 @@ function table(dataset) {
     row.insertCell().textContent = name;
     for (let i = 1; i <= 5; i++) {
       const values = samples["Q"+i];
-      const ns = [...values].sort((a,b) => a-b)[7];
+      const ns = median(values);
       const cell = row.insertCell();
       cell.className = "num";
       cell.textContent = ns === 0 ? "Below timer resolution" :
         ns < 1000 ? ns.toFixed(1)+" ns" : ns < 1e6 ? (ns/1e3).toFixed(2)+" µs" : (ns/1e6).toFixed(3)+" ms";
       cell.title = "Samples in ns: " + values.join(", ");
+    }
+  }
+  if (compare) {
+    const row = table.createTFoot().insertRow();
+    const label = document.createElement("th");
+    label.scope = "row";
+    label.textContent = "rul-sqlite vs best";
+    row.append(label);
+    for (let i = 1; i <= labels.length; i++) {
+      const {ratio, names} = vsBest(dataset, "Q"+i);
+      const cell = row.insertCell();
+      cell.className = "num";
+      const value = document.createElement("strong");
+      value.textContent = (ratio === 1 ? "1.00" : ratio.toFixed(2) === "1.00" ?
+        (ratio > 1 ? ">1.00" : "<1.00") : ratio.toFixed(2) === "0.00" ? "<0.01" : ratio.toFixed(2)) + "×";
+      const rival = document.createElement("small");
+      rival.textContent = names.join(" / ");
+      cell.append(value, document.createElement("br"), rival);
     }
   }
   return table;
@@ -55,7 +82,7 @@ export async function showMeasurements() {
       source.textContent = data.revision.slice(0, 8);
       $("#measured").append(" · Source ", source);
     }
-    $("#native-table").replaceChildren(table(native));
+    $("#native-table").replaceChildren(table(native, true));
     $("#wasm-version").textContent = "Recorded with Node.js "+v.Node+" on the same machine. Module SHA-256 "+data.wasmSHA256;
     $("#node-table").replaceChildren(table(wasm));
     return data;
