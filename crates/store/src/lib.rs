@@ -96,7 +96,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use rulite_columns::codec::{CodecId, CompressedColumn, Tile, TILE};
+use rulite_columns::codec::{try_decode_tile, CodecId, CompressedColumn, TILE};
 use rulite_columns::{Dictionary, TextColumn, VectorColumn};
 use rulite_frames::Pred;
 use rulite_kernels::HyperLogLog;
@@ -314,8 +314,10 @@ impl AggState {
                 if bytes.len() < 9 {
                     return Err(corrupt("groupby length"));
                 }
-                let n = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
-                if bytes.len() != 9 + n * 24 {
+                let n = (bytes.len() - 9) / 24;
+                if u64::from_le_bytes(bytes[1..9].try_into().unwrap()) != n as u64
+                    || bytes.len() != 9 + n * 24
+                {
                     return Err(corrupt("groupby length"));
                 }
                 let mut groups = HashMap::with_capacity(n);
@@ -615,13 +617,19 @@ fn read_ccol(bytes: &[u8]) -> Result<Vec<f64>> {
     if bytes.len() < 21 || &bytes[0..5] != b"RULC1" {
         return Err(StoreError::Corrupt("bad ccol header".into()));
     }
-    let rows = u64::from_le_bytes(bytes[5..13].try_into().unwrap()) as usize;
+    let rows = usize::try_from(u64::from_le_bytes(bytes[5..13].try_into().unwrap()))
+        .map_err(|_| StoreError::Corrupt("row count overflow".into()))?;
     let tile_size = u32::from_le_bytes(bytes[13..17].try_into().unwrap()) as usize;
     let n_tiles = u32::from_le_bytes(bytes[17..21].try_into().unwrap()) as usize;
-    if tile_size == 0 || n_tiles != rows.div_ceil(tile_size) {
+    if tile_size == 0
+        || tile_size > TILE
+        || n_tiles != rows.div_ceil(tile_size)
+        || n_tiles > (bytes.len() - 21) / 5
+    {
         return Err(StoreError::Corrupt("ccol tile count mismatch".into()));
     }
-    let mut tiles = Vec::with_capacity(n_tiles);
+    let mut values = Vec::new();
+    let mut scratch = Vec::new();
     let mut off = 21;
     let mut remaining = rows;
     for _ in 0..n_tiles {
@@ -632,19 +640,20 @@ fn read_ccol(bytes: &[u8]) -> Result<Vec<f64>> {
             .ok_or_else(|| StoreError::Corrupt("ccol bad codec id".into()))?;
         let plen = u32::from_le_bytes(bytes[off + 1..off + 5].try_into().unwrap()) as usize;
         off += 5;
-        if off + plen > bytes.len() {
+        if plen > bytes.len() - off {
             return Err(StoreError::Corrupt("ccol truncated tile payload".into()));
         }
         let len = remaining.min(tile_size);
-        tiles.push(Tile {
-            codec,
-            data: bytes[off..off + plen].to_vec(),
-            len,
-        });
+        try_decode_tile(codec, &bytes[off..off + plen], len, &mut scratch)
+            .ok_or_else(|| StoreError::Corrupt("invalid ccol tile".into()))?;
+        values.extend_from_slice(&scratch);
         off += plen;
         remaining -= len;
     }
-    Ok(CompressedColumn { tiles, len: rows }.decode_all())
+    if off != bytes.len() {
+        return Err(StoreError::Corrupt("trailing ccol bytes".into()));
+    }
+    Ok(values)
 }
 
 /// F2 vector-column file format (`.vec`): `"RULV1"` magic (5 B) +
@@ -666,14 +675,19 @@ fn read_vec(bytes: &[u8], expect_dim: u32) -> Result<VectorColumn> {
     if bytes.len() < 17 || &bytes[0..5] != b"RULV1" {
         return Err(StoreError::Corrupt("bad vec header".into()));
     }
-    let rows = u64::from_le_bytes(bytes[5..13].try_into().unwrap()) as usize;
+    let rows = usize::try_from(u64::from_le_bytes(bytes[5..13].try_into().unwrap()))
+        .map_err(|_| StoreError::Corrupt("row count overflow".into()))?;
     let dim = u32::from_le_bytes(bytes[13..17].try_into().unwrap());
     if dim != expect_dim || dim == 0 {
         return Err(StoreError::Corrupt(format!(
             "vec dim {dim} != manifest dim {expect_dim}"
         )));
     }
-    if bytes.len() != 17 + rows * dim as usize * 4 {
+    if rows
+        .checked_mul(dim as usize)
+        .and_then(|n| n.checked_mul(4))
+        != Some(bytes.len() - 17)
+    {
         return Err(StoreError::Corrupt("vec file length mismatch".into()));
     }
     let mut data = Vec::with_capacity(rows * dim as usize);
@@ -743,13 +757,18 @@ fn read_dict(bytes: &[u8]) -> Result<Dictionary> {
         }
         let len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
         off += 4;
-        if off + len > bytes.len() {
+        if len > bytes.len() - off {
             return Err(StoreError::Corrupt("dict string truncated".into()));
         }
         let s = std::str::from_utf8(&bytes[off..off + len])
             .map_err(|_| StoreError::Corrupt("dict not utf8".into()))?;
         d.intern(s);
         off += len;
+    }
+    if off != bytes.len() || d.len() != n {
+        return Err(StoreError::Corrupt(
+            "duplicate entry or trailing dict bytes".into(),
+        ));
     }
     Ok(d)
 }
@@ -836,6 +855,13 @@ impl Store {
                                         StoreError::Corrupt("text col without dict".into())
                                     })?;
                                     let dict = read_dict(&std::fs::read(dir.join(df))?)?;
+                                    if vals.iter().any(|&v| {
+                                        v < 0. || v.fract() != 0. || v >= dict.len() as f64
+                                    }) {
+                                        return Err(StoreError::Corrupt(
+                                            "invalid dictionary code".into(),
+                                        ));
+                                    }
                                     Column::Text(TextColumn { dict, codes: vals })
                                 }
                                 ColKind::Vector(_) => unreachable!("vector handled above"),
@@ -1798,4 +1824,27 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
         epoch: epoch.ok_or_else(|| StoreError::Corrupt("no epoch".into()))?,
         tables: tables.into_values().collect(),
     })
+}
+
+#[test]
+fn quality_dictionary_integrity() {
+    let mut d = Dictionary::new();
+    d.intern("Việt");
+    d.intern("");
+    let mut bytes = dict_bytes(&d);
+    assert_eq!(read_dict(&bytes).unwrap().values(), d.values());
+    bytes.push(0);
+    assert!(read_dict(&bytes).is_err());
+    let mut duplicate = 2u32.to_le_bytes().to_vec();
+    duplicate.extend_from_slice(&[0; 8]);
+    assert!(read_dict(&duplicate).is_err());
+}
+#[test]
+fn quality_snapshot_integrity() {
+    let mut bytes = ccol_bytes(&[1., 2., 3.]);
+    bytes.push(0);
+    assert!(read_ccol(&bytes).is_err());
+    bytes.truncate(26);
+    bytes[22..26].copy_from_slice(&0u32.to_le_bytes());
+    assert!(read_ccol(&bytes).is_err());
 }

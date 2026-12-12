@@ -128,7 +128,8 @@ impl HyperLogLog {
 
     /// Rebuild a sketch from [`HyperLogLog::to_bytes`] output.
     pub fn from_bytes(bytes: &[u8]) -> Option<HyperLogLog> {
-        if bytes.len() != HLL_REGISTERS {
+        if bytes.len() != HLL_REGISTERS || bytes.iter().any(|&r| u32::from(r) > 65 - HLL_PRECISION)
+        {
             return None;
         }
         Some(HyperLogLog {
@@ -494,18 +495,26 @@ impl QuantileSketch {
             return None;
         }
         let n = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
-        let k = u64::from_le_bytes(bytes[8..16].try_into().ok()?) as usize;
-        if bytes.len() != TDIGEST_HEADER_BYTES + k * TDIGEST_CENTROID_BYTES
-            || k > TDIGEST_MAX_CENTROIDS
+        let k = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().ok()?)).ok()?;
+        if k > TDIGEST_MAX_CENTROIDS
+            || bytes.len() != TDIGEST_HEADER_BYTES + k * TDIGEST_CENTROID_BYTES
         {
             return None;
         }
+        let mut total = 0u64;
         let mut centroids = Vec::with_capacity(k);
         for i in 0..k {
             let off = TDIGEST_HEADER_BYTES + i * TDIGEST_CENTROID_BYTES;
             let mean = f64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
             let count = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().ok()?);
+            if count == 0 {
+                return None;
+            }
+            total = total.checked_add(count)?;
             centroids.push(Centroid { mean, count });
+        }
+        if total != n {
+            return None;
         }
         Some(QuantileSketch {
             centroids,
