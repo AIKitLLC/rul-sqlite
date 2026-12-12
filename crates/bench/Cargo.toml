@@ -12,3 +12,6 @@ rulite-index = { path = "../index" }
 rulite-kernels = { path = "../kernels" }
 rulite-store = { path = "../store" }
 rusqlite = { workspace = true }
+
+[dev-dependencies]
+rulite-interchange = { path = "../interchange" }

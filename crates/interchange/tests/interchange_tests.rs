@@ -300,3 +300,63 @@ fn parquet_fixture_aggregate_exact_and_export_round_trip() {
     let _ = std::fs::remove_dir_all(&dir0);
     let _ = std::fs::remove_dir_all(&dir1);
 }
+
+#[test]
+fn file_parquet_crosses_batch_boundary_and_rejects_corruption() {
+    use rulite_interchange::import_parquet_file;
+    use std::fs::File;
+    let dir = tmpdir("pq-file");
+    let path = dir.join("input.parquet");
+    let src = Store::open(&dir.join("src")).unwrap();
+    fill_events(&src, 65537);
+    let table = src.reader().table(1).unwrap();
+    export_parquet(&table, File::create(&path).unwrap()).unwrap();
+    let dst = Store::open(&dir.join("dst")).unwrap();
+    let before = dst.reader();
+    let epoch = import_parquet_file(&dst, 1, "events", File::open(&path).unwrap()).unwrap();
+    assert_eq!(epoch, before.epoch() + 1);
+    assert_eq!(dst.epoch(), epoch);
+    assert!(before.table(1).is_none());
+    assert!(import_parquet_file(&dst, 1, "events", File::open(&path).unwrap()).is_err());
+    assert_eq!(dst.reader().table(1).unwrap().checksum(), table.checksum());
+    std::fs::write(&path, b"PAR1").unwrap();
+    assert!(import_parquet_file(&dst, 2, "bad", File::open(&path).unwrap()).is_err());
+    assert!(dst.reader().table(2).is_none());
+    assert!(dst
+        .create_table_with_batch(2, "bad", events_defs(), vec![])
+        .is_err());
+    assert_eq!(dst.epoch(), epoch);
+    drop(dst);
+    let reopened = Store::open(&dir.join("dst")).unwrap();
+    assert_eq!(
+        reopened.reader().table(1).unwrap().checksum(),
+        table.checksum()
+    );
+    assert!(reopened.reader().table(2).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn parquet_nulls_require_explicit_normalization() {
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use parquet::arrow::ArrowWriter;
+    use std::sync::Arc;
+    let dir = tmpdir("pq-null");
+    let store = Store::open(&dir).unwrap();
+    let epoch = store.epoch();
+    for column in [
+        Arc::new(Int64Array::from(vec![Some(7), None])) as arrow_array::ArrayRef,
+        Arc::new(StringArray::from(vec![None, Some("name")])),
+    ] {
+        let batch = RecordBatch::try_from_iter([("value", column)]).unwrap();
+        let mut data = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut data, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let err = import_parquet(&store, 1, "events", Cursor::new(data)).unwrap_err();
+        assert!(err.to_string().contains("null values unsupported"));
+        assert_eq!(store.epoch(), epoch);
+        assert!(store.reader().table(1).is_none());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

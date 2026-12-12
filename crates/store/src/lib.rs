@@ -1059,6 +1059,30 @@ impl Store {
         defs: Vec<ColumnDef>,
         fks: Vec<ForeignKey>,
     ) -> Result<u64> {
+        self.create_table_inner(id, name, defs, fks, None)
+    }
+
+    /// Validate a new table and its initial rows before publishing either.
+    /// A failed validation leaves the table ID free. A successful import
+    /// publishes exactly one epoch through the normal durable commit path.
+    pub fn create_table_with_batch(
+        &self,
+        id: u64,
+        name: &str,
+        defs: Vec<ColumnDef>,
+        batch: Vec<ColumnBatch>,
+    ) -> Result<u64> {
+        self.create_table_inner(id, name, defs, vec![], Some(batch))
+    }
+
+    fn create_table_inner(
+        &self,
+        id: u64,
+        name: &str,
+        defs: Vec<ColumnDef>,
+        fks: Vec<ForeignKey>,
+        initial: Option<Vec<ColumnBatch>>,
+    ) -> Result<u64> {
         let _ddl = self.ddl_lock.lock().unwrap();
         if !valid_name(name) || defs.iter().any(|d| !valid_name(&d.name)) {
             return Err(StoreError::Schema("names must be [A-Za-z0-9_-]+".into()));
@@ -1090,6 +1114,10 @@ impl Store {
             fks,
             columns,
             aggs: Vec::new(),
+        };
+        let td = match initial {
+            Some(batch) => build_append(&td, batch)?,
+            None => td,
         };
         self.commit(vec![td])
     }
