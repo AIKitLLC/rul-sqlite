@@ -1,0 +1,60 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+const { Engine } = createRequire(import.meta.url)("./pkg-node/rul_sqlite_wasm.js");
+
+const db = new Engine();
+const create = () => {
+  db.create_table("t");
+  db.add_column("t", Float64Array.of(1, 2, 3, 4));
+  db.add_column("t", Float64Array.of(10, 20, 30, 40));
+};
+const builds = () => db.plan_builds("t");
+function twice(fn, expected, cost) {
+  const start = builds();
+  for (let i = 0; i < 2; i++) {
+    const actual = fn();
+    assert.deepEqual(typeof actual === "number" ? actual : [...actual], expected);
+    assert.equal(builds(), start + cost);
+  }
+}
+create();
+twice(() => db.sum("t", 1), 100, 1);
+twice(() => db.sum("t", 0), 10, 0);
+twice(() => db.filter_count_sum("t", 0, "gt", 2, 1), [2,70], 2);
+twice(() => db.filter_count_sum("t", 0, "lt", 2, 1), [1,10], 2);
+twice(() => db.filter_count_sum("t", 0, "lt", 3, 1), [2,30], 2);
+twice(() => db.filter_count_sum("t", 0, "lt", 3, 0), [2,3], 2);
+twice(() => db.range_count_sum("t", 2, 4, 1), [2,50], 2);
+twice(() => db.point("t", 3, 1), 30, 1);
+twice(() => db.point("t", 4, 1), 40, 1);
+assert.throws(() => db.filter_count_sum("t", 0, "bad", 2, 1), /predicate/);
+db.build_pk_index("t", 0);
+twice(() => db.range_count_sum("t", 1, 3, 1), [2,30], 1);
+twice(() => db.range_count_sum("t", 3, 5, 1), [2,70], 0);
+twice(() => db.range_count_sum("t", 2, 1, 1), [0,0], 0);
+assert.throws(() => db.range_count_sum("t", 1, 4, 99), /column/);
+assert.throws(() => db.point("t", 4, 99), /column/);
+assert.ok(Number.isNaN(db.point("t", NaN, 1)));
+db.add_column("t", Float64Array.of(0.1, 0.9, -0, 0));
+twice(() => db.sum("t", 1), 100, 1);
+const groups = db.group_by("t", 2, 1);
+assert.deepEqual([...groups.counts], [2,1,1]);
+assert.deepEqual([...groups.sums], [70,10,20]);
+for (let i = 0; i < 17; ++i) db.point("t", i, 1);
+twice(() => db.sum("t", 1), 100, 1); // eviction
+create();
+assert.equal(builds(), 0);
+db.add_column("t", Float64Array.of(1, NaN, 3, 4));
+assert.throws(() => db.build_pk_index("t", 2), /NaN/);
+assert.throws(() => db.group_by("t", 2, 1), /NaN/);
+twice(() => db.sum("t", 1), 100, 1);
+db.free();
+console.log("PASS WASM plan reuse, eviction, invalidation, indexed bounds and fractional groups");
+
+const empty = new Engine();
+empty.create_table("empty");
+empty.add_column("empty", new Float64Array());
+assert.equal(empty.sum("empty", 0), 0);
+assert.deepEqual([...empty.range_count_sum("empty", 1, 2, 0)], [0,0]);
+assert.deepEqual([...empty.filter_count_sum("empty", 0, "gt", 1, 0)], [0,0]);
+empty.free();

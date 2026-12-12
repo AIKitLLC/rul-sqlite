@@ -50,6 +50,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: python3 scripts/codegraph/score.py
       - run: python3 scripts/codegraph/test_rank.py
+      - run: python3 scripts/bench_compare/test_frame_gates.py
       - run: cargo test --locked --workspace
       - run: python3 scripts/smoke_mcp.py
 
@@ -135,6 +136,8 @@ jobs:
           echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
       - name: Build and package WASM
         run: bash wasm/build.sh
+      - run: node wasm/cache.test.mjs
+      - run: node wasm/smoke.mjs
       - name: Check raw and gzip budgets offline
         run: |
           python3 wasm/test_size.py

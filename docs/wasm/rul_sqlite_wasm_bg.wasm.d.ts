@@ -11,6 +11,7 @@ export const engine_create_table: (a: number, b: number, c: number) => void;
 export const engine_filter_count_sum: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
 export const engine_group_by: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
 export const engine_new: () => number;
+export const engine_plan_builds: (a: number, b: number, c: number) => [number, number, number];
 export const engine_point: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
 export const engine_range_count_sum: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
 export const engine_row_count: (a: number, b: number, c: number) => [number, number, number];

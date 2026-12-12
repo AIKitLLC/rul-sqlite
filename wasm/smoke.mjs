@@ -9,7 +9,8 @@
 // 5005159729 (docs/parallel_and_wasm_2026-12-09.md).
 //
 // Run after ./build.sh:   node smoke.mjs
-import { Engine } from "./pkg-node/rul_sqlite_wasm.js";
+import { createRequire } from "node:module";
+const { Engine } = createRequire(import.meta.url)("./pkg-node/rul_sqlite_wasm.js");
 
 const N = 1_000_000;
 const MASK = (1n << 64n) - 1n;
@@ -46,6 +47,7 @@ for (let i = 0; i < N; i++) {
 }
 
 let failures = 0;
+const timings = {};
 function check(name, got, want) {
   const ok = got === want;
   if (!ok) failures++;
@@ -54,7 +56,7 @@ function check(name, got, want) {
 function timed(label, fn) {
   const t = performance.now();
   const r = fn();
-  console.log(`  [${label}] ${(performance.now() - t).toFixed(3)} ms`);
+  timings[label.split(" ")[0]] = performance.now() - t;
   return r;
 }
 
@@ -92,12 +94,20 @@ const q5 = timed("Q5 group_by category (glue single-pass)", () =>
 check("Q5 group count", q5.keys.length, 16);
 for (let g = 0; g < 16; g++) {
   const [c, s] = refGroups.get(g);
-  if (q5.counts[g] !== c || q5.sums[g] !== s) {
+  if (q5.keys[g] !== g || q5.counts[g] !== c || q5.sums[g] !== s) {
     failures++;
     console.log(`FAIL Q5 group ${g}: got ${q5.counts[g]}/${q5.sums[g]}, want ${c}/${s}`);
   }
 }
-console.log("PASS Q5 all 16 groups exact (counts + sums)");
+if (!failures) {
+  console.log("PASS Q5 all 16 groups exact (keys + counts + sums)");
+  const results = {
+    rows: N, Q1: {count: N, sum: q1}, Q2: {count: q2[0], sum: q2[1]},
+    Q3: {count: q3[0], sum: q3[1]}, Q4: {id: 731947, amount: q4},
+    Q5: {groups: q5.keys.length, counts: [...q5.counts], sums: [...q5.sums]},
+  };
+  console.log(JSON.stringify({results, timings}));
+}
 
 console.log(failures === 0 ? "\nALL SMOKE CHECKS PASS" : `\n${failures} CHECK(S) FAILED`);
-process.exit(failures === 0 ? 0 : 1);
+process.exitCode = failures === 0 ? 0 : 1;

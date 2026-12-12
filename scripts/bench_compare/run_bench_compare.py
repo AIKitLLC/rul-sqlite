@@ -30,6 +30,7 @@ import glob
 import json
 import os
 import re
+import platform
 import shutil
 import subprocess
 import sys
@@ -58,6 +59,17 @@ def parse_duration_ms(s: str) -> float:
     return v * {"ns": 1e-6, "µs": 1e-3, "us": 1e-3, "ms": 1.0, "s": 1000.0}[unit]
 
 
+FRAME_GATES = {"Q1", "Q2", "Q2c", "Q3", "Q3-v2", "Q4", "Q4-v2", "Q5", "Q5-v3"}
+
+
+def check_native_gates(out):
+    seen = set(re.findall(r"^(\S+) PASS\b", out, re.M))
+    missing = FRAME_GATES - seen
+    if "FAIL" in out or missing:
+        raise SystemExit(f"native correctness failure, missing gates {sorted(missing)}")
+    return len(FRAME_GATES)
+
+
 def run_native(skip_build: bool) -> dict:
     env = dict(os.environ)
     env["PATH"] = os.path.expanduser("~/.cargo/bin") + ":" + env.get("PATH", "")
@@ -71,9 +83,7 @@ def run_native(skip_build: bool) -> dict:
     if p.returncode != 0:
         raise SystemExit(f"native harness failed:\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}")
     out = p.stdout
-    passes = len(re.findall(r" PASS", out))
-    if "FAIL" in out or passes < 9:
-        raise SystemExit(f"native harness correctness gates not all PASS (saw {passes} PASS lines)")
+    passes = check_native_gates(out)
     ref = {}
     for q in ("Q1", "Q2", "Q3"):
         m = re.search(rf"^{q} PASS count=(\d+) sum=(\d+)", out, re.M)
@@ -128,6 +138,8 @@ def pick(rows: dict, q: str, label: str) -> float:
 def fmt_ms(v: float | None) -> str:
     if v is None:
         return "—"
+    if v <= 0:
+        return "unresolved"
     if v < 0.01:
         return f"{v * 1000:.3f} µs"
     if v < 1:
@@ -212,7 +224,8 @@ def main() -> None:
         raise SystemExit("CORRECTNESS MISMATCH native vs reference on Q4")
     print("      native == reference on Q1..Q4 (Q5 gated inside the harness: 9/9 PASS)")
 
-    results = {"date": args.date, "rows": ROWS, "native": {
+    host = f"{platform.system()} {platform.release()} {platform.machine()}, {os.cpu_count()} logical CPUs"
+    results = {"host": host, "date": args.date, "rows": ROWS, "native": {
         "gates_pass": native["passes"], "sqlite_version": native["sqlite_version"],
         "diag_rul_ms": native["diag_rul_ms"], "diag_sqlite_ms": native["diag_sqlite_ms"],
         "rows": native["rows"]}}
@@ -231,7 +244,7 @@ def main() -> None:
 
     # create parquet (needed by polars; also lets duckdb parquet configs run on rerun)
     if not os.path.exists(parquet):
-        duckbin = os.environ.get("DUCKDB_BIN") or os.path.expanduser("~/.duckdb/cli/latest/duckdb")
+        duckbin = os.environ.get("DUCKDB_BIN") or shutil.which("duckdb") or os.path.expanduser("~/.duckdb/cli/latest/duckdb")
         if os.path.exists(duckbin):
             subprocess.run([duckbin, "-batch", "-c",
                             f"COPY (SELECT * FROM read_csv('{work}/events.csv', header=true)) "
@@ -318,8 +331,7 @@ def main() -> None:
                  + (f"DuckDB {duck['version']}" if duck.get("status") == "OK" else "DuckDB — SKIP: " + duck.get("reason", ""))
                  + " · "
                  + (f"Polars {polars['version']} (Parquet)" if polars.get("status") == "OK" else "Polars — SKIP: " + polars.get("reason", ""))
-                 + ". Timings are medians on this shared VM (~1.5 effective vCPUs); "
-                 "absolute numbers move ±20–50% between runs — compare within this table.")
+                 + f". Host {host}. Compare within this run.")
     lines.append("")
     lines.append("| Query | SQLite (rusqlite) | DuckDB native t1 | DuckDB native t4 | DuckDB Parquet t4 | "
                  f"Polars Parquet {polars_lo or 't1'} | Polars Parquet {polars_hi or 't4'} | **rul-sqlite** | rul vs best competitor |")
@@ -328,8 +340,8 @@ def main() -> None:
         competitors = [v for v in (sqlite[q], duck_val("native_t1", q), duck_val("native_t4", q),
                                    duck_val("parquet_t4", q),
                                    pc.get(polars_lo, {}).get(q) if polars_lo else None,
-                                   pc.get(polars_hi, {}).get(q) if polars_hi else None) if v]
-        best = min(competitors) if competitors else None
+                                   pc.get(polars_hi, {}).get(q) if polars_hi else None) if v is not None]
+        best = min(competitors) if competitors and min(competitors) > 0 and rul[q] > 0 else None
         ratio = (f"**~{best / rul[q]:.1f}× faster**" if best and rul[q] < best
                  else (f"~{rul[q] / best:.1f}× slower" if best else "—"))
         lines.append(
@@ -367,8 +379,7 @@ def main() -> None:
         lines.append(f"| {q} | {fmt_ms(prev_rul[q])} | {fmt_ms(rul[q])} | {delta_word(prev_rul[q], rul[q])} |")
     lines.append("")
     lines.append("Verdict band: ±3% = unchanged (the roadmap's frame-path regression gate). "
-                 "This VM's run-to-run variance is ±20–50%, so single-run deltas inside "
-                 "roughly ±30% should be read as noise unless they repeat.")
+                 "Cross-host deltas are descriptive only.")
     lines.append("")
 
     with open(md_path, "x") as f:

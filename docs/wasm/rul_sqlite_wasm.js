@@ -129,8 +129,8 @@ export class Engine {
     }
     /**
      * Frame: GROUP BY group_col over value_col — v3 single-pass glue
-     * kernel (one pass, all groups). Group keys must be integer-valued
-     * f64 (the native dataset convention). Returns a JS object
+     * kernel (one pass, all groups). Group keys may be fractional. Both zeros are equal.
+     * NaN keys return an error. Returns a JS object
      * `{ keys, counts, sums }` of Float64Arrays, keys ascending.
      * @param {string} table
      * @param {number} group_col
@@ -153,6 +153,20 @@ export class Engine {
         this.__wbg_ptr = ret;
         EngineFinalization.register(this, this.__wbg_ptr, this);
         return this;
+    }
+    /**
+     * Successful plan builds since table creation. Eviction never resets it.
+     * @param {string} table
+     * @returns {number}
+     */
+    plan_builds(table) {
+        const ptr0 = passStringToWasm0(table, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.engine_plan_builds(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] >>> 0;
     }
     /**
      * Frame: value_col of the row whose key == `key`. Uses the PK index

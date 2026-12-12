@@ -10,7 +10,7 @@
 //! regardless of summation order. That makes exact-equality correctness
 //! checks against SQLite meaningful.
 //!
-//! This crate's only dependency is `lz4_flex` (F1 codec fallback,
+//! Uses `zerocopy` for raw f64 IO and `lz4_flex` (F1 codec fallback,
 //! see [`codec`]).
 
 pub mod codec;
@@ -381,30 +381,97 @@ pub fn gen_join_dataset(n: usize) -> JoinDataset {
 // Binary column files: 8-byte u64 row count + n * 8 bytes of f64 LE.
 // ---------------------------------------------------------------------------
 
-pub fn write_col(path: &Path, col: &[f64]) {
-    let mut buf = Vec::with_capacity(8 + col.len() * 8);
-    buf.extend_from_slice(&(col.len() as u64).to_le_bytes());
-    for v in col {
-        buf.extend_from_slice(&v.to_le_bytes());
+/// Write the legacy LE format without copying the payload on LE hosts.
+pub fn write_raw(mut w: impl std::io::Write, col: &[f64]) -> std::io::Result<()> {
+    w.write_all(&(col.len() as u64).to_le_bytes())?;
+    #[cfg(target_endian = "little")]
+    {
+        use zerocopy::IntoBytes;
+        w.write_all(col.as_bytes())?;
     }
-    std::fs::write(path, buf).expect("write column file");
+    #[cfg(target_endian = "big")]
+    for value in col {
+        w.write_all(&value.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+/// Validate the file and optional manifest count before allocating the column.
+pub fn try_read_col(path: &Path, expected: Option<usize>) -> std::io::Result<Vec<f64>> {
+    use std::io::{Error, ErrorKind, Read};
+    use zerocopy::IntoBytes;
+    let invalid = || Error::new(ErrorKind::InvalidData, "raw column length mismatch");
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len < 8 {
+        return Err(invalid());
+    }
+    let mut header = [0; 8];
+    file.read_exact(&mut header)?;
+    let rows = u64::from_le_bytes(header);
+    let n = usize::try_from(rows).map_err(|_| invalid())?;
+    if expected.is_some_and(|v| v != n) || rows.checked_mul(8) != Some(len - 8) {
+        return Err(invalid());
+    }
+    let mut out = Vec::<f64>::new();
+    out.try_reserve_exact(n).map_err(Error::other)?;
+    out.resize(n, 0.);
+    file.read_exact(out.as_mut_bytes())?;
+    #[cfg(target_endian = "big")]
+    for v in &mut out {
+        *v = f64::from_le_bytes(v.to_ne_bytes());
+    }
+    Ok(out)
+}
+
+pub fn write_col(path: &Path, col: &[f64]) {
+    write_raw(
+        std::fs::File::create(path).expect("create column file"),
+        col,
+    )
+    .expect("write column file");
 }
 
 pub fn read_col(path: &Path) -> Vec<f64> {
-    let buf = std::fs::read(path).expect("read column file");
-    let n = u64::from_le_bytes(buf[0..8].try_into().unwrap()) as usize;
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        out.push(f64::from_le_bytes(
-            buf[8 + i * 8..16 + i * 8].try_into().unwrap(),
-        ));
-    }
-    out
+    try_read_col(path, None).expect("read column file")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_column_requires_exact_length() {
+        let path = std::env::temp_dir().join(format!("rulite-raw-{}.col", std::process::id()));
+        let col = [1., -0., f64::from_bits(0x7ff8000000000011)];
+        let mut bytes = 3u64.to_le_bytes().to_vec();
+        for v in col {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        write_col(&path, &col);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            try_read_col(&path, Some(3))
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            col.map(f64::to_bits)
+        );
+        assert!(try_read_col(&path, Some(1)).is_err());
+        for len in 0..bytes.len() {
+            std::fs::write(&path, &bytes[..len]).unwrap();
+            assert!(try_read_col(&path, None).is_err());
+        }
+        bytes.push(0);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(try_read_col(&path, None).is_err());
+        std::fs::write(&path, [255; 8]).unwrap();
+        assert!(try_read_col(&path, Some(usize::MAX)).is_err());
+        write_col(&path, &[]);
+        assert!(read_col(&path).is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn generation_is_deterministic_and_in_range() {
