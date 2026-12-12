@@ -103,6 +103,64 @@ fn l2sq_f32(a: &[f32], b: &[f32]) -> f32 {
     acc
 }
 
+// Eight independent distances can be accumulated in parallel without
+// changing the addition order inside any single f32 distance. Transpose
+// once per Lloyd step. The public centroid and assignment layouts stay
+// unchanged. Remainders use the original scalar distance.
+struct CentroidBlocks<'a> {
+    lanes: Vec<[f32; 8]>,
+    tail: &'a [f32],
+    dim: usize,
+}
+
+impl<'a> CentroidBlocks<'a> {
+    fn new(centroids: &'a [f32], dim: usize) -> Self {
+        let mut blocks = centroids.chunks_exact(8 * dim);
+        let mut lanes = Vec::with_capacity(blocks.len() * dim);
+        for block in &mut blocks {
+            for d in 0..dim {
+                lanes.push(std::array::from_fn(|i| block[i * dim + d]));
+            }
+        }
+        Self {
+            lanes,
+            tail: blocks.remainder(),
+            dim,
+        }
+    }
+
+    fn nearest(&self, row: &[f32]) -> usize {
+        debug_assert_eq!(row.len(), self.dim);
+        let mut best = 0;
+        let mut min = f32::INFINITY;
+        for (block, centers) in self.lanes.chunks_exact(self.dim).enumerate() {
+            let mut sums = [0f32; 8];
+            for (center, &x) in centers.iter().zip(row) {
+                for i in 0..8 {
+                    let diff = center[i] - x;
+                    sums[i] += diff * diff;
+                }
+            }
+            for (lane, &d) in sums.iter().enumerate() {
+                if d < min {
+                    min = d;
+                    best = block * 8 + lane;
+                }
+            }
+        }
+        let offset = self.lanes.len() / self.dim * 8;
+        for (i, c) in self.tail.chunks_exact(self.dim).enumerate() {
+            let d = l2sq_f32(c, row);
+            if d < min {
+                min = d;
+                best = offset + i;
+            }
+        }
+        best
+    }
+}
+
+#[cfg(test)]
 fn nearest_centroid(centroids: &[f32], dim: usize, row: &[f32]) -> usize {
     let mut best = 0usize;
     let mut best_d = f32::INFINITY;
@@ -186,8 +244,9 @@ impl IvfIndex {
         let mut sample_assign: Vec<usize> = vec![0; sample_rows.len()];
         for _ in 0..params.max_iters.max(1) {
             let mut changed = false;
+            let blocks = CentroidBlocks::new(&centroids, dim);
             for (i, &r) in sample_rows.iter().enumerate() {
-                let c = nearest_centroid(&centroids, dim, col.row(r as usize));
+                let c = blocks.nearest(col.row(r as usize));
                 if c != sample_assign[i] {
                     sample_assign[i] = c;
                     changed = true;
@@ -221,8 +280,9 @@ impl IvfIndex {
         // --- assign every row
         let mut assignments: Vec<u32> = Vec::with_capacity(n);
         let mut cells: Vec<Vec<u32>> = vec![Vec::new(); nlist];
+        let blocks = CentroidBlocks::new(&centroids, dim);
         for r in 0..n {
-            let c = nearest_centroid(&centroids, dim, col.row(r));
+            let c = blocks.nearest(col.row(r));
             assignments.push(c as u32);
             cells[c].push(r as u32);
         }
@@ -326,6 +386,25 @@ pub type IvfMetric = Metric;
 mod tests {
     use super::*;
     use rulite_columns::{gen_embeddings, EMBED_SEED};
+
+    #[test]
+    fn blocked_assignment_matches_scalar_across_ties_and_remainders() {
+        for dim in [1, 7, 32, 127, 128] {
+            let col = gen_embeddings(65, dim, EMBED_SEED);
+            for n in [1, 7, 8, 9, 15, 16, 17, 63, 64] {
+                let mut centers: Vec<_> = (0..n).flat_map(|r| col.row(r).iter().copied()).collect();
+                let blocks = CentroidBlocks::new(&centers, dim);
+                for i in 0..65 {
+                    assert_eq!(
+                        blocks.nearest(col.row(i)),
+                        nearest_centroid(&centers, dim, col.row(i))
+                    );
+                }
+                centers.fill(0.);
+                assert_eq!(CentroidBlocks::new(&centers, dim).nearest(col.row(0)), 0);
+            }
+        }
+    }
 
     fn params(nlist: usize) -> IvfParams {
         IvfParams {
