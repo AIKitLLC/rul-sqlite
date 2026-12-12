@@ -7,11 +7,9 @@
 //! splitmix stream in [0, 1000) — then one flush, then prints
 //! `INGEST_S <seconds> BYTES <store bytes>`.
 //!
-//! Why a separate process: committing a 1M×768 snapshot peaks at
-//! ~2× the vector bytes inside `rulite-store`'s commit (the column
-//! plus its whole-column serialisation buffer — see the Slice 1
-//! bench doc). Isolating ingest keeps that peak out of the search
-//! bench's process, and the store persists for the bench to open.
+//! Run ingest separately so its staging and commit allocations are
+//! excluded from the subsequent search process. See docs/vector-io.md
+//! for the RULV1 buffer changes and the measurement protocol.
 
 use std::time::Instant;
 

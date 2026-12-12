@@ -1,0 +1,56 @@
+name: Vector snapshot
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/vector-snapshot.yml"
+      - "crates/store/examples/vector_io.rs"
+      - "crates/store/tests/vector_tests.rs"
+      - "crates/vec/examples/vec_bench.rs"
+      - "crates/vec/src/bin/vec_ingest.rs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vector-snapshot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  snapshot:
+    name: 1M x 768 product flush and exact reopen
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: -C target-cpu=native
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record host and build the reference and product paths
+        run: |
+          mkdir evidence
+          git rev-parse HEAD > evidence/host.txt
+          rustc -Vv >> evidence/host.txt
+          lscpu >> evidence/host.txt
+          free -b >> evidence/host.txt
+          cargo build --locked --release -p rulite-vec --example vec_bench --bin vec_ingest
+      - name: Compare top ten IDs and distance bits with the raw frame
+        shell: bash
+        run: |
+          set -euo pipefail
+          measure() {
+            local phase="$1"
+            shift
+            /usr/bin/time -v -o "evidence/$phase.time" "$@" | tee "evidence/$phase.log"
+          }
+          measure reference target/release/examples/vec_bench before 768 1000000
+          measure ingest target/release/vec_ingest target/vec-bench-768 768 1000000
+          measure reopen target/release/examples/vec_bench after 768 1000000
+          cp target/vec-bench-768-ref.txt evidence/
+          sha256sum target/vec-bench-768/*.vec > evidence/vectors.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vector-snapshot
+          path: evidence/
+          if-no-files-found: error

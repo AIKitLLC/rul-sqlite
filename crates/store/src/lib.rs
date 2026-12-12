@@ -664,41 +664,65 @@ fn read_ccol(bytes: &[u8]) -> Result<Vec<f64>> {
 /// u64 LE row count + u32 LE dimension + rows*dim f32 LE values,
 /// row-major. Written with the same temp→fsync→rename ordering as
 /// raw columns; never F1-compressed in v1.
-fn vec_bytes(col: &VectorColumn) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(17 + col.as_slice().len() * 4);
-    buf.extend_from_slice(b"RULV1");
-    buf.extend_from_slice(&(col.len() as u64).to_le_bytes());
-    buf.extend_from_slice(&(col.dim() as u32).to_le_bytes());
-    for v in col.as_slice() {
-        buf.extend_from_slice(&v.to_le_bytes());
+fn write_vec(mut writer: impl Write, col: &VectorColumn) -> Result<()> {
+    let dim = u32::try_from(col.dim())
+        .map_err(|_| StoreError::Schema("vector dimension exceeds u32".into()))?;
+    let mut header = [0; 17];
+    header[..5].copy_from_slice(b"RULV1");
+    header[5..13].copy_from_slice(&(col.len() as u64).to_le_bytes());
+    header[13..].copy_from_slice(&dim.to_le_bytes());
+    writer.write_all(&header)?;
+    #[cfg(target_endian = "little")]
+    {
+        use zerocopy::IntoBytes;
+        writer.write_all(col.as_slice().as_bytes())?;
     }
-    buf
+    #[cfg(target_endian = "big")]
+    {
+        let mut buffer = std::io::BufWriter::new(writer);
+        for value in col.as_slice() {
+            buffer.write_all(&value.to_le_bytes())?;
+        }
+        buffer.flush()?;
+    }
+    Ok(())
 }
 
-fn read_vec(bytes: &[u8], expect_dim: u32) -> Result<VectorColumn> {
-    if bytes.len() < 17 || &bytes[0..5] != b"RULV1" {
-        return Err(StoreError::Corrupt("bad vec header".into()));
+fn read_vec(path: &Path, rows: usize, dim: u32) -> Result<VectorColumn> {
+    use std::io::Read;
+    use zerocopy::IntoBytes;
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut header = [0; 17];
+    if len < header.len() as u64 {
+        return Err(StoreError::Corrupt("short vec header".into()));
     }
-    let rows = usize::try_from(u64::from_le_bytes(bytes[5..13].try_into().unwrap()))
-        .map_err(|_| StoreError::Corrupt("row count overflow".into()))?;
-    let dim = u32::from_le_bytes(bytes[13..17].try_into().unwrap());
-    if dim != expect_dim || dim == 0 {
-        return Err(StoreError::Corrupt(format!(
-            "vec dim {dim} != manifest dim {expect_dim}"
-        )));
-    }
-    if rows
-        .checked_mul(dim as usize)
-        .and_then(|n| n.checked_mul(4))
-        != Some(bytes.len() - 17)
+    file.read_exact(&mut header)?;
+    if &header[..5] != b"RULV1"
+        || u64::from_le_bytes(header[5..13].try_into().unwrap()) != rows as u64
+        || u32::from_le_bytes(header[13..].try_into().unwrap()) != dim
+        || dim == 0
     {
+        return Err(StoreError::Corrupt(
+            "invalid vec header or manifest mismatch".into(),
+        ));
+    }
+    let count = rows
+        .checked_mul(dim as usize)
+        .ok_or_else(|| StoreError::Corrupt("vec element count overflow".into()))?;
+    if (count as u64).checked_mul(4) != Some(len - header.len() as u64) {
         return Err(StoreError::Corrupt("vec file length mismatch".into()));
     }
-    let mut data = Vec::with_capacity(rows * dim as usize);
-    for i in 0..rows * dim as usize {
-        data.push(f32::from_le_bytes(
-            bytes[17 + i * 4..21 + i * 4].try_into().unwrap(),
-        ));
+    // Read directly into the final, initialized allocation. Every f32 bit
+    // pattern is valid in memory. from_flat rejects non-finite values.
+    let mut data = Vec::<f32>::new();
+    data.try_reserve_exact(count)
+        .map_err(std::io::Error::other)?;
+    data.resize(count, 0.);
+    file.read_exact(data.as_mut_bytes())?;
+    #[cfg(target_endian = "big")]
+    for value in &mut data {
+        *value = f32::from_le_bytes(value.to_ne_bytes());
     }
     VectorColumn::from_flat(dim as usize, data)
         .map_err(|e| StoreError::Corrupt(format!("vec data: {e}")))
@@ -893,16 +917,7 @@ impl Store {
                                     "vector column with compressed enc".into(),
                                 ));
                             }
-                            let vc = read_vec(&std::fs::read(dir.join(&cm.file))?, dim)?;
-                            if vc.len() != cm.rows {
-                                return Err(StoreError::Corrupt(format!(
-                                    "table {} col {ci}: file rows {} != manifest {}",
-                                    tm.id,
-                                    vc.len(),
-                                    cm.rows
-                                )));
-                            }
-                            Column::Vector(vc)
+                            Column::Vector(read_vec(&dir.join(&cm.file), cm.rows, dim)?)
                         }
                         _ => {
                             let (vals, _) = read_values(dir, cm)?;
@@ -1227,10 +1242,12 @@ impl Store {
     /// the manifest rename, and all in-RAM swaps are done.
     fn commit_locked(&self, news: Vec<TableData>) -> Result<u64> {
         let _commit = self.commit_lock.lock().unwrap();
-        // Post-commit view for FK checks.
+        // The FK check and publication share the same immutable tables.
+        // Cloning TableData here would duplicate every column until commit.
+        let news: Vec<_> = news.into_iter().map(Arc::new).collect();
         let mut post: BTreeMap<u64, Arc<TableData>> = self.state.read().unwrap().tables.clone();
         for t in &news {
-            post.insert(t.id, Arc::new(t.clone()));
+            post.insert(t.id, Arc::clone(t));
         }
         check_fks(&post)?;
         let new_epoch = self.state.read().unwrap().epoch + 1;
@@ -1239,32 +1256,25 @@ impl Store {
         for t in &news {
             let mut cols = Vec::new();
             for (ci, col) in t.columns.iter().enumerate() {
-                let (fname, bytes, enc) = match col {
-                    // F2: vector columns persist as raw .vec files;
-                    // F1 compression does not apply to them in v1.
-                    Column::Vector(vc) => (
-                        format!("t{}_c{}_e{}.vec", t.id, ci, new_epoch),
-                        Some(vec_bytes(vc)),
-                        0u8,
-                    ),
-                    _ if self.compress => (
-                        format!("t{}_c{}_e{}.ccol", t.id, ci, new_epoch),
-                        Some(ccol_bytes(col.as_f64())),
-                        1u8,
-                    ),
-                    _ => (format!("t{}_c{}_e{}.col", t.id, ci, new_epoch), None, 0u8),
+                let (ext, enc) = match col {
+                    Column::Vector(_) => ("vec", 0),
+                    _ if self.compress => ("ccol", 1),
+                    _ => ("col", 0),
                 };
+                let fname = format!("t{}_c{}_e{}.{ext}", t.id, ci, new_epoch);
                 let tmp = self.dir.join(format!(
                     "{}.tmp-{}-{}",
                     fname,
                     std::process::id(),
                     new_epoch
                 ));
-                if let Some(bytes) = bytes {
-                    write_fsynced(&tmp, &bytes)?;
-                } else {
+                {
                     let mut f = std::fs::File::create(&tmp)?;
-                    rulite_columns::write_raw(&mut f, col.as_f64())?;
+                    match col {
+                        Column::Vector(vc) => write_vec(&mut f, vc)?,
+                        _ if self.compress => f.write_all(&ccol_bytes(col.as_f64()))?,
+                        _ => rulite_columns::write_raw(&mut f, col.as_f64())?,
+                    }
                     f.sync_all()?;
                 }
                 std::fs::rename(&tmp, self.dir.join(&fname))?;
@@ -1359,9 +1369,7 @@ impl Store {
         crash_gate::checkpoint(&self.dir, "synced");
         // Publish: swap all tables, then bump epoch + record history.
         let mut st = self.state.write().unwrap();
-        for t in news {
-            st.tables.insert(t.id, Arc::new(t));
-        }
+        st.tables = post;
         st.epoch = new_epoch;
         st.metas = all_map;
         let snap = st.tables.clone();

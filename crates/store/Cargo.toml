@@ -6,6 +6,7 @@ description = "rul-sqlite L4: on-disk column store with manifest, crash-safe epo
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+zerocopy = "0.8"
 rulite-columns = { path = "../columns" }
 rulite-frames = { path = "../frames" }
 rulite-kernels = { path = "../kernels" }
