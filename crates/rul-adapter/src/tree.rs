@@ -4,7 +4,7 @@
 use rul::bytecode::{ExecPolicy, Opcode, RulProgram};
 use rul::engine::{execute_tier2_with_zonemap, ArenaZoneMap, ExecError, RuntimeValue, L1_TILE_LEN};
 
-const BLOCK: usize = 128 * L1_TILE_LEN;
+const BLOCK: usize = 256 * L1_TILE_LEN;
 
 pub fn sum(
     p: &RulProgram,
@@ -54,14 +54,31 @@ pub fn sum(
         node.schedule.policy = ExecPolicy::SimdStream;
     }
     let total = n.div_ceil(BLOCK).max(1);
+    for arena in &mut leaf.arenas {
+        arena.element_count = n.min(BLOCK) as u32;
+    }
     let evaluate = |i: usize| {
         let lo = i * BLOCK;
         let hi = (lo + BLOCK).min(n);
-        let mut part = leaf.clone();
-        for arena in &mut part.arenas {
-            arena.element_count = (hi - lo) as u32;
-        }
-        let slices: Vec<_> = inputs.iter().map(|x| &x[lo..hi]).collect();
+        let mut tail;
+        let part = if hi - lo == n.min(BLOCK) {
+            &leaf
+        } else {
+            tail = leaf.clone();
+            for arena in &mut tail.arenas {
+                arena.element_count = (hi - lo) as u32;
+            }
+            &tail
+        };
+        let single;
+        let many;
+        let slices: &[&[f64]] = if let [x] = inputs {
+            single = [&x[lo..hi]];
+            &single
+        } else {
+            many = inputs.iter().map(|x| &x[lo..hi]).collect::<Vec<_>>();
+            &many
+        };
         let local = zones.map(|z| ArenaZoneMap {
             tile_bounds: z
                 .tile_bounds
@@ -71,7 +88,7 @@ pub fn sum(
                 .copied()
                 .collect(),
         });
-        match execute_tier2_with_zonemap(&part, &slices, local.as_ref())?.output {
+        match execute_tier2_with_zonemap(part, slices, local.as_ref())?.output {
             RuntimeValue::Scalar(s) => Ok(s),
             _ => Err(ExecError::InvalidOperandState(part.output_node)),
         }
