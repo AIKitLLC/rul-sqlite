@@ -177,6 +177,62 @@ fn gate_unknown_run_is_empty_stream() {
 }
 
 #[test]
+fn gate_stream_ranges_match_brute_force() {
+    // The row-range index is an optimisation over the Slice 1 full
+    // scan; this gate pins it to an independent brute-force
+    // extraction from the raw trace so the optimisation can never
+    // silently change which rows a stream contains or their order.
+    let trace = synthetic_trace(6, 5, 30, 1234);
+    let snapshot = snap(&trace);
+    // ranges are sorted, disjoint, and cover every row exactly once
+    let mut covered = 0usize;
+    let mut prev: Option<(u32, u32, u32)> = None; // (run, test, end)
+    for r in &snapshot.stream_ranges {
+        assert!(r.start < r.end);
+        if let Some((pr, pt, pend)) = prev {
+            assert!(
+                (pr, pt) < (r.run_code, r.test_code),
+                "ranges sorted by (run, test)"
+            );
+            assert_eq!(pend, r.start, "ranges contiguous: no gaps, no overlaps");
+        }
+        covered += (r.end - r.start) as usize;
+        prev = Some((r.run_code, r.test_code, r.end));
+    }
+    assert_eq!(covered, trace.events.len());
+    assert_eq!(snapshot.stream_ranges.len(), 6 * 5);
+    // every stream's rows == brute-force filter + sort of the raw trace
+    for run in 0..6 {
+        for test in 0..5 {
+            let run_id = format!("run-{run}");
+            let test_id = format!("com.xray.Fixture{test}#test_{test}");
+            let mut expect: Vec<&Event> = trace
+                .events
+                .iter()
+                .filter(|e| e.run_id == run_id && e.test_id == test_id)
+                .collect();
+            expect.sort_by_key(|e| e.logical_seq);
+            let rc = snapshot.run_code_of(&run_id).unwrap();
+            let tc = snapshot.test_code_of(&test_id).unwrap();
+            let rows = snapshot.run_rows(rc, tc);
+            assert_eq!(rows.len(), expect.len(), "{run_id}/{test_id}");
+            for (row, ev) in rows.iter().zip(expect.iter()) {
+                let row = *row as usize;
+                assert_eq!(snapshot.logical_seq[row], ev.logical_seq);
+                assert_eq!(snapshot.payload_i64[row], ev.payload_i64);
+                assert_eq!(snapshot.vc_hash[row], ev.vc_hash);
+            }
+            // the range accessor agrees with run_rows
+            let (start, end) = snapshot.stream_range(rc, tc).unwrap();
+            assert_eq!(&snapshot.order[start..end], rows.as_slice());
+        }
+    }
+    // unknown pairs have no range and an empty stream
+    assert!(snapshot.stream_range(999, 999).is_none());
+    assert!(snapshot.run_rows(999, 999).is_empty());
+}
+
+#[test]
 fn gate_loader_rejects_malformed_lines() {
     assert!(parse_jsonl("{\"run\":\"r\"}\nnot json\n").is_err());
     assert!(parse_jsonl(

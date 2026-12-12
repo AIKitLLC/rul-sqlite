@@ -99,6 +99,22 @@ pub struct Trace {
     pub results: Vec<TestResult>,
 }
 
+/// The row range of one (run, test) event stream inside the
+/// snapshot's `order` index: `order[start..end]` is exactly that
+/// stream's rows, in ascending `logical_seq` order. Ranges are
+/// built once at load (the `order` sort key includes `test_code`,
+/// so every stream is contiguous) and are sorted by
+/// (run_code, test_code), disjoint, and together cover all rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamRange {
+    pub run_code: u32,
+    pub test_code: u32,
+    /// Inclusive start position in `order`.
+    pub start: u32,
+    /// Exclusive end position in `order`.
+    pub end: u32,
+}
+
 // ---------------------------------------------------------------------------
 // Snapshot — the columnar form. One row per event; string fields are
 // dictionary codes stored as f64 SoA columns (the rulite-columns
@@ -130,10 +146,20 @@ pub struct TraceSnapshot {
     pub res_run_code: Vec<f64>,
     pub res_test_code: Vec<f64>,
     pub res_passed: Vec<bool>,
-    /// Row indices of the events table sorted by (run_code, logical_seq).
-    /// Built once at load; every analysis walks runs through this
-    /// order instead of re-sorting per query.
+    /// Row indices of the events table sorted by
+    /// (run_code, test_code, logical_seq). Built once at load; every
+    /// analysis walks runs through this order instead of re-sorting
+    /// per query. The `test_code` component of the sort key is what
+    /// makes each (run, test) stream contiguous — see
+    /// [`TraceSnapshot::stream_ranges`].
     pub order: Vec<u32>,
+    /// Per-(run, test) row ranges into `order`, sorted by
+    /// (run_code, test_code). Built in the same load pass as
+    /// `order`; stream extraction is a binary search + slice copy
+    /// instead of a filter over the whole `order` index, so a
+    /// divergence query touches O(stream length) rows, not
+    /// O(total events).
+    pub stream_ranges: Vec<StreamRange>,
 }
 
 impl TraceSnapshot {
@@ -169,12 +195,34 @@ impl TraceSnapshot {
         }
         let mut order: Vec<u32> = (0..snap.rows as u32).collect();
         order.sort_by_key(|&i| {
+            let i = i as usize;
             (
-                snap.run_code[i as usize] as u32,
-                snap.logical_seq[i as usize],
+                snap.run_code[i] as u32,
+                snap.test_code[i] as u32,
+                snap.logical_seq[i],
             )
         });
+        // One walk over the sorted index cuts it into per-stream
+        // ranges: consecutive rows with the same (run, test) key are
+        // one stream, already in ascending logical_seq order.
+        let mut ranges: Vec<StreamRange> = Vec::new();
+        for (pos, &row) in order.iter().enumerate() {
+            let row = row as usize;
+            let (rc, tc) = (snap.run_code[row] as u32, snap.test_code[row] as u32);
+            match ranges.last_mut() {
+                Some(last) if last.run_code == rc && last.test_code == tc => {
+                    last.end = pos as u32 + 1;
+                }
+                _ => ranges.push(StreamRange {
+                    run_code: rc,
+                    test_code: tc,
+                    start: pos as u32,
+                    end: pos as u32 + 1,
+                }),
+            }
+        }
         snap.order = order;
+        snap.stream_ranges = ranges;
         snap
     }
 
@@ -191,20 +239,30 @@ impl TraceSnapshot {
         }
     }
 
+    /// Positions `[start, end)` of one (run, test) stream inside
+    /// `order`, or None if the snapshot holds no events for that
+    /// pair. Binary search over `stream_ranges` — O(log streams).
+    pub fn stream_range(&self, run_code: u32, test_code: u32) -> Option<(usize, usize)> {
+        self.stream_ranges
+            .binary_search_by_key(&(run_code, test_code), |r| (r.run_code, r.test_code))
+            .ok()
+            .map(|idx| {
+                let r = &self.stream_ranges[idx];
+                (r.start as usize, r.end as usize)
+            })
+    }
+
     /// Row indices of one (run, test) event stream, in ascending
-    /// logical_seq order (a filtered walk over `order`). A run
+    /// logical_seq order — a slice copy of the stream's prebuilt
+    /// row range in `order`, NOT a scan of the whole index. A run
     /// executes many tests and `logical_seq` restarts per test, so
     /// streams are always scoped to a (run, test) pair — that pair
     /// is the unit every divergence query compares.
     pub fn run_rows(&self, run_code: u32, test_code: u32) -> Vec<u32> {
-        self.order
-            .iter()
-            .copied()
-            .filter(|&i| {
-                self.run_code[i as usize] as u32 == run_code
-                    && self.test_code[i as usize] as u32 == test_code
-            })
-            .collect()
+        match self.stream_range(run_code, test_code) {
+            Some((start, end)) => self.order[start..end].to_vec(),
+            None => Vec::new(),
+        }
     }
 
     pub fn run_code_of(&self, run_id: &str) -> Option<u32> {

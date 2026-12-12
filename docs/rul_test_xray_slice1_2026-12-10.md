@@ -67,8 +67,11 @@ lines) in a results table sharing the run/test dictionaries:
    gate; a monitor that cannot fill a field omits it (defaults
    apply) instead of the loader guessing.
 5. **The snapshot prebuilds one `order` index** — row indices
-   sorted by (run_code, logical_seq) — at load time; analyses walk
-   it instead of re-sorting per query.
+   sorted by (run_code, test_code, logical_seq) — at load time;
+   analyses walk it instead of re-sorting per query. (The sort key
+   gained its `test_code` component in the row-ranges follow-up —
+   see Known limits — so each (run, test) stream is one contiguous
+   range of the index.)
 6. **Zero new external dependencies.** The crate depends only on
    `rulite-columns`. JSONL is a flat object per line with a fixed
    key set, parsed by a hand-written minimal parser; `rusqlite`
@@ -76,12 +79,17 @@ lines) in a results table sharing the run/test dictionaries:
 
 ## Known limits of Slice 1 (honest list)
 
-- **Divergence queries are O(total events) per query**, because
-  `run_rows` filters the full `order` index to extract one stream.
-  On the bench dataset (210k events) that extraction dominates the
-  frame path's 0.47 ms. Slice 2 should store per-(run, test) row
-  ranges at load. The win reported in the bench doc exists *despite*
-  this, not because it was hidden.
+- **Divergence queries are O(total events) per query** — RESOLVED
+  by the row-ranges follow-up (2026-12-11, stacked on Slice 2).
+  `run_rows` used to filter the full `order` index to extract one
+  stream; the snapshot now stores per-(run, test) row ranges at
+  load (`stream_ranges`, 16 bytes per stream) and extraction is a
+  binary search + slice copy, O(stream length) per query. On the
+  bench dataset the frame divergence path went from ~0.47–0.53 ms
+  to ~0.003–0.005 ms (same-session BEFORE/AFTER in
+  `docs/bench_xray_rowranges_2026-12-11.md`). The win reported in
+  the Slice 1 bench doc existed *despite* this limit, not because
+  it was hidden.
 - **The hand-written JSONL parser is slow** (~18 MB/s on the bench
   VM; 2.0 s for the 37.7 MB bench trace). Parsing is a load-time,
   once-per-snapshot cost and the snapshot build itself is fast
