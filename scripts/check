@@ -113,7 +113,7 @@ def check_repo_hygiene(root: Path = ROOT, tracked: list[str] | None = None) -> l
 def check_claim_links(root: Path = ROOT) -> list[str]:
     """Verify every docs/bench_compare_*.md linked from README.md or docs/index.html exists."""
     errors: list[str] = []
-    pattern = re.compile(r"(?:docs/)?(bench_compare_\d{4}-\d{2}-\d{2}\.(?:md|json))")
+    pattern = re.compile(r"(?:docs/)?(bench_compare_\d{4}-\d{2}-\d{2}(?:_[a-z0-9-]+)?\.(?:md|json))")
     for rel in ("README.md", "docs/index.html"):
         p = root / rel
         if not p.is_file():

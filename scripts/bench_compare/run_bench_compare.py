@@ -23,6 +23,7 @@ python3). See scripts/bench_compare/README.md.
 
 Usage: run_bench_compare.py [--date YYYY-MM-DD] [--skip-build] [--work DIR]
 """
+from __future__ import annotations
 import argparse
 import datetime
 import glob
@@ -143,6 +144,28 @@ def delta_word(old: float, new: float) -> str:
     return f"{'improved' if pct < 0 else 'REGRESSED'} ({pct:+.1f}%)"
 
 
+def report_paths(directory, date):
+    """Reserve distinct labels for sequential runs on one date."""
+    base = os.path.join(directory, f"bench_compare_{date}")
+    for index in range(1, 10000):
+        stem = base if index == 1 else f"{base}_run{index:04d}"
+        paths = (stem + ".md", stem + ".json")
+        if not any(map(os.path.exists, paths)):
+            return paths
+    raise SystemExit(f"no free report names for {date}")
+
+
+def previous_run(directory, date):
+    candidates = []
+    for path in glob.glob(os.path.join(directory, "bench_compare_*.json")):
+        with open(path) as f:
+            run = json.load(f)
+        if run["date"] <= date and "summary_rul_ms" in run:
+            # Phase suffixes are feature numbers, not chronological order.
+            candidates.append((run["date"], run.get("original_label", ""), path, run))
+    return max(candidates)[-1] if candidates else None
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", default=datetime.date.today().isoformat())
@@ -167,6 +190,10 @@ def main() -> None:
             f"refusing future --date {args.date}: bench files must be dated "
             f"with the actual run date (today is {datetime.date.today().isoformat()})")
 
+    if args.date != run_date.isoformat():
+        raise SystemExit("expected YYYY-MM-DD")
+    directory = os.path.join(REPO, "docs")
+    md_path, json_path = report_paths(directory, args.date)
     work = args.work or tempfile.mkdtemp(prefix="bench_compare_")
     os.makedirs(work, exist_ok=True)
     py = sys.executable
@@ -329,16 +356,9 @@ def main() -> None:
     lines.append("")
 
     # delta vs previous baseline
-    prev = None
-    prev_label = MARKET_ROUND["label"]
-    prev_rul = MARKET_ROUND["rul_ms"]
-    prior = sorted(glob.glob(os.path.join(REPO, "docs", "bench_compare_*.json")))
-    prior = [p for p in prior if not p.endswith(f"{args.date}.json")]
-    if prior:
-        pj = json.load(open(prior[-1]))
-        if "summary_rul_ms" in pj:
-            prev_rul = pj["summary_rul_ms"]
-            prev_label = f"bench+compare {pj.get('date', os.path.basename(prior[-1]))}"
+    prev = previous_run(directory, args.date) or MARKET_ROUND
+    prev_label = prev.get("label", f"bench+compare {prev.get('date')}")
+    prev_rul = prev.get("summary_rul_ms", MARKET_ROUND["rul_ms"])
     lines.append(f"## Delta vs previous baseline — {prev_label}")
     lines.append("")
     lines.append("| Query | previous rul-sqlite | this run | verdict |")
@@ -351,11 +371,9 @@ def main() -> None:
                  "roughly ±30% should be read as noise unless they repeat.")
     lines.append("")
 
-    md_path = os.path.join(REPO, "docs", f"bench_compare_{args.date}.md")
-    json_path = os.path.join(REPO, "docs", f"bench_compare_{args.date}.json")
-    with open(md_path, "w") as f:
+    with open(md_path, "x") as f:
         f.write("\n".join(lines) + "\n")
-    with open(json_path, "w") as f:
+    with open(json_path, "x") as f:
         json.dump(results, f, indent=2)
     print(f"wrote {md_path}\nwrote {json_path}")
 
