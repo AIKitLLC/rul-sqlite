@@ -91,4 +91,10 @@ python3 scripts/bench_compare/run_bench_compare.py   # legacy comparison
 Upstream rul's own figures (e.g. its 51.53 GB/s "logical bandwidth")
 are **rul's self-reported numbers**, cited as such wherever they
 appear — this project verified the *mechanism* on differently-shaped
-workloads, not rul's absolute numbers.
+workloads, not rul's absolute numbers. The Tier-1 harness
+re-measurement (2026-12-11, `docs/bench_t1_harness_2026-12-11.md`)
+rebuilt the claim's own workload shape: the "logical" figure is a
+function of the zone-map skip rate (≈25–26 GB/s at ≈51% skip,
+≈119–125 GB/s at 90% skip, 1.3–2.8 GB/s effective unskipped, all on
+this project's shared VM), so it must never be quoted without its
+skip rate, data shape and machine attached.

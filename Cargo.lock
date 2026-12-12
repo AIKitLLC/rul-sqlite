@@ -727,6 +727,8 @@ version = "0.1.0"
 dependencies = [
  "rulite-columns",
  "rulite-engine",
+ "rulite-index",
+ "rulite-kernels",
  "rulite-store",
  "rusqlite",
 ]
