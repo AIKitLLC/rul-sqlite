@@ -104,6 +104,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: mcp-package
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
       - name: Check the unpacked release binary in isolation
         shell: bash
         run: |
@@ -117,6 +123,10 @@ jobs:
           tar -C "$unpack" -xzf rulite-mcp-linux-x86_64.tar.gz
           python3 scripts/smoke_mcp.py --binary "$unpack/rulite-mcp"
           timeout 120s python3 scripts/bench_compare/cold.py "$unpack/rulite-mcp" --reps 20 > cold.json
+          python -m pip install -r scripts/mcp_clients/requirements.txt
+          npm ci --prefix scripts/mcp_clients --ignore-scripts --no-audit --no-fund
+          timeout 60s python scripts/mcp_clients/client.py "$unpack/rulite-mcp"
+          timeout 60s node scripts/mcp_clients/client.mjs "$unpack/rulite-mcp"
           # Gate response equivalence only. Timing needs a paired baseline build.
           timeout 60s python3 scripts/bench_compare/mcp_pairs.py \
             target/release/rulite-mcp "$unpack/rulite-mcp" \
