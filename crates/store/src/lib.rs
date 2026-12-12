@@ -523,14 +523,18 @@ struct Manifest {
     tables: Vec<TableMeta>,
 }
 
+fn numeric_checksum(values: &[f64]) -> u64 {
+    let mut h = Fnv::new();
+    for x in values {
+        h.write(&x.to_bits().to_le_bytes());
+    }
+    h.0
+}
+
 fn col_checksum(col: &Column) -> u64 {
     let mut h = Fnv::new();
     match col {
-        Column::F64(v) => {
-            for x in v {
-                h.write(&x.to_bits().to_le_bytes());
-            }
-        }
+        Column::F64(v) => return numeric_checksum(v),
         Column::Text(t) => {
             for x in &t.codes {
                 h.write(&x.to_bits().to_le_bytes());
@@ -739,7 +743,107 @@ fn read_dict(bytes: &[u8]) -> Result<Dictionary> {
     Ok(d)
 }
 
+/// Read-only numeric frame inputs from one manifest epoch.
+#[derive(Debug)]
+pub struct NumericProjection {
+    /// Epoch of the manifest used for every column.
+    pub epoch: u64,
+    /// Columns in frame arena order.
+    pub inputs: Vec<Vec<f64>>,
+    /// Encoded column bytes consumed, including headers, excluding MANIFEST.
+    /// This counts file contents, not physical device I/O.
+    pub column_bytes: u64,
+}
+
+fn read_values(dir: &Path, cm: &ColMeta) -> Result<(Vec<f64>, u64)> {
+    let path = dir.join(&cm.file);
+    match cm.enc {
+        0 => {
+            let values =
+                rulite_columns::try_read_col(&path, Some(cm.rows)).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof => {
+                        StoreError::Corrupt(e.to_string())
+                    }
+                    _ => StoreError::Io(e),
+                })?;
+            // try_read_col checked the file length and read exactly this payload.
+            let bytes = 8 + std::mem::size_of_val(values.as_slice()) as u64;
+            Ok((values, bytes))
+        }
+        1 => {
+            let bytes = std::fs::read(path)?;
+            let values = read_ccol(&bytes)?;
+            if values.len() != cm.rows {
+                return Err(StoreError::Corrupt("compressed row count mismatch".into()));
+            }
+            Ok((values, bytes.len() as u64))
+        }
+        _ => Err(StoreError::Corrupt("unknown column encoding".into())),
+    }
+}
+
 impl Store {
+    /// Load only the f64 columns required by a numeric frame. Reads MANIFEST
+    /// once from an existing store. Checksums cover selected files only.
+    /// Use a full open to validate unrelated columns and maintained aggregates.
+    pub fn read_numeric_projection(
+        dir: &Path,
+        table: u64,
+        query: &rulite_frames::Query,
+    ) -> Result<NumericProjection> {
+        use rulite_frames::Query;
+        if matches!(
+            query,
+            Query::TextEqAgg { .. }
+                | Query::TextInAgg { .. }
+                | Query::TextGroupBy { .. }
+                | Query::TextPoint { .. }
+        ) {
+            return Err(StoreError::Schema(
+                "numeric projection requires a numeric frame".into(),
+            ));
+        }
+        let manifest = parse_manifest(&std::fs::read_to_string(dir.join("MANIFEST"))?)?;
+        let t = manifest
+            .tables
+            .iter()
+            .find(|t| t.id == table)
+            .ok_or(StoreError::NoSuchTable(table))?;
+        if t.defs.len() != t.cols.len() {
+            return Err(StoreError::Corrupt("column count mismatch".into()));
+        }
+        let layout = rulite_frames::layout(query);
+        let mut inputs = Vec::with_capacity(layout.len());
+        let mut column_bytes = 0;
+        for ci in layout {
+            let cm = t
+                .cols
+                .get(ci)
+                .ok_or_else(|| StoreError::Schema(format!("unknown column {ci}")))?;
+            if cm.kind != t.defs[ci].kind || cm.rows != t.rows {
+                return Err(StoreError::Corrupt(format!(
+                    "table {table} col {ci}: inconsistent metadata"
+                )));
+            }
+            if cm.kind != ColKind::F64 {
+                return Err(StoreError::Schema(format!("column {ci} is not numeric")));
+            }
+            let (values, bytes) = read_values(dir, cm)?;
+            if numeric_checksum(&values) != cm.checksum {
+                return Err(StoreError::Corrupt(format!(
+                    "table {table} col {ci}: checksum mismatch"
+                )));
+            }
+            inputs.push(values);
+            column_bytes += bytes;
+        }
+        Ok(NumericProjection {
+            epoch: manifest.epoch,
+            inputs,
+            column_bytes,
+        })
+    }
+
     /// Open (or create) a store directory. Verifies every file the
     /// manifest references (row count + checksum).
     pub fn open(dir: &Path) -> Result<Store> {
@@ -801,26 +905,7 @@ impl Store {
                             Column::Vector(vc)
                         }
                         _ => {
-                            let vals = if cm.enc == 1 {
-                                read_ccol(&std::fs::read(dir.join(&cm.file))?)?
-                            } else {
-                                rulite_columns::try_read_col(&dir.join(&cm.file), Some(cm.rows))
-                                    .map_err(|e| match e.kind() {
-                                        std::io::ErrorKind::InvalidData
-                                        | std::io::ErrorKind::UnexpectedEof => {
-                                            StoreError::Corrupt(e.to_string())
-                                        }
-                                        _ => StoreError::Io(e),
-                                    })?
-                            };
-                            if vals.len() != cm.rows {
-                                return Err(StoreError::Corrupt(format!(
-                                    "table {} col {ci}: file rows {} != manifest {}",
-                                    tm.id,
-                                    vals.len(),
-                                    cm.rows
-                                )));
-                            }
+                            let (vals, _) = read_values(dir, cm)?;
                             match cm.kind {
                                 ColKind::F64 => Column::F64(vals),
                                 ColKind::Text => {
@@ -1673,13 +1758,16 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
                         .map_err(|_| StoreError::Corrupt("bad fk".into()))?,
                 });
             }
-            ["col", id, _ci, kind, file, dict, rows, sum] if version == 1 => {
+            ["col", id, ci, kind, file, dict, rows, sum] if version == 1 => {
                 let id: u64 = id
                     .parse()
                     .map_err(|_| StoreError::Corrupt("bad col id".into()))?;
                 let t = tables
                     .get_mut(&id)
                     .ok_or_else(|| StoreError::Corrupt("col before table".into()))?;
+                if ci.parse::<usize>().ok() != Some(t.cols.len()) {
+                    return Err(StoreError::Corrupt("out-of-order column index".into()));
+                }
                 t.cols.push(ColMeta {
                     kind: parse_kind(kind)?,
                     file: file.to_string(),
@@ -1697,13 +1785,16 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
                     enc: 0,
                 });
             }
-            ["col", id, _ci, kind, file, dict, rows, sum, enc] if version >= 2 => {
+            ["col", id, ci, kind, file, dict, rows, sum, enc] if version >= 2 => {
                 let id: u64 = id
                     .parse()
                     .map_err(|_| StoreError::Corrupt("bad col id".into()))?;
                 let t = tables
                     .get_mut(&id)
                     .ok_or_else(|| StoreError::Corrupt("col before table".into()))?;
+                if ci.parse::<usize>().ok() != Some(t.cols.len()) {
+                    return Err(StoreError::Corrupt("out-of-order column index".into()));
+                }
                 t.cols.push(ColMeta {
                     kind: parse_kind(kind)?,
                     file: file.to_string(),

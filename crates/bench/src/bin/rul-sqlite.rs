@@ -394,7 +394,7 @@ fn main() {
     assert_eq!(run_scalar(&p3c, &inp3) as i64, sq3_cnt, "Q3 count mismatch");
     println!("Q3 PASS count={sq3_cnt} sum={sq3_sum}");
 
-    // Q3 v2 — PK index range: binary-search bounds + rul ReduceSum on slice.
+    // Q3 v2 — PK index range: checked engine bounds + rul ReduceSum on slice.
     let (r_start, r_end) = engine.range_bounds(range_lo, range_hi);
     assert_eq!((r_end - r_start) as i64, sq3_cnt, "Q3 v2 count mismatch");
     let slice_len = r_end - r_start;
@@ -402,8 +402,8 @@ fn main() {
     let (p3v2, _) = Engine::prepare_sized(slice_len, &q3v2, false);
     let p3v2 = p3v2.unwrap();
     verify_program(&p3v2).expect("rul verify Q3 v2");
-    let slice_amounts: Vec<f64> = pk_index.amounts[r_start..r_end].to_vec();
-    let rul3v2_sum = run_scalar(&p3v2, &[slice_amounts.as_slice()]);
+    let slice_amounts = &pk_index.amounts[r_start..r_end];
+    let rul3v2_sum = run_scalar(&p3v2, &[slice_amounts]);
     assert_eq!(rul3v2_sum, sq3_sum, "Q3 v2 sum mismatch");
     println!("Q3-v2 PASS (index range) count={sq3_cnt} sum={sq3_sum}");
 
@@ -1903,7 +1903,7 @@ fn main() {
         "Q3 PK range 1000 rows",
         "rul-sqlite v2 (PK index bounds + rul slice sum)",
         median_time(51, || {
-            let (s, e) = pk_index.range_bounds(range_lo, range_hi);
+            let (s, e) = engine.range_bounds(range_lo, range_hi);
             std::hint::black_box(e - s);
             let slice_ref: &[f64] = &pk_index.amounts[s..e];
             std::hint::black_box(run_scalar(&p3v2, &[slice_ref]));
