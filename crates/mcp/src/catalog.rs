@@ -722,10 +722,10 @@ mod tests {
         let r = search("graph expand", None, MAX_SEARCH_RESULTS).unwrap();
         assert_eq!(names(&r)[0], "graph_expand");
         // description-only match still surfaces the op, ranked by
-        // overlap (arcade_report mentions both tokens, run_frame
+        // overlap (arcade_report mentions both tokens, context and run_frame
         // only "byte").
         let r = search("byte-canonical", None, MAX_SEARCH_RESULTS).unwrap();
-        assert_eq!(names(&r), ["arcade_report", "run_frame"]);
+        assert_eq!(names(&r), ["arcade_report", "context", "run_frame"]);
         // no match anywhere: empty, not an error
         let r = search("zzz_no_such_thing", None, MAX_SEARCH_RESULTS).unwrap();
         assert!(r.is_empty());
