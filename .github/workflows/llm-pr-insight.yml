@@ -37,7 +37,7 @@ concurrency:
 env:
   OLLAMA_VERSION: "0.40.13"
   OLLAMA_INSTALL_SHA256: "25f64b810b947145095956533e1bdf56eacea2673c55a7e586be4515fc882c9f"
-  MODEL: "qwen2.5-coder:3b"
+  MODEL: "qwen2.5-coder:7b"
 
 jobs:
   pr-insight:
