@@ -11,6 +11,7 @@
 //! both in one exact reduction for bounded integer amounts.
 
 mod count_sum;
+mod tree;
 pub use count_sum::AmountGt;
 
 use rul::bytecode::{ExecPolicy, Opcode, ScheduleHint, TypeLane, CAP_NONE};
@@ -397,6 +398,26 @@ pub fn build_program(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Opti
 /// output. (rul re-verifies inside every execute — measured in the
 /// perf audit at 1.4–1.9 µs for 1M-row scans.)
 pub fn run_scalar(prog: &RulProgram, inputs: &[&[f64]]) -> f64 {
+    run_scalar_workers(prog, inputs, frame_workers(prog))
+}
+
+fn frame_workers(prog: &RulProgram) -> usize {
+    if prog
+        .nodes
+        .iter()
+        .any(|v| v.schedule.policy == ExecPolicy::MultiCore)
+    {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    } else {
+        1
+    }
+}
+
+/// The worker count only schedules fixed leaves. It cannot move a split.
+pub fn run_scalar_workers(prog: &RulProgram, inputs: &[&[f64]], workers: usize) -> f64 {
+    if let Some(sum) = tree::sum(prog, inputs, None, workers) {
+        return sum.expect("fixed Rul reduction");
+    }
     let rep = execute_tier2_fused(prog, inputs).expect("rul tier2 execution");
     match rep.output {
         rul::engine::RuntimeValue::Scalar(v) => v,
@@ -628,6 +649,13 @@ pub fn group_by_bucket_sum_i64(keys: &[i64], vals: &[i64], bucket_count: usize) 
 
 /// Execute with a zone map (tile skipping) over the arena-0 column.
 pub fn run_scalar_zm(prog: &RulProgram, inputs: &[&[f64]], zm: &ArenaZoneMap) -> f64 {
+    if let Some(sum) = tree::sum(prog, inputs, Some(zm), frame_workers(prog)) {
+        return sum.expect("fixed zoned reduction");
+    }
+    run_exact_zm(prog, inputs, zm)
+}
+
+fn run_exact_zm(prog: &RulProgram, inputs: &[&[f64]], zm: &ArenaZoneMap) -> f64 {
     let rep =
         rul::engine::execute_tier2_with_zonemap(prog, inputs, Some(zm)).expect("rul tier2+zonemap");
     match rep.output {

@@ -109,7 +109,8 @@ impl<'a> AmountGt<'a> {
         let run = |program| run_scalar_zm(program, &[self.values], &self.zones);
         match &self.plan {
             Plan::Packed(program, enc) => {
-                let packed = run(program) as u64;
+                // The packing proof bounds every partial by 2^53 in all orders.
+                let packed = super::run_exact_zm(program, &[self.values], &self.zones) as u64;
                 let count = packed / enc.radix;
                 (count, (packed % enc.radix + count * enc.lower) as f64)
             }

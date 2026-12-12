@@ -148,6 +148,10 @@ if __name__ == "__main__":
         for name, samples in result["samplesNS"].items():
             print(name, [statistics.median(x) / 1e6 for x in samples.values()])
         if args.verify:
+            # Preserve the fresh, reference-checked samples for review when the
+            # shipped module changed. Publication still requires every check below.
+            candidate = ROOT / "target/candidate-benchmark.json"
+            candidate.write_text(json.dumps(result, indent=2) + "\n")
             published = json.loads(OUT.read_text())
             for field in ("schema", "rows", "seed", "csvSHA256", "wasmSHA256", "sql", "keys", "expected", "warmups"):
                 if result[field] != published[field]:
@@ -161,7 +165,7 @@ if __name__ == "__main__":
                     times = published["samplesNS"][engine][query]
                     if len(times) != 15 or not all(type(t) is int and t > 0 for t in times):
                         raise ValueError(f"invalid published timings for {engine} {query}")
-            (ROOT / "target/benchmark.json").write_text(json.dumps(result, indent=2) + "\n")
+            candidate.replace(ROOT / "target/benchmark.json")
             sys.exit(0)
         OUT.with_suffix(".tmp").write_text(json.dumps(result, indent=2) + "\n")
         OUT.with_suffix(".tmp").replace(OUT)
