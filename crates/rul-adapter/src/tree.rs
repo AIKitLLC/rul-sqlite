@@ -49,36 +49,6 @@ pub fn sum(
     {
         return None;
     }
-    // Tier 2 normally copies each ArenaInput into an f64 register tile.
-    // For a verified identity sum, call that exact Rul stencil on the
-    // input slice. No scratch registers or per-block program clones.
-    #[cfg(not(target_arch = "wasm32"))]
-    if let ([input, sum], [values]) = (p.nodes.as_slice(), inputs) {
-        use rul::bytecode::{TypeLane, CAP_NONE};
-        if p.capability_mask == CAP_NONE
-            && p.ffi_meta.is_empty()
-            && p.export_meta.is_empty()
-            && p.output_node == 1
-            && input.opcode == ArenaInput
-            && input.in_a == 0
-            && input.type_lane == TypeLane::F64X8
-            && sum.in_a == 0
-            && sum.type_lane == TypeLane::F64_SCALAR
-        {
-            if let Err(e) = rul::verifier::verify_program(p) {
-                return Some(Err(ExecError::VerificationFailed(e)));
-            }
-            let blocks = n.div_ceil(BLOCK).max(1);
-            return Some(merge(0, blocks, workers.clamp(1, blocks), &|i| {
-                let lo = i * BLOCK;
-                let hi = (lo + BLOCK).min(n);
-                Ok(values[lo..hi]
-                    .chunks(L1_TILE_LEN)
-                    .map(rul::engine::stencil_reduce_sum_f64x8)
-                    .fold(0., |a, b| a + b))
-            }));
-        }
-    }
     let mut leaf = p.clone();
     for node in &mut leaf.nodes {
         node.schedule.policy = ExecPolicy::SimdStream;
@@ -123,6 +93,35 @@ pub fn sum(
             _ => Err(ExecError::InvalidOperandState(part.output_node)),
         }
     };
+    // Tier 2 normally copies each ArenaInput into an f64 register tile.
+    // For a verified identity sum, call that exact Rul stencil on the
+    // input slice. No scratch registers or per-block program clones.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let ([input, sum], [values]) = (p.nodes.as_slice(), inputs) {
+        use rul::bytecode::{TypeLane, CAP_NONE};
+        if p.capability_mask == CAP_NONE
+            && p.ffi_meta.is_empty()
+            && p.export_meta.is_empty()
+            && p.output_node == 1
+            && input.opcode == ArenaInput
+            && input.in_a == 0
+            && input.type_lane == TypeLane::F64X8
+            && sum.in_a == 0
+            && sum.type_lane == TypeLane::F64_SCALAR
+        {
+            if let Err(e) = rul::verifier::verify_program(p) {
+                return Some(Err(ExecError::VerificationFailed(e)));
+            }
+            return Some(merge(0, total, workers.clamp(1, total), &|i| {
+                let lo = i * BLOCK;
+                let hi = (lo + BLOCK).min(n);
+                Ok(values[lo..hi]
+                    .chunks(L1_TILE_LEN)
+                    .map(rul::engine::stencil_reduce_sum_f64x8)
+                    .fold(0., |a, b| a + b))
+            }));
+        }
+    }
     Some(merge(0, total, workers.clamp(1, total), &evaluate))
 }
 
@@ -146,4 +145,54 @@ fn merge(
     }
     let _ = workers;
     Ok(merge(start, mid, 1, leaf)? + merge(start + mid, n - mid, 1, leaf)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{build_program, run_scalar_workers};
+    use rulite_frames::Query;
+
+    #[test]
+    fn direct_stencil_matches_rul_and_preserves_rejection() {
+        let mut input = vec![0.; BLOCK + 9];
+        for (i, v) in input.iter_mut().enumerate() {
+            *v = [1e13, -0.7, -1e13, 0.3, 0.1][i % 5];
+        }
+        let make = |n| {
+            build_program(n, &Query::SumAll { value_col: 2 }, false)
+                .0
+                .unwrap()
+        };
+        for n in [
+            1,
+            L1_TILE_LEN - 1,
+            L1_TILE_LEN,
+            L1_TILE_LEN + 1,
+            BLOCK - 1,
+            BLOCK,
+            BLOCK + 1,
+            BLOCK + 9,
+        ] {
+            let x = &input[..n];
+            let expected = x
+                .chunks(BLOCK)
+                .map(|part| {
+                    let report =
+                        rul::engine::execute_tier2_fused(&make(part.len()), &[part]).unwrap();
+                    let RuntimeValue::Scalar(value) = report.output else {
+                        panic!()
+                    };
+                    value
+                })
+                .fold(0., |a, b| a + b);
+            assert_eq!(
+                run_scalar_workers(&make(n), &[x], 8).to_bits(),
+                expected.to_bits()
+            );
+        }
+        let mut bad = make(input.len());
+        bad.nodes[0].in_a = 1;
+        assert!(sum(&bad, &[&input], None, 1).unwrap().is_err());
+    }
 }
