@@ -25,9 +25,19 @@
 //!
 //! The snapshot is the in-process generated demo dataset (the same
 //! deterministic generator the bench uses), clearly labelled as
-//! such in `describe`. Persistence is out of scope for Slice 1;
-//! rulite holds derived snapshots only — the D1/doc store stays the
-//! source of truth.
+//! such in `describe`. Slice 1 had no persistence: rulite holds
+//! derived snapshots only — the D1/doc store stays the source of
+//! truth.
+//!
+//! Issue #141 adds the external snapshot loader ([`packs`]): the
+//! server can additionally load verified rulite-store snapshots
+//! it did not create (the Offline WASM data packs — mime-db/PSL,
+//! NHTSA vPIC, …) from `pack.json` manifests, verify them
+//! (sha256 over the store MANIFEST + table/row-count match, on
+//! top of the store's own per-file checksums), and serve each
+//! one read-only through the same search/execute pair as
+//! namespaced `<name>.describe` / `<name>.lookup` operations.
+//! Demo mode is unchanged when no pack is configured.
 //!
 //! Exactness firewall: `run_frame` serves EXACT shapes only. The
 //! F4 approximate shapes decode at the frame layer but are refused
@@ -39,6 +49,8 @@ pub mod base64;
 pub mod catalog;
 pub mod channels;
 pub mod json;
+pub mod packs;
+pub mod sha256;
 
 use std::cell::RefCell;
 
@@ -72,22 +84,73 @@ pub struct McpServer {
     /// (#108 P1). Interior mutability because the JSON-RPC surface
     /// is `&self`; the stdio loop is single-threaded.
     graphs: RefCell<GraphRegistry>,
+    /// External snapshots loaded + verified via [`packs`]
+    /// (issue #141). Empty in demo-only mode.
+    packs: Vec<packs::LoadedPack>,
 }
 
 impl McpServer {
     /// Build a server over a freshly generated snapshot of `rows`
     /// rows (deterministic: same generator + seed as the bench).
     pub fn new(rows: usize) -> McpServer {
+        McpServer::new_with_packs(rows, Vec::new())
+    }
+
+    /// Build a server over the demo snapshot PLUS the given
+    /// external packs (already loaded + verified by
+    /// [`packs::load_packs`]). With `rows == 0` and at least one
+    /// pack this is effectively a pack-only server: the demo
+    /// engine serves an empty `events` table.
+    pub fn new_with_packs(rows: usize, packs: Vec<packs::LoadedPack>) -> McpServer {
         McpServer {
             engine: Engine::new(gen_dataset(rows)),
             rows,
             sqldb: RefCell::new(None),
             graphs: RefCell::new(GraphRegistry::default()),
+            packs,
         }
     }
 
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// The loaded external snapshots (issue #141).
+    pub fn packs(&self) -> &[packs::LoadedPack] {
+        &self.packs
+    }
+
+    /// Search entries for the packs' dynamic operations
+    /// (used by `catalog::search_server`).
+    pub fn pack_search_items(&self) -> Vec<catalog::SearchItem> {
+        packs::search_items(&self.packs)
+    }
+
+    /// Channel names the packs' operations add to the catalog.
+    pub fn pack_channels(&self) -> Vec<String> {
+        packs::extra_channels(&self.packs)
+    }
+
+    /// Dispatch a dynamic pack operation by name, if this
+    /// server has one with that name (validation included).
+    /// `None` = no such dynamic operation on this server.
+    pub fn execute_dyn(
+        &self,
+        op_name: &str,
+        args: &Value,
+    ) -> Option<Result<catalog::Dispatch, String>> {
+        let op = packs::dyn_ops(&self.packs)
+            .into_iter()
+            .find(|op| op.name == op_name)?;
+        Some((|| {
+            // DocOnly entries carry no argument schema (they
+            // are discovery entries); everything else goes
+            // through the same strict validator as built-ins.
+            if !matches!(op.action, packs::DynAction::DocOnly { .. }) {
+                packs::validate_dyn_args(&op, args)?;
+            }
+            packs::run_dyn_op(&self.packs, &op, args)
+        })())
     }
 
     fn epoch_fields(&self) -> Vec<(&'static str, Value)> {
@@ -119,12 +182,31 @@ impl McpServer {
                 ])
             })
             .collect();
-        self.result_obj(vec![
+        let mut fields = vec![
             ("snapshot", Value::Str("rulite-mcp demo snapshot: in-process generated dataset (bench generator, deterministic seed), NOT persistent".to_string())),
             ("table", Value::Str(TABLE_NAME.to_string())),
             ("columns", Value::Arr(cols)),
             ("rows", json::num(self.rows as f64)),
-        ])
+        ];
+        if !self.packs.is_empty() {
+            // External snapshots loaded via the #141 loader:
+            // name/version/row totals; the full per-snapshot
+            // schema + provenance is the `<name>.describe` op.
+            let snaps: Vec<Value> = self
+                .packs
+                .iter()
+                .map(|p| {
+                    json::obj(vec![
+                        ("name", Value::Str(p.name.clone())),
+                        ("version", Value::Str(p.version.clone())),
+                        ("tables", json::num(p.tables.len() as f64)),
+                        ("rows", json::num(p.total_rows() as f64)),
+                    ])
+                })
+                .collect();
+            fields.push(("external_snapshots", Value::Arr(snaps)));
+        }
+        self.result_obj(fields)
     }
 
     /// the `run_frame` operation — execute one frame stream. The stream is
@@ -287,7 +369,7 @@ impl McpServer {
                     catalog::MAX_SEARCH_RESULTS,
                     catalog::MAX_SEARCH_RESULTS,
                 )?;
-                let results = catalog::search(query, channel, limit)?;
+                let results = catalog::search_server(self, query, channel, limit)?;
                 let count = results.len();
                 Ok(catalog::Dispatch::Payload(self.result_obj(vec![
                     ("query", Value::Str(query.to_string())),
@@ -382,10 +464,10 @@ fn tool_defs() -> Vec<Value> {
     vec![
         tool(
             "rulite.search",
-            "Search the rulite operation catalog (channels: core, sql, vector, graph). Returns ranked operations with one-line descriptions and argument schemas; an empty query returns the full catalog. Run an operation with rulite.execute.",
+            "Search the rulite operation catalog (built-in channels: core, sql, vector, graph; plus one channel per loaded external snapshot pack, issue #141). Returns ranked operations with one-line descriptions and argument schemas; an empty query returns the full catalog. Run an operation with rulite.execute.",
             vec![
                 ("query", str_prop("free-text query over operation names and descriptions; empty string = full catalog")),
-                ("channel", str_prop("restrict to one channel: core|sql|vector|graph")),
+                ("channel", str_prop("restrict to one channel (see the catalog for the full list, including pack channels)")),
                 ("limit", num_prop("max results (default 32, cap 32)")),
             ],
             vec!["query"],

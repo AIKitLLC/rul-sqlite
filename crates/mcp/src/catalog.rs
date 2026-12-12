@@ -275,6 +275,29 @@ pub fn find_op(name: &str) -> Option<OpDef> {
     catalog().into_iter().find(|op| op.name == name)
 }
 
+/// One searchable catalog entry: the unit the ranking below
+/// works on. Built-in operations produce these from their
+/// `OpDef`; dynamic operations (external snapshot packs,
+/// issue #141 — see `crate::packs`) produce them directly.
+pub struct SearchItem {
+    pub name: String,
+    pub channel: String,
+    pub description: String,
+    pub entry: Value,
+}
+
+fn static_items() -> Vec<SearchItem> {
+    catalog()
+        .into_iter()
+        .map(|op| SearchItem {
+            name: op.name.to_string(),
+            channel: op.channel.to_string(),
+            description: op.description.to_string(),
+            entry: op.entry_json(),
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------
 // Search: deterministic ranking — exact name match first, then
 // name-prefix, then name-token prefix, then description token
@@ -313,54 +336,95 @@ fn name_rank(name: &str, q: &str, qtoks: &[String]) -> usize {
 }
 
 /// Distinct query tokens that appear as whole tokens in the
-/// operation's description.
-fn desc_overlap(op: &OpDef, qtoks: &[String]) -> usize {
-    let dtoks = tokenize(op.description);
+/// item's description.
+fn desc_overlap(item: &SearchItem, qtoks: &[String]) -> usize {
+    let dtoks = tokenize(&item.description);
     qtoks.iter().filter(|t| dtoks.contains(t)).count()
 }
 
-/// Ranked catalog entries for `query` (already-validated channel
-/// filter applied by the caller contract — see below). An empty
-/// (or whitespace-only) query returns the full catalog in name
-/// order. A non-empty query drops operations with no name match
-/// and no description overlap.
-pub fn search(query: &str, channel: Option<&str>, limit: usize) -> Result<Vec<Value>, String> {
+/// Ranked catalog entries for `query` over `items`. An empty
+/// (or whitespace-only) query returns the full set in name
+/// order. A non-empty query drops operations with no name
+/// match and no description overlap. `valid_channels` is the
+/// channel vocabulary the channel filter is checked against
+/// (the built-ins, plus any pack channels when packs are
+/// loaded).
+fn rank_items(
+    items: Vec<SearchItem>,
+    query: &str,
+    channel: Option<&str>,
+    limit: usize,
+    valid_channels: &[String],
+) -> Result<Vec<Value>, String> {
     if let Some(c) = channel {
-        if !CHANNELS.contains(&c) {
-            return Err(format!("unknown channel {c:?} (core|sql|vector|graph)"));
+        if !valid_channels.iter().any(|v| v == c) {
+            return Err(format!(
+                "unknown channel {c:?} ({})",
+                valid_channels.join("|")
+            ));
         }
     }
     let limit = limit.min(MAX_SEARCH_RESULTS);
     let q = query.trim().to_lowercase();
     let qtoks = tokenize(&q);
-    let mut scored: Vec<(usize, usize, OpDef)> = Vec::new();
-    for op in catalog() {
+    let mut scored: Vec<(usize, usize, SearchItem)> = Vec::new();
+    for item in items {
         if let Some(c) = channel {
-            if op.channel != c {
+            if item.channel != c {
                 continue;
             }
         }
         if q.is_empty() {
-            scored.push((0, 0, op));
+            scored.push((0, 0, item));
             continue;
         }
-        let rank = name_rank(op.name, &q, &qtoks);
-        let overlap = desc_overlap(&op, &qtoks);
+        let rank = name_rank(&item.name, &q, &qtoks);
+        let overlap = desc_overlap(&item, &qtoks);
         if rank == 3 && overlap == 0 {
             continue;
         }
-        scored.push((rank, overlap, op));
+        scored.push((rank, overlap, item));
     }
     scored.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then(b.1.cmp(&a.1))
-            .then(a.2.name.cmp(b.2.name))
+            .then(a.2.name.cmp(&b.2.name))
     });
     scored.truncate(limit);
-    Ok(scored
-        .into_iter()
-        .map(|(_, _, op)| op.entry_json())
-        .collect())
+    Ok(scored.into_iter().map(|(_, _, item)| item.entry).collect())
+}
+
+/// Ranked entries over the built-in catalog only.
+pub fn search(query: &str, channel: Option<&str>, limit: usize) -> Result<Vec<Value>, String> {
+    rank_items(
+        static_items(),
+        query,
+        channel,
+        limit,
+        &CHANNELS.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+    )
+}
+
+/// Ranked entries over the built-in catalog PLUS the dynamic
+/// operations of the server's loaded external snapshots
+/// (issue #141): pack describes/lookups and the pack
+/// catalogs' declared operations become searchable next to
+/// the built-ins, ranked by the same rules.
+pub fn search_server(
+    server: &McpServer,
+    query: &str,
+    channel: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    let mut items = static_items();
+    items.extend(server.pack_search_items());
+    let mut channels: Vec<String> = CHANNELS.iter().map(|c| c.to_string()).collect();
+    for c in server.pack_channels() {
+        if !channels.contains(&c) {
+            channels.push(c);
+        }
+    }
+    rank_items(items, query, channel, limit, &channels)
 }
 
 // ---------------------------------------------------------------------
@@ -368,29 +432,39 @@ pub fn search(query: &str, channel: Option<&str>, limit: usize) -> Result<Vec<Va
 // ---------------------------------------------------------------------
 
 pub fn validate_args(op: &OpDef, args: &Value) -> Result<(), String> {
+    let props: Vec<(&str, &Value)> = op.properties.iter().map(|(n, v)| (*n, v)).collect();
+    validate_parts(op.name, &props, op.required, args)
+}
+
+/// The shared F5 validator, over borrowed property/required
+/// slices — used by the built-in catalog (via
+/// [`validate_args`]) and by the dynamic pack operations
+/// (issue #141, `crate::packs`), so both surfaces enforce
+/// the exact same discipline and message shapes.
+pub fn validate_parts(
+    op_name: &str,
+    properties: &[(&str, &Value)],
+    required: &[&str],
+    args: &Value,
+) -> Result<(), String> {
     let obj = match args {
         Value::Obj(m) => m,
         _ => return Err("arguments must be an object".to_string()),
     };
     for (k, _) in obj {
-        if !op.properties.iter().any(|(n, _)| n == k) {
+        if !properties.iter().any(|(n, _)| n == k) {
             return Err(format!(
-                "unknown argument {k:?} for op {:?} (see rulite.search)",
-                op.name
+                "unknown argument {k:?} for op {op_name:?} (see rulite.search)"
             ));
         }
     }
-    for r in op.required {
+    for r in required {
         if args.get(r).is_none() {
-            return Err(format!(
-                "missing required argument {r} for op {:?}",
-                op.name
-            ));
+            return Err(format!("missing required argument {r} for op {op_name:?}"));
         }
     }
     for (k, v) in obj {
-        let (_, schema) = op
-            .properties
+        let (_, schema) = properties
             .iter()
             .find(|(n, _)| n == k)
             .expect("checked above");
@@ -462,8 +536,20 @@ pub enum Dispatch {
 }
 
 pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispatch, String> {
-    let op = find_op(op_name)
-        .ok_or_else(|| format!("unknown op {op_name:?} (use rulite.search to list operations)"))?;
+    let op = match find_op(op_name) {
+        Some(op) => op,
+        // Not a built-in: maybe a dynamic operation of a
+        // loaded external snapshot (issue #141). The server
+        // owns that dispatch (validation included).
+        None => {
+            return match server.execute_dyn(op_name, args) {
+                Some(r) => r,
+                None => Err(format!(
+                    "unknown op {op_name:?} (use rulite.search to list operations)"
+                )),
+            }
+        }
+    };
     validate_args(&op, args)?;
     let payload = |v: Value| Dispatch::Payload(v);
     Ok(match op.name {

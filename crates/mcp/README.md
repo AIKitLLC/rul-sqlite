@@ -1,0 +1,153 @@
+# rulite-mcp
+
+A stdio JSON-RPC 2.0 MCP server that exposes rulite snapshots to
+agents through exactly two meta-tools (owner decision 2026-12-10 —
+one MCP tool shape across AI Kit):
+
+- `rulite.search` — ranked search over the operation catalog
+  (an empty query returns the full catalog).
+- `rulite.execute` — run one catalog operation by name with
+  schema-validated arguments (strict F5 validation: unknown /
+  missing / mistyped arguments are explicit errors).
+
+Built-in operations cover the core frame engine (`describe`,
+`run_frame`, `run_rul`) and the SQL / vector / graph channels over
+the in-process demo dataset. Issue #141 adds the **external
+snapshot loader**: verified rulite-store snapshots the server did
+not create — the Offline WASM data packs — served read-only
+through the same two meta-tools.
+
+## Running
+
+Demo mode (generated dataset, the bench size by default):
+
+```sh
+rulite-mcp [--rows N]
+```
+
+External snapshot mode:
+
+```sh
+rulite-mcp --pack path/to/pack.json [--pack other/pack.json …]
+# or, equivalently:
+RULITE_MCP_PACKS=a/pack.json,b/pack.json rulite-mcp
+```
+
+When packs are configured and `--rows` is not given, the demo
+dataset is empty (pack-only serving). Pass `--rows N` explicitly
+to serve the demo alongside the packs. A pack that fails
+verification refuses the whole start (exit code 2, reason on
+stderr) — a half-verified snapshot is never served.
+
+## The pack format
+
+A pack is a directory holding a rulite-store snapshot plus a
+`pack.json` manifest next to it:
+
+```
+my-pack/
+  pack.json        # the manifest below
+  catalog.json     # optional: the pack's WHY/WHAT/HOW document
+  store/           # a rulite-store directory (MANIFEST + .ccol/.dict files)
+```
+
+```json
+{
+  "name": "dev-reference",
+  "version": "1.54.0",
+  "source": "mime-db 1.54.0; public_suffix_list 2026-12-11 (upstream URLs in the pack repo)",
+  "license": "MIT (mime-db); MPL-2.0 (Public Suffix List)",
+  "store": "store",
+  "manifest_sha256": "<sha256 of store/MANIFEST, hex>",
+  "tables": { "mime_types": 2601, "public_suffixes": 10590 },
+  "catalog": "catalog.json"
+}
+```
+
+Required: `name` (the snapshot namespace; ASCII letters/digits
+plus `. _ -`), `version`, `source`, `license`, `store` (path of
+the store directory, relative to the manifest), `manifest_sha256`,
+and `tables` (every table name → exact row count). Optional:
+`description`, `catalog` (path to catalog.json, relative to the
+manifest).
+
+### Verification (all of it, before anything is served)
+
+1. The store directory must already exist with a `MANIFEST`
+   (checked before opening, so a typo'd path never silently
+   becomes an empty store).
+2. `sha256(store/MANIFEST)` must equal `manifest_sha256`. The
+   store MANIFEST in turn pins every column file by row count +
+   checksum, and `Store::open` verifies those — pack-level
+   integrity over store-level integrity.
+3. The opened store's table set and row counts must match the
+   manifest exactly.
+4. Snapshot names must be unique across all `--pack` flags.
+
+After loading, the `Store` is dropped: the server keeps only the
+reader-pinned immutable tables, so pack serving is read-only by
+construction — there is no write path left to reach.
+
+### Operations a pack adds
+
+For a pack named `N`:
+
+- `N.describe` — schema (tables, columns, kinds), provenance
+  (source / license / version / store epoch), and per-table
+  WHY/WHAT/HOW when a catalog is present. The result states its
+  `metadata_level`: `catalog` (pack documentation) or `schema`
+  (derived from the schema alone).
+- `N.lookup` — exact-equality lookup:
+  `{table, column, value, limit?}` → matching rows with TEXT
+  resolved through the dictionary. TEXT matching is exact and
+  case-sensitive (dictionary code equality); f64 columns parse
+  `value` as a number. `count` always reports the full match
+  count; `limit` (default 100, cap 1000) bounds the returned
+  rows. Every result echoes the snapshot name, version and
+  store epoch — the request names its snapshot explicitly and
+  calls are stateless.
+
+If the pack ships a catalog.json, its declared `operations`
+(the pack's own op list, e.g. NHTSA's `lookup_wmi`) also appear
+in `rulite.search` results, marked with `snapshot` and
+`served_by: "N.lookup"`. They are discovery entries: executing
+one by name returns that guidance instead of a result, because
+pack-specific semantics (a full VIN decode, a PSL
+suffix-walk) belong to the pack's own server, not to this
+generic one.
+
+### Examples (search → execute)
+
+dev-reference pack, mime-db lookup:
+
+```json
+{"name":"rulite.search","arguments":{"query":"mime"}}
+{"name":"rulite.execute","arguments":{"op":"dev-reference.lookup",
+  "arguments":{"table":"mime_types","column":"mime_type","value":"application/json"}}}
+→ {"count":1,"rows":[{"mime_type":"application/json","source":"iana",
+   "charset":"UTF-8","compressible":"true","extensions":"json,map"}], …}
+```
+
+NHTSA pack, WMI lookup (snapshot built by nhtsa-edge-api):
+
+```json
+{"name":"rulite.execute","arguments":{"op":"nhtsa.lookup",
+  "arguments":{"table":"wmi","column":"wmi","value":"1HG"}}}
+→ manufacturer_name "AMERICAN HONDA MOTOR CO., INC.", …
+```
+
+## Current limits
+
+- Local paths only. The issue's "path / URL" is served for
+  paths; a URL snapshot must be downloaded and unpacked first
+  (no HTTP client is pulled in — this crate stays dependency-
+  free beyond the workspace).
+- `N.lookup` is an exact-equality scan over the pinned columns
+  (no secondary index yet); it is the parity reference path —
+  results are identical to reading the store directly by
+  construction, and the integration tests gate exactly that.
+- Snapshot open loads all columns into RAM (the store's
+  current model) — the streaming/mmap work in #111 is what
+  unblocks in-Worker use; server-side use is unaffected.
+- Vector columns are described but not equality-searchable,
+  and are rendered as `null` in lookup row objects.

@@ -795,10 +795,12 @@ name = "rulite-mcp"
 version = "0.1.0"
 dependencies = [
  "rulite-codegraph",
+ "rulite-columns",
  "rulite-engine",
  "rulite-frames",
  "rulite-index",
  "rulite-sql",
+ "rulite-store",
 ]
 
 [[package]]
