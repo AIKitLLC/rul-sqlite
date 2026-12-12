@@ -116,8 +116,13 @@ jobs:
           PR_NUMBER: ${{ steps.target.outputs.pr }}
         run: |
           if [ ! -f llm-pr-insight.md ]; then echo "No report to post."; exit 0; fi
-          EXISTING="$(gh pr view "$PR_NUMBER" --json comments \
-            --jq '.comments[] | select(.body | contains("<!-- llm-pr-insight -->")) | .id' | head -1)"
+          # Numeric REST id required: the GraphQL node id from
+          # `gh pr view --json comments` 404s on the REST PATCH endpoint
+          # (observed on PR #133, run 48807592562).
+          # Only edit our own report. A quoted marker in another comment
+          # is not a report. Read all pages before selecting the first ID.
+          EXISTING="$(gh api --paginate "repos/${{ github.repository }}/issues/$PR_NUMBER/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- llm-pr-insight -->"))) | .id' | sed -n '1p')"
           if [ -n "$EXISTING" ]; then
             gh api "repos/${{ github.repository }}/issues/comments/$EXISTING" \
               -X PATCH -F body=@llm-pr-insight.md > /dev/null
