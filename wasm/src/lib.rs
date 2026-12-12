@@ -413,3 +413,20 @@ impl Engine {
         Ok(obj.into())
     }
 }
+
+// Test-only entry point. Keep the assembler out of the distributed module.
+#[cfg(feature = "corpus")]
+#[wasm_bindgen]
+pub fn corpus_eval(source: &str, x: &[f64]) -> Result<f64, JsError> {
+    let p = rul::transpiler::assemble_rls(source)
+        .map_err(|e| JsError::new(rul::diagnostics::diagnose_rls_error(&e).code))?;
+    if p.capability_mask != CAP_NONE || !p.ffi_meta.is_empty() || !p.export_meta.is_empty() {
+        return Err(JsError::new("RUL-H001"));
+    }
+    verify_program(&p)
+        .map_err(|e| JsError::new(rul::diagnostics::diagnose_verify_error_detached(&e).code))?;
+    if p.arenas.len() != 1 || p.arenas[0].element_count as usize != x.len() {
+        return Err(JsError::new("RUL-H005"));
+    }
+    run_scalar(&p, &[x])
+}
