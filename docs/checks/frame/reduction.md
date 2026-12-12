@@ -5,7 +5,9 @@ Rul leaves, with a short final leaf. Each leaf evaluates the original local
 expression and reduction on one Rul worker. Split the leaf list at its
 midpoint recursively. Merge left and right in that order. A worker budget
 can change where a task runs but never the operands of an addition. Small
-inputs keep one leaf. Inside a leaf the pinned Rul implementation retains
+inputs keep one leaf. For a verified native ArenaInput → ReduceSum the
+adapter passes each input tile directly to Rul's own f64x8 stencil,
+skipping the temporary register copy. The tile order remains identical. Inside a leaf the pinned Rul implementation retains
 its fixed SIMD and 1,024-row tile order. This is a balanced tree over
 blocks. It does not promise correctly rounded sums or element-wise pairwise
 summation.

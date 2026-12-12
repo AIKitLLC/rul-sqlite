@@ -49,6 +49,36 @@ pub fn sum(
     {
         return None;
     }
+    // Tier 2 normally copies each ArenaInput into an f64 register tile.
+    // For a verified identity sum, call that exact Rul stencil on the
+    // input slice. No scratch registers or per-block program clones.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let ([input, sum], [values]) = (p.nodes.as_slice(), inputs) {
+        use rul::bytecode::{TypeLane, CAP_NONE};
+        if p.capability_mask == CAP_NONE
+            && p.ffi_meta.is_empty()
+            && p.export_meta.is_empty()
+            && p.output_node == 1
+            && input.opcode == ArenaInput
+            && input.in_a == 0
+            && input.type_lane == TypeLane::F64X8
+            && sum.in_a == 0
+            && sum.type_lane == TypeLane::F64_SCALAR
+        {
+            if let Err(e) = rul::verifier::verify_program(p) {
+                return Some(Err(ExecError::VerificationFailed(e)));
+            }
+            let blocks = n.div_ceil(BLOCK).max(1);
+            return Some(merge(0, blocks, workers.clamp(1, blocks), &|i| {
+                let lo = i * BLOCK;
+                let hi = (lo + BLOCK).min(n);
+                Ok(values[lo..hi]
+                    .chunks(L1_TILE_LEN)
+                    .map(rul::engine::stencil_reduce_sum_f64x8)
+                    .fold(0., |a, b| a + b))
+            }));
+        }
+    }
     let mut leaf = p.clone();
     for node in &mut leaf.nodes {
         node.schedule.policy = ExecPolicy::SimdStream;
