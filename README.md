@@ -409,6 +409,8 @@ docs/perf_audit_2026-12-09.md        per-component performance audit
 data/                           generated at runtime (gitignored)
 ```
 
+_Roadmap note: snapshot retention work is planned for a future release._
+
 ## License
 
 MIT OR Apache-2.0. rul itself is MIT OR Apache-2.0; SQLite is public domain.
