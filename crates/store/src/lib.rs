@@ -686,6 +686,31 @@ fn read_vec(bytes: &[u8], expect_dim: u32) -> Result<VectorColumn> {
         .map_err(|e| StoreError::Corrupt(format!("vec data: {e}")))
 }
 
+fn read_raw_column(bytes: &[u8], expected: usize) -> Result<Vec<f64>> {
+    let (header, data) = bytes
+        .split_at_checked(8)
+        .ok_or_else(|| StoreError::Corrupt("missing raw column header".into()))?;
+    let (values, tail) = data.as_chunks::<8>();
+    if u64::from_le_bytes(header.try_into().unwrap()) != expected as u64
+        || values.len() != expected
+        || !tail.is_empty()
+    {
+        return Err(StoreError::Corrupt("raw column length mismatch".into()));
+    }
+    Ok(values.iter().copied().map(f64::from_le_bytes).collect())
+}
+
+#[test]
+fn raw_column_requires_exact_length() {
+    let bytes = col_bytes(&[1.0, 2.0]);
+    assert_eq!(read_raw_column(&bytes, 2).unwrap(), [1.0, 2.0]);
+    for len in 0..bytes.len() {
+        assert!(read_raw_column(&bytes[..len], 2).is_err());
+    }
+    assert!(read_raw_column(&bytes, 1).is_err());
+    assert!(read_raw_column(&[255; 8], usize::MAX).is_err());
+}
+
 fn col_bytes(col: &[f64]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(8 + col.len() * 8);
     buf.extend_from_slice(&(col.len() as u64).to_le_bytes());
@@ -747,9 +772,25 @@ impl Store {
     fn open_inner(dir: &Path, compress: bool) -> Result<Store> {
         std::fs::create_dir_all(dir)?;
         let mpath = dir.join("MANIFEST");
-        let (epoch, tables, metas) = if mpath.exists() {
-            let text = std::fs::read_to_string(&mpath)?;
-            let m = parse_manifest(&text)?;
+        let text = if mpath.try_exists()? {
+            Some(std::fs::read_to_string(mpath)?)
+        } else {
+            None
+        };
+        Self::from_manifest(dir, compress, text.as_deref())
+    }
+
+    /// Load immutable tables from the exact manifest bytes verified by a caller.
+    /// Never create a store, reopen MANIFEST or expose a writer.
+    pub fn read_snapshot(dir: &Path, manifest: &str) -> Result<(u64, Vec<Arc<TableData>>)> {
+        let store = Self::from_manifest(dir, false, Some(manifest))?;
+        let state = store.state.read().unwrap();
+        Ok((state.epoch, state.tables.values().cloned().collect()))
+    }
+
+    fn from_manifest(dir: &Path, compress: bool, manifest: Option<&str>) -> Result<Store> {
+        let (epoch, tables, metas) = if let Some(text) = manifest {
+            let m = parse_manifest(text)?;
             let metas: BTreeMap<u64, TableMeta> =
                 m.tables.iter().map(|t| (t.id, t.clone())).collect();
             let mut tables = BTreeMap::new();
@@ -778,7 +819,7 @@ impl Store {
                             let vals = if cm.enc == 1 {
                                 read_ccol(&std::fs::read(dir.join(&cm.file))?)?
                             } else {
-                                rulite_columns::read_col(&dir.join(&cm.file))
+                                read_raw_column(&std::fs::read(dir.join(&cm.file))?, cm.rows)?
                             };
                             if vals.len() != cm.rows {
                                 return Err(StoreError::Corrupt(format!(

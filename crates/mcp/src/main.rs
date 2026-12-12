@@ -2,33 +2,96 @@
 //! stdio (the MCP stdio transport). One request per line in, one
 //! response per line out; notifications get no response.
 //!
-//! Usage: `rulite-mcp [--rows N]` — the snapshot is a generated
-//! demo dataset of N rows (default 1,000,000, the bench size).
+//! Usage:
+//! - `rulite-mcp [--rows N]` — demo mode: the snapshot is a
+//!   generated demo dataset of N rows (default 1,000,000, the
+//!   bench size).
+//! - `rulite-mcp --pack <pack.json> [--pack <pack.json> …]` —
+//!   external snapshot mode (issue #141): each pack manifest is
+//!   loaded and verified (sha256 + row counts) before serving;
+//!   a pack that does not verify refuses the whole start. The
+//!   `RULITE_MCP_PACKS` env var (comma-separated pack.json
+//!   paths) is the config-file equivalent. When packs are
+//!   given and `--rows` is not, the demo dataset is empty
+//!   (pack-only serving); pass `--rows N` explicitly to serve
+//!   the demo alongside the packs.
 
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::time::Instant;
 
+use rulite_mcp::packs;
 use rulite_mcp::McpServer;
 
+fn fail(msg: String) -> ! {
+    eprintln!("rulite-mcp: {msg}");
+    std::process::exit(2);
+}
+
 fn main() {
-    let mut rows: usize = 1_000_000;
+    let mut rows: Option<usize> = None;
+    let mut pack_paths: Vec<PathBuf> = Vec::new();
+    if let Ok(env) = std::env::var("RULITE_MCP_PACKS") {
+        for p in env.split(',') {
+            let p = p.trim();
+            if !p.is_empty() {
+                pack_paths.push(PathBuf::from(p));
+            }
+        }
+    }
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--rows" => {
-                if let Some(v) = args.next() {
-                    rows = v.parse().unwrap_or_else(|_| {
-                        eprintln!("rulite-mcp: invalid --rows value {v:?}");
-                        std::process::exit(2);
-                    });
-                }
+                let v = args
+                    .next()
+                    .unwrap_or_else(|| fail("--rows needs a value".to_string()));
+                rows = Some(
+                    v.parse()
+                        .unwrap_or_else(|_| fail(format!("invalid --rows value {v:?}"))),
+                );
+            }
+            "--pack" => {
+                let v = args
+                    .next()
+                    .unwrap_or_else(|| fail("--pack needs a pack.json path".to_string()));
+                pack_paths.push(PathBuf::from(v));
             }
             other => {
-                eprintln!("rulite-mcp: unknown argument {other:?} (only --rows N)");
-                std::process::exit(2);
+                fail(format!(
+                    "unknown argument {other:?} (usage: rulite-mcp [--rows N] [--pack <pack.json> …])"
+                ));
             }
         }
     }
-    let server = McpServer::new(rows);
+
+    let packs = if pack_paths.is_empty() {
+        Vec::new()
+    } else {
+        let t0 = Instant::now();
+        let loaded = packs::load_packs(&pack_paths)
+            .unwrap_or_else(|e| fail(format!("external snapshot load refused: {e}")));
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        for p in &loaded {
+            eprintln!(
+                "rulite-mcp: loaded snapshot {:?} version {:?} ({} tables, {} rows, store epoch {})",
+                p.name,
+                p.version,
+                p.tables.len(),
+                p.total_rows(),
+                p.epoch
+            );
+        }
+        eprintln!(
+            "rulite-mcp: {} external snapshot(s) verified + loaded in {ms:.1} ms",
+            loaded.len()
+        );
+        loaded
+    };
+    // Pack-only by default when packs are configured; the demo
+    // dataset is served alongside only on explicit --rows.
+    let rows = rows.unwrap_or(if packs.is_empty() { 1_000_000 } else { 0 });
+    let server = McpServer::new_with_packs(rows, packs);
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
