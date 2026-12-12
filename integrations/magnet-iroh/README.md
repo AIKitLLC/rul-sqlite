@@ -141,8 +141,27 @@ configuration (no env var set).
 ```
 integrations/magnet-iroh/
   Cargo.toml          standalone crate (detached workspace, like wasm/)
-  src/main.rs         magnet-rulite: publish | serve | fetch
+  src/main.rs         magnet-rulite: publish | publish-store | serve | fetch
   src/bin/rulite-relay.rs   local iroh-relay server (plain http)
+  src/bin/build_flywire_store.rs   FlyWire v783 cols -> rulite-store
   run-demo.sh         relay + provider + receiver, exact-equality assert
   results_2026-12-09.json   the measured run above
+  flywire-results-2026-12-11.json   FlyWire magnet snapshot record
 ```
+
+## Publishing a real dataset (FlyWire)
+
+`publish` builds the synthetic events demo. For a real dataset, build
+a store with any tool (here `build_flywire_store`, from the fly-brain
+line's column binaries) and tile it with `publish-store`, which reuses
+the same tiling layer and names a primary table in the manifest:
+
+```sh
+magnet-rulite publish-store --store-dir <store> --work <work> \
+  --table-id 1 --table-name neurons
+```
+
+The FlyWire snapshot produced this way (60 tiles, 13,726,267 B, epoch 3)
+is seeded on the web player as `docs/magnet/seed-flywire/` — see
+`docs/magnet/README.md` for the link, reference values, and the
+CC BY-NC 4.0 data licence that applies to the FlyWire data (code: MIT).

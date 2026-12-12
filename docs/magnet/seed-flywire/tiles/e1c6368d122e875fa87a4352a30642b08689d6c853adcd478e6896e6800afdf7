@@ -1,0 +1,25 @@
+RULITE-MANIFEST 4
+epoch 3
+table 1 neurons 139255
+def 1 idx f64
+def 1 x_nm f64
+def 1 y_nm f64
+def 1 z_nm f64
+def 1 super_class_id f64
+def 1 group_id f64
+def 1 nt_id f64
+col 1 0 f64 t1_c0_e3.col - 139255 7100835073938028522 0
+col 1 1 f64 t1_c1_e3.col - 139255 17861800312239789934 0
+col 1 2 f64 t1_c2_e3.col - 139255 8801725770285221794 0
+col 1 3 f64 t1_c3_e3.col - 139255 13510003749855977220 0
+col 1 4 f64 t1_c4_e3.col - 139255 11109224328408669893 0
+col 1 5 f64 t1_c5_e3.col - 139255 13988563315317843350 0
+col 1 6 f64 t1_c6_e3.col - 139255 9660736019933686240 0
+table 2 connections 246962
+def 2 pre_idx f64
+def 2 post_idx f64
+def 2 synapses f64
+col 2 0 f64 t2_c0_e3.col - 246962 15972612763784917635 0
+col 2 1 f64 t2_c1_e3.col - 246962 761522986021072144 0
+col 2 2 f64 t2_c2_e3.col - 246962 3205329895566012288 0
+end
