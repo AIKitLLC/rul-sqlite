@@ -52,3 +52,32 @@ The Python host adapter emits function nodes and call observations with byte off
 One illustrative Apple M1 macOS process run on the fixture with /usr/bin/time -l measured under 0.01 s and 1,802,240 bytes peak RSS for the release example, 0.17 s and 23,789,568 bytes for Python 3.12 importing and building a snapshot. Startup dominates. Three optional wheels occupied about 4.4 MiB installed. The workloads differ in output and embedding work. Retain the current default until larger, independent samples justify integration.
 
 Version 1 sidecars bind repo and revision. Array indices are local to that snapshot. Keys include language extension, relative path, scope (modules, owners, traits, enclosing functions), kind and name. Byte spans distinguish duplicate observations within a snapshot only. Key collisions are ambiguous. Compare adjacent complete snapshots with lineage(). Exact body hashes suggest copies or moves without joining histories. A delete followed by later recreation is a new observation. The existing ARCADE report format and delta remain unchanged. File-level consumers need no sidecar.
+
+## Frozen PR experiment
+
+See [the protocol](PROTOCOL.md). This set has now been used for evaluation. Reserve new repositories for any future claim. Run from the root with the optional parser environment above active and Git available.
+
+~~~sh
+python scripts/codegraph/test_hybrid.py
+python scripts/codegraph/test_rank.py
+cargo build --release --locked -p rulite-codegraph --example retrieval
+root="$PWD"
+s="$root/scripts/codegraph"
+cd "$(mktemp -d)"
+python "$s/fetch_pr.py"
+python "$s/hybrid.py" "$root/target/release/examples/retrieval"
+python "$s/score_pr.py"
+~~~
+
+The fetcher clones two public repositories and archives Rust files at each first parent. Use a fresh scratch directory. The titles are frozen by merge SHA. Five API base SHAs differ from the actual first parent. The query excludes all changed paths and patch text. Scores use changed paths as a proxy for relevance, including tests and incidental edits.
+
+Only run the following optional commands for the pinned public data if you want Codex CLI to send titles, candidate file names and matching function names to GPT-6 Luna using your account. Model calls consume quota. The runner resumes from saved responses in the current directory. Check prompts before reuse. Run in a fresh directory to measure new responses.
+
+~~~sh
+python "$s/luna_pr.py"
+python "$s/score_pr.py" --luna
+~~~
+
+The experiment uses unique name candidates and simple self, Self and explicit owner references. It cannot disambiguate Rust types or expand macros. Tree-sitter reported 13 test files with parse errors per clap snapshot and none in serde. Those files remain eligible for lexical and heuristic signals. They are absent from syntax evidence. No decoding skips occurred.
+
+Three clap PRs (#6582, #6576, #6570) had no existing changed Rust path. Of the 17 remaining PRs, BM25 and hybrid each located a changed file in the first five on 12. The heuristic graph variant hit 11. Treat the hybrid as an experiment, not a new default.
