@@ -142,6 +142,10 @@ jobs:
       - name: Build and package WASM
         run: bash wasm/build.sh
       - run: node wasm/cache.test.mjs
+      - name: Compare native 1, 8 and 16 workers with actual WebAssembly
+        run: |
+          cargo run --locked --release -p rulite-engine --example tree_parity > native-bits.txt
+          node wasm/tree.test.mjs < native-bits.txt
       - run: node wasm/smoke.mjs
       - run: bash wasm/corpus.sh
       - name: Check raw and gzip budgets offline

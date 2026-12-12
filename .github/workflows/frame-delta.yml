@@ -1,0 +1,68 @@
+name: Frame delta
+on:
+  pull_request:
+    paths:
+      - 'crates/rul-adapter/src/**'
+      - 'crates/rul-adapter/rul/**'
+      - 'crates/kernels/src/**'
+      - 'scripts/bench_compare/frames/**'
+      - '.github/workflows/frame-delta.yml'
+permissions:
+  contents: read
+concurrency:
+  group: frame-delta-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  paired:
+    name: Same-host frame delta
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: '-C target-cpu=native'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: before
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: after
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r after/scripts/bench_compare/requirements.txt duckdb-cli==2.0.1
+      - name: Compile identical probes for the base and merge revision
+        run: |
+          for side in before after; do
+            git -C "$side" rev-parse HEAD >> revisions.txt
+            cp after/scripts/bench_compare/frames/frame_check.rs "$side/crates/bench/src/bin/"
+            (cd "$side" && cargo build --release --locked --bin frame_check --bin rul-sqlite)
+            rm "$side/crates/bench/src/bin/frame_check.rs"
+            git -C "$side" diff --exit-code
+          done
+          lscpu >> revisions.txt
+      - name: Check 2000 samples per binary against the 3 percent threshold
+        id: delta
+        run: |
+          python after/docs/checks/frame/compare.py before/target/release/frame_check after/target/release/frame_check | tee delta.txt
+        shell: bash
+      - name: Generate feature comparison on this runner
+        if: success() || steps.delta.outcome == 'failure'
+        run: |
+          cd after
+          export RULITE_HOME="$(mktemp -d)" RULITE_N=1000000
+          python scripts/bench_compare/run_bench_compare.py --skip-build
+          mkdir ../reports
+          git ls-files --others --exclude-standard 'docs/bench_compare_*' | xargs -r -I{} cp {} ../reports/
+          test "$(ls ../reports | wc -l)" -eq 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frame-delta
+          path: |
+            frame-samples.json
+            delta.txt
+            revisions.txt
+            reports/
