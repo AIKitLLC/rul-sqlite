@@ -19,3 +19,6 @@ wasm-spike/target-simd/
 /wasm/examples/workers/.wrangler/
 
 __pycache__/
+
+/dist/
+/scripts/mcp_clients/node_modules/
