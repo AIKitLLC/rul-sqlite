@@ -157,12 +157,10 @@ below always uses a separate one-million-row dataset.</p>
       <div class="res" id="r-check">run Q1 and Q5 to verify</div>
     </div>
   </div>
-  <p class="cap">Honest notes: the JS baseline is a straightforward single-pass loop over the same
-  in-memory arrays — a fair same-device comparison for Q1/Q5, not a tuned competitor. The WASM
-  engine rebuilds + re-verifies its rul programs on each call in this build (the native
-  engine's pre-verified plan cache shipped with Phase 1 / F8; this WASM build does not use
-  it yet), so first-call latency is much higher than warm latency; the warmup run absorbs it.
-  Q3/Q4 use the v2 PK sorted-array index, built once when data is loaded into the engine.</p>
+  <p class="cap">The JavaScript baseline scans the same in-memory arrays once for Q1 and Q5.
+  The WASM engine caches compatible Rul plans per table and verifies each execution.
+  The first call can include plan construction. The demo warms up before measuring.
+  Q3 and Q4 use the sorted primary-key index built when the table loads.</p>
 </div>
 
 <!-- ============================ BENCHMARKS ============================ -->
@@ -235,11 +233,11 @@ not isolated request latencies.</p>
 <h3>Roadmap — feature adoption from famous databases (F-series, scored I+F−E)</h3>
 <table>
 <tr><th>Feature</th><th>Borrowed from</th><th class="num">Score</th><th>Issue</th></tr>
-<tr><td>F1 Column compression codecs (Delta/Gorilla per tile + LZ4/ZSTD)</td><td>ClickHouse</td><td class="num">7</td><td><b>shipped (Phase 6, PR #27)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/5">#5</a></td></tr>
+<tr><td>F1 Column compression codecs</td><td>ClickHouse</td><td class="num">7</td><td>Raw, Delta, DoubleDelta, Gorilla and LZ4 shipped in <a href="https://github.com/AIKitLLC/rul-sqlite/issues/5">#5</a>. ZSTD is proposed in <a href="https://github.com/AIKitLLC/rul-sqlite/issues/37">#37</a>.</td></tr>
 <tr><td>F4 Approximate aggregates (HyperLogLog, quantile sketches)</td><td>ClickHouse</td><td class="num">7</td><td><b>shipped (Phase 6, PR #26)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/6">#6</a></td></tr>
 <tr><td>F5 Pruning &amp; membership (zone maps all columns, sparse PK index, per-tile bloom)</td><td>ClickHouse / Redis</td><td class="num">7</td><td><b>shipped (Phase 6, PR #25)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/7">#7</a></td></tr>
-<tr><td>F8 Frame optimiser + pre-verified plan cache</td><td>Polars / DataFusion</td><td class="num">6</td><td><b>plan cache shipped (Phase 1, PR #19)</b>; ≤1 µs slice target blocked on rul re-verifying inside every execute — no public skip-verify API (<a href="https://github.com/AIKitLLC/rul-sqlite/issues/8">#8</a> stays open)</td></tr>
-<tr><td>F2 Vector columns + ANN search (NearestK frame for embeddings)</td><td>LanceDB / Turso</td><td class="num">6</td><td><b>exact stage shipped (Phase 6, PR #30)</b>; ANN stage not built — bar: recall@10 ≥0.95 at ≥49.3 q/s @1M×128; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/9">#9</a> stays open for it</td></tr>
+<tr><td>F8 Frame optimiser and plan cache</td><td>Polars / DataFusion</td><td class="num">6</td><td>Cached plans, dense range bounds and <a href="https://github.com/AIKitLLC/rul-sqlite/pull/185">selective numeric reads</a> are available. The ≤1 µs Q3 target remains open in <a href="https://github.com/AIKitLLC/rul-sqlite/issues/8">#8</a>.</td></tr>
+<tr><td>F2 Vector columns and nearest neighbors</td><td>LanceDB / Turso</td><td class="num">6</td><td>Exact search is the default. <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/benchmarks.md#ann-prototypes-vs-the-9-bar-108-p3-2026-12-10">IVF and HNSW are experimental</a>. <a href="https://github.com/AIKitLLC/rul-sqlite/issues/9">#9</a> requires recall@10 ≥0.95 and ≥5× exact throughput on 1M × 128 vectors.</td></tr>
 <tr><td>F3 Maintained aggregates / materialised views</td><td>Kafka / ClickHouse</td><td class="num">6</td><td><b>shipped (Phase 6, PR #28)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/10">#10</a></td></tr>
 <tr><td>F9 Full-text search (token inverted index, TextMatch any/all/phrase)</td><td>SQLite FTS5</td><td class="num">5</td><td><b>shipped (Phase 6, PR #29)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/12">#12</a></td></tr>
 <tr><td>F7 Data interchange (Arrow IPC, CSV/JSONL, Parquet ingest)</td><td>DuckDB / Polars</td><td class="num">6</td><td><b>shipped (Phase 6, PR #24)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/11">#11</a></td></tr>
