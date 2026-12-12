@@ -4,7 +4,13 @@ use std::{fs, path::PathBuf, time::Instant};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let root = PathBuf::from(args.next().ok_or("expected source directory")?);
+    let first = args.next().ok_or("expected [--freeze] source directory")?;
+    let freeze = first == "--freeze";
+    let root = PathBuf::from(if freeze {
+        args.next().ok_or("expected source directory")?
+    } else {
+        first
+    });
     let start = Instant::now();
     let mut dirs = vec![root.clone()];
     let mut files = vec![];
@@ -38,12 +44,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         files.len(),
         start.elapsed().as_secs_f64()
     );
+    if freeze {
+        let start = Instant::now();
+        let index = index.freeze()?;
+        eprintln!("freeze {:.6} s", start.elapsed().as_secs_f64());
+        bench(&files, args, |q| index.search(q, 10))
+    } else {
+        bench(&files, args, |q| index.search(q, 10))
+    }
+}
+
+fn bench(
+    files: &[String],
+    args: impl Iterator<Item = String>,
+    search: impl Fn(&str) -> Result<Vec<(u32, f64)>, String>,
+) -> Result<(), Box<dyn std::error::Error>> {
     for query in args {
-        let expected = index.search(&query, 10)?;
+        let expected = search(&query)?;
         let mut samples = Vec::new();
         for i in 0..22 {
             let start = Instant::now();
-            let hits = index.search(&query, 10)?;
+            let hits = search(&query)?;
             let ms = start.elapsed().as_secs_f64() * 1000.;
             assert_eq!(hits, expected);
             if i >= 2 {

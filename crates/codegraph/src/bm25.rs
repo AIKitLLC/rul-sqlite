@@ -103,6 +103,202 @@ impl Bm25Index {
         Ok(hits)
     }
 }
+const GROUP: usize = 128;
+const ADD: &str = include_str!("../rul/bm25_add.rl");
+
+/// Read-only BM25 snapshot. Impacts depend on all rows, so appending requires a rebuild.
+pub struct FrozenBm25 {
+    terms: HashMap<String, Impacts>,
+    groups: usize,
+    add: RulProgram,
+}
+
+struct Impacts {
+    rows: Vec<u32>,
+    values: Vec<f64>,
+    // One posting offset per nonempty group, pointing at its maximum impact.
+    maxima: Vec<u32>,
+}
+
+impl Bm25Index {
+    /// Materialize Rul term scores once for repeated queries. Consumes the mutable index.
+    pub fn freeze(self) -> Result<FrozenBm25, String> {
+        let mut terms = HashMap::with_capacity(self.postings.len());
+        let docs = [self.lengths.len() as f64; BLOCK];
+        let total = [self.total as f64; BLOCK];
+        let zero = [0.; BLOCK];
+        // Share a Rul block across many rare terms. Each lane carries its
+        // own document frequency, so boundaries need no padding between terms.
+        let mut pending = self.postings.into_iter().peekable();
+        while pending.peek().is_some() {
+            let mut batch = Vec::new();
+            let mut count = 0;
+            while count < BLOCK {
+                let Some(entry) = pending.next() else { break };
+                count += entry.1.len();
+                batch.push(entry);
+            }
+            let mut postings = batch
+                .iter()
+                .flat_map(|(_, list)| list.iter().map(|&(row, tf)| (row, tf, list.len())));
+            let mut impacts = Vec::with_capacity(count);
+            while impacts.len() < count {
+                let mut tf = [0.; BLOCK];
+                let mut dl = [0.; BLOCK];
+                let mut df = [1.; BLOCK];
+                let len = (count - impacts.len()).min(BLOCK);
+                for (j, (row, freq, docs_with_term)) in postings.by_ref().take(len).enumerate() {
+                    tf[j] = f64::from(freq);
+                    dl[j] = self.lengths[row as usize].into();
+                    df[j] = docs_with_term as f64;
+                }
+                let out =
+                    run_assembled_column(&self.program, &[&tf, &dl, &zero, &df, &docs, &total])?;
+                if out.len() != BLOCK {
+                    return Err("unexpected BM25 column length".into());
+                }
+                impacts.extend_from_slice(&out[..len]);
+            }
+            let mut scores = impacts.into_iter();
+            for (term, list) in batch {
+                let mut rows = Vec::with_capacity(list.len());
+                let mut values = Vec::with_capacity(list.len());
+                let mut maxima: Vec<u32> = Vec::new();
+                for ((row, _), score) in list.into_iter().zip(&mut scores) {
+                    if !score.is_finite() || score <= 0. {
+                        return Err("invalid BM25 score".into());
+                    }
+                    let offset = rows.len() as u32;
+                    match maxima.last_mut() {
+                        Some(i) if rows[*i as usize] / GROUP as u32 == row / GROUP as u32 => {
+                            if score > values[*i as usize] {
+                                *i = offset;
+                            }
+                        }
+                        _ => maxima.push(offset),
+                    }
+                    rows.push(row);
+                    values.push(score);
+                }
+                terms.insert(
+                    term,
+                    Impacts {
+                        rows,
+                        values,
+                        maxima,
+                    },
+                );
+            }
+        }
+        Ok(FrozenBm25 {
+            terms,
+            groups: self.lengths.len().div_ceil(GROUP),
+            add: assemble_rul(&ADD.replace("__N__", &BLOCK.to_string()))?,
+        })
+    }
+}
+
+impl FrozenBm25 {
+    fn sum(&self, left: &mut [f64], right: &[f64]) -> Result<(), String> {
+        debug_assert_eq!(left.len(), right.len());
+        debug_assert!(left.len().is_multiple_of(BLOCK));
+        for (a, b) in left.chunks_mut(BLOCK).zip(right.chunks(BLOCK)) {
+            let out = run_assembled_column(&self.add, &[a, b])?;
+            if out.len() != BLOCK {
+                return Err("unexpected BM25 sum length".into());
+            }
+            a.copy_from_slice(&out);
+        }
+        Ok(())
+    }
+
+    /// Exact block-max search. Upper bounds and scores use the same Rul addition
+    /// in lexical order. A tied bound may still improve the row-ID tie break.
+    pub fn search(&self, query: &str, k: usize) -> Result<Vec<(u32, f64)>, String> {
+        if k == 0 {
+            return Ok(vec![]);
+        }
+        let query = query.to_lowercase();
+        let lists: Vec<_> = words(&query)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|term| self.terms.get(term))
+            .collect();
+        if lists.is_empty() {
+            return Ok(vec![]);
+        }
+        let size = self.groups.next_multiple_of(BLOCK);
+        let mut bounds = vec![0.; size];
+        let mut order: Vec<_> = (0..self.groups).collect();
+        // For a one-batch corpus every row is visited anyway.
+        if self.groups > BLOCK / GROUP {
+            let mut scratch = vec![0.; size];
+            for (i, list) in lists.iter().enumerate() {
+                let col = if i == 0 {
+                    &mut bounds
+                } else {
+                    scratch.fill(0.);
+                    &mut scratch
+                };
+                for &offset in &list.maxima {
+                    let pos = offset as usize;
+                    col[list.rows[pos] as usize / GROUP] = list.values[pos];
+                }
+                if i != 0 {
+                    self.sum(&mut bounds, &scratch)?;
+                }
+            }
+            order.retain(|&i| bounds[i] > 0.);
+            order.sort_unstable_by(|&a, &b| bounds[b].total_cmp(&bounds[a]).then(a.cmp(&b)));
+        }
+        let mut hits: Vec<(u32, f64)> = Vec::new();
+        let cmp = |a: &(u32, f64), b: &(u32, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        let mut threshold = 0.;
+        // Score up to eight promising groups per verified Rul invocation.
+        for batch in order.chunks(BLOCK / GROUP) {
+            if bounds[batch[0]] < threshold {
+                break;
+            }
+            let mut scores = [0.; BLOCK];
+            for (i, list) in lists.iter().enumerate() {
+                let mut col = [0.; BLOCK];
+                for (slot, &group) in batch.iter().enumerate() {
+                    let start = group * GROUP;
+                    let pos = list.rows.partition_point(|&row| (row as usize) < start);
+                    for (&row, &score) in list.rows[pos..].iter().zip(&list.values[pos..]) {
+                        let lane = row as usize - start;
+                        if lane >= GROUP {
+                            break;
+                        }
+                        col[slot * GROUP + lane] = score;
+                    }
+                }
+                if i == 0 {
+                    scores = col;
+                } else {
+                    self.sum(&mut scores, &col)?;
+                }
+            }
+            for (&group, lanes) in batch.iter().zip(scores.chunks(GROUP)) {
+                for (lane, &score) in lanes.iter().enumerate() {
+                    if score > 0. && score >= threshold {
+                        hits.push(((group * GROUP + lane) as u32, score));
+                    }
+                }
+            }
+            // Amortize selection even when k covers most of the corpus.
+            if hits.len() >= k && (threshold == 0. || hits.len() >= k.saturating_mul(2)) {
+                let (_, kth, _) = hits.select_nth_unstable_by(k - 1, cmp);
+                threshold = kth.1;
+                hits.truncate(k);
+            }
+        }
+        hits.sort_unstable_by(cmp);
+        hits.truncate(k);
+        Ok(hits)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +361,101 @@ mod tests {
         }
         assert_eq!(hits[0].0, n as u32 - 1);
         assert_eq!(index.search("bar foo rare", 10).unwrap(), hits[..10]);
+    }
+
+    #[test]
+    fn frozen_equivalence_with_mixed_terms_and_ties() {
+        let mut empty = Bm25Index::new().unwrap();
+        empty.push("", "").unwrap();
+        assert!(empty
+            .freeze()
+            .unwrap()
+            .search("unused", 1)
+            .unwrap()
+            .is_empty());
+        let mut index = Bm25Index::new().unwrap();
+        for i in 0..(BLOCK * 3 + 17) {
+            let mut doc = format!("common unique{i} ");
+            if i % 5 == 0 {
+                doc.push_str("apple apple ");
+            }
+            if i % 11 == 0 {
+                doc.push_str("pear ");
+            }
+            if i % 257 == 0 {
+                doc.push_str("grape ");
+            }
+            if i == BLOCK * 3 + 16 {
+                doc.push_str("final final final ");
+            }
+            index.push("path.rs", &doc).unwrap();
+        }
+        let queries = [
+            "",
+            "missing",
+            "common",
+            "unique2000 unique10",
+            "FINAL pear",
+            "apple grape pear",
+            "path Apple apple common",
+            "rs missing grape common pear apple",
+        ];
+        let expected: Vec<_> = queries
+            .iter()
+            .map(|q| index.search(q, usize::MAX).unwrap())
+            .collect();
+        let frozen = index.freeze().unwrap();
+        for (q, all) in queries.into_iter().zip(expected) {
+            for k in [0, 1, 9, GROUP - 1, GROUP, GROUP + 1, BLOCK, usize::MAX] {
+                assert_eq!(
+                    frozen.search(q, k).unwrap(),
+                    all[..k.min(all.len())],
+                    "{q} k={k}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frozen_small_index_handles_gaps() {
+        let mut index = Bm25Index::new().unwrap();
+        for row in 0..GROUP + 1 {
+            index
+                .push("", if row == GROUP { "beta alpha" } else { "beta" })
+                .unwrap();
+        }
+        let expected = index.search("alpha beta", 10).unwrap();
+        assert_eq!(
+            index.freeze().unwrap().search("alpha beta", 10).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn bound_tie_keeps_smaller_row_and_crosses_sum_blocks() {
+        let mut index = Bm25Index::new().unwrap();
+        // Eight groups have loose bounds from distinct winners. The first
+        // batch sets the threshold equal to row zero's score. Row zero
+        // must still win even though it is visited in the second batch.
+        for i in 0..BLOCK * GROUP + 2 {
+            index
+                .push(
+                    "",
+                    match i {
+                        0 => "foo",
+                        n if n >= (BLOCK - 7) * GROUP && n % GROUP == 0 => "foo",
+                        n if n >= (BLOCK - 7) * GROUP && n % GROUP == 1 => "bar",
+                        n if n == GROUP => "bar",
+                        _ => "other",
+                    },
+                )
+                .unwrap();
+        }
+        let reference = index.search("foo bar", 1).unwrap();
+        assert_eq!(reference[0].0, 0);
+        assert_eq!(
+            index.freeze().unwrap().search("foo bar", 1).unwrap(),
+            reference
+        );
     }
 }

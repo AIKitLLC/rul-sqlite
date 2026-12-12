@@ -122,3 +122,31 @@ The example reads UTF-8 Rust files, skips symlinks and hidden or target director
 The tokenizer lowercases paths and source, then keeps ASCII alphanumeric runs of length at least two, matching the benchmark in scripts/codegraph/ranking.py. The host maintains one posting per term and document with its frequency. It sorts and deduplicates query terms. For each term the host fills six columns and discards unused lanes in the final block. The program is assembled once per index with __N__ set to 1024. Rul computes average length, ln((docs + 1)/(df + 0.5)), length normalization, term saturation and addition to the previous score. Constants k1 = 1.2 and b = 0.75 live in the program. No host scoring fallback.
 
 Scoring visits one padded block per 1024 postings per matched term. The host also scans an O(document count) score buffer and partially selects the best k rows before sorting them. For sparse terms the fixed block and full score buffer can dominate. Tests compare against independent scalar arithmetic, including rare terms and a partial last block.
+
+### Optional frozen index for repeated searches
+
+Call `let frozen = index.freeze()?;` after inserting all files, then use
+`frozen.search(query, k)`. This consumes the mutable index. Rebuild after
+corpus changes because document frequencies and average length can change
+for every term. For a single query or a changing corpus, keep the mutable path.
+
+~~~sh
+cargo run --locked --release -p rulite-codegraph --example bm25 -- --freeze crates 'parser error' 'manifest snapshot'
+~~~
+
+The example reports preparation time on stderr separately from ingestion.
+Freezing runs `bm25.rl` with zero prior scores and a per-lane document
+frequency. It packs short lists together. Each posting retains an f64 impact
+and a row ID. Each nonempty group of 128 consecutive IDs retains the offset of
+the largest impact for that term. This trades memory and preparation time
+for lower repeated-query cost. No query results are cached.
+
+For queries with multiple matching terms, `bm25_add.rl` sums group maxima
+and candidate impacts in the same lexical term order, 1024 lanes per call.
+The host visits up to eight groups at once, in descending upper-bound order.
+All impacts are positive, so summing maxima bounds every document's score.
+Once the highest remaining bound drops strictly below the current kth score
+the scan stops. Equal bounds stay eligible for the row-ID tie break.
+One-batch corpora skip bound computation. Single-term lookups can reuse
+the materialized Rul scores directly. With loose bounds or large k the
+algorithm may visit every group and gain little from pruning.
