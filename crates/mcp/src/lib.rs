@@ -313,26 +313,89 @@ impl McpServer {
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         // No id = a notification: no response is sent.
         let id = id?;
+        const MODERN: &str = "2026-07-28";
+        const LEGACY: &str = "2024-11-05";
+        let meta = req.get("params").and_then(|params| params.get("_meta"));
+        let version = meta.and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"));
+        let modern = version.is_some() || method == "server/discover";
+        let versions = || Value::Arr(vec![Value::Str(MODERN.into()), Value::Str(LEGACY.into())]);
+        let info = || {
+            json::obj(vec![
+                ("name", Value::Str("rulite-mcp".into())),
+                ("version", Value::Str(env!("CARGO_PKG_VERSION").into())),
+            ])
+        };
+        let capabilities = || json::obj(vec![("tools", json::obj(vec![]))]);
+        // Negotiate on each line. Never apply a previous caller's version.
+        if let Some(requested) = version.and_then(Value::as_str) {
+            if requested != MODERN {
+                return Some(json::stringify(&json::obj(vec![
+                    ("jsonrpc", Value::Str("2.0".into())),
+                    ("id", id),
+                    (
+                        "error",
+                        json::obj(vec![
+                            ("code", json::num(-32022.0)),
+                            ("message", Value::Str("Unsupported protocol version".into())),
+                            (
+                                "data",
+                                json::obj(vec![
+                                    ("supported", versions()),
+                                    ("requested", Value::Str(requested.into())),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                ])));
+            }
+        }
         let result = match method {
-            "initialize" => Ok(json::obj(vec![
-                ("protocolVersion", Value::Str("2024-11-05".into())),
-                (
-                    "capabilities",
-                    json::obj(vec![("tools", json::obj(vec![]))]),
-                ),
-                (
-                    "serverInfo",
-                    json::obj(vec![
-                        ("name", Value::Str("rulite-mcp".into())),
-                        ("version", Value::Str("0.1.0".into())),
-                    ]),
-                ),
+            _ if modern
+                && !meta.is_some_and(|m| {
+                    let client = m.get("io.modelcontextprotocol/clientInfo");
+                    version.and_then(Value::as_str) == Some(MODERN)
+                        && ["name", "version"].iter().all(|key| {
+                            client
+                                .and_then(|v| v.get(key))
+                                .and_then(Value::as_str)
+                                .is_some()
+                        })
+                        && matches!(
+                            m.get("io.modelcontextprotocol/clientCapabilities"),
+                            Some(Value::Obj(_))
+                        )
+                }) =>
+            {
+                Err((-32602.0, "invalid MCP request metadata".into()))
+            }
+            "server/discover" => Ok(json::obj(vec![
+                ("supportedVersions", versions()),
+                ("capabilities", capabilities()),
             ])),
-            "ping" => Ok(json::obj(vec![])),
+            "initialize" if !modern => Ok(json::obj(vec![
+                ("protocolVersion", Value::Str(LEGACY.into())),
+                ("capabilities", capabilities()),
+                ("serverInfo", info()),
+            ])),
+            "ping" if !modern => Ok(json::obj(vec![])),
             "tools/list" => Ok(json::obj(vec![("tools", Value::Arr(tool_defs()))])),
             "tools/call" => self.tools_call(req.get("params")),
             _ => Err((-32601.0, format!("method not found: {method}"))),
-        };
+        }
+        .map(|mut value| {
+            if let (true, Value::Obj(fields)) = (modern, &mut value) {
+                fields.push(("resultType".into(), Value::Str("complete".into())));
+                fields.push((
+                    "_meta".into(),
+                    json::obj(vec![("io.modelcontextprotocol/serverInfo", info())]),
+                ));
+                if matches!(method, "tools/list" | "server/discover") {
+                    fields.push(("ttlMs".into(), json::num(0.0)));
+                    fields.push(("cacheScope".into(), Value::Str("private".into())));
+                }
+            }
+            value
+        });
         let resp = match result {
             Ok(v) => json::obj(vec![
                 ("jsonrpc", Value::Str("2.0".into())),

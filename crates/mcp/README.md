@@ -221,3 +221,27 @@ CLI with warm OS caches, without an MCP handshake. The SQL clients read
 eight literal amounts. Rul generates the same eight amounts and builds the
 demo snapshot. The million-row metadata and sum probes are separate.
 Timing is diagnostic and every output is checked.
+
+## Stdio client matrix
+
+Legacy initialize calls continue to negotiate 2024-11-05. The stateless
+tool path supports the [2026-07-28 request metadata](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+on server/discover, tools/list and tools/call. Send the version, clientInfo
+and clientCapabilities on each modern request. Discovery and listing are
+private with zero TTL. A version mismatch returns -32022 before dispatch.
+This is limited to the advertised tools over stdio. There is no HTTP or
+transport-session claim.
+
+Run from the repo root with Node 24 and Python 3.12 in a virtual environment.
+
+```sh
+cargo build --locked --release --bin rulite-mcp
+python -m pip install -r scripts/mcp_clients/requirements.txt
+npm ci --prefix scripts/mcp_clients --ignore-scripts
+python scripts/mcp_clients/client.py target/release/rulite-mcp
+node scripts/mcp_clients/client.mjs target/release/rulite-mcp
+```
+
+Both SDKs exercise legacy tool listing, the verified Rul sum and a
+CAP_NONE rejection. Python also exercises the stateless protocol.
+The Rust wire test checks fields that SDKs may supply by default.
