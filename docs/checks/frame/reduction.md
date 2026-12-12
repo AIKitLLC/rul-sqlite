@@ -49,5 +49,5 @@ against each revision with native CPU flags, and runs [compare.py](compare.py).
 The probe validates every count and sum. Eight warmup blocks precede 400
 alternating pairs of five measurements. Any median over 103% of its base
 fails the job. Download the frame-delta artifact for both revisions, raw
-samples, hardware and the separate competitor report. Compare measurements
-within each run.
+samples and hardware. The parallel Feature report job runs the historical
+competitor comparison on a separate runner. Compare measurements within each run.
