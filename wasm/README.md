@@ -80,7 +80,7 @@ python3 wasm/check_size.py docs/wasm/rul_sqlite_wasm_bg.wasm
 | `filter_count_sum(table, filter_col, "gt"\|"lt"\|"eq", thr, value_col)` | Q2 filter agg | 2 rul programs |
 | `range_count_sum(table, lo, hi, value_col)` | Q3 range agg, `lo <= key < hi` | PK index bounds + rul slice sum, else scan programs |
 | `point(table, key, value_col)` | Q4 point lookup | PK index binary search (NaN if absent), else unique-key scan |
-| `group_by(table, group_col, value_col)` | Q5 GROUP BY | v3 single-pass glue; returns `{keys, counts, sums}` Float64Arrays; group keys must be integer-valued f64 |
+| `group_by(table, group_col, value_col)` | Q5 GROUP BY | v3 single-pass glue; returns `{keys, counts, sums}` Float64Arrays; fractional keys are supported, both zeros compare equal and NaN keys return an error |
 
 Programs are built and verified per call in this version — the
 pre-verified plan cache is roadmap item F8. Cold first-call Q1 in Node
@@ -163,3 +163,12 @@ counter. Execution still verifies each program. Indexed point lookups use
 binary search directly. NaN keys are rejected when building an index.
 After building, run `node wasm/cache.test.mjs` and `node wasm/smoke.mjs`
 from the repository root. Both execute WebAssembly under Node.
+
+### Deno and Bun smoke
+
+From the repository root with Node, Deno, Bun and Python 3 on PATH, run
+`python3 wasm/runtime_smoke.py` after `bash wasm/build.sh`. Each fresh process
+loads the same CommonJS package through `createRequire`. The wrapper gives
+Deno read access to `wasm/` for module resolution and the binary. It checks
+all cache tests and compares all five outputs with the generated reference
+before reporting [the three-runtime measurements](../docs/issue_checks.md).

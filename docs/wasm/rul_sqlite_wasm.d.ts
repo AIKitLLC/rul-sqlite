@@ -38,8 +38,8 @@ export class Engine {
     filter_count_sum(table: string, filter_col: number, pred: string, thr: number, value_col: number): Float64Array;
     /**
      * Frame: GROUP BY group_col over value_col — v3 single-pass glue
-     * kernel (one pass, all groups). Group keys must be integer-valued
-     * f64 (the native dataset convention). Returns a JS object
+     * kernel (one pass, all groups). Group keys may be fractional. Both zeros are equal.
+     * NaN keys return an error. Returns a JS object
      * `{ keys, counts, sums }` of Float64Arrays, keys ascending.
      */
     group_by(table: string, group_col: number, value_col: number): any;

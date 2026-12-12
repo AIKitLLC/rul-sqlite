@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import {Engine} from "./pkg-node/rul_sqlite_wasm.js";
+import { createRequire } from "node:module";
+const { Engine } = createRequire(import.meta.url)("./pkg-node/rul_sqlite_wasm.js");
 
 const db = new Engine();
 const create = () => {
@@ -49,3 +50,11 @@ assert.throws(() => db.group_by("t", 2, 1), /NaN/);
 twice(() => db.sum("t", 1), 100, 1);
 db.free();
 console.log("PASS WASM plan reuse, eviction, invalidation, indexed bounds and fractional groups");
+
+const empty = new Engine();
+empty.create_table("empty");
+empty.add_column("empty", new Float64Array());
+assert.equal(empty.sum("empty", 0), 0);
+assert.deepEqual([...empty.range_count_sum("empty", 1, 2, 0)], [0,0]);
+assert.deepEqual([...empty.filter_count_sum("empty", 0, "gt", 1, 0)], [0,0]);
+empty.free();

@@ -1,5 +1,7 @@
 # Parallel scaling + WASM spike — 2026-12-09
 
+For the later pkg-node cross-runtime test, see [Node, Deno and Bun](issue_checks.md).
+
 Two questions from Tony: (1) has the parallel path of this SQLite rewrite
 been measured against the original, and (2) is there a path to WASM?
 

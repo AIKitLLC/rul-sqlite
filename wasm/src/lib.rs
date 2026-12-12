@@ -375,8 +375,8 @@ impl Engine {
     }
 
     /// Frame: GROUP BY group_col over value_col — v3 single-pass glue
-    /// kernel (one pass, all groups). Group keys must be integer-valued
-    /// f64 (the native dataset convention). Returns a JS object
+    /// kernel (one pass, all groups). Group keys may be fractional. Both zeros are equal.
+    /// NaN keys return an error. Returns a JS object
     /// `{ keys, counts, sums }` of Float64Arrays, keys ascending.
     pub fn group_by(&mut self, table: &str, group_col: usize, value_col: usize) -> Result<JsValue, JsError> {
         // Build (or reuse) the per-row group index for this column.
