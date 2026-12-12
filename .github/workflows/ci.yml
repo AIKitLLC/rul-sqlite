@@ -112,6 +112,10 @@ jobs:
           unpack=$(mktemp -d)
           tar -C "$unpack" -xzf rulite-mcp-linux-x86_64.tar.gz
           python3 scripts/smoke_mcp.py --binary "$unpack/rulite-mcp"
+          # Gate response equivalence only. Timing needs a paired baseline build.
+          timeout 60s python3 scripts/bench_compare/mcp_pairs.py \
+            target/release/rulite-mcp "$unpack/rulite-mcp" \
+            --sessions 1 --pairs 4 --output "$unpack/check.json" > /dev/null
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rulite-mcp-linux-x86_64

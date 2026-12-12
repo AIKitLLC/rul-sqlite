@@ -37,6 +37,7 @@ pub const MAX_SEARCH_RESULTS: usize = 32;
 
 /// One catalog operation: the unit `rulite.search` returns and
 /// `rulite.execute` dispatches on.
+#[derive(Clone)]
 pub struct OpDef {
     pub name: &'static str,
     pub channel: &'static str,
@@ -278,8 +279,18 @@ pub fn catalog() -> Vec<OpDef> {
     ]
 }
 
+// Only built-in schemas are shared. Pack operations belong to each server.
+fn builtins() -> &'static [OpDef] {
+    static OPS: std::sync::OnceLock<Vec<OpDef>> = std::sync::OnceLock::new();
+    OPS.get_or_init(catalog)
+}
+
+fn builtin(name: &str) -> Option<&'static OpDef> {
+    builtins().iter().find(|op| op.name == name)
+}
+
 pub fn find_op(name: &str) -> Option<OpDef> {
-    catalog().into_iter().find(|op| op.name == name)
+    builtin(name).cloned()
 }
 
 /// One searchable catalog entry: the unit the ranking below
@@ -294,8 +305,8 @@ pub struct SearchItem {
 }
 
 fn static_items() -> Vec<SearchItem> {
-    catalog()
-        .into_iter()
+    builtins()
+        .iter()
         .map(|op| SearchItem {
             name: op.name.to_string(),
             channel: op.channel.to_string(),
@@ -543,7 +554,7 @@ pub enum Dispatch {
 }
 
 pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispatch, String> {
-    let op = match find_op(op_name) {
+    let op = match builtin(op_name) {
         Some(op) => op,
         // Not a built-in: maybe a dynamic operation of a
         // loaded external snapshot (issue #141). The server
@@ -557,7 +568,7 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
             }
         }
     };
-    validate_args(&op, args)?;
+    validate_args(op, args)?;
     let payload = |v: Value| Dispatch::Payload(v);
     Ok(match op.name {
         "context" => payload(server.context(
@@ -749,6 +760,16 @@ mod tests {
         // limit bounds the result count
         let r = search("", None, 2).unwrap();
         assert_eq!(r.len(), 2);
+    }
+
+    #[test]
+    fn owned_lookup_cannot_modify_shared_schema() {
+        let mut op = find_op("run_rul").unwrap();
+        let expected = op.schema();
+        op.properties.clear();
+        assert_ne!(op.schema(), expected);
+        assert_eq!(builtin("run_rul").unwrap().schema(), expected);
+        assert_eq!(find_op("run_rul").unwrap().schema(), expected);
     }
 
     #[test]
