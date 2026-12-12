@@ -280,31 +280,42 @@ impl IvfIndex {
                 got: col.dim(),
             });
         }
-        // Rank cells by centroid distance under the query metric.
-        let mut cell_rank: Vec<(f64, usize)> = (0..self.cells.len())
-            .map(|c| {
-                let cen = &self.centroids[c * self.dim..(c + 1) * self.dim];
-                (distance(q.metric, cen, &q.query), c)
-            })
-            .collect();
-        cell_rank.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let probe = nprobe.max(1).min(self.cells.len());
-
-        // Candidate rows: union of probed cells, filtered BEFORE
-        // scoring when a selection is present (same composition
-        // as the exact path).
-        let mut cand: Vec<u32> = Vec::new();
-        for &(_, c) in cell_rank.iter().take(probe) {
-            cand.extend_from_slice(&self.cells[c]);
+        if probe == self.cells.len() {
+            return crate::nearest_k(col, q);
         }
-        cand.sort_unstable();
-        if let Some(f) = &q.filter {
-            let mut sel: Vec<u32> = f.clone();
-            sel.sort_unstable();
-            sel.dedup();
-            cand.retain(|r| sel.binary_search(r).is_ok());
+        // Only the selected set matters. Break equal centroid distances
+        // by cell id, exactly as in the exhaustive ranking.
+        let mut rank: Vec<_> = self
+            .centroids
+            .chunks_exact(self.dim)
+            .enumerate()
+            .map(|(i, c)| (distance(q.metric, c, &q.query), i))
+            .collect();
+        rank.select_nth_unstable_by(probe, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let selected = &rank[..probe];
+        if let Some(filter) = &q.filter {
+            // Look up cell membership for just the requested rows. Avoid
+            // decoding a large candidate set to intersect a small filter.
+            let mut active = vec![false; self.cells.len()];
+            for &(_, cell) in selected {
+                active[cell] = true;
+            }
+            let mut rows: Vec<_> = filter
+                .iter()
+                .copied()
+                .filter(|&row| active[self.assignments[row as usize] as usize])
+                .collect();
+            rows.sort_unstable();
+            rows.dedup();
+            return Ok(topk(col, &q.query, q.metric, q.k, rows.into_iter()));
         }
-        Ok(topk(col, &q.query, q.metric, q.k, cand.into_iter()))
+        // Cells are disjoint and topk orders by (distance, row). Stream
+        // directly without materializing and sorting all candidate ids.
+        let rows = selected
+            .iter()
+            .flat_map(|&(_, cell)| self.cells[cell].iter().copied());
+        Ok(topk(col, &q.query, q.metric, q.k, rows))
     }
 }
 
@@ -372,6 +383,53 @@ mod tests {
         let exact = crate::vector::nearest_k(&col, &q).unwrap();
         let ann = idx.search(&col, &q, 32).unwrap();
         assert_eq!(ann, exact, "filtered full-probe IVF must equal exact");
+    }
+
+    #[test]
+    fn partial_probe_matches_sorted_cells_with_duplicate_filters() {
+        let col = gen_embeddings(257, 16, EMBED_SEED);
+        let index = IvfIndex::build(&col, params(16)).unwrap();
+        for metric in [Metric::Cosine, Metric::L2Squared] {
+            for query in [vec![0.; 16], col.row(3).to_vec()] {
+                let mut cells: Vec<_> = index
+                    .centroids
+                    .chunks_exact(16)
+                    .enumerate()
+                    .map(|(i, c)| (distance(metric, c, &query), i))
+                    .collect();
+                cells.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                for probes in [0usize, 1, 7, 15, 16, 17] {
+                    for filter in [
+                        None,
+                        Some(vec![]),
+                        Some(vec![255, 5, 3, 5, 11, 72, 181, 0, 0]),
+                    ] {
+                        let q = NearestK {
+                            vector_col: 0,
+                            query: query.clone(),
+                            k: 10,
+                            metric,
+                            filter,
+                        };
+                        let rows = cells
+                            .iter()
+                            .take(probes.max(1))
+                            .flat_map(|&(_, id)| index.cells[id].iter().copied())
+                            .filter(|r| q.filter.as_ref().is_none_or(|f| f.contains(r)))
+                            .collect();
+                        let want = crate::nearest_k(
+                            &col,
+                            &NearestK {
+                                filter: Some(rows),
+                                ..q.clone()
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!(index.search(&col, &q, probes).unwrap(), want);
+                    }
+                }
+            }
+        }
     }
 
     /// Partial-probe recall on the bench generator is measured
