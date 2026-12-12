@@ -43,3 +43,41 @@ fn dense_bounds_follow_snapshot_changes() {
         }
     }
 }
+
+#[test]
+fn points_follow_keys_and_replacements() {
+    let mut e = Engine::new(gen_dataset(5));
+    assert_eq!(e.point(4.), Some(e.dataset().amount[4]));
+    for ids in [
+        vec![2., 0., 1.],
+        vec![0., 0.5, 2.],
+        vec![],
+        vec![0., 1., 2.],
+        vec![1., 2., 3.],
+        vec![-2., -1., 0.],
+        vec![0., 0., 1.],
+        vec![0.],
+    ] {
+        let mut ds = gen_dataset(ids.len());
+        ds.id = ids;
+        e.set_dataset(ds);
+        assert_eq!(e.point(f64::NAN), None);
+        for k in [
+            f64::NEG_INFINITY,
+            -2.,
+            -1.,
+            -0.,
+            0.,
+            0.5,
+            1.,
+            1.5,
+            2.,
+            3.,
+            4.,
+            1e40,
+            f64::INFINITY,
+        ] {
+            assert_eq!(e.point(k), e.pk_index().point(k));
+        }
+    }
+}

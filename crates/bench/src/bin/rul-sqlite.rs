@@ -420,7 +420,7 @@ fn main() {
     assert_eq!(run_scalar(&p4, &inp4), sq4, "Q4 mismatch");
     println!("Q4 PASS amount={sq4}");
 
-    // Q4 v2 — PK index point lookup: binary search, no scan.
+    // Q4 v2 — direct on certified dense IDs, binary search otherwise.
     let rul4v2 = engine.point(point_id).expect("Q4 v2 id not found");
     assert_eq!(rul4v2, sq4, "Q4 v2 mismatch");
     println!("Q4-v2 PASS (index point lookup) amount={sq4}");
@@ -1934,9 +1934,9 @@ fn main() {
     );
     add(
         "Q4 point lookup",
-        "rul-sqlite v2 (PK index binary search)",
+        "rul-sqlite v2 (PK index point)",
         median_time(201, || {
-            std::hint::black_box(pk_index.point(point_id));
+            std::hint::black_box(engine.point(point_id));
         }),
     );
 
@@ -2243,17 +2243,13 @@ fn main() {
         let keys: Vec<i64> = (0..10_000)
             .map(|_| (rng.next_u64() % (n as u64)) as i64)
             .collect();
-        // correctness spot-check on the first 100 keys
+        // check every mixed key before timing
         let mut st = conn
             .prepare_cached("SELECT amount FROM events_pk WHERE id = ?1")
             .expect("prep diag");
-        for &k in keys.iter().take(100) {
+        for &k in &keys {
             let sq: f64 = st.query_row(params![k], |r| r.get(0)).expect("diag sqlite");
-            assert_eq!(
-                pk_index.point(k as f64),
-                Some(sq),
-                "Q4-diag mismatch key {k}"
-            );
+            assert_eq!(engine.point(k as f64), Some(sq), "Q4-diag mismatch key {k}");
         }
         let per_key = |f: &mut dyn FnMut(i64)| -> std::time::Duration {
             for _ in 0..3 {
@@ -2268,7 +2264,7 @@ fn main() {
             t.elapsed() / (keys.len() as u32)
         };
         let d_index = per_key(&mut |k| {
-            std::hint::black_box(pk_index.point(k as f64));
+            std::hint::black_box(engine.point(k as f64));
         });
         let d_sqlite = per_key(&mut |k| {
             let v: f64 = st
@@ -2285,7 +2281,7 @@ fn main() {
         );
         rows.push((
             "Q4-diag mixed keys (per lookup)".to_string(),
-            "rul-sqlite v2 (PK index binary search)".to_string(),
+            "rul-sqlite v2 (PK index point)".to_string(),
             d_index,
         ));
         rows.push((

@@ -74,6 +74,7 @@ jobs:
         shell: bash
         run: |
           cargo run --locked --release --bin range_pairs > ranges.json
+          cargo run --locked --release --bin point_pairs > points.json
           cargo run --locked --release -p rulite-codegraph --example scale_bench > graph.log
           cargo run --locked --release -p rulite-codegraph --example ann_recall -- crates > recall.tsv
       - uses: actions/upload-artifact@v4
@@ -83,6 +84,7 @@ jobs:
           path: |
             reference.log
             ranges.json
+            points.json
             graph.log
             recall.tsv
           if-no-files-found: error

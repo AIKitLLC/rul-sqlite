@@ -357,8 +357,21 @@ impl Engine {
         inputs_for(q, &self.ds, clustered)
     }
 
-    /// PK-index point lookup (binary search, no scan).
+    /// Direct offsets for verified zero-based IDs, binary search otherwise.
     pub fn point(&self, target_id: f64) -> Option<f64> {
+        if self.dense_ids {
+            // Casts saturate and truncate. The round trip rejects fractions,
+            // negative IDs, infinities and NaN while accepting negative zero.
+            let row = target_id as usize;
+            return if row as f64 == target_id {
+                self.pk.amounts.get(row).copied()
+            } else {
+                None
+            };
+        }
+        if target_id.is_nan() {
+            return None;
+        }
         self.pk.point(target_id)
     }
 
