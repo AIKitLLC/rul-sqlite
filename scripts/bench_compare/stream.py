@@ -49,20 +49,31 @@ def main():
     p.add_argument("--batches", type=int, default=40)
     p.add_argument("--period-ms", type=int, default=60)
     p.add_argument("--wait-ms", type=int, default=0)
+    p.add_argument("--burst", type=int, default=0)
+    p.add_argument("--readers", type=int, nargs="+", default=[1, 4, 8, 16])
     args = p.parse_args()
+    if args.burst < 0 or (args.burst and args.wait_ms):
+        p.error("use a nonnegative burst or --wait-ms, never both")
+    if any(n < 1 or n > 64 for n in args.readers):
+        p.error("readers must be in 1..64")
     if args.pairs < 1:
         p.error("pairs must be positive")
     builds = [("after", args.candidate)]
     if args.baseline:
         builds.insert(0, ("before", args.baseline))
-    rows = {level: {k: [] for k, _ in builds} for level in [1, 4, 8, 16]}
+    rows = {level: {k: [] for k, _ in builds} for level in args.readers}
     for i in range(args.pairs):
         for j, (n, sides) in enumerate(rows.items()):
             for label, binary in builds[::(-1 if (i + j) % 2 else 1)]:
                 with tempfile.TemporaryDirectory() as d:
-                    data = subprocess.check_output([binary.resolve(), Path(d) / "db", str(n),
-                                                    str(args.batches), str(args.period_ms), str(args.wait_ms)])
+                    cmd = [binary.resolve(), Path(d) / "db", str(n), str(args.batches),
+                           str(args.period_ms), str(args.wait_ms)]
+                    if label == "after" and args.burst:
+                        cmd.append(str(args.burst))
+                    data = subprocess.check_output(cmd)
                     s = json.loads(data)
+                    if s.get("burst", 0) != (args.burst if label == "after" else 0):
+                        raise ValueError("wrong burst")
                     if s["wait_ms"] != args.wait_ms:
                         raise ValueError("wrong wait")
                     if (s["readers"], len(s["commit_ns"]), s["period_ms"]) != (n, args.batches, args.period_ms):

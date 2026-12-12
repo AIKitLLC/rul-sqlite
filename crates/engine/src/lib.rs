@@ -45,7 +45,7 @@ pub use rulite_rul::{
     assemble_rul, build_program, build_zone_map, check_cap_none, frame_hash, mc_allowed,
     program_context, program_size_bytes, program_to_rls, run_assembled, run_scalar,
     run_scalar_report, run_scalar_zm, verify_program, AmountGt, ArenaZoneMap, PlanCache, PlanKey,
-    RulProgram, ERROR_CATALOG,
+    RulProgram, TileSum, ERROR_CATALOG,
 };
 pub use rulite_store::{
     ColKind, Column, ColumnBatch, ColumnDef, ForeignKey, Reader as StoreReader, Store, TableData,

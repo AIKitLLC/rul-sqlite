@@ -85,6 +85,8 @@ jobs:
           cargo build --locked --release --example stream
           timeout 90s python3 scripts/bench_compare/stream.py target/release/examples/stream --pairs 1 --batches 12 > stream.json
           timeout 90s python3 scripts/bench_compare/stream.py target/release/examples/stream --pairs 1 --batches 12 --wait-ms 10 > wake.json
+          timeout 90s python3 scripts/bench_compare/stream.py target/release/examples/stream --readers 16 --pairs 1 --batches 12 --burst 256 > burst.json
+          cargo run --locked --release --bin codec_shapes -- "$RUNNER_TEMP/codec-shapes" > codec.jsonl
           python3 scripts/bench_compare/test_rss.py
           python3 scripts/bench_compare/rss.py target/release/rss_probe --pairs 2 > rss.json
           cargo run --locked --release -p rulite-codegraph --example scale_bench > graph.log
@@ -102,6 +104,8 @@ jobs:
             stream.json
             bounded.json
             wake.json
+            burst.json
+            codec.jsonl
             graph.log
             recall.tsv
           if-no-files-found: error

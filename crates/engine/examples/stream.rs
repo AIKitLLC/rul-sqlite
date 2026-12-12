@@ -1,5 +1,5 @@
 //! Fixed-cadence appends and continuously checked Rul reads. Use a fresh directory.
-use rulite_engine::{run_scalar, Engine, Query};
+use rulite_engine::TileSum;
 use rulite_store::{AggSpec, ColKind, ColumnBatch, ColumnDef, Store};
 use std::{
     path::Path,
@@ -37,7 +37,8 @@ fn main() {
             && (1..=10000).contains(&period)
     );
     let wait_ms: u64 = args.next().map(|x| x.parse().unwrap()).unwrap_or(0);
-    assert!(wait_ms <= 10000);
+    let burst: u64 = args.next().map(|x| x.parse().unwrap()).unwrap_or(0);
+    assert!(wait_ms <= 10000 && (burst == 0 || wait_ms == 0));
     std::fs::create_dir(&dir).unwrap();
     let db = Store::open(Path::new(&dir)).unwrap();
     let values = |i: usize| {
@@ -77,9 +78,7 @@ fn main() {
         let mut handles = vec![];
         for _ in 0..readers {
             handles.push(scope.spawn(|| {
-                let q = Engine::prepare_sized(BATCH, &Query::SumAll { value_col: 2 }, false)
-                    .0
-                    .unwrap();
+                let q = TileSum::prepare(BATCH).unwrap();
                 let mut obs = Observations {
                     bins: vec![0; LIMIT + 1],
                     max: 0,
@@ -101,7 +100,7 @@ fn main() {
                     let v = table.columns[0].as_f64();
                     assert_eq!(v.len(), n);
                     assert_eq!(
-                        run_scalar(&q, &[&v[n - BATCH..]]),
+                        q.execute(&v[n - BATCH..]).unwrap(),
                         (triangular(n) - triangular(n - BATCH)) as f64
                     );
                     assert_eq!(
@@ -122,7 +121,9 @@ fn main() {
                         break;
                     }
                     obs.counts[i] += 1;
-                    if wait_ms != 0 {
+                    if burst != 0 && obs.counts[i].is_multiple_of(burst) {
+                        cursor.wait_for_change(Duration::from_micros(100));
+                    } else if wait_ms != 0 {
                         cursor.wait_for_change(Duration::from_millis(wait_ms));
                     }
                 }
@@ -181,6 +182,6 @@ fn main() {
         .map(|(i, &n)| [i as u64, n])
         .collect();
     println!(
-        r#"{{"readers":{readers},"period_ms":{period},"wait_ms":{wait_ms},"batch":{BATCH},"counts":{counts:?},"interval_ns":{intervals:?},"commit_ns":{commit:?},"visibility_ns":{lag:?},"ingest_ns":{ingest:?},"skipped":{skipped},"stalls":{slow},"max_ns":{worst},"hist_ns":{hist:?}}}"#
+        r#"{{"readers":{readers},"period_ms":{period},"wait_ms":{wait_ms},"burst":{burst},"batch":{BATCH},"counts":{counts:?},"interval_ns":{intervals:?},"commit_ns":{commit:?},"visibility_ns":{lag:?},"ingest_ns":{ingest:?},"skipped":{skipped},"stalls":{slow},"max_ns":{worst},"hist_ns":{hist:?}}}"#
     );
 }

@@ -404,6 +404,12 @@ fn main() {
     verify_program(&p3v2).expect("rul verify Q3 v2");
     let slice_amounts = &pk_index.amounts[r_start..r_end];
     let rul3v2_sum = run_scalar(&p3v2, &[slice_amounts]);
+    let tile_sum = rulite_engine::TileSum::prepare(slice_len);
+    let reduce_range = |v: &[f64]| match &tile_sum {
+        Some(plan) => plan.execute(v).expect("Q3 slice changed length"),
+        None => run_scalar(&p3v2, &[v]),
+    };
+    assert_eq!(reduce_range(slice_amounts).to_bits(), rul3v2_sum.to_bits());
     assert_eq!(rul3v2_sum, sq3_sum, "Q3 v2 sum mismatch");
     println!("Q3-v2 PASS (index range) count={sq3_cnt} sum={sq3_sum}");
 
@@ -1906,7 +1912,7 @@ fn main() {
             let (s, e) = engine.range_bounds(range_lo, range_hi);
             std::hint::black_box(e - s);
             let slice_ref: &[f64] = &pk_index.amounts[s..e];
-            std::hint::black_box(run_scalar(&p3v2, &[slice_ref]));
+            std::hint::black_box(reduce_range(slice_ref));
         }),
     );
 
