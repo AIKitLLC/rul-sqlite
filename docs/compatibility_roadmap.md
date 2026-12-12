@@ -201,6 +201,10 @@ regression blocks merge) applies to all of them.
 ### Adopted, in priority order
 
 **F1 — Column compression codecs** (ClickHouse) — I5 E3 F5, score 7.
+
+**12 December 2026.** See the [three-shape check](checks/codec/README.md)
+before using the Phase 6 numbers below. Storage ratios and tile scan
+costs are workload-specific.
 Per-tile codec choice in the column store: Delta + DoubleDelta for
 monotonic-ish integer columns (ids, timestamps), Gorilla/XOR for
 general f64, LZ4/ZSTD as the general fallback; codec id stored per

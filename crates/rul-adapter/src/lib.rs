@@ -11,8 +11,10 @@
 //! both in one exact reduction for bounded integer amounts.
 
 mod count_sum;
+mod tile_sum;
 mod tree;
 pub use count_sum::AmountGt;
+pub use tile_sum::TileSum;
 
 use rul::bytecode::{ExecPolicy, Opcode, ScheduleHint, TypeLane, CAP_NONE};
 use rul::engine::execute_tier2_fused;

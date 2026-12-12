@@ -71,13 +71,13 @@ fn main() -> rusqlite::Result<()> {
         let (count, sum) = q2.execute();
         vec![count as f64, sum]
     });
-    let slice_sum = Engine::prepare_sized(1000, &sum, false).0.unwrap();
+    let slice_sum = rulite_engine::TileSum::prepare(1000).unwrap();
     let index = engine.pk_index();
     measure(|_| {
         let (lo, hi) = engine.range_bounds(500000., 501000.);
         vec![
             (hi - lo) as f64,
-            run_scalar(&slice_sum, &[&index.amounts[lo..hi]]),
+            slice_sum.execute(&index.amounts[lo..hi]).unwrap(),
         ]
     });
     measure(|key| vec![engine.point(key as f64).unwrap()]);

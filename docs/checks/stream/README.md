@@ -1,5 +1,9 @@
 # Streaming into a pinned Rul query
 
+The [follow-up](../tile/README.md) measures the single-tile Rul API
+separately. The numbers below use the original generic executor from
+[61288cf](https://github.com/AIKitLLC/rul-sqlite/tree/61288cf).
+
 One writer, a 128-row seed and 40 more 128-row batches at fixed 60 ms
 deadlines. Each reader repeatedly pins, sums the most recent 128 amounts
 through a prepared Rul program, and checks both the sum and the maintained
@@ -86,7 +90,7 @@ guarantee is implied.
 
 ## Reproduce
 
-Run in the candidate checkout with a separate directory for the baseline.
+Run in a checkout of 61288cf with a separate directory for the baseline.
 The helper changes only the four API uses required to build the same
 [example](../../../crates/engine/examples/stream.rs) on the older source.
 
