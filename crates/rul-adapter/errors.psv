@@ -1,0 +1,81 @@
+RUL-E014|LineParse|Invalid .rls syntax or token|cap xyz|cap 0x0
+RUL-E015|EmptyProgram|No instruction nodes|empty file|program with an output node
+RUL-E016|UnknownSymbol|No earlier node defines this symbol|output $missing|output $sum after defining $sum
+RUL-E017|DuplicateSymbol|A name was bound twice|$a then $a|$a then $b
+RUL-E018|FmaOperandIndexOverflow|FMA operand exceeds its encoded index range|index above limit|index within limit
+RUL-E019|InvalidOutputNode|Program contains zero instruction nodes or `output_node` is out of range.|output node 7 of 2|output node 1 of 2
+RUL-E020|NonTopologicalEdge|Input operand refers to a node index `>= current_node_idx` (cycle or forward ref).|node 3 reads node 4|node 3 reads node 2
+RUL-E021|UnknownArena|Referenced arena ID does not exist in `ArenaDescriptor` table.|arena 4 undeclared|arena 0 declared
+RUL-E022|StaleOrConsumedToken|Token version does not match current arena version (Use-After-Consume or stale lease).|read(0,2) at version 1|read(0,1) at version 1
+RUL-E023|ImmutableArenaMutation|Attempted `AffineConsume` or `ArenaMutate` on an immutable input arena.|consume immutable arena|read immutable arena
+RUL-E024|TokenVersionOverflow|`AffineConsume` token version reached `u16::MAX` (65,535) and cannot be incremented without overflow.|consume version 65535|consume version 1
+RUL-E025|MissingArenaToken|Instruction expected a `ReadLease` or `AffineConsume` token for the target arena.|ArenaInput tok=pure|ArenaInput tok=read(0,1)
+RUL-E026|ShapeMismatch|Incompatible `ValueShape` between binary operands (`in_a` vs `in_b`).|columns of length 2 and 3|columns of length 2 and 2
+RUL-E027|ElementTypeMismatch|Incompatible element type (`ElemType`) for the operation.|Add mask and f64|Add two f64 values
+RUL-E028|MissingRefinementProof|Indirect access (`Gather` or `ArenaSlice`) missing a valid `proof_idx`.|Gather with no witness|Gather with a bounds witness
+RUL-E029|InvalidRefinementProof|Sidecar `ProofEntry` failed bounds verification against target arena length.|upper bound 9 for length 8|upper bound 7 for length 8
+RUL-E030|ProofTargetArenaMismatch|`ProofEntry.target_arena` does not match the actual origin arena of the operand.|proof for arena 1 on arena 0|proof for arena 0 on arena 0
+RUL-E031|ProofWitnessMismatch|`ProofEntry.witness_node` for `Gather` does not match the index operand node (`in_b`).|witness node 2 for index node 3|witness node 3 for index node 3
+RUL-E032|CapabilityViolation|Instruction requires hardware capability bits not granted in `RulHeader.capability_mask`.|host call under CAP_NONE|pure arithmetic under CAP_NONE
+RUL-E033|MissingCapability|Structured `Loop` without `LoopBound` proof requires `CAP_DIVERGE` in `capability_mask`.|unbounded loop under CAP_NONE|loop with a proven bound
+RUL-E034|LocalSlotOutOfRange|Typed local slot index exceeds the 64-slot register file (`0..64`).|local slot 64|local slot 63
+RUL-E035|UninitializedLocalRead|`LocalGet` attempted to read a slot that is not definitely initialized on all incoming paths.|read before local assignment|read after assignment on all branches
+RUL-E036|LocalTypeMismatch|`LocalSet` attempted to write a different `ElemType` into an already-typed local slot.|overwrite i64 local with f64|overwrite i64 local with i64
+RUL-E037|ScopedValueEscaped|Operand references an SSA node sealed inside a closed inner structured block or sibling branch.|branch temporary used outside|explicit branch result
+RUL-E038|InvalidControlFlow|Malformed structured control-flow construct (`Block`/`Loop`/`If`/`Else`/`End`/`Br`/`BrIf`).|End without block|paired block and End
+RUL-E039|InvalidRegionDecl|Invalid [`ProofRuleKind::RegionDecl`] entry in the proof table.|min length 8 exceeds max 4|min length 4 and max 8
+RUL-E040|UnknownRegion|Region opcode referenced an undeclared or out-of-range region slot.|region 2 absent|region 2 declared
+RUL-E041|InvalidFuncSig|Invalid [`ProofRuleKind::FuncSig`] entry or function table declaration.|signature with inconsistent arity|arity matches parameter count
+RUL-E042|UnknownFunction|`Call` or `Func` referenced an undeclared function identifier.|call absent function 3|call defined function 3
+RUL-E043|FunctionTooLarge|Function scope (`Func` through matching `End`) exceeds [`MAX_FUNC_NODES`] (65,535).|function beyond node limit|two functions within limit
+RUL-E044|MutationUnderLiveLease|Attempted a region mutation or nested lease while a compile-time read lease is live.|write under read lease|write after lease ends
+RUL-E045|UseOfMovedRegion|Attempted to access, lease, drop, or move from a region slot currently in the `Moved` state.|read moved region|read owned region
+RUL-E046|RegionOutsideFootprint|Function accessed a region slot outside its declared footprint `dom(f)`.|touch slot outside declared footprint|access declared slot
+RUL-E047|CalleeFootprintExceedsCaller|Callee function footprint `dom(g)` is not a subset of caller footprint `dom(f)`.|callee writes beyond caller footprint|callee effects contained by caller
+RUL-E048|RegionTypestateMismatch|Region `(owned_mask, leased_mask)` typestate mismatched at a join, call precondition, function return, or `RegionEndLease`/`RegionMove`.|branches leave different ownership|branches leave same ownership
+RUL-E049|LoopTypestateInvariantViolation|Loop body fall-through or back-edge violated the loop entry `(owned_mask, leased_mask)` typestate invariant.|loop back edge loses owner|loop preserves ownership
+RUL-E050|InvalidRegionEffect|Invalid [`ProofRuleKind::FuncRegionEffect`] sidecar proof entry or function footprint contract.|inconsistent region effect|effect agrees with body
+RUL-E051|InvalidConstDataTable|Invalid [`ProofRuleKind::ConstDataSeg`], [`ProofRuleKind::BrTableSpec`], or [`ProofRuleKind::CallTable`] metadata or `const_data` payload layout.|invalid constant segment length|length matches bytes
+RUL-E052|UnknownConstDataSeg|`ConstDataLen` or `ConstDataLoad` referenced an undeclared constant-data segment identifier.|load from absent segment|load from declared segment
+RUL-E053|UnknownBrTable|`BrTable` referenced an undeclared `br_table_id`.|branch table 1 missing|branch table 1 defined
+RUL-E054|DuplicateBrTableUse|A `BrTableSpec` table identifier was referenced by more than one `BrTable` instruction.|two uses of same branch table|separate tables per use
+RUL-E055|UnknownCallTable|`CallIndirect` referenced an undeclared `CallTable` identifier.|call table 2 missing|call table 2 defined
+RUL-E056|UnresolvedImport|Program contains an unresolved module import and cannot execute until linked via `rul link`.|import without definition|local definition
+RUL-E057|InvalidLinkMetadata|Invalid or inconsistent Section 5b (`link_meta`) module export/import declaration.|symbol points outside module|symbol points to defined function
+RUL-E058|InvalidChanDecl|Invalid [`ProofRuleKind::ChanDecl`] entry in the proof table.|channel exceeds capacity limit|bounded channel within limit
+RUL-E059|UnknownChannel|Channel opcode referenced an undeclared or out-of-range channel slot.|send to absent channel|send to declared channel
+RUL-E060|InvalidFfiMetadata|Invalid or malformed Section 5c (`ffi_meta`) foreign-function import table.|inconsistent ABI metadata|signature consistent with ABI
+RUL-E061|UnknownFfiImport|`FfiCall` referenced an undeclared Section 5c FFI import identifier.|call absent FFI entry|defined entry in a host module
+RUL-E062|InvalidFfiUse|Invalid `FfiBuf` or `FfiCall` usage, operand kind mismatch, or escaping slice descriptor.|invalid foreign call contract|call matches declared signature
+RUL-E063|FfiAliasingViolation|`FfiCall` attempted to pass a `PtrMut` slice aliasing another pointer argument on the same region slot.|overlapping mutable buffers|disjoint buffers
+RUL-E064|FfiInTaskWorker|`TaskSpawn` targeted a worker function that directly or transitively executes `FfiCall`.|foreign call in task worker|pure task worker
+RUL-E090|InvalidExportMetadata|Invalid or malformed Section 5d (`export_meta`) C-ABI shared-library export table or contract mismatch.|mismatched export signature|export matching function signature
+RUL-E093|InvalidFuncProofBase|Invalid [`ProofRuleKind::FuncProofBase`] sidecar entry (`v1.1` per-function proof window).|zero proof window|one valid local proof in window
+RUL-H001|CapabilityMask|Snapshot programs require CAP_NONE|cap 0x1|cap 0x0
+RUL-H002|Imports|Snapshot programs forbid foreign imports|FFI import|no imports
+RUL-H003|Exports|Snapshot programs forbid C ABI exports|ABI export|no exports
+RUL-H004|InputCount|One input per arena is required|two inputs for one arena|one input for one arena
+RUL-H005|InputLength|Input rows differ from declared length|7 rows for len=8|8 rows for len=8
+RUL-H006|EnginePanic|The host caught an execution panic|aborted evaluation|completed evaluation
+RUL-H007|ColumnOutput|A column was expected|scalar|f64 column
+RUL-H008|ScalarOutput|A scalar was expected|column|ReduceSum scalar
+RUL-H009|ColumnName|Unknown snapshot column|price|amount
+RUL-H010|ToolRejected|Operation or arguments rejected by host|unknown operation|describe
+RUL-H011|NonFinite|JSON cannot represent a non-finite scalar|infinity|finite scalar
+RUL-H012|MaskOutput|A selection mask was expected|scalar|column mask
+RUL-R001|MissingArenaInput|Missing runtime input data for declared `arena_id`.|missing arena input 0|input slice supplied for arena 0
+RUL-R002|ArenaLengthMismatch|Input column length does not match `ArenaDescriptor.element_count`.|arena length 8 gets 7 rows|arena length 8 gets 8 rows
+RUL-R003|InvalidOperandState|Invalid operand value type at node index.|operand unavailable|computed operand
+RUL-R004|GatherIndexOutOfBounds|Indirect `Gather` index violated the proven `[0..bound_hi)` refinement range.|index 8 of 8|index 7 of 8
+RUL-R005|ContractAssertionFailed|Output contract assertion (`AssertContract`) failed (e.g., NaN or infinite output).|assert false|assert true
+RUL-R006|UnsupportedInColumnarTier|Structured control-flow or typed scalar local opcode is unsupported in columnar Tier 1 / Tier 2.|control flow in column tier|column arithmetic in column tier
+RUL-R007|LoopBoundExceeded|Bounded `Loop` (`ProofRuleKind::LoopBound`) exceeded its declared `bound_hi` back-edge limit.|9 iterations with bound 8|8 iterations with bound 8
+RUL-R008|IntegerDivisionError|Checked integer division or remainder by zero or `i64::MIN / -1` (`AOT_EXIT_INT_DIV_ERR = 72`).|integer division by 0|integer division by 1
+RUL-R009|CastOutOfRange|Float-to-integer `Cast` received `NaN`, infinity, or an out-of-range value (`AOT_EXIT_CAST_ERR = 73`).|NaN cast to integer|42 cast to integer
+RUL-R010|RegionAllocationFailed|Region allocation, reset, growth, or input pre-fill exceeded `[min_len, max_len]` or failed (`AOT_EXIT_REGION_OOM = 74`).|allocation exceeds max length|allocation within bounds
+RUL-R011|RegionBoundsOutOfRange|`RegionLoad` or `RegionStore` index fell outside `0..len` (`AOT_EXIT_GATHER_OOB = 71`).|region index -1|index 0 in nonempty region
+RUL-R012|CallDepthExceeded|Function call exceeded [`MAX_CALL_DEPTH`] (4096) or [`MAX_STACK_UNITS`] (`1 << 20`) (`AOT_EXIT_STACK_OVERFLOW = 75`).|unbounded recursive call|bounded call within stack limit
+RUL-R013|ConstDataOutOfBounds|`ConstDataLoad` byte offset fell outside `[0, seg_len - elem_bytes]` (`AOT_EXIT_GATHER_OOB = 71`).|offset past segment|offset within segment
+RUL-R014|IndirectCallOutOfBounds|`CallIndirect` index fell outside `0..entry_count` (`AOT_EXIT_INDIRECT_CALL_OOB = 76`).|call index 3 of 2|call index 1 of 2
+RUL-R015|UnsupportedOpcode|Opcode is verified by the static verifier but not yet implemented in this execution tier.|opcode missing in selected tier|supported opcode
+RUL-R016|FfiBridgeFailed|Out-of-process `Tier 0` FFI bridge worker failed to spawn, link, or complete a foreign call.|unavailable foreign bridge|host with matching bridge
