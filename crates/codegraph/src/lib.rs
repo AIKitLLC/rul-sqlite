@@ -536,7 +536,40 @@ fn call_names(line: &str) -> Vec<String> {
 /// the contract). Doc comments (`///`) and the identifiers in a
 /// node's span feed its embedding.
 pub fn ingest_dir(root: &Path) -> std::io::Result<CodeGraph> {
+    Ok(ingest_dir_with_policy(root, DecodePolicy::Strict)?.graph)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodePolicy {
+    Strict,
+    SkipInvalidUtf8,
+}
+
+/// One decode failure. Offset is the length of the valid UTF-8 prefix in bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidUtf8 {
+    pub path: PathBuf,
+    pub valid_up_to: usize,
+}
+
+/// Completeness concerns decoding of discovered Rust files only. Keep this
+/// report with the graph. A graph persisted alone loses the skip diagnostics.
+#[must_use]
+pub struct IngestReport {
+    pub graph: CodeGraph,
+    pub files_seen: usize,
+    pub skipped: Vec<InvalidUtf8>,
+}
+impl IngestReport {
+    pub fn is_complete(&self) -> bool {
+        self.skipped.is_empty()
+    }
+}
+
+/// Only decoding failures are recoverable. Filesystem errors always propagate.
+pub fn ingest_dir_with_policy(root: &Path, policy: DecodePolicy) -> std::io::Result<IngestReport> {
     let files = collect_rs_files(root)?;
+    let mut skipped = Vec::new();
     let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
     // pending edges in key space: (src key, kind, dst name-or-key)
     let mut pending_calls: Vec<(NodeKey, String)> = Vec::new(); // (caller, callee name)
@@ -554,7 +587,23 @@ pub fn ingest_dir(root: &Path) -> std::io::Result<CodeGraph> {
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
-        let text = std::fs::read_to_string(file)?;
+        let bytes = std::fs::read(file)?;
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(text) => text,
+            Err(e) if policy == DecodePolicy::SkipInvalidUtf8 => {
+                skipped.push(InvalidUtf8 {
+                    path: file.strip_prefix(root).unwrap_or(file).to_owned(),
+                    valid_up_to: e.valid_up_to(),
+                });
+                continue;
+            }
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{rel}: {e}"),
+                ))
+            }
+        };
         let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
         ensure(&mut raw, file_key.clone());
 
@@ -707,12 +756,11 @@ pub fn ingest_dir(root: &Path) -> std::io::Result<CodeGraph> {
         .filter(|(ty, tr)| raw.contains_key(ty) && raw.contains_key(tr))
         .map(|(ty, tr)| (ty, EdgeKind::Inherits, tr))
         .collect();
-    Ok(assemble_graph(
-        raw,
-        pending_calls,
-        pending_imports,
-        extra_edges,
-    ))
+    Ok(IngestReport {
+        files_seen: files.len(),
+        skipped,
+        graph: assemble_graph(raw, pending_calls, pending_imports, extra_edges),
+    })
 }
 
 /// Shared graph assembly for all ingest frontends (Rust in this
