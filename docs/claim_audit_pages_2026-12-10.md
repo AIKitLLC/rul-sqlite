@@ -12,7 +12,7 @@ the source doc · **UNTRACEABLE** = no repo doc contains the figure.
 Per the issue's rule, nothing was silently fixed in this PR; the two
 UNTRACEABLE items are listed at the end for the owner to route.
 
-## Headline evidence (bench_compare_2026-12-19.md)
+## Headline evidence (bench_compare_2026-12-10_phase6-f2.md)
 
 | Site location | Displayed | Source value | Verdict |
 |---|---|---|---|
@@ -30,22 +30,22 @@ UNTRACEABLE items are listed at the end for the owner to route.
 | Caption | Figures checked | Source | Verdict |
 |---|---|---|---|
 | Phase 1 (PR #19) | plan cache slice 3.03 → 2.17 µs; group-by prepare 62 → 4.9 µs; verify ~0.65 µs; execute floor ~1.9 µs | compatibility_roadmap.md | MATCH |
-| Phase 2 — L1 (PR #20) | text eq agg **4.78 ms vs 33.3 ms**; GROUP BY city **18.7 ms vs 4571 ms**; point-by-key 0.24 µs vs 26 µs | point 0.24 µs = bench_compare_2026-12-15.json Q14 (0.000241 ms); **the other two figures appear in no repo doc** (closest later run, 2026-12-15.json: Q11 2.536 vs 14.78 ms; Q13 21.337 vs 2040.634 ms — different values) | **UNTRACEABLE ×2** (see below); point MATCH |
-| Phase 3 — L2 (PR #21) | join agg 16.9 vs 181.2 ms; fan-out 345.7 vs 52,556 ms; GROUP BY 49.7 vs 441.9 ms; build+probe 8.2 / 161 ms; 16,762,000 joined rows | bench_compare_2026-12-11.md (+ roadmap) | MATCH |
+| Phase 2 — L1 (PR #20) | text eq agg **4.78 ms vs 33.3 ms**; GROUP BY city **18.7 ms vs 4571 ms**; point-by-key 0.24 µs vs 26 µs | point 0.24 µs = bench_compare_2026-12-10_phase6-f5.json Q14 (0.000241 ms); **the other two figures appear in no repo doc** (closest later run, bench_compare_2026-12-10_phase6-f5.json: Q11 2.536 vs 14.78 ms; Q13 21.337 vs 2040.634 ms — different values) | **UNTRACEABLE ×2** (see below); point MATCH |
+| Phase 3 — L2 (PR #21) | join agg 16.9 vs 181.2 ms; fan-out 345.7 vs 52,556 ms; GROUP BY 49.7 vs 441.9 ms; build+probe 8.2 / 161 ms; 16,762,000 joined rows | bench_compare_2026-12-09_phase3.md (+ roadmap) | MATCH |
 | Phase 4 — L4 (PR #22) | kill -9 recovery 20/20 | feature matrix + store tests | MATCH |
 | Phase 5 — L3 (PR #23) | 228/228 parity; 24/24 UNSUPPORTED | feature matrix + sql tests | MATCH |
 | F7 (PR #24) | CSV ~517k rows/s; Arrow IPC ~2.43M rows/s (labelled in-session, not gated — on the site too) | compatibility_roadmap.md:533; feature matrix | MATCH |
-| F5 (PR #25) | 915/977 tiles skipped; 1.149 ms → 82 µs; bloom 2,000/2,000 with 0 column bytes | bench_compare_2026-12-15.md; compatibility_roadmap.md | MATCH |
+| F5 (PR #25) | 915/977 tiles skipped; 1.149 ms → 82 µs; bloom 2,000/2,000 with 0 column bytes | bench_compare_2026-12-10_phase6-f5.md; compatibility_roadmap.md | MATCH |
 | F4 (PR #26) | count-distinct ≤0.800%; quantile p50 ≤0.171% / p99 ≤0.012%; merged ≤0.368% | feature matrix (F4 row) | MATCH |
 | F1 (PR #27) | id 0.27%, amount 25.24%, category 12.76% of raw; Q1 1.00×, Q2 1.06–1.08× | feature matrix (Compression row) | MATCH |
 | F3 (PR #28) | 0.028 µs @100k / 0.043 µs @1M; 13.3 ns/row vs 15.1–15.6 ns/row; kill-9 12/12 | compatibility_roadmap.md; feature matrix | MATCH |
 | F9 (PR #29) | build 3.78 s; index 112.3 MB vs 99.0 MB raw; lookup 1.1 µs @df 242, 282 µs @df 73,810 | compatibility_roadmap.md | MATCH |
-| F2 (PR #30) | L2 9.86 q/s, cosine 8.44 q/s, filtered 89.77 q/s @1M×128; 225.67 q/s @100k; ANN bar ≥49.3 q/s @ recall ≥0.95 | bench_compare_2026-12-19.md F2 note | MATCH |
-| Frame-path delta lines (12 captions) | e.g. F5 caption Q1 −8.7% / Q2 −52.4% / Q5 −3.3%; L2 caption Q1 −2.0% / Q2 +0.4% / Q5 −2.4%; F2 caption Q2 +7.1% (with attribution note) | delta sections of bench_compare_2026-12-11.md, …-12-15.md, …-12-19.md respectively (all 12 checked against their phase's delta section) | MATCH |
+| F2 (PR #30) | L2 9.86 q/s, cosine 8.44 q/s, filtered 89.77 q/s @1M×128; 225.67 q/s @100k; ANN bar ≥49.3 q/s @ recall ≥0.95 | bench_compare_2026-12-10_phase6-f2.md F2 note | MATCH |
+| Frame-path delta lines (12 captions) | e.g. F5 caption Q1 −8.7% / Q2 −52.4% / Q5 −3.3%; L2 caption Q1 −2.0% / Q2 +0.4% / Q5 −2.4%; F2 caption Q2 +7.1% (with attribution note) | delta sections of bench_compare_2026-12-09_phase3.md, bench_compare_2026-12-10_phase6-f5.md, bench_compare_2026-12-10_phase6-f2.md respectively (all 12 checked against their phase's delta section) | MATCH |
 
 Note on the delta lines: captions quote Q1/Q2/Q5 only, by the
 project's standing convention (Q3/Q4 are † rows). One phase's delta
-section (bench_compare_2026-12-11.md) also records a Q4 +13.5%
+section (bench_compare_2026-12-09_phase3.md) also records a Q4 +13.5%
 REGRESSED verdict that no caption quotes — consistent with the
 convention, recorded here so the omission is a known choice, not an
 oversight.
@@ -85,10 +85,10 @@ caption):
 
 1. "text equality agg **4.78 ms vs SQLite 33.3 ms** (index SEARCH)" —
    no bench doc in the repo contains these values. The closest
-   traceable run (bench_compare_2026-12-15.json, Q11) reads
+   traceable run (bench_compare_2026-12-10_phase6-f5.json, Q11) reads
    **2.536 ms vs 14.78 ms**.
 2. "GROUP BY city **18.7 ms vs 4571 ms**" — likewise untraceable;
-   the closest traceable run (2026-12-15.json, Q13) reads
+   the closest traceable run (bench_compare_2026-12-10_phase6-f5.json, Q13) reads
    **21.337 ms vs 2040.634 ms**.
 
 The figures presumably come from the original L1 phase run, whose
@@ -100,7 +100,7 @@ issue's acceptance and the owner's standing rule (no new issues in
 this round), they are reported here and in the PR body — not silently
 edited, and no follow-up issue is filed by this audit. Recommended
 owner action: either re-run the L1 harness rows and commit the bench
-doc, or replace the two figures with the traceable 2026-12-15.json
+doc, or replace the two figures with the traceable bench_compare_2026-12-10_phase6-f5.json
 values at the next Pages update.
 
 ## Summary

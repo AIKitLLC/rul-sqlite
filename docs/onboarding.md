@@ -49,7 +49,7 @@ harness + compare runs. The 15-minute figure stays in this doc as
 the *target*, with this run as the evidence of where it stands.
 
 Frame-path check from the same verification run (vs the published
-baseline, `bench_compare_2026-12-19.md`): Q2 0.836 ms (+0.6%) and
+baseline, `bench_compare_2026-12-10_phase6-f2.md`): Q2 0.836 ms (+0.6%) and
 Q5 1.24 ms (+0.8%) — unchanged. Q1 read 0.505 ms (+26.6%) in this
 window while the run's own SQLite calibration row doubled
 (59.85 → 123.7 ms), i.e. a throttled window, inside the protocol's

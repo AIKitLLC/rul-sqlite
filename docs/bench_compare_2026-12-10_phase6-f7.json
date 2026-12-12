@@ -1,5 +1,7 @@
 {
-  "date": "2026-12-14",
+  "date": "2026-12-10",
+  "original_label": "2026-12-14",
+  "provenance_commit": "e42bb89d",
   "rows": 1000000,
   "native": {
     "gates_pass": 29,

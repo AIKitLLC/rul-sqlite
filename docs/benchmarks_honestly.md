@@ -12,15 +12,16 @@ a reader never has to take a headline on faith.
 
 Every published number carries four things: the **dataset** (shape
 and size), the **machine class**, the **versions** compared, and a
-**link to the bench doc** that produced it. The current headline
-table's scope, verbatim from that table's own caption: in-memory,
+**link to the bench doc** that produced it. See the [current samples](benchmark.json) and
+[reproduction instructions](../scripts/bench_compare/README.md).
+The archived Phase 6 measurements below used in-memory,
 single-table `events(id, category, amount)`, 1,000,000 rows,
 deterministic splitmix64 dataset, medians on a shared VM (AMD EPYC
 9D25, ~1.5 effective vCPUs), SQLite 3.46, DuckDB 2.0.1, Polars 2.2.0 —
-evidence: [`bench_compare_2026-12-19.md`](bench_compare_2026-12-19.md).
+evidence: [`bench_compare_2026-12-10_phase6-f2.md`](bench_compare_2026-12-10_phase6-f2.md).
 A number quoted without that scope is not a claim this project makes.
 
-## The headline, with its scope attached
+## Historical Phase 6 comparison
 
 | Query | rul-sqlite | vs SQLite | vs best competitor |
 |---|---:|---:|---:|
@@ -28,15 +29,9 @@ A number quoted without that scope is not a claim this project makes.
 | Q2 filter agg (~1%) | 0.831 ms | ~62× | ~2.4× |
 | Q5 GROUP BY 16 groups | 1.23 ms | ~347× | ~4.1× |
 
-These are the same numbers, identically, in
-[`bench_compare_2026-12-19.md`](bench_compare_2026-12-19.md) and the
-README. The honest reading of that run, in the bench doc's own terms:
-on scans, rul-sqlite leads the best competitor configuration by
-~1.2–3.1× at 1M rows, mostly by removing the SQL front door; the
-hundreds-fold ratios are against SQLite's row-store scan, which is
-the architectural comparison the project exists to make — and
-columnar-vs-SQLite scan gaps of 10–100× are the published norm
-(Abadi et al., SIGMOD 2008), not a rul-sqlite anomaly.
+The historical SQLite ratios reflect scans against a row store. The
+current comparison uses a different driver, API boundaries and lookup
+sequence. Compare engines within one run.
 
 ## Why Q3/Q4 are marked †
 
@@ -63,7 +58,7 @@ numbers.
 
 ## The shared-VM caveat
 
-All current numbers were measured on a shared VM whose absolute
+The Phase 6 numbers were measured on a shared VM whose absolute
 timings move ±20–50% between runs. Comparisons are therefore only
 valid **within one run** (same process, same machine state), and the
 regression gate is a *band*: a >3% frame-path regression blocks a
@@ -90,7 +85,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 export RUSTFLAGS="-C target-cpu=native"   # required; without it kernels measure ~2× slower
 cargo build --release
 ./target/release/rul-sqlite               # exact-equality gates vs SQLite, then benches
-python3 scripts/bench_compare/run_bench_compare.py   # full competitor comparison
+python3 scripts/bench_compare/run_bench_compare.py   # legacy comparison
 ```
 
 Upstream rul's own figures (e.g. its 51.53 GB/s "logical bandwidth")
