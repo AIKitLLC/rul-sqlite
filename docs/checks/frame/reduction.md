@@ -51,3 +51,29 @@ alternating pairs of five measurements. Any median over 103% of its base
 fails the job. Download the frame-delta artifact for both revisions, raw
 samples and hardware. The parallel Feature report job runs the historical
 competitor comparison on a separate runner. Compare measurements within each run.
+
+## Paired release evidence
+
+[The hosted gate](https://github.com/AIKitLLC/rul-sqlite/actions/runs/49021646225)
+compared base `cacf954` and merge preview `44464d1` on the same Xeon Platinum
+8573C. [Raw nanoseconds](rul-tree-samples.json) contain two arrays in
+before/after order. Each row holds Q1, Q2 and Q5. The [gate output](rul-tree-delta.txt)
+reports medians of the 2,000 validated rows per side. To recompute them
+from the repository root, run the following command.
+
+```sh
+python3 - <<'PYTHON'
+import json, statistics
+with open("docs/checks/frame/rul-tree-samples.json") as f:
+    samples = json.load(f)
+for i, q in enumerate(("Q1", "Q2", "Q5")):
+    old, new = [statistics.median(row[i] for row in run) for run in samples]
+    print(q, old, new, f"{new / old - 1:+.2%}")
+    assert new <= old * 1.03
+PYTHON
+```
+
+The [feature comparison](../../bench_compare_2026-12-12_run0003.md) runs on another host.
+Its historical delta includes machine and load differences. The public
+[head-to-head](../../benchmark.json) comes from the integrated main build.
+Use the paired run above to attribute a change to this implementation.
