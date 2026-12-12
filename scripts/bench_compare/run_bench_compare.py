@@ -108,7 +108,7 @@ def run_native(skip_build: bool) -> dict:
 # harness row-label -> (query, role)
 RUL_ROWS = {
     "Q1": "rul Tier2 single-core",
-    "Q2": "rul Tier2 single-core + zonemap",
+    "Q2": "rul Tier2 prepared amount GT",
     "Q3": "rul-sqlite v2 (PK index bounds + rul slice sum)",
     "Q5": "rul-sqlite v3 (single-pass glue group-by, u8 category)",
 }
@@ -364,7 +364,7 @@ def main() -> None:
                  "control session subtracted) — the batch value is shown for native t1. "
                  "Polars: lazy Parquet scan, medians of 15 collects after 3 warmups. "
                  "rul-sqlite: harness medians (warmup 3), best published shape per query "
-                 "(Q1 single-core Tier-2, Q2 +zone map, Q3 v2 index, Q5 v3 single-pass glue).")
+                 "(Q1 single-core Tier-2, Q2 prepared amount GT, Q3 v2 index, Q5 v3 single-pass glue).")
     lines.append("")
 
     # delta vs previous baseline
