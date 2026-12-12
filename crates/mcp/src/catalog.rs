@@ -1,0 +1,701 @@
+//! Operation catalog + dispatch — the search/execute meta-tool
+//! surface (owner decision 2026-12-10: ONE MCP tool shape across
+//! AI Kit — Studio MCP v2's `studio_search` / `studio_execute`,
+//! rul-mcp-wasm's `functions.search` / `functions.execute`, and
+//! now `rulite.search` / `rulite.execute` here).
+//!
+//! `tools/list` exposes exactly TWO tools. Everything the server
+//! offers is a catalog entry in this module: op name, channel
+//! (`core` | `sql` | `vector` | `graph`), a one-line description,
+//! and the argument schema. `rulite.search` ranks entries for a
+//! query; `rulite.execute` validates the caller's arguments
+//! against the entry's schema — strictly, the F5 discipline:
+//! unknown arguments, missing required arguments and wrong types
+//! are explicit errors, never silent defaults — and then
+//! dispatches to the SAME handler the old typed tool called.
+//!
+//! Module boundary: the channel handlers (`channels::{sql,
+//! vector, graph}` and the core handlers on `McpServer`) keep
+//! their behaviour and their modules; only their EXPOSURE changes,
+//! and it changes here, in this one module. Channels never learn
+//! that the catalog exists.
+
+use rulite_index::VectorMetric;
+
+use crate::channels;
+use crate::json;
+use crate::json::Value;
+use crate::McpServer;
+
+/// The channels an operation can belong to.
+pub const CHANNELS: [&str; 4] = ["core", "sql", "vector", "graph"];
+
+/// Upper bound on `rulite.search` results per call (the catalog
+/// is small; the cap keeps the meta-tool contract bounded as the
+/// catalog grows).
+pub const MAX_SEARCH_RESULTS: usize = 32;
+
+/// One catalog operation: the unit `rulite.search` returns and
+/// `rulite.execute` dispatches on.
+pub struct OpDef {
+    pub name: &'static str,
+    pub channel: &'static str,
+    pub description: &'static str,
+    /// JSON-schema `properties` of the arguments object.
+    pub properties: Vec<(&'static str, Value)>,
+    pub required: &'static [&'static str],
+}
+
+impl OpDef {
+    /// The arguments JSON schema (same shape the typed tools used
+    /// to publish as their `inputSchema`).
+    pub fn schema(&self) -> Value {
+        json::obj(vec![
+            ("type", Value::Str("object".into())),
+            (
+                "properties",
+                Value::Obj(
+                    self.properties
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.clone()))
+                        .collect(),
+                ),
+            ),
+            (
+                "required",
+                Value::Arr(
+                    self.required
+                        .iter()
+                        .map(|r| Value::Str(r.to_string()))
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    /// The `rulite.search` result entry for this operation.
+    pub fn entry_json(&self) -> Value {
+        json::obj(vec![
+            ("name", Value::Str(self.name.to_string())),
+            ("channel", Value::Str(self.channel.to_string())),
+            ("description", Value::Str(self.description.to_string())),
+            ("input_schema", self.schema()),
+        ])
+    }
+}
+
+// ---------------------------------------------------------------------
+// Schema property builders (the JSON-schema-lite dialect the typed
+// tools already published).
+// ---------------------------------------------------------------------
+
+fn str_prop(desc: &str) -> Value {
+    json::obj(vec![
+        ("type", Value::Str("string".into())),
+        ("description", Value::Str(desc.to_string())),
+    ])
+}
+
+fn num_prop(desc: &str) -> Value {
+    json::obj(vec![
+        ("type", Value::Str("number".into())),
+        ("description", Value::Str(desc.to_string())),
+    ])
+}
+
+fn bool_prop(desc: &str) -> Value {
+    json::obj(vec![
+        ("type", Value::Str("boolean".into())),
+        ("description", Value::Str(desc.to_string())),
+    ])
+}
+
+fn str_arr_prop(desc: &str) -> Value {
+    json::obj(vec![
+        ("type", Value::Str("array".into())),
+        (
+            "items",
+            json::obj(vec![("type", Value::Str("string".into()))]),
+        ),
+        ("description", Value::Str(desc.to_string())),
+    ])
+}
+
+fn num_arr_prop(desc: &str) -> Value {
+    json::obj(vec![
+        ("type", Value::Str("array".into())),
+        (
+            "items",
+            json::obj(vec![("type", Value::Str("number".into()))]),
+        ),
+        ("description", Value::Str(desc.to_string())),
+    ])
+}
+
+/// THE CATALOG. Every operation the server offers, grouped by
+/// channel. Adding an operation = adding one entry here plus its
+/// dispatch arm in [`execute`]; the meta-tools pick it up with no
+/// further surface change.
+pub fn catalog() -> Vec<OpDef> {
+    vec![
+        // ---- core frame engine ----
+        OpDef {
+            name: "describe",
+            channel: "core",
+            description: "Schema (table/columns) and epoch of the rulite snapshot.",
+            properties: vec![],
+            required: &[],
+        },
+        OpDef {
+            name: "run_frame",
+            channel: "core",
+            description: "Run one exact query given as base64 of its 16-byte frame stream (crates/frames codec). Returns the scalar result + epoch.",
+            properties: vec![(
+                "frames_b64",
+                str_prop("base64 of the concatenated 16-byte query frames"),
+            )],
+            required: &["frames_b64"],
+        },
+        OpDef {
+            name: "run_rul",
+            channel: "core",
+            description: "Assemble, verify (CAP_NONE only) and run a rul .rls program on the snapshot. columns names the snapshot columns fed to the program arenas, in arena order.",
+            properties: vec![
+                ("source", str_prop("rul .rls source text")),
+                ("columns", str_arr_prop("snapshot column names, one per program arena")),
+            ],
+            required: &["source", "columns"],
+        },
+        // ---- SQL channel ----
+        OpDef {
+            name: "sql_query",
+            channel: "sql",
+            description: "SQL channel: run one statement of the L3 SQL subset over the snapshot table events(id, category, amount) via rulite-sql. Returns rows / affected count.",
+            properties: vec![("sql", str_prop("one SQL statement"))],
+            required: &["sql"],
+        },
+        // ---- vector channel ----
+        OpDef {
+            name: "vector_search",
+            channel: "vector",
+            description: "Vector channel: exact nearest neighbours over an ingested graph's embedding column. Give query_text (embedded with the ingest embedding) or query_vec (128-dim). kind filters node kinds (filter-then-search); metric is cosine (default) or l2.",
+            properties: vec![
+                ("handle", str_prop("graph handle from the graph_ingest operation")),
+                ("query_text", str_prop("free-text query (embedded like ingest)")),
+                ("query_vec", num_arr_prop("raw 128-dim query vector")),
+                ("k", num_prop("max neighbours (default 5, cap 100)")),
+                (
+                    "kind",
+                    str_arr_prop("node kinds to keep: file|module|function|type|trait"),
+                ),
+                ("metric", str_prop("cosine (default) or l2")),
+            ],
+            required: &["handle"],
+        },
+        // ---- graph channel ----
+        OpDef {
+            name: "graph_ingest",
+            channel: "graph",
+            description: "Graph channel: ingest a repo directory into a code graph (rulite-codegraph). lang selects the frontend: rust (default, .rs) or ts (.ts/.tsx, name-based resolution). Returns a handle naming the immutable graph + its ingest epoch.",
+            properties: vec![
+                ("path", str_prop("path to a repo directory")),
+                ("lang", str_prop("ingest frontend: rust | ts (default rust)")),
+            ],
+            required: &["path"],
+        },
+        OpDef {
+            name: "graph_lookup",
+            channel: "graph",
+            description: "Graph channel: find nodes by id, exact name, or partial name (case-insensitive substring; exact:true for exact name match). Each match carries kind, path, fan_in and fan_out. At most 100 matches.",
+            properties: vec![
+                ("handle", str_prop("graph handle from the graph_ingest operation")),
+                ("name", str_prop("node name (exact or partial)")),
+                ("id", num_prop("node id")),
+                (
+                    "exact",
+                    bool_prop("true = exact name match (default partial)"),
+                ),
+            ],
+            required: &["handle"],
+        },
+        OpDef {
+            name: "graph_expand",
+            channel: "graph",
+            description: "Graph channel: BFS expansion from seed node ids over an ingested graph (Rul port), both edge directions, up to hops (default 1, cap 16), optionally restricted to edge_kinds.",
+            properties: vec![
+                ("handle", str_prop("graph handle from the graph_ingest operation")),
+                ("seeds", num_arr_prop("seed node ids")),
+                ("hops", num_prop("expansion hops (default 1, cap 16)")),
+                (
+                    "edge_kinds",
+                    str_arr_prop("edge kinds to follow: calls|imports|uses|inherits"),
+                ),
+            ],
+            required: &["handle", "seeds"],
+        },
+        OpDef {
+            name: "graph_blast_radius",
+            channel: "graph",
+            description: "Graph channel hybrid: text query -> k semantic seed nodes (Rul nearest) -> BFS expansion hops deep (Rul port), in one call against one graph epoch.",
+            properties: vec![
+                ("handle", str_prop("graph handle from the graph_ingest operation")),
+                ("query_text", str_prop("free-text semantic query")),
+                ("k", num_prop("seed count (default 5, cap 100)")),
+                ("hops", num_prop("expansion hops (default 2, cap 16)")),
+            ],
+            required: &["handle", "query_text"],
+        },
+        OpDef {
+            name: "arcade_report",
+            channel: "graph",
+            description: "Graph channel: the ARCADE metrics report (fan-in/out, module coupling, SCC, stats + complexity + provenance blocks) for an ingested graph, computed by the Rul port. mode=summary returns headline blocks + top-50 fans only (the full per-node table is tens of MB at 100k nodes). Text content is the byte-canonical report JSON.",
+            properties: vec![
+                ("handle", str_prop("graph handle from the graph_ingest operation")),
+                (
+                    "mode",
+                    str_prop("full (default, byte-canonical) or summary (headline blocks + top-50 fans)"),
+                ),
+            ],
+            required: &["handle"],
+        },
+        OpDef {
+            name: "arcade_delta",
+            channel: "graph",
+            description: "Graph channel: the ARCADE delta between two ingested graphs (base/head handles) — only changed metrics: summary counters, added/removed nodes, fan movers, coupling/module changes, added/removed SCCs. Text content is the delta JSON.",
+            properties: vec![
+                ("base", str_prop("base graph handle from the graph_ingest operation")),
+                ("head", str_prop("head graph handle from the graph_ingest operation")),
+            ],
+            required: &["base", "head"],
+        },
+    ]
+}
+
+pub fn find_op(name: &str) -> Option<OpDef> {
+    catalog().into_iter().find(|op| op.name == name)
+}
+
+// ---------------------------------------------------------------------
+// Search: deterministic ranking — exact name match first, then
+// name-prefix, then name-token prefix, then description token
+// overlap (descending); stable tiebreak by op name. Same spirit
+// as rul-mcp-wasm's functions.search ranking.
+// ---------------------------------------------------------------------
+
+fn tokenize(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// 0 = exact name, 1 = name starts with the query, 2 = every query
+/// token prefixes some name token, 3 = no name match.
+fn name_rank(name: &str, q: &str, qtoks: &[String]) -> usize {
+    if name == q {
+        0
+    } else if !q.is_empty() && name.starts_with(q) {
+        1
+    } else if !qtoks.is_empty() {
+        let ntoks = tokenize(name);
+        if qtoks
+            .iter()
+            .all(|t| ntoks.iter().any(|n| n.starts_with(t.as_str())))
+        {
+            2
+        } else {
+            3
+        }
+    } else {
+        3
+    }
+}
+
+/// Distinct query tokens that appear as whole tokens in the
+/// operation's description.
+fn desc_overlap(op: &OpDef, qtoks: &[String]) -> usize {
+    let dtoks = tokenize(op.description);
+    qtoks.iter().filter(|t| dtoks.contains(t)).count()
+}
+
+/// Ranked catalog entries for `query` (already-validated channel
+/// filter applied by the caller contract — see below). An empty
+/// (or whitespace-only) query returns the full catalog in name
+/// order. A non-empty query drops operations with no name match
+/// and no description overlap.
+pub fn search(query: &str, channel: Option<&str>, limit: usize) -> Result<Vec<Value>, String> {
+    if let Some(c) = channel {
+        if !CHANNELS.contains(&c) {
+            return Err(format!("unknown channel {c:?} (core|sql|vector|graph)"));
+        }
+    }
+    let limit = limit.min(MAX_SEARCH_RESULTS);
+    let q = query.trim().to_lowercase();
+    let qtoks = tokenize(&q);
+    let mut scored: Vec<(usize, usize, OpDef)> = Vec::new();
+    for op in catalog() {
+        if let Some(c) = channel {
+            if op.channel != c {
+                continue;
+            }
+        }
+        if q.is_empty() {
+            scored.push((0, 0, op));
+            continue;
+        }
+        let rank = name_rank(op.name, &q, &qtoks);
+        let overlap = desc_overlap(&op, &qtoks);
+        if rank == 3 && overlap == 0 {
+            continue;
+        }
+        scored.push((rank, overlap, op));
+    }
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(b.1.cmp(&a.1))
+            .then(a.2.name.cmp(b.2.name))
+    });
+    scored.truncate(limit);
+    Ok(scored
+        .into_iter()
+        .map(|(_, _, op)| op.entry_json())
+        .collect())
+}
+
+// ---------------------------------------------------------------------
+// Argument validation against the catalog schema (F5 discipline).
+// ---------------------------------------------------------------------
+
+pub fn validate_args(op: &OpDef, args: &Value) -> Result<(), String> {
+    let obj = match args {
+        Value::Obj(m) => m,
+        _ => return Err("arguments must be an object".to_string()),
+    };
+    for (k, _) in obj {
+        if !op.properties.iter().any(|(n, _)| n == k) {
+            return Err(format!(
+                "unknown argument {k:?} for op {:?} (see rulite.search)",
+                op.name
+            ));
+        }
+    }
+    for r in op.required {
+        if args.get(r).is_none() {
+            return Err(format!(
+                "missing required argument {r} for op {:?}",
+                op.name
+            ));
+        }
+    }
+    for (k, v) in obj {
+        let (_, schema) = op
+            .properties
+            .iter()
+            .find(|(n, _)| n == k)
+            .expect("checked above");
+        check_type(k, schema, v)?;
+    }
+    Ok(())
+}
+
+fn check_type(key: &str, schema: &Value, v: &Value) -> Result<(), String> {
+    match schema.get("type").and_then(Value::as_str) {
+        Some("string") => {
+            if v.as_str().is_none() {
+                return Err(format!("argument {key} must be a string"));
+            }
+        }
+        Some("number") => match v {
+            Value::Num(n) if n.is_finite() => {}
+            _ => return Err(format!("argument {key} must be a number")),
+        },
+        Some("boolean") => {
+            if !matches!(v, Value::Bool(_)) {
+                return Err(format!("argument {key} must be a boolean"));
+            }
+        }
+        Some("array") => {
+            let items = schema.get("items");
+            let item_ty = items
+                .and_then(|i| i.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match v {
+                Value::Arr(a) => {
+                    for (i, el) in a.iter().enumerate() {
+                        let ok = match item_ty {
+                            "string" => el.as_str().is_some(),
+                            "number" => {
+                                matches!(el, Value::Num(n) if n.is_finite())
+                            }
+                            _ => true,
+                        };
+                        if !ok {
+                            return Err(format!("argument {key}[{i}] must be a {item_ty}"));
+                        }
+                    }
+                }
+                _ => return Err(format!("argument {key} must be an array")),
+            }
+        }
+        Some("object") if !matches!(v, Value::Obj(_)) => {
+            return Err(format!("argument {key} must be an object"));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Dispatch: op name + validated arguments -> the existing handler.
+// ---------------------------------------------------------------------
+
+/// What a dispatched operation returns: a normal JSON payload
+/// (wrapped as stringified text + structuredContent by the
+/// caller), or verbatim text content (the ARCADE report, whose
+/// text form is the byte-canonical report JSON).
+#[derive(Debug)]
+pub enum Dispatch {
+    Payload(Value),
+    Verbatim { text: String, structured: Value },
+}
+
+pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispatch, String> {
+    let op = find_op(op_name)
+        .ok_or_else(|| format!("unknown op {op_name:?} (use rulite.search to list operations)"))?;
+    validate_args(&op, args)?;
+    let payload = |v: Value| Dispatch::Payload(v);
+    Ok(match op.name {
+        "describe" => payload(server.describe()),
+        "run_frame" => payload(server.run_frame(channels::arg_str(args, "frames_b64")?)?),
+        "run_rul" => {
+            let source = channels::arg_str(args, "source")?;
+            // Validation has already proven `columns` is an array
+            // of strings; collect it the same way the typed tool
+            // did (its strict per-entry error is now the
+            // validator's, with the same message shape).
+            let columns: Vec<String> = match args.get("columns") {
+                Some(Value::Arr(a)) => a
+                    .iter()
+                    .map(|v| v.as_str().expect("validated").to_string())
+                    .collect(),
+                _ => unreachable!("columns validated as a required string array"),
+            };
+            payload(server.run_rul(source, &columns)?)
+        }
+        "sql_query" => payload(server.sql_query(channels::arg_str(args, "sql")?)?),
+        "graph_ingest" => {
+            let path = channels::arg_str(args, "path")?;
+            let lang = args.get("lang").and_then(Value::as_str).unwrap_or("rust");
+            payload(server.graph_ingest(path, lang)?)
+        }
+        "vector_search" => {
+            let handle = channels::arg_str(args, "handle")?;
+            let k = channels::arg_usize(args, "k", 5, channels::MAX_K)?;
+            let kinds = channels::arg_node_kinds(args, "kind")?;
+            let metric = match args.get("metric").and_then(Value::as_str) {
+                None | Some("cosine") => VectorMetric::Cosine,
+                Some("l2") => VectorMetric::L2Squared,
+                Some(other) => return Err(format!("unknown metric {other:?} (cosine|l2)")),
+            };
+            let query = match (
+                args.get("query_text").and_then(Value::as_str),
+                args.get("query_vec"),
+            ) {
+                (Some(text), None) => rulite_codegraph::CodeGraph::embed_text(text),
+                (None, Some(_)) => channels::arg_query_vec(args, "query_vec")?,
+                (Some(_), Some(_)) => {
+                    return Err("give exactly one of query_text / query_vec".to_string())
+                }
+                (None, None) => return Err("missing query_text or query_vec argument".to_string()),
+            };
+            payload(server.vector_search(handle, &query, k, kinds.as_deref(), metric)?)
+        }
+        "graph_lookup" => {
+            let handle = channels::arg_str(args, "handle")?;
+            let name = args.get("name").and_then(Value::as_str);
+            let exact = matches!(args.get("exact"), Some(Value::Bool(true)));
+            let id = match args.get("id") {
+                None => None,
+                Some(Value::Num(v)) if *v >= 0.0 && v.fract() == 0.0 && *v <= u32::MAX as f64 => {
+                    Some(*v as u32)
+                }
+                Some(_) => return Err("argument id must be a non-negative integer".to_string()),
+            };
+            payload(server.graph_lookup(handle, name, exact, id)?)
+        }
+        "graph_expand" => {
+            let handle = channels::arg_str(args, "handle")?;
+            let seeds = channels::arg_seed_ids(args, "seeds")?;
+            let hops = channels::arg_usize(args, "hops", 1, channels::MAX_HOPS)?;
+            let kinds = channels::arg_edge_kinds(args, "edge_kinds")?;
+            payload(server.graph_expand(handle, &seeds, hops, kinds.as_deref())?)
+        }
+        "graph_blast_radius" => {
+            let handle = channels::arg_str(args, "handle")?;
+            let text = channels::arg_str(args, "query_text")?;
+            let k = channels::arg_usize(args, "k", 5, channels::MAX_K)?;
+            let hops = channels::arg_usize(args, "hops", 2, channels::MAX_HOPS)?;
+            payload(server.graph_blast_radius(handle, text, k, hops)?)
+        }
+        "arcade_report" => {
+            let handle = channels::arg_str(args, "handle")?;
+            let summary_mode = args.get("mode").and_then(Value::as_str) == Some("summary");
+            let report = if summary_mode {
+                server.arcade_report_summary(handle)?
+            } else {
+                server.arcade_report(handle)?
+            };
+            Dispatch::Verbatim {
+                structured: json::obj(vec![
+                    ("handle", Value::Str(handle.to_string())),
+                    ("report_json", Value::Str(report.clone())),
+                ]),
+                text: report,
+            }
+        }
+        "arcade_delta" => {
+            let base = channels::arg_str(args, "base")?;
+            let head = channels::arg_str(args, "head")?;
+            let delta = server.arcade_delta(base, head)?;
+            Dispatch::Verbatim {
+                structured: json::obj(vec![
+                    ("base", Value::Str(base.to_string())),
+                    ("head", Value::Str(head.to_string())),
+                    ("delta_json", Value::Str(delta.clone())),
+                ]),
+                text: delta,
+            }
+        }
+        other => unreachable!("catalog op {other} has no dispatch arm"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(results: &[Value]) -> Vec<&str> {
+        results
+            .iter()
+            .map(|r| r.get("name").and_then(Value::as_str).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn search_empty_query_returns_full_catalog() {
+        let all = search("", None, MAX_SEARCH_RESULTS).unwrap();
+        assert_eq!(all.len(), catalog().len());
+        // full catalog in name order
+        let mut expect: Vec<&str> = catalog().iter().map(|op| op.name).collect();
+        expect.sort_unstable();
+        assert_eq!(names(&all), expect);
+        // every entry carries the four documented fields
+        for e in &all {
+            for key in ["name", "channel", "description", "input_schema"] {
+                assert!(e.get(key).is_some(), "entry missing {key}: {e:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn search_ranking_is_deterministic() {
+        // exact name match first
+        let r = search("run_frame", None, MAX_SEARCH_RESULTS).unwrap();
+        assert_eq!(names(&r)[0], "run_frame");
+        // name-prefix beats description-only matches: the four
+        // graph_* ops lead (name order), then ops whose
+        // description merely mentions "graph".
+        let r = search("graph", None, MAX_SEARCH_RESULTS).unwrap();
+        let ns = names(&r);
+        assert_eq!(
+            ns,
+            [
+                "graph_blast_radius",
+                "graph_expand",
+                "graph_ingest",
+                "graph_lookup",
+                "arcade_delta",
+                "arcade_report",
+                "vector_search"
+            ]
+        );
+        // multi-token query: all tokens prefix name tokens
+        let r = search("graph expand", None, MAX_SEARCH_RESULTS).unwrap();
+        assert_eq!(names(&r)[0], "graph_expand");
+        // description-only match still surfaces the op, ranked by
+        // overlap (arcade_report mentions both tokens, run_frame
+        // only "byte").
+        let r = search("byte-canonical", None, MAX_SEARCH_RESULTS).unwrap();
+        assert_eq!(names(&r), ["arcade_report", "run_frame"]);
+        // no match anywhere: empty, not an error
+        let r = search("zzz_no_such_thing", None, MAX_SEARCH_RESULTS).unwrap();
+        assert!(r.is_empty());
+        // same query twice: identical order
+        let a = search("graph", None, MAX_SEARCH_RESULTS).unwrap();
+        let b = search("graph", None, MAX_SEARCH_RESULTS).unwrap();
+        assert_eq!(names(&a), names(&b));
+    }
+
+    #[test]
+    fn search_channel_filter_and_bound() {
+        let r = search("", Some("graph"), MAX_SEARCH_RESULTS).unwrap();
+        assert!(r
+            .iter()
+            .all(|e| { e.get("channel").and_then(Value::as_str) == Some("graph") }));
+        assert_eq!(r.len(), 6);
+        let r = search("", Some("core"), MAX_SEARCH_RESULTS).unwrap();
+        assert_eq!(r.len(), 3);
+        // unknown channel is a clean error
+        assert!(search("", Some("nope"), MAX_SEARCH_RESULTS).is_err());
+        // limit bounds the result count
+        let r = search("", None, 2).unwrap();
+        assert_eq!(r.len(), 2);
+    }
+
+    #[test]
+    fn validate_args_strictness() {
+        let op = find_op("run_rul").unwrap();
+        let good = json::obj(vec![
+            ("source", Value::Str("x".into())),
+            ("columns", Value::Arr(vec![Value::Str("amount".into())])),
+        ]);
+        assert!(validate_args(&op, &good).is_ok());
+        // unknown argument
+        let bad = json::obj(vec![
+            ("source", Value::Str("x".into())),
+            ("columns", Value::Arr(vec![Value::Str("amount".into())])),
+            ("bogus", json::num(1.0)),
+        ]);
+        let e = validate_args(&op, &bad).unwrap_err();
+        assert!(e.contains("unknown argument"), "{e}");
+        // missing required
+        let bad = json::obj(vec![("source", Value::Str("x".into()))]);
+        let e = validate_args(&op, &bad).unwrap_err();
+        assert!(e.contains("missing required argument columns"), "{e}");
+        // wrong scalar type
+        let bad = json::obj(vec![
+            ("source", json::num(1.0)),
+            ("columns", Value::Arr(vec![])),
+        ]);
+        let e = validate_args(&op, &bad).unwrap_err();
+        assert!(e.contains("argument source must be a string"), "{e}");
+        // wrong array item type: the F5 message shape (key[i])
+        let bad = json::obj(vec![
+            ("source", Value::Str("x".into())),
+            ("columns", Value::Arr(vec![json::num(1.0), json::num(2.0)])),
+        ]);
+        let e = validate_args(&op, &bad).unwrap_err();
+        assert!(e.contains("columns[0]"), "{e}");
+        // arguments not an object at all
+        assert!(validate_args(&op, &Value::Str("x".into())).is_err());
+    }
+
+    #[test]
+    fn execute_unknown_op_is_clean_error() {
+        let srv = McpServer::new(1_000);
+        let e = execute(&srv, "nope", &json::obj(vec![])).unwrap_err();
+        assert!(e.contains("unknown op"), "{e}");
+    }
+}

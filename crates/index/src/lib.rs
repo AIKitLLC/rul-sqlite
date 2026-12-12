@@ -26,6 +26,10 @@
 
 pub mod fts;
 pub use fts::{tokenize, FtsIndex, MatchMode, TextMatch};
+pub mod hnsw;
+pub use hnsw::{HnswIndex, HnswParams};
+pub mod ivf;
+pub use ivf::{IvfIndex, IvfParams};
 pub mod vector;
 pub use vector::{nearest_k, Metric as VectorMetric, NearestK, Neighbor};
 pub mod pruning;
@@ -50,7 +54,11 @@ pub fn build_pk_index(ds: &Dataset) -> PkIndex {
     order.sort_by(|&a, &b| ds.id[a].partial_cmp(&ds.id[b]).unwrap());
     let ids: Vec<f64> = order.iter().map(|&i| ds.id[i]).collect();
     let amounts: Vec<f64> = order.iter().map(|&i| ds.amount[i]).collect();
-    PkIndex { ids, amounts, build_time: t.elapsed() }
+    PkIndex {
+        ids,
+        amounts,
+        build_time: t.elapsed(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -77,10 +85,17 @@ pub fn build_code_index(code_col: &[f64]) -> CodeIndex {
     let t = std::time::Instant::now();
     let mut order: Vec<usize> = (0..code_col.len()).collect();
     order.sort_by(|&a, &b| {
-        code_col[a].partial_cmp(&code_col[b]).unwrap().then(a.cmp(&b))
+        code_col[a]
+            .partial_cmp(&code_col[b])
+            .unwrap()
+            .then(a.cmp(&b))
     });
     let codes: Vec<f64> = order.iter().map(|&i| code_col[i]).collect();
-    CodeIndex { codes, rows: order, build_time: t.elapsed() }
+    CodeIndex {
+        codes,
+        rows: order,
+        build_time: t.elapsed(),
+    }
 }
 
 impl CodeIndex {
@@ -97,13 +112,16 @@ impl CodeIndex {
     pub fn rows_in_code_range(&self, lo: f64, hi: f64) -> &[usize] {
         let start = self.codes.partition_point(|&v| v < lo);
         let end = self.codes.partition_point(|&v| v < hi);
-        if start >= end { &[] } else { &self.rows[start..end] }
+        if start >= end {
+            &[]
+        } else {
+            &self.rows[start..end]
+        }
     }
 
     /// Number of distinct codes present.
     pub fn distinct(&self) -> usize {
-        self.codes.windows(2).filter(|w| w[0] != w[1]).count()
-            + usize::from(!self.codes.is_empty())
+        self.codes.windows(2).filter(|w| w[0] != w[1]).count() + usize::from(!self.codes.is_empty())
     }
 }
 
@@ -148,7 +166,13 @@ mod tests {
         let pk = build_pk_index(&ds);
         // contract: lo <= hi (an inverted range is a caller error, as in
         // the pre-refactor harness — bounds would cross and not slice).
-        for (lo, hi) in [(0.0, 1_000.0), (10.0, 20.0), (500.0, 500.0), (999.0, 5_000.0), (0.5, 999.5)] {
+        for (lo, hi) in [
+            (0.0, 1_000.0),
+            (10.0, 20.0),
+            (500.0, 500.0),
+            (999.0, 5_000.0),
+            (0.5, 999.5),
+        ] {
             let (s, e) = pk.range_bounds(lo, hi);
             let brute: Vec<f64> = (0..ds.n)
                 .filter(|&i| ds.id[i] >= lo && ds.id[i] < hi)

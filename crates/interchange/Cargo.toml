@@ -2,7 +2,7 @@
 name = "rulite-interchange"
 version = "0.1.0"
 edition = "2021"
-description = "rul-sqlite F7: data interchange — CSV/JSONL ingest, Arrow IPC (file format) import/export, Parquet import/export. All ingest lands via the rulite-store writer path (create_table + append, normal epoch commits)."
+description = "rul-sqlite F7: data interchange — CSV/TSV/JSONL ingest, Arrow IPC (file format) import/export, Parquet import/export. All ingest lands via the rulite-store writer path (create_table + append, normal epoch commits)."
 license = "MIT OR Apache-2.0"
 
 [dependencies]

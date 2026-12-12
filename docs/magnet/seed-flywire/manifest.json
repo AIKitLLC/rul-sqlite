@@ -1,0 +1,328 @@
+{
+  "format": "rulite-magnet/1",
+  "snapshot_epoch": 3,
+  "table_id": 1,
+  "table_name": "neurons",
+  "rows": 139255,
+  "tile_bytes": 262144,
+  "total_bytes": 13726267,
+  "files": [
+    {
+      "name": "MANIFEST",
+      "size": 819,
+      "blake3": "e1c6368d122e875fa87a4352a30642b08689d6c853adcd478e6896e6800afdf7",
+      "tiles": [
+        {
+          "hash": "e1c6368d122e875fa87a4352a30642b08689d6c853adcd478e6896e6800afdf7",
+          "size": 819
+        }
+      ]
+    },
+    {
+      "name": "t1_c0_e3.col",
+      "size": 1114048,
+      "blake3": "30044b89d301aaa405d7a8aa94ac1c4670d238856bcf6ebb51c2939306518ecf",
+      "tiles": [
+        {
+          "hash": "3455b22d8af0d78a0d55b4cf9f93026056e689d6902168a8bf8633c88fa880a5",
+          "size": 262144
+        },
+        {
+          "hash": "a37d5d53d12e84ab98820b6ebf956697f9ae67dde19369b94c476c5386f30801",
+          "size": 262144
+        },
+        {
+          "hash": "5deea2d98c92b3a62bff66ed93cca331b8f3134514ec2775be1456af855243db",
+          "size": 262144
+        },
+        {
+          "hash": "98d05efa611b3edd66bb1f7cb8293406edcc310d497bfef68e4f8d47c934ea29",
+          "size": 262144
+        },
+        {
+          "hash": "268e71aa55d7991d3001d7f427e98a9957bd3b02f8b16704acfae1c51ab842ae",
+          "size": 65472
+        }
+      ]
+    },
+    {
+      "name": "t1_c1_e3.col",
+      "size": 1114048,
+      "blake3": "44010c37741285aa86879c1f1d49e7fb13672eefbe21fd7c385c0f3083b1b87c",
+      "tiles": [
+        {
+          "hash": "4e562ba0ece727a50e3347961e05d32c349e2b32752173ddef9d99223959410b",
+          "size": 262144
+        },
+        {
+          "hash": "8a8f700777f5963217cecd7a75e0fec6cc0674e326d5605ee72db5137d5dae51",
+          "size": 262144
+        },
+        {
+          "hash": "0ee0232b9974edffb0c6472e8ae5a4321ad2d06969e6391a29c52918a5b6ba4c",
+          "size": 262144
+        },
+        {
+          "hash": "74bbba8484a1f72968d4abbb8ab0ae0edd2f7fdce041971f82f57d90eb45723f",
+          "size": 262144
+        },
+        {
+          "hash": "0da0d1950a54f7bb79221a94c9b5d8360a2bf06436faa0ce1fa1b58cb4615a3f",
+          "size": 65472
+        }
+      ]
+    },
+    {
+      "name": "t1_c2_e3.col",
+      "size": 1114048,
+      "blake3": "e07e2e3128a867ba220c34caf813994bb2ac1f57ca1c76a66aecb738b37085fd",
+      "tiles": [
+        {
+          "hash": "14950e689cd766145bfc0b53d155174b21587e9c164a0611a9034b0554c568b2",
+          "size": 262144
+        },
+        {
+          "hash": "d0318b726ff47e7eb7ff0c6329da9e031d8fe15cb3dbda5a76787410b9c11a27",
+          "size": 262144
+        },
+        {
+          "hash": "ad0d1b91e3da38b8bfc3f3290b609f5a944d159cad9e89a74e8ebb207864eed0",
+          "size": 262144
+        },
+        {
+          "hash": "fbe77cd3d2b127e422850d2404084fa9c35f6f26fd738ed0b8610f052ce21a19",
+          "size": 262144
+        },
+        {
+          "hash": "087d17a2c28be4d12958345a29fbb47e2f543f4cb9ceba2f4f8bcd04dc900058",
+          "size": 65472
+        }
+      ]
+    },
+    {
+      "name": "t1_c3_e3.col",
+      "size": 1114048,
+      "blake3": "fa2e4456f322e4626f341702a9767427790471a4c68e21fe0f37772ba5b3c1e0",
+      "tiles": [
+        {
+          "hash": "d384f60b218c9f626de37e10a36c76d32dc7a634b63c66427af5abf3d70408c1",
+          "size": 262144
+        },
+        {
+          "hash": "3513021b13dc43806b066460360f95ea7bf35244ebeaf5409f8b86e7e252c2f2",
+          "size": 262144
+        },
+        {
+          "hash": "27e4bb49e887c951ba351000c7957b587f5d50dd1764bf647190e352330fc307",
+          "size": 262144
+        },
+        {
+          "hash": "b4aaceeb36ec98e5c1a01d19c7a399206fbedabd88c8b0a08c103bdebd228594",
+          "size": 262144
+        },
+        {
+          "hash": "6d89435b90de5cb720a4b42ce65866115f939987aacd5ffe8924492356a35659",
+          "size": 65472
+        }
+      ]
+    },
+    {
+      "name": "t1_c4_e3.col",
+      "size": 1114048,
+      "blake3": "441d04b49e00110ab6a9fce604a3937890433e9ceb647d799cfc165fff008f3d",
+      "tiles": [
+        {
+          "hash": "41f49895dad9cab55300a82f3c4b3a0859835a2c8bb2a5bf5e61ef855726a9e1",
+          "size": 262144
+        },
+        {
+          "hash": "3c7116e71db06f6fe44ba650f7304d6b6f36621315a24227c8b8f6176d569caa",
+          "size": 262144
+        },
+        {
+          "hash": "4e32d339cbfc79f3ed1899e2b3711eb5aecd16bdff8c8689e46fa13c98e4d90a",
+          "size": 262144
+        },
+        {
+          "hash": "c8fbcb58c7eb18932091c47e5e4d2a83f3274b5116b2c41218c6b0f1429783d7",
+          "size": 262144
+        },
+        {
+          "hash": "3f903b548ac25aa7524ae51371b3825f35913dd53e1ccda42733d29f8d5724fd",
+          "size": 65472
+        }
+      ]
+    },
+    {
+      "name": "t1_c5_e3.col",
+      "size": 1114048,
+      "blake3": "f539f90e0920377628127c7f8b649c563f07a47619d2552a8f5291a3bfc12b76",
+      "tiles": [
+        {
+          "hash": "559f2a1b4e8932485e8a22d9ba317f602ad0154f3e3c9bb3f588342ddac6e080",
+          "size": 262144
+        },
+        {
+          "hash": "4aa9fbc5d737e2b696f0d39a0271455d119b9507986aa08c3828b27f5d4f5467",
+          "size": 262144
+        },
+        {
+          "hash": "c51166e54c9b78e1465c9cce3c9887af3eb38244d3715e512c0739c7896c4d07",
+          "size": 262144
+        },
+        {
+          "hash": "9f524848dbb8a6285c8241ade7a17b0fe4363518ec053880ca703ffcfd0697ca",
+          "size": 262144
+        },
+        {
+          "hash": "498cac02766f8f91a3a199eb9d68b6598f1f26382f12b6337a2021df8dbf95ed",
+          "size": 65472
+        }
+      ]
+    },
+    {
+      "name": "t1_c6_e3.col",
+      "size": 1114048,
+      "blake3": "c65348ebb508b7f7edabc3ce0cf426d0ec0468c29b8987ed48fc91355465cdf0",
+      "tiles": [
+        {
+          "hash": "87c5ef5360ad45eb8384877821f6c10c4c29832ef08eaae0bd9ab0a908ac33ec",
+          "size": 262144
+        },
+        {
+          "hash": "79d66a276d44e38e1c2d6bdd57ee325688fb5a750ea15ded6f4fbf8f8900a802",
+          "size": 262144
+        },
+        {
+          "hash": "5028aa44453b77894e5159c6157909e4c4691838403b93f912d6b8142d5cf135",
+          "size": 262144
+        },
+        {
+          "hash": "91deb6a35818827e4ea1d80d8c5de1fd7aa11888a1d905110b48286d209ed9e8",
+          "size": 262144
+        },
+        {
+          "hash": "8598369ea51e8af71d0a6458b0a7fe60f943e083024e42e0159bd12d9f589cd2",
+          "size": 65472
+        }
+      ]
+    },
+    {
+      "name": "t2_c0_e3.col",
+      "size": 1975704,
+      "blake3": "d0436531cf5a7690977a765b5879b889840fcc5edf2dfa41223258bfeb383214",
+      "tiles": [
+        {
+          "hash": "ace1a7c764b877d5ffe569b8f3fd3df62db78a734f5bf572c47de9f5d0eaf39d",
+          "size": 262144
+        },
+        {
+          "hash": "c4fc635085737fc9db548fc435b06ce5ff1e118a8e4124c0044f0561e10186da",
+          "size": 262144
+        },
+        {
+          "hash": "2dc7d93bd7f4aa825eb66df116f2bca247546f087ae94508568f22fde82d6584",
+          "size": 262144
+        },
+        {
+          "hash": "f85e69ed090c250add755728b516cf776096cbe0c8b1cd77091419ce6561ce36",
+          "size": 262144
+        },
+        {
+          "hash": "a4a435087c4ed06c18c14efb290ba35a50cddcb1309e6a634e61ac4b9a9e4cea",
+          "size": 262144
+        },
+        {
+          "hash": "48460fda4b6bf97dea8ed7cca80e7fb51b78ab160a8f3acd416647e025f36675",
+          "size": 262144
+        },
+        {
+          "hash": "ace3c74a10c02d1d1a6e71cbd90eb1f0ffb1fb02aa50d833aba4f16caff9431b",
+          "size": 262144
+        },
+        {
+          "hash": "e02fe2057f2a6360e0b7f0b06d7a09957f9e6550ec2c0de85559646bc88c47ca",
+          "size": 140696
+        }
+      ]
+    },
+    {
+      "name": "t2_c1_e3.col",
+      "size": 1975704,
+      "blake3": "b37ba6bd80615d95169c3ee2daa5164911eda3700e1a9349b32254dcd1e5fc90",
+      "tiles": [
+        {
+          "hash": "3f177e641df993c3a12c741ea0c94fbef58c2a392ae78076f6cca3f1c8b7181e",
+          "size": 262144
+        },
+        {
+          "hash": "d91897686b32d1db0b4327125b7e0127f3bc661c7bd979bd67713e5a5b48ddf0",
+          "size": 262144
+        },
+        {
+          "hash": "67e630be6f11412cdc02f72010eaa4b7c6de229f364ec50dc845534ace5ee2c1",
+          "size": 262144
+        },
+        {
+          "hash": "e8a42455b2645cd6a8997289dad9289421d9f6c1a7b536a7b9ddd84e5d9f26a7",
+          "size": 262144
+        },
+        {
+          "hash": "6b63cc21bf0efc6ab234bc8f50048f96d8cdb05751ad8984978d9b05aab88955",
+          "size": 262144
+        },
+        {
+          "hash": "b3e79e23d24b6d81ca0ada3971ae22cd4abc3234e8268cc7556d087652a72a0b",
+          "size": 262144
+        },
+        {
+          "hash": "11e9d4a596693635af2fe3919f0f1c243333821876befa90a6bd5ed6ae8c9d56",
+          "size": 262144
+        },
+        {
+          "hash": "112c0299e1d445d3e80a5748191b058f37ff46bb11af35e481386fd913186bed",
+          "size": 140696
+        }
+      ]
+    },
+    {
+      "name": "t2_c2_e3.col",
+      "size": 1975704,
+      "blake3": "300b71d0344f4636332d0794ed5da6b0b01254ddb23571dac74b5a54ce0ba2fb",
+      "tiles": [
+        {
+          "hash": "c27d78d7647b705652813616ff37e60f66c25e13bb51e7051792601653bdf5c1",
+          "size": 262144
+        },
+        {
+          "hash": "6d7476a4351a1d089a29a7a42a302a345a48586d7c969f07e4bf60db6e6f9621",
+          "size": 262144
+        },
+        {
+          "hash": "cd5e9cc86212538fef59b919e7cd217062ff17b897e1f25935cb271b64d3c2f4",
+          "size": 262144
+        },
+        {
+          "hash": "d02a9dc8b95c95e2f63ed816d81cfcf14477752f15c7e5e13752e177cef27758",
+          "size": 262144
+        },
+        {
+          "hash": "8d8e29af8efc73701f569e97f1fe8d49353979a7a9c1135dd9002e9dc4e45833",
+          "size": 262144
+        },
+        {
+          "hash": "37769f38decb7c71631d573701b96163b30534510d6209ff6b7566baaeada072",
+          "size": 262144
+        },
+        {
+          "hash": "543604173402e9e31a2fc8b84f6da9cbc6925fd1a37bef86f96ba39d3d0b6d67",
+          "size": 262144
+        },
+        {
+          "hash": "799f5a91b9e45327e4a6c89f2f72b88dd4864f4a9484d816054a36ea10c4b473",
+          "size": 140696
+        }
+      ]
+    }
+  ]
+}

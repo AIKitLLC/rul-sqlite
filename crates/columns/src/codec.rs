@@ -102,7 +102,10 @@ impl CompressedColumn {
         for chunk in col.chunks(TILE) {
             tiles.push(compress_tile(chunk));
         }
-        CompressedColumn { tiles, len: col.len() }
+        CompressedColumn {
+            tiles,
+            len: col.len(),
+        }
     }
 
     /// Total encoded payload bytes (sum of tile payloads; excludes
@@ -205,10 +208,12 @@ fn delta_series(data: &[u8], len: usize, out: &mut Vec<i64>) -> bool {
     let count = len - 1;
     match lane {
         1 => {
-            for w in body.chunks_exact(8) {
-                let word = u64::from_le_bytes(w.try_into().unwrap());
+            for w in body.as_chunks::<8>().0 {
+                let word = u64::from_le_bytes(*w);
                 for j in 0..8 {
-                    if out.len() - 1 >= count { break; }
+                    if out.len() > count {
+                        break;
+                    }
                     out.push(min.wrapping_add(((word >> (8 * j)) & 0xFF) as i64));
                 }
             }
@@ -217,15 +222,22 @@ fn delta_series(data: &[u8], len: usize, out: &mut Vec<i64>) -> bool {
             }
         }
         2 => {
-            for w in body.chunks_exact(8) {
-                let word = u64::from_le_bytes(w.try_into().unwrap());
+            for w in body.as_chunks::<8>().0 {
+                let word = u64::from_le_bytes(*w);
                 for j in 0..4 {
-                    if out.len() - 1 >= count { break; }
+                    if out.len() > count {
+                        break;
+                    }
                     out.push(min.wrapping_add(((word >> (16 * j)) & 0xFFFF) as i64));
                 }
             }
-            for c in body[(count / 4) * 8..].chunks_exact(2).take(count % 4) {
-                out.push(min.wrapping_add(u16::from_le_bytes(c.try_into().unwrap()) as i64));
+            for c in body[(count / 4) * 8..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .take(count % 4)
+            {
+                out.push(min.wrapping_add(u16::from_le_bytes(*c) as i64));
             }
         }
         0 => {
@@ -233,13 +245,13 @@ fn delta_series(data: &[u8], len: usize, out: &mut Vec<i64>) -> bool {
             out[0] = first;
         }
         4 => {
-            for c in body.chunks_exact(4).take(count) {
-                out.push(min.wrapping_add(u32::from_le_bytes(c.try_into().unwrap()) as i64));
+            for c in body.as_chunks::<4>().0.iter().take(count) {
+                out.push(min.wrapping_add(u32::from_le_bytes(*c) as i64));
             }
         }
         _ => {
-            for c in body.chunks_exact(8).take(count) {
-                out.push(min.wrapping_add(u64::from_le_bytes(c.try_into().unwrap()) as i64));
+            for c in body.as_chunks::<8>().0.iter().take(count) {
+                out.push(min.wrapping_add(u64::from_le_bytes(*c) as i64));
             }
         }
     }
@@ -252,8 +264,15 @@ fn delta_series(data: &[u8], len: usize, out: &mut Vec<i64>) -> bool {
 /// tiles are Delta-encoded the scan is FUSED: deltas are extracted
 /// into reusable scratch arrays and both reconstructions run in the
 /// filter loop itself — no decoded column buffer is written at all.
-pub fn filter_count_sum(filter: &CompressedColumn, values: &CompressedColumn, threshold: f64) -> (i64, f64) {
-    assert_eq!(filter.len, values.len, "filter/value column length mismatch");
+pub fn filter_count_sum(
+    filter: &CompressedColumn,
+    values: &CompressedColumn,
+    threshold: f64,
+) -> (i64, f64) {
+    assert_eq!(
+        filter.len, values.len,
+        "filter/value column length mismatch"
+    );
     let mut fb = Vec::with_capacity(TILE);
     let mut vb = Vec::with_capacity(TILE);
     let mut fd: Vec<i64> = Vec::with_capacity(TILE);
@@ -263,91 +282,155 @@ pub fn filter_count_sum(filter: &CompressedColumn, values: &CompressedColumn, th
         // Integer-domain comparison: exact whenever the threshold
         // is integer-valued (filter values are integers < 2^53 by
         // codec eligibility, so i64 equality == f64 equality).
-        let thr_i: Option<i64> = if threshold == threshold.trunc() && threshold.abs() < 9_007_199_254_740_992.0 {
-            Some(threshold as i64)
-        } else {
-            None
-        };
-        if ft.codec == CodecId::Delta && vt.codec == CodecId::Delta
-            && ft.data.len() >= 17 && vt.data.len() >= 17 && thr_i.is_some()
+        let thr_i: Option<i64> =
+            if threshold == threshold.trunc() && threshold.abs() < 9_007_199_254_740_992.0 {
+                Some(threshold as i64)
+            } else {
+                None
+            };
+        if ft.codec == CodecId::Delta
+            && vt.codec == CodecId::Delta
+            && ft.data.len() >= 17
+            && vt.data.len() >= 17
         {
-            let thr_i = thr_i.unwrap();
-            // Fused fast path for byte-aligned lane pairs: direct
-            // indexing, both reconstructions interleaved in one loop.
-            {
-                let (ff, fm, fl) = (i64::from_le_bytes(ft.data[0..8].try_into().unwrap()), i64::from_le_bytes(ft.data[8..16].try_into().unwrap()), ft.data[16]);
-                let (vf, vm, vl) = (i64::from_le_bytes(vt.data[0..8].try_into().unwrap()), i64::from_le_bytes(vt.data[8..16].try_into().unwrap()), vt.data[16]);
-                let (fb2, vb2) = (&ft.data[17..], &vt.data[17..]);
-                let n = ft.len;
-                // Bounds pre-validated once per tile; the fused loops
-                // below then use unchecked indexing (the getters are
-                // only instantiated for lanes 0/1/2).
-                if (fl > 2 || vl > 2) || fb2.len() < (n - 1) * fl as usize || vb2.len() < (n - 1) * vl as usize {
-                    decode_tile(ft.codec, &ft.data, ft.len, &mut fb);
-                    decode_tile(vt.codec, &vt.data, vt.len, &mut vb);
-                    for i in 0..fb.len() {
-                        if fb[i] == threshold { cnt += 1; sum += vb[i]; }
+            if let Some(thr_i) = thr_i {
+                // Fused fast path for byte-aligned lane pairs: direct
+                // indexing, both reconstructions interleaved in one loop.
+                {
+                    let (ff, fm, fl) = (
+                        i64::from_le_bytes(ft.data[0..8].try_into().unwrap()),
+                        i64::from_le_bytes(ft.data[8..16].try_into().unwrap()),
+                        ft.data[16],
+                    );
+                    let (vf, vm, vl) = (
+                        i64::from_le_bytes(vt.data[0..8].try_into().unwrap()),
+                        i64::from_le_bytes(vt.data[8..16].try_into().unwrap()),
+                        vt.data[16],
+                    );
+                    let (fb2, vb2) = (&ft.data[17..], &vt.data[17..]);
+                    let n = ft.len;
+                    // Bounds pre-validated once per tile; the fused loops
+                    // below then use unchecked indexing (the getters are
+                    // only instantiated for lanes 0/1/2).
+                    if (fl > 2 || vl > 2)
+                        || fb2.len() < (n - 1) * fl as usize
+                        || vb2.len() < (n - 1) * vl as usize
+                    {
+                        decode_tile(ft.codec, &ft.data, ft.len, &mut fb);
+                        decode_tile(vt.codec, &vt.data, vt.len, &mut vb);
+                        for i in 0..fb.len() {
+                            if fb[i] == threshold {
+                                cnt += 1;
+                                sum += vb[i];
+                            }
+                        }
+                        continue;
                     }
+                    macro_rules! fused {
+                        ($i:ident, $getf:expr, $getv:expr) => {{
+                            let (mut cf, mut cv) = (ff, vf);
+                            if cf == thr_i {
+                                cnt += 1;
+                                sum += cv as f64;
+                            }
+                            for $i in 0..n - 1 {
+                                cf = cf.wrapping_add($getf);
+                                cv = cv.wrapping_add($getv);
+                                if cf == thr_i {
+                                    cnt += 1;
+                                    sum += cv as f64;
+                                }
+                            }
+                        }};
+                    }
+                    match (fl, vl) {
+                        (1, 1) => fused!(
+                            i,
+                            fm.wrapping_add(unsafe { *fb2.get_unchecked(i) } as i64),
+                            vm.wrapping_add(unsafe { *vb2.get_unchecked(i) } as i64)
+                        ),
+                        (1, 2) => fused!(
+                            i,
+                            fm.wrapping_add(unsafe { *fb2.get_unchecked(i) } as i64),
+                            vm.wrapping_add(u16::from_le_bytes(unsafe {
+                                [*vb2.get_unchecked(2 * i), *vb2.get_unchecked(2 * i + 1)]
+                            }) as i64)
+                        ),
+                        (2, 1) => fused!(
+                            i,
+                            fm.wrapping_add(u16::from_le_bytes(unsafe {
+                                [*fb2.get_unchecked(2 * i), *fb2.get_unchecked(2 * i + 1)]
+                            }) as i64),
+                            vm.wrapping_add(unsafe { *vb2.get_unchecked(i) } as i64)
+                        ),
+                        (2, 2) => fused!(
+                            i,
+                            fm.wrapping_add(u16::from_le_bytes(unsafe {
+                                [*fb2.get_unchecked(2 * i), *fb2.get_unchecked(2 * i + 1)]
+                            }) as i64),
+                            vm.wrapping_add(u16::from_le_bytes(unsafe {
+                                [*vb2.get_unchecked(2 * i), *vb2.get_unchecked(2 * i + 1)]
+                            }) as i64)
+                        ),
+                        (0, 1) => fused!(
+                            i,
+                            fm,
+                            vm.wrapping_add(unsafe { *vb2.get_unchecked(i) } as i64)
+                        ),
+                        (0, 2) => fused!(
+                            i,
+                            fm,
+                            vm.wrapping_add(u16::from_le_bytes(unsafe {
+                                [*vb2.get_unchecked(2 * i), *vb2.get_unchecked(2 * i + 1)]
+                            }) as i64)
+                        ),
+                        (1, 0) => fused!(
+                            i,
+                            fm.wrapping_add(unsafe { *fb2.get_unchecked(i) } as i64),
+                            vm
+                        ),
+                        (2, 0) => fused!(
+                            i,
+                            fm.wrapping_add(u16::from_le_bytes(unsafe {
+                                [*fb2.get_unchecked(2 * i), *fb2.get_unchecked(2 * i + 1)]
+                            }) as i64),
+                            vm
+                        ),
+                        (0, 0) => fused!(_i, fm, vm),
+                        _ => {
+                            // Generic: materialise the delta series first.
+                            if !(delta_series(&ft.data, ft.len, &mut fd)
+                                && delta_series(&vt.data, vt.len, &mut vd))
+                            {
+                                decode_tile(ft.codec, &ft.data, ft.len, &mut fb);
+                                decode_tile(vt.codec, &vt.data, vt.len, &mut vb);
+                                for i in 0..fb.len() {
+                                    if fb[i] == threshold {
+                                        cnt += 1;
+                                        sum += vb[i];
+                                    }
+                                }
+                                continue;
+                            }
+                            let (mut cf, mut cv) = (fd[0], vd[0]);
+                            if cf == thr_i {
+                                cnt += 1;
+                                sum += cv as f64;
+                            }
+                            for i in 1..fd.len() {
+                                cf = cf.wrapping_add(fd[i]);
+                                cv = cv.wrapping_add(vd[i]);
+                                if cf == thr_i {
+                                    cnt += 1;
+                                    sum += cv as f64;
+                                }
+                            }
+                        }
+                    }
+                    let _ = (ff, vf);
                     continue;
                 }
-                macro_rules! fused {
-                    ($i:ident, $getf:expr, $getv:expr) => {{
-                        let (mut cf, mut cv) = (ff, vf);
-                        if cf == thr_i { cnt += 1; sum += cv as f64; }
-                        for $i in 0..n - 1 {
-                            cf = cf.wrapping_add($getf);
-                            cv = cv.wrapping_add($getv);
-                            if cf == thr_i { cnt += 1; sum += cv as f64; }
-                        }
-                    }};
-                }
-                match (fl, vl) {
-                    (1, 1) => fused!(i, fm.wrapping_add(unsafe { *fb2.get_unchecked(i) } as i64), vm.wrapping_add(unsafe { *vb2.get_unchecked(i) } as i64)),
-                    (1, 2) => fused!(i, fm.wrapping_add(unsafe { *fb2.get_unchecked(i) } as i64), vm.wrapping_add(u16::from_le_bytes(unsafe { [*vb2.get_unchecked(2 * i), *vb2.get_unchecked(2 * i + 1)] }) as i64)),
-                    (2, 1) => fused!(i, fm.wrapping_add(u16::from_le_bytes(unsafe { [*fb2.get_unchecked(2 * i), *fb2.get_unchecked(2 * i + 1)] }) as i64), vm.wrapping_add(unsafe { *vb2.get_unchecked(i) } as i64)),
-                    (2, 2) => fused!(i, fm.wrapping_add(u16::from_le_bytes(unsafe { [*fb2.get_unchecked(2 * i), *fb2.get_unchecked(2 * i + 1)] }) as i64), vm.wrapping_add(u16::from_le_bytes(unsafe { [*vb2.get_unchecked(2 * i), *vb2.get_unchecked(2 * i + 1)] }) as i64)),
-                    (0, 1) => fused!(i, fm, vm.wrapping_add(unsafe { *vb2.get_unchecked(i) } as i64)),
-                    (0, 2) => fused!(i, fm, vm.wrapping_add(u16::from_le_bytes(unsafe { [*vb2.get_unchecked(2 * i), *vb2.get_unchecked(2 * i + 1)] }) as i64)),
-                    (1, 0) => fused!(i, fm.wrapping_add(unsafe { *fb2.get_unchecked(i) } as i64), vm),
-                    (2, 0) => fused!(i, fm.wrapping_add(u16::from_le_bytes(unsafe { [*fb2.get_unchecked(2 * i), *fb2.get_unchecked(2 * i + 1)] }) as i64), vm),
-                    (0, 0) => fused!(i, fm, vm),
-                    _ => {
-                        // Generic: materialise the delta series first.
-                        if !(delta_series(&ft.data, ft.len, &mut fd) && delta_series(&vt.data, vt.len, &mut vd)) {
-                            decode_tile(ft.codec, &ft.data, ft.len, &mut fb);
-                            decode_tile(vt.codec, &vt.data, vt.len, &mut vb);
-                            for i in 0..fb.len() {
-                                if fb[i] == threshold { cnt += 1; sum += vb[i]; }
-                            }
-                            continue;
-                        }
-                        let (mut cf, mut cv) = (fd[0], vd[0]);
-                        if cf == thr_i { cnt += 1; sum += cv as f64; }
-                        for i in 1..fd.len() {
-                            cf = cf.wrapping_add(fd[i]);
-                            cv = cv.wrapping_add(vd[i]);
-                            if cf == thr_i { cnt += 1; sum += cv as f64; }
-                        }
-                    }
-                }
-                let _ = (ff, vf);
-                continue;
             }
-            // fd[0]/vd[0] hold the first values; the rest are deltas.
-            let (mut cf, mut cv) = (fd[0], vd[0]);
-            if cf as f64 == threshold {
-                cnt += 1;
-                sum += cv as f64;
-            }
-            for i in 1..fd.len() {
-                cf = cf.wrapping_add(fd[i]);
-                cv = cv.wrapping_add(vd[i]);
-                if cf as f64 == threshold {
-                    cnt += 1;
-                    sum += cv as f64;
-                }
-            }
-            continue;
         }
         decode_tile(ft.codec, &ft.data, ft.len, &mut fb);
         decode_tile(vt.codec, &vt.data, vt.len, &mut vb);
@@ -366,10 +449,18 @@ pub fn filter_count_sum(filter: &CompressedColumn, values: &CompressedColumn, th
 // ---------------------------------------------------------------------------
 
 fn compress_tile(chunk: &[f64]) -> Tile {
-    let mut best = Tile { codec: CodecId::Raw, data: encode_raw(chunk), len: chunk.len() };
+    let mut best = Tile {
+        codec: CodecId::Raw,
+        data: encode_raw(chunk),
+        len: chunk.len(),
+    };
     let mut consider = |codec: CodecId, data: Vec<u8>| {
         if data.len() < best.data.len() {
-            best = Tile { codec, data, len: chunk.len() };
+            best = Tile {
+                codec,
+                data,
+                len: chunk.len(),
+            };
         }
     };
     if let Some(d) = encode_delta(chunk) {
@@ -399,7 +490,9 @@ pub fn decode_tile(codec: CodecId, data: &[u8], len: usize, out: &mut Vec<f64>) 
     match codec {
         CodecId::Raw => {
             for i in 0..len {
-                out.push(f64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap()));
+                out.push(f64::from_le_bytes(
+                    data[i * 8..i * 8 + 8].try_into().unwrap(),
+                ));
             }
         }
         CodecId::Delta => decode_delta(data, len, out, false),
@@ -408,7 +501,9 @@ pub fn decode_tile(codec: CodecId, data: &[u8], len: usize, out: &mut Vec<f64>) 
         CodecId::Lz4 => {
             let raw = lz4_flex::block::decompress(data, len * 8).expect("lz4 tile decompress");
             for i in 0..len {
-                out.push(f64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap()));
+                out.push(f64::from_le_bytes(
+                    raw[i * 8..i * 8 + 8].try_into().unwrap(),
+                ));
             }
         }
     }
@@ -442,7 +537,11 @@ fn int_eligible(chunk: &[f64]) -> Option<Vec<i64>> {
     let mut out = Vec::with_capacity(chunk.len());
     for &v in chunk {
         // -0.0 excluded: (v == 0.0) but bits differ from +0.0.
-        if !v.is_finite() || v != v.trunc() || v.abs() >= 9_007_199_254_740_992.0 || v.to_bits() == (-0.0f64).to_bits() {
+        if !v.is_finite()
+            || v != v.trunc()
+            || v.abs() >= 9_007_199_254_740_992.0
+            || v.to_bits() == (-0.0f64).to_bits()
+        {
             return None;
         }
         out.push(v as i64);
@@ -599,10 +698,12 @@ fn decode_delta_i64s(data: &[u8], len: usize, double: bool, out: &mut Vec<i64>) 
         // the benchmark columns land on (1 and 2 bytes).
         if lane == 1 {
             let mut i = 0;
-            for w in body.chunks_exact(8) {
-                let word = u64::from_le_bytes(w.try_into().unwrap());
+            for w in body.as_chunks::<8>().0 {
+                let word = u64::from_le_bytes(*w);
                 for j in 0..8 {
-                    if i + j >= count { break; }
+                    if i + j >= count {
+                        break;
+                    }
                     prev = prev.wrapping_add(min.wrapping_add(((word >> (8 * j)) & 0xFF) as i64));
                     out.push(prev);
                 }
@@ -614,17 +715,25 @@ fn decode_delta_i64s(data: &[u8], len: usize, double: bool, out: &mut Vec<i64>) 
             }
         } else if lane == 2 {
             let mut i = 0;
-            for w in body.chunks_exact(8) {
-                let word = u64::from_le_bytes(w.try_into().unwrap());
+            for w in body.as_chunks::<8>().0 {
+                let word = u64::from_le_bytes(*w);
                 for j in 0..4 {
-                    if i + j >= count { break; }
-                    prev = prev.wrapping_add(min.wrapping_add(((word >> (16 * j)) & 0xFFFF) as i64));
+                    if i + j >= count {
+                        break;
+                    }
+                    prev =
+                        prev.wrapping_add(min.wrapping_add(((word >> (16 * j)) & 0xFFFF) as i64));
                     out.push(prev);
                 }
                 i += 4;
             }
-            for c in body[(count / 4) * 8..].chunks_exact(2).take(count % 4) {
-                prev = prev.wrapping_add(min.wrapping_add(u16::from_le_bytes(c.try_into().unwrap()) as i64));
+            for c in body[(count / 4) * 8..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .take(count % 4)
+            {
+                prev = prev.wrapping_add(min.wrapping_add(u16::from_le_bytes(*c) as i64));
                 out.push(prev);
             }
         } else {
@@ -664,10 +773,12 @@ fn delta_tile_sum(data: &[u8], len: usize, double: bool) -> i128 {
         let mut acc = [0i64; 4];
         let mut idx = 0usize;
         if lane == 1 {
-            for w in body.chunks_exact(8) {
-                let word = u64::from_le_bytes(w.try_into().unwrap());
+            for w in body.as_chunks::<8>().0 {
+                let word = u64::from_le_bytes(*w);
                 for j in 0..8 {
-                    if idx >= count { break; }
+                    if idx >= count {
+                        break;
+                    }
                     let d = min.wrapping_add(((word >> (8 * j)) & 0xFF) as i64);
                     acc[idx & 3] += (len - 1 - idx) as i64 * d;
                     idx += 1;
@@ -679,17 +790,21 @@ fn delta_tile_sum(data: &[u8], len: usize, double: bool) -> i128 {
                 idx += 1;
             }
         } else if lane == 2 {
-            for w in body.chunks_exact(8) {
-                let word = u64::from_le_bytes(w.try_into().unwrap());
+            for w in body.as_chunks::<8>().0 {
+                let word = u64::from_le_bytes(*w);
                 for j in 0..4 {
-                    if idx >= count { break; }
+                    if idx >= count {
+                        break;
+                    }
                     let d = min.wrapping_add(((word >> (16 * j)) & 0xFFFF) as i64);
                     acc[idx & 3] += (len - 1 - idx) as i64 * d;
                     idx += 1;
                 }
             }
             while idx < count {
-                let d = min.wrapping_add(u16::from_le_bytes(body[2 * idx..2 * idx + 2].try_into().unwrap()) as i64);
+                let d = min.wrapping_add(u16::from_le_bytes(
+                    body[2 * idx..2 * idx + 2].try_into().unwrap(),
+                ) as i64);
                 acc[idx & 3] += (len - 1 - idx) as i64 * d;
                 idx += 1;
             }
@@ -729,7 +844,11 @@ struct BitWriter {
 }
 impl BitWriter {
     fn new() -> Self {
-        BitWriter { bytes: Vec::new(), cur: 0, nbits: 0 }
+        BitWriter {
+            bytes: Vec::new(),
+            cur: 0,
+            nbits: 0,
+        }
     }
     fn bit(&mut self, b: bool) {
         self.cur = (self.cur << 1) | b as u8;
@@ -867,7 +986,11 @@ mod tests {
     fn constant_run() {
         roundtrip(&vec![7.5; 5000]);
         let cc = CompressedColumn::compress(&vec![7.5; 5000]);
-        assert!(cc.payload_bytes() < 500, "constant run should compress hard: {}", cc.payload_bytes());
+        assert!(
+            cc.payload_bytes() < 500,
+            "constant run should compress hard: {}",
+            cc.payload_bytes()
+        );
     }
 
     #[test]
@@ -878,8 +1001,17 @@ mod tests {
         // DoubleDelta earns its keep below, on large-delta series.
         let col: Vec<f64> = (0..10_000).map(|i| i as f64).collect();
         let cc = CompressedColumn::compress(&col);
-        assert!(cc.tiles.iter().all(|t| t.codec == CodecId::Delta), "hist: {:?}", cc.codec_histogram());
-        assert!(cc.payload_bytes() < col.len() * 2, "ids: {} bytes vs {} raw", cc.payload_bytes(), col.len() * 8);
+        assert!(
+            cc.tiles.iter().all(|t| t.codec == CodecId::Delta),
+            "hist: {:?}",
+            cc.codec_histogram()
+        );
+        assert!(
+            cc.payload_bytes() < col.len() * 2,
+            "ids: {} bytes vs {} raw",
+            cc.payload_bytes(),
+            col.len() * 8
+        );
         roundtrip(&col);
     }
 
@@ -902,7 +1034,11 @@ mod tests {
             })
             .collect();
         let cc = CompressedColumn::compress(&col);
-        assert!(cc.tiles.iter().all(|t| t.codec == CodecId::DoubleDelta), "hist: {:?}", cc.codec_histogram());
+        assert!(
+            cc.tiles.iter().all(|t| t.codec == CodecId::DoubleDelta),
+            "hist: {:?}",
+            cc.codec_histogram()
+        );
         roundtrip(&col);
     }
 
@@ -928,16 +1064,25 @@ mod tests {
         ];
         roundtrip(&col);
         // -0.0 must never ride the delta path
-        let zeros: Vec<f64> = (0..2048).map(|i| if i % 2 == 0 { -0.0 } else { 0.0 }).collect();
+        let zeros: Vec<f64> = (0..2048)
+            .map(|i| if i % 2 == 0 { -0.0 } else { 0.0 })
+            .collect();
         roundtrip(&zeros);
     }
 
     #[test]
     fn amount_like_column_compresses() {
         let mut rng = SplitMix64(9);
-        let col: Vec<f64> = (0..100_000).map(|_| (1 + rng.next_u64() % 10_000) as f64).collect();
+        let col: Vec<f64> = (0..100_000)
+            .map(|_| (1 + rng.next_u64() % 10_000) as f64)
+            .collect();
         let cc = CompressedColumn::compress(&col);
-        assert!(cc.payload_bytes() * 2 <= col.len() * 8, "amount payload {} vs raw {}", cc.payload_bytes(), col.len() * 8);
+        assert!(
+            cc.payload_bytes() * 2 <= col.len() * 8,
+            "amount payload {} vs raw {}",
+            cc.payload_bytes(),
+            col.len() * 8
+        );
         roundtrip(&col);
     }
 
@@ -946,17 +1091,27 @@ mod tests {
         let mut rng = SplitMix64(11);
         let col: Vec<f64> = (0..1024).map(|_| f64::from_bits(rng.next_u64())).collect();
         let cc = CompressedColumn::compress(&col);
-        assert!(cc.payload_bytes() <= col.len() * 8, "raw fallback must cap growth");
+        assert!(
+            cc.payload_bytes() <= col.len() * 8,
+            "raw fallback must cap growth"
+        );
     }
 
     #[test]
     fn each_codec_forced_roundtrip() {
-        let col: Vec<f64> = (0..3000).map(|i| (i as f64) * 1.5 + ((i % 7) as f64)).collect();
+        let col: Vec<f64> = (0..3000)
+            .map(|i| (i as f64) * 1.5 + ((i % 7) as f64))
+            .collect();
         for codec in [CodecId::Raw, CodecId::Gorilla, CodecId::Lz4] {
             let data = encode_with(codec, &col).unwrap();
             let mut out = Vec::new();
             decode_tile(codec, &data, col.len(), &mut out);
-            assert!(col.iter().zip(&out).all(|(a, b)| a.to_bits() == b.to_bits()), "{codec:?}");
+            assert!(
+                col.iter()
+                    .zip(&out)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{codec:?}"
+            );
         }
         let ints: Vec<f64> = (0..3000).map(|i| i as f64).collect();
         for codec in [CodecId::Delta, CodecId::DoubleDelta] {
@@ -971,11 +1126,17 @@ mod tests {
     fn scan_helpers_match_plain() {
         let mut rng = SplitMix64(13);
         let filter: Vec<f64> = (0..10_000).map(|_| (rng.next_u64() % 16) as f64).collect();
-        let values: Vec<f64> = (0..10_000).map(|_| (1 + rng.next_u64() % 10_000) as f64).collect();
+        let values: Vec<f64> = (0..10_000)
+            .map(|_| (1 + rng.next_u64() % 10_000) as f64)
+            .collect();
         let cf = CompressedColumn::compress(&filter);
         let cv = CompressedColumn::compress(&values);
         let (c, s) = filter_count_sum(&cf, &cv, 3.0);
-        let (rc, rs) = filter.iter().zip(&values).filter(|(&f, _)| f == 3.0).fold((0i64, 0.0), |(c, s), (_, &v)| (c + 1, s + v));
+        let (rc, rs) = filter
+            .iter()
+            .zip(&values)
+            .filter(|(&f, _)| f == 3.0)
+            .fold((0i64, 0.0), |(c, s), (_, &v)| (c + 1, s + v));
         assert_eq!((c, s), (rc, rs));
         assert_eq!(cv.count_sum(), (10_000, values.iter().sum()));
     }

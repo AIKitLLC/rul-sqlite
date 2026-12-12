@@ -29,10 +29,10 @@
 //!            (calls | imports | uses | inherits)
 //!
 //! Dictionary encoding reuses the L1 idea (strings stored once,
-//! rows carry small integer ids). The dictionaries live in THIS
-//! crate because rulite-columns exposes dictionary TEXT columns
-//! only through the store/engine frame paths, not as a standalone
-//! reusable type — see the gap note in the ADR.
+//! rows carry small integer ids). The dictionaries ARE the shared
+//! [`rulite_columns::Dictionary`] type — since #108 P2 the graph
+//! no longer keeps private string tables (the #92-era gap note in
+//! the ADR is closed by that migration).
 //!
 //! ## Determinism
 //!
@@ -56,11 +56,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use rulite_columns::{VectorColumn, VectorError};
+use rulite_columns::{Dictionary, VectorColumn, VectorError};
 use rulite_index::{nearest_k, NearestK, Neighbor, VectorMetric};
 
 pub mod arcade;
+pub mod delta;
+pub mod ingest_ts;
 pub mod rul_host;
+pub mod store_bridge;
 pub use arcade::{build_report, module_of_path, Report};
 
 /// Embedding dimension for v1 lexical embeddings.
@@ -139,10 +142,10 @@ pub struct Edge {
 /// ingest epoch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodeGraph {
-    pub kind_dict: Vec<String>,
-    pub name_dict: Vec<String>,
-    pub path_dict: Vec<String>,
-    pub edge_kind_dict: Vec<String>,
+    pub kind_dict: Dictionary,
+    pub name_dict: Dictionary,
+    pub path_dict: Dictionary,
+    pub edge_kind_dict: Dictionary,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub embeddings: VectorColumn,
@@ -164,7 +167,11 @@ impl CodeGraph {
     }
 
     pub fn kind_of(&self, node: u32) -> NodeKind {
-        match self.kind_dict[self.nodes[node as usize].kind as usize].as_str() {
+        match self
+            .kind_dict
+            .value(self.nodes[node as usize].kind)
+            .expect("node kind id in dictionary")
+        {
             "file" => NodeKind::File,
             "module" => NodeKind::Module,
             "function" => NodeKind::Function,
@@ -174,15 +181,29 @@ impl CodeGraph {
     }
 
     pub fn name_of(&self, node: u32) -> &str {
-        &self.name_dict[self.nodes[node as usize].name as usize]
+        self.name_dict
+            .value(self.nodes[node as usize].name)
+            .expect("node name id in dictionary")
     }
 
     pub fn path_of(&self, node: u32) -> &str {
-        &self.path_dict[self.nodes[node as usize].path as usize]
+        self.path_dict
+            .value(self.nodes[node as usize].path)
+            .expect("node path id in dictionary")
     }
 
     pub fn embedding_of(&self, node: u32) -> &[f32] {
         self.embeddings.row(node as usize)
+    }
+
+    /// Fan-in of a node: number of incoming edges (all kinds).
+    pub fn fan_in(&self, node: u32) -> usize {
+        self.in_adj[node as usize].len()
+    }
+
+    /// Fan-out of a node: number of outgoing edges (all kinds).
+    pub fn fan_out(&self, node: u32) -> usize {
+        self.out_adj[node as usize].len()
     }
 
     pub fn count_kind(&self, kind: NodeKind) -> usize {
@@ -254,7 +275,7 @@ impl CodeGraph {
             None => true,
             Some(ks) => ks
                 .iter()
-                .any(|k| self.edge_kind_dict[kid as usize] == k.as_str()),
+                .any(|k| self.edge_kind_dict.value(kid) == Some(k.as_str())),
         };
         let mut seen: HashSet<u32> = seeds.iter().copied().collect();
         let mut frontier: VecDeque<(u32, usize)> = seeds.iter().map(|&s| (s, 0)).collect();
@@ -393,10 +414,10 @@ pub fn embed_tokens(tokens: &[String]) -> Vec<f32> {
 
 /// A node key before ids are assigned: (path, kind, name). BTree
 /// ordering over keys IS the id assignment order.
-type NodeKey = (String, NodeKind, String);
+pub(crate) type NodeKey = (String, NodeKind, String);
 
-struct RawNode {
-    tokens: Vec<String>,
+pub(crate) struct RawNode {
+    pub(crate) tokens: Vec<String>,
 }
 
 /// Collect `.rs` files under `root`, recursively, in sorted
@@ -639,7 +660,7 @@ pub fn ingest_dir(root: &Path) -> std::io::Result<CodeGraph> {
             if let Some(key) = declared.clone() {
                 ensure(&mut raw, key.clone());
                 if let Some(node) = raw.get_mut(&key) {
-                    node.tokens.extend(pending_doc.drain(..));
+                    node.tokens.append(&mut pending_doc);
                     node.tokens.extend(tokenize(&key.2));
                 }
                 if opens > closes {
@@ -679,6 +700,37 @@ pub fn ingest_dir(root: &Path) -> std::io::Result<CodeGraph> {
         }
     }
 
+    // inherits: resolve to key triples for the shared assembly
+    // (only pairs whose nodes were actually declared).
+    let extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)> = pending_inherits
+        .into_iter()
+        .filter(|(ty, tr)| raw.contains_key(ty) && raw.contains_key(tr))
+        .map(|(ty, tr)| (ty, EdgeKind::Inherits, tr))
+        .collect();
+    Ok(assemble_graph(
+        raw,
+        pending_calls,
+        pending_imports,
+        extra_edges,
+    ))
+}
+
+/// Shared graph assembly for all ingest frontends (Rust in this
+/// module, TypeScript in `ingest_ts`): assign ids in sorted key
+/// order, build the dictionaries, resolve the name-based pending
+/// edges, and materialise adjacency. Deterministic by
+/// construction — identical inputs give an identical graph,
+/// whichever frontend produced them.
+///
+/// `extra_edges` are key-resolved (src, kind, dst) triples
+/// (e.g. inherits); they are inserted only when both endpoint
+/// keys exist and differ.
+pub(crate) fn assemble_graph(
+    raw: BTreeMap<NodeKey, RawNode>,
+    pending_calls: Vec<(NodeKey, String)>,
+    pending_imports: Vec<(NodeKey, String)>,
+    extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)>,
+) -> CodeGraph {
     // --- assign ids in sorted key order; build dictionaries ---
     let keys: Vec<NodeKey> = raw.keys().cloned().collect();
     let id_of: HashMap<NodeKey, u32> = keys
@@ -686,35 +738,26 @@ pub fn ingest_dir(root: &Path) -> std::io::Result<CodeGraph> {
         .enumerate()
         .map(|(i, k)| (k.clone(), i as u32))
         .collect();
-    let mut name_dict: Vec<String> = Vec::new();
-    let mut path_dict: Vec<String> = Vec::new();
-    let mut name_ids: HashMap<String, u32> = HashMap::new();
-    let mut path_ids: HashMap<String, u32> = HashMap::new();
-    let intern = |s: &str, dict: &mut Vec<String>, ids: &mut HashMap<String, u32>| -> u32 {
-        if let Some(&id) = ids.get(s) {
-            return id;
-        }
-        let id = dict.len() as u32;
-        dict.push(s.to_string());
-        ids.insert(s.to_string(), id);
-        id
-    };
-    let kind_dict: Vec<String> = ["file", "module", "function", "type", "trait"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let edge_kind_dict: Vec<String> = ["calls", "imports", "uses", "inherits"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    // Shared dictionary type (#108 P2): interning in key order
+    // reproduces the exact code assignment the private tables had.
+    let mut name_dict = Dictionary::new();
+    let mut path_dict = Dictionary::new();
+    let mut kind_dict = Dictionary::new();
+    for k in ["file", "module", "function", "type", "trait"] {
+        kind_dict.intern(k);
+    }
+    let mut edge_kind_dict = Dictionary::new();
+    for k in ["calls", "imports", "uses", "inherits"] {
+        edge_kind_dict.intern(k);
+    }
     let kind_id = |k: NodeKind| k as u32;
     let edge_kind_id = |k: EdgeKind| k as u32;
 
     let mut nodes: Vec<Node> = Vec::with_capacity(keys.len());
     let mut embeddings = VectorColumn::new(EMBED_DIM).expect("EMBED_DIM >= 1");
     for key in &keys {
-        let name = intern(&key.2, &mut name_dict, &mut name_ids);
-        let path = intern(&key.0, &mut path_dict, &mut path_ids);
+        let name = name_dict.intern(&key.2);
+        let path = path_dict.intern(&key.0);
         nodes.push(Node {
             kind: kind_id(key.1),
             name,
@@ -781,28 +824,28 @@ pub fn ingest_dir(root: &Path) -> std::io::Result<CodeGraph> {
             }
         }
     }
-    // inherits: only when BOTH keys exist as declared nodes
-    for (ty, tr) in &pending_inherits {
-        if let (Some(&src), Some(&dst)) = (id_of.get(ty), id_of.get(tr)) {
+
+    let mut edges: Vec<Edge> = edge_set.into_iter().collect();
+    for (src_key, kind, dst_key) in &extra_edges {
+        if let (Some(&src), Some(&dst)) = (id_of.get(src_key), id_of.get(dst_key)) {
             if src != dst {
-                edge_set.insert(Edge {
+                edges.push(Edge {
                     src,
-                    kind: edge_kind_id(EdgeKind::Inherits),
+                    kind: edge_kind_id(*kind),
                     dst,
                 });
             }
         }
     }
-
-    let edges: Vec<Edge> = edge_set.into_iter().collect();
+    edges.sort();
+    edges.dedup();
     let mut out_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nodes.len()];
     let mut in_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nodes.len()];
     for e in &edges {
         out_adj[e.src as usize].push((e.kind, e.dst));
         in_adj[e.dst as usize].push((e.kind, e.src));
     }
-
-    Ok(CodeGraph {
+    CodeGraph {
         kind_dict,
         name_dict,
         path_dict,
@@ -812,7 +855,7 @@ pub fn ingest_dir(root: &Path) -> std::io::Result<CodeGraph> {
         embeddings,
         out_adj,
         in_adj,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -944,7 +987,7 @@ impl Speak for Robot {}
         assert!(
             g.count_kind(NodeKind::File) == 2,
             "files: {:?}",
-            g.name_dict
+            g.name_dict.values()
         );
         assert!(g.count_kind(NodeKind::Function) >= 3);
         assert!(g.count_kind(NodeKind::Type) >= 2);

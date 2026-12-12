@@ -1,0 +1,658 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta property="og:title" content="Rulite Magnet Player — a whole fly brain from one link">
+<meta property="og:description" content="Open the 139,255-neuron FlyWire connectome from a magnet link: every tile BLAKE3-verified in your browser, then queried locally in WASM. GROUP BY super-class: 0.528 ms.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://aikitllc.github.io/rul-sqlite/magnet/">
+<meta property="og:image" content="https://aikitllc.github.io/rul-sqlite/magnet/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Rulite Magnet Player — a whole fly brain from one link">
+<meta name="twitter:description" content="Open the 139,255-neuron FlyWire connectome from a magnet link: every tile BLAKE3-verified in your browser, then queried locally in WASM. GROUP BY super-class: 0.528 ms.">
+<title>rulite magnet player — open a rulite snapshot from a magnet link</title>
+<style>
+  :root{
+    --bg:#0b0e13; --panel:#12161f; --panel2:#171c28; --line:#232b3a;
+    --txt:#dbe2ee; --mut:#8b96a9; --acc:#5ec8f2; --acc2:#c792ea;
+    --ok:#3fb96f; --bad:#e5534b; --warn:#e0a83e;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);
+    font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    line-height:1.55;font-size:15px}
+  a{color:var(--acc);text-decoration:none} a:hover{text-decoration:underline}
+  .wrap{max-width:1080px;margin:0 auto;padding:0 20px 64px}
+  header{padding:48px 0 8px}
+  h1{font-size:34px;margin:0 0 6px;letter-spacing:-.5px}
+  h1 .thin{color:var(--acc)}
+  .tag{color:var(--mut);font-size:16px;max-width:780px}
+  h2{font-size:21px;margin:36px 0 6px;padding-top:20px;border-top:1px solid var(--line)}
+  p{max-width:840px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px;margin:16px 0}
+  .caveat{background:#1d1810;border:1px solid #3a2f1a;border-left:3px solid var(--warn);
+    padding:10px 16px;border-radius:8px;margin:14px 0;font-size:14px;max-width:920px}
+  .licence{background:#101d16;border:1px solid #1e3a28;border-left:3px solid var(--ok);
+    padding:10px 16px;border-radius:8px;margin:14px 0;font-size:14px;max-width:920px}
+  button{background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:8px;
+    padding:8px 14px;font-size:14px;cursor:pointer;margin:3px 4px 3px 0}
+  button:hover{border-color:var(--acc)} button:disabled{opacity:.45;cursor:default}
+  button.primary{background:#123a4d;border-color:#1f5b78}
+  button.dataset.active{border-color:var(--acc2);color:var(--acc2)}
+  textarea{width:100%;background:var(--panel2);color:var(--txt);border:1px solid var(--line);
+    border-radius:8px;padding:10px 12px;font-size:13px;font-family:ui-monospace,Menlo,Consolas,monospace;
+    word-break:break-all}
+  .status{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;background:#0a0d12;
+    border:1px solid var(--line);border-radius:8px;padding:10px 14px;white-space:pre-wrap;
+    word-break:break-word;min-height:44px;margin:10px 0}
+  .tiles{display:flex;flex-wrap:wrap;gap:5px;margin:10px 0}
+  .tile{width:34px;height:22px;border:1px solid var(--line);border-radius:4px;background:var(--panel2);
+    font-size:10px;color:var(--mut);display:flex;align-items:center;justify-content:center;
+    font-family:ui-monospace,Menlo,Consolas,monospace}
+  .tile.done{background:#123a2d;border-color:var(--ok);color:var(--ok)}
+  .tile.bad{background:#3d1512;border-color:var(--bad);color:var(--bad)}
+  table{border-collapse:collapse;width:100%;margin:12px 0;font-size:14px}
+  th,td{border:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top}
+  th{background:var(--panel2);font-weight:600}
+  td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+  .pass{color:var(--ok);font-weight:700}.fail{color:var(--bad);font-weight:700}
+  .verdict{font-size:19px;font-weight:700;margin:10px 0}
+  code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em;background:#0a0d12;padding:1px 5px;border-radius:4px}
+  .foot{color:var(--mut);font-size:13px;margin-top:48px;border-top:1px solid var(--line);padding-top:16px}
+  .deeplink-note{display:none;background:#1d1810;border:1px solid #3a2f1a;border-left:3px solid var(--warn);
+    padding:10px 16px;border-radius:8px;margin:14px 0;font-size:14px;max-width:920px}
+  h3{font-size:16px;margin:22px 0 4px}
+  pre.snippet{background:#0a0d12;border:1px solid var(--line);border-radius:8px;padding:10px 14px;
+    font-size:13px;font-family:ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;
+    word-break:break-all;margin:8px 0}
+  button.copied{border-color:var(--ok);color:var(--ok)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>rulite <span class="thin">magnet player</span></h1>
+  <p class="tag">Open a <b>rulite snapshot</b> from a magnet link, right in your browser.
+  The snapshot travels as BLAKE3-hashed <b>tiles</b> listed in a signed-by-hash manifest
+  (format <code>rulite-magnet/1</code>): this page verifies the manifest against the link's
+  <code>xt</code> hash <i>before trusting it</i>, verifies <b>every tile</b>, reassembles the
+  original <code>rulite-store</code> snapshot files byte-for-byte, then loads the columns into
+  the production rulite WASM engine and runs real queries against them.
+  <a href="../">← back to the rul-sqlite site</a></p>
+</header>
+
+<div class="deeplink-note" id="deeplink-note"></div>
+
+<div class="caveat">
+  <b>Web mode, honestly:</b> in the browser, tiles are served over <b>HTTPS</b> — first from
+  <b>this site</b> (the <i>seed peer</i>), with the <b>jsDelivr CDN mirror</b> of the same files
+  in GitHub as a fallback. A mirror does not need to be trusted: the manifest is checked against
+  the link's <code>xt</code> hash and <b>every tile is BLAKE3-verified</b> before use, so a mirror
+  can only serve the exact right bytes or fail loudly. The magnet link's <code>ticket</code>
+  parameter belongs to the Iroh transport used by the native prototype
+  (<code>integrations/magnet-iroh</code>, PR&nbsp;#69) and is <b>ignored in web mode</b> —
+  browsers cannot open Iroh/QUIC sockets. Everything else is the real magnet flow: same
+  manifest, same tiles, same BLAKE3 verification, same snapshot bytes.
+</div>
+
+<h2>FlyWire — a whole fruit-fly brain, from one link</h2>
+<div class="panel">
+  <p><b>WHY:</b> the complete <b>FlyWire FAFB v783</b> connectome — <b>139,255 neurons</b> and
+  their strongest connections — as a single magnet link. No server, no account, no trust:
+  your browser downloads 60 hash-verified tiles, reassembles the snapshot, and
+  queries it locally in the rulite WASM engine. If a single byte differs from the link's
+  hash, the load fails — the link <i>is</i> the dataset's identity.</p>
+  <p><b>What is in the snapshot:</b> table <code>neurons</code> (139,255 rows — position,
+  super-class, neuropil group, neurotransmitter type) and table <code>connections</code>
+  (246,962 neuron→neuron pairs with <b>≥&nbsp;25 total synapses</b> — the strong backbone of
+  the 15,091,983 aggregated pairs in the full release, labelled honestly: weaker pairs are
+  not in this web-sized snapshot). Total 13.7&nbsp;MB, epoch&nbsp;3.</p>
+  <p><b>Measured on this snapshot</b> (shipped WASM engine, Node verify harness,
+  median of 15 runs — reproduce with <code>docs/magnet/verify-flywire.mjs</code>):
+  GROUP&nbsp;BY super-class over all neurons <b>0.528&nbsp;ms</b>;
+  hub scan (GROUP&nbsp;BY source neuron over connections) <b>1.825&nbsp;ms</b>;
+  hub lookup via PK index <b>0.01&nbsp;ms</b>;
+  full fetch + BLAKE3-verify of all 60 tiles <b>461&nbsp;ms</b> on the
+  harness machine. The hub neuron (idx 91,297) has 853 partners and 25,724 synapses in this
+  backbone — the player checks exactly that below.</p>
+  <p><button class="primary" id="btn-flywire">Load the FlyWire brain snapshot</button>
+  <a href="https://github.com/AIKitLLC/rul-sqlite/releases/tag/magnet-flywire-e3">Download the store archive (GitHub Release)</a></p>
+</div>
+<div class="licence">
+  <b>Data licence — CC BY-NC 4.0.</b> The FlyWire snapshot data (Codex snapshot 783) and
+  this derived snapshot are licensed under
+  <a href="https://creativecommons.org/licenses/by-nc/4.0/">CC BY-NC 4.0</a>:
+  attribution required, <b>non-commercial use only</b>. Data © the FlyWire consortium and
+  contributors; source: <a href="https://codex.flywire.ai/">FlyWire Codex</a>, FAFB v783.
+  (The two official channels conflict — FlyWire's guidelines state CC BY-NC 4.0 while the
+  Zenodo archive record states CC BY 4.0; this project follows the stricter reading, see
+  <code>nebula-wasm/flybrain/adr/DATA_LICENCE.md</code> in the fly-brain line.)
+  The player and engine <b>code</b> is MIT — the licence split is data vs code, never mixed.
+</div>
+
+<div class="panel">
+  <div>
+    <b>Dataset:</b>
+    <button class="dataset active" id="ds-events">Demo — events (100,000 rows)</button>
+    <button class="dataset" id="ds-flywire">FlyWire brain (139,255 neurons)</button>
+  </div>
+  <label for="magnet"><b>Magnet link</b> — <span id="magnet-desc">prefilled with the recorded
+  seed snapshot (table <code>events</code>, epoch&nbsp;2, 100,000 rows)</span>:</label>
+  <textarea id="magnet" rows="4" spellcheck="false">magnet:?xt=urn:blake3:57c3ad1d80a7cd59603164605fd5cebb7dab837034bd2738f8d229b4a61e9d42&amp;dn=rulite-events-e2&amp;epoch=2&amp;rows=100000&amp;bytes=2400293&amp;ticket=blobaa55gvbe7w7ekia3m2wadp5xokqc3vvwliszylzveryja3nmfljwwaiwnb2hi4b2f4xtcmrxfyyc4mboge5dgmzugaxqcaggcmaafvwramafpq5ndwakptkzmaywiyc72xhlw7nlqnydjpjhhd4neknuuypj2qq</textarea>
+  <div>
+    <button id="btn-load" class="primary">Load snapshot</button>
+    <button id="btn-clear-cache">Clear local cache</button>
+  </div>
+  <div class="status" id="meta">link: not parsed yet</div>
+  <div class="tiles" id="tiles"></div>
+  <div class="status" id="status">idle — press “Load snapshot”.</div>
+</div>
+
+<h2>Embed / Share this dataset</h2>
+<div class="panel">
+  <p>Put the badge in any README — it deep-links straight into this player
+  and auto-loads the dataset (<code>?dataset=flywire</code> or
+  <code>?dataset=events</code>). The snippets are copy-paste ready and use
+  absolute GitHub Pages URLs; the badge SVGs are self-hosted in this
+  directory, no external badge service involved. A custom snapshot can be
+  shared the same way with <code>?magnet=&lt;url-encoded magnet link&gt;</code>,
+  which prefills the magnet box (it never auto-loads on its own).</p>
+
+  <h3>FlyWire brain — 139,255 neurons</h3>
+  <p><a href="https://aikitllc.github.io/rul-sqlite/magnet/?dataset=flywire"><img src="./badge-flywire.svg" alt="FlyWire brain — 139,255 neurons — Open in Magnet Player"></a></p>
+  <p><b>Markdown</b></p>
+  <pre class="snippet" id="snip-flywire-md">[![Open in Magnet Player](https://aikitllc.github.io/rul-sqlite/magnet/badge-flywire.svg)](https://aikitllc.github.io/rul-sqlite/magnet/?dataset=flywire)</pre>
+  <button data-copy="snip-flywire-md">Copy Markdown</button>
+  <p><b>HTML</b></p>
+  <pre class="snippet" id="snip-flywire-html">&lt;a href="https://aikitllc.github.io/rul-sqlite/magnet/?dataset=flywire"&gt;&lt;img src="https://aikitllc.github.io/rul-sqlite/magnet/badge-flywire.svg" alt="FlyWire brain — 139,255 neurons — Open in Magnet Player"&gt;&lt;/a&gt;</pre>
+  <button data-copy="snip-flywire-html">Copy HTML</button>
+
+  <h3>Demo — events (100,000 rows)</h3>
+  <p><a href="https://aikitllc.github.io/rul-sqlite/magnet/?dataset=events"><img src="./badge-events.svg" alt="events demo — 100,000 rows — Open in Magnet Player"></a></p>
+  <p><b>Markdown</b></p>
+  <pre class="snippet" id="snip-events-md">[![Open in Magnet Player](https://aikitllc.github.io/rul-sqlite/magnet/badge-events.svg)](https://aikitllc.github.io/rul-sqlite/magnet/?dataset=events)</pre>
+  <button data-copy="snip-events-md">Copy Markdown</button>
+  <p><b>HTML</b></p>
+  <pre class="snippet" id="snip-events-html">&lt;a href="https://aikitllc.github.io/rul-sqlite/magnet/?dataset=events"&gt;&lt;img src="https://aikitllc.github.io/rul-sqlite/magnet/badge-events.svg" alt="events demo — 100,000 rows — Open in Magnet Player"&gt;&lt;/a&gt;</pre>
+  <button data-copy="snip-events-html">Copy HTML</button>
+</div>
+
+<h2>Verification &amp; queries</h2>
+<div class="panel">
+  <div class="verdict" id="verdict">—</div>
+  <table>
+    <thead><tr><th>Check</th><th>From snapshot</th><th>Expected (reference)</th><th>Result</th></tr></thead>
+    <tbody id="checks">
+      <tr><td colspan="4" style="color:var(--mut)">Load a snapshot — its checks appear here.</td></tr>
+    </tbody>
+  </table>
+  <div class="status" id="detail">Query detail will appear here.</div>
+  <p style="color:var(--mut);font-size:13px">Reference values are the recorded source-side
+  results for each snapshot hash (events: <code>integrations/magnet-iroh/results_2026-12-09.json</code>;
+  FlyWire: <code>integrations/magnet-iroh/flywire-results-2026-12-11.json</code>, computed from
+  the public Codex flat files). For any other magnet link, the reference column shows
+  “no reference” and only the hash verification chain (manifest → tiles → files) applies.</p>
+</div>
+
+<h2>Chrome extension</h2>
+<div class="panel">
+  <p>Prefer the player as a <b>Chrome extension</b> (MV3)? Same verified core as this
+  page — manifest &amp; tile BLAKE3 checks, byte-exact reassembly, WASM queries — plus
+  snapshots cached in the extension's own storage, so reopening a link works
+  <b>offline</b>. Permissions are minimal: the only host permission is this site's
+  origin (the seed). No content scripts, no <code>&lt;all_urls&gt;</code>.</p>
+  <p><a href="./magnet-player-extension.zip"><b>⬇ Download magnet-player-extension.zip</b></a>
+  — then: <b>1.</b> unzip it to a folder you keep, <b>2.</b> open
+  <code>chrome://extensions</code> and enable <i>Developer mode</i>, <b>3.</b> click
+  <i>Load unpacked</i>, select the folder, and use the 🧲 toolbar button.
+  Source &amp; build/verify scripts:
+  <a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/extensions/magnet-player">extensions/magnet-player</a>.
+  (The extension ships with the events demo seed; FlyWire opens in this web player.)</p>
+</div>
+
+<div class="foot">
+  Seed snapshots: <code>seed/</code> (events demo: 13 tiles, 2,402,872 B served) and
+  <code>seed-flywire/</code> (FlyWire: 60 tiles, 13,736,269 B served), each with a
+  <code>manifest.json</code> + <code>tiles/&lt;blake3&gt;</code>, mirrored untrusted-but-hash-verified
+  via jsDelivr and downloadable as store archives from the
+  <a href="https://github.com/AIKitLLC/rul-sqlite/releases/tag/magnet-events-e2">magnet-events-e2</a> and
+  <a href="https://github.com/AIKitLLC/rul-sqlite/releases/tag/magnet-flywire-e3">magnet-flywire-e3</a>
+  GitHub Releases. FlyWire data: CC BY-NC 4.0 (see the licence box above); all code MIT.
+  BLAKE3 in this page: vendored <a href="./blake3.umd.min.js">hash-wasm</a> build (MIT, WASM inlined — no CDN).
+  Format &amp; regeneration: <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/magnet/README.md">docs/magnet/README.md</a>.
+  Built by <b>AI Kit LLC</b> · <a href="https://github.com/AIKitLLC/rul-sqlite">AIKitLLC/rul-sqlite</a>
+</div>
+
+</div>
+
+<script src="./blake3.umd.min.js"></script>
+<script type="module">
+import init, { Engine } from "../wasm/rul_sqlite_wasm.js";
+import { resolveDeepLink, magnetXt } from "./deeplink.mjs";
+
+const $ = id => document.getElementById(id);
+const blake3hex = async (u8) => await window.hashwasm.blake3(u8, 256);
+
+// ---------------- datasets ---------------------------------------------------
+const EVENTS_LINK = "magnet:?xt=urn:blake3:57c3ad1d80a7cd59603164605fd5cebb7dab837034bd2738f8d229b4a61e9d42&dn=rulite-events-e2&epoch=2&rows=100000&bytes=2400293&ticket=blobaa55gvbe7w7ekia3m2wadp5xokqc3vvwliszylzveryja3nmfljwwaiwnb2hi4b2f4xtcmrxfyyc4mboge5dgmzugaxqcaggcmaafvwramafpq5ndwakptkzmaywiyc72xhlw7nlqnydjpjhhd4neknuuypj2qq";
+const FLYWIRE_LINK = "magnet:?xt=urn:blake3:c6365baba79047a52570263da4dd159845d92df227dc2bf45124a2030f8d74b8&dn=rulite-flywire-e3&epoch=3&rows=139255&bytes=13726267";
+const DATASETS = {
+  events: {
+    xt: "57c3ad1d80a7cd59603164605fd5cebb7dab837034bd2738f8d229b4a61e9d42",
+    seedDir: "seed/",
+    link: EVENTS_LINK,
+    desc: 'prefilled with the recorded seed snapshot (table <code>events</code>, epoch&nbsp;2, 100,000 rows)',
+  },
+  flywire: {
+    xt: "c6365baba79047a52570263da4dd159845d92df227dc2bf45124a2030f8d74b8",
+    seedDir: "seed-flywire/",
+    link: FLYWIRE_LINK,
+    desc: 'the FlyWire FAFB v783 connectome (tables <code>neurons</code> + <code>connections</code>, epoch&nbsp;3) — data CC BY-NC 4.0',
+  },
+};
+const datasetByXt = {};
+for (const d of Object.values(DATASETS)) datasetByXt[d.xt] = d;
+
+// Reference results, keyed by manifest xt hash.
+const REFERENCE = {
+  // events demo (recorded 2026-12-09 run)
+  "57c3ad1d80a7cd59603164605fd5cebb7dab837034bd2738f8d229b4a61e9d42": {
+    kind: "events",
+    rows: 100000, epoch: 2, tiles: 13,
+    q1_count: 100000, q1_sum: 500508033,
+    checksum: "14529752754679203314",
+    q5: [[0,6159,31093838],[1,6147,30809827],[2,6186,30875704],[3,6285,31021894],
+         [4,6367,31707667],[5,6314,31688293],[6,6202,31610090],[7,6319,31649181],
+         [8,6345,31565654],[9,6242,31770852],[10,6252,31178898],[11,6236,30994024],
+         [12,6155,30587483],[13,6244,31009307],[14,6340,31746130],[15,6207,31199191]],
+  },
+  // FlyWire (source-side, from the public Codex flat files, 2026-12-11)
+  "c6365baba79047a52570263da4dd159845d92df227dc2bf45124a2030f8d74b8": {
+    kind: "flywire",
+    epoch: 3, tiles: 60,
+    neurons_rows: 139255, neurons_checksum: "3152068384834483089",
+    super_class_names: ["optic","sensory_ascending","central","sensory","descending",
+                        "visual_projection","visual_centrifugal","ascending","endocrine","motor"],
+    super_class: [[0,77873],[1,612],[2,32381],[3,16938],[4,1305],[5,7684],[6,522],[7,1750],[8,80],[9,110]],
+    connections_rows: 246962, connections_checksum: "8972974146954334079",
+    connections_synapse_sum: 11799971,
+    hub: { neuron_idx: 91297, root_id: "720575940628908500", out_partners: 853, out_synapses: 25724 },
+  },
+};
+
+function status(msg) { $("status").textContent = msg; }
+function pctDecode(s) {
+  const out = [];
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "%" && i + 2 < s.length) { out.push(parseInt(s.slice(i + 1, i + 3), 16)); i += 2; }
+    else out.push(s.charCodeAt(i));
+  }
+  return new TextDecoder().decode(new Uint8Array(out));
+}
+function parseMagnet(link) {
+  const q = link.trim().replace(/^magnet:\?/, "");
+  const p = {};
+  for (const pair of q.split("&")) {
+    const i = pair.indexOf("=");
+    if (i < 0) continue;
+    p[pair.slice(0, i)] = pctDecode(pair.slice(i + 1));
+  }
+  if (!p.xt || !p.xt.startsWith("urn:blake3:")) throw new Error("link has no xt=urn:blake3: parameter");
+  return { hash: p.xt.slice("urn:blake3:".length), dn: p.dn || "", epoch: p.epoch || "?",
+           rows: p.rows || "?", bytes: p.bytes || "?", ticket: p.ticket || null };
+}
+
+// ---------------- check table -------------------------------------------------
+function resetChecks() { $("checks").innerHTML = ""; }
+function addCheck(label, got, exp, ok) {
+  const tr = document.createElement("tr");
+  const res = ok === null ? "—" : (ok ? '<span class="pass">PASS</span>' : '<span class="fail">FAIL</span>');
+  tr.innerHTML = `<td></td><td class="num"></td><td class="num"></td><td></td>`;
+  tr.children[0].textContent = label;
+  tr.children[1].textContent = got;
+  tr.children[2].textContent = exp;
+  tr.children[3].innerHTML = res;
+  $("checks").appendChild(tr);
+  return ok;
+}
+
+// ---------------- IndexedDB tile/snapshot cache (keyed by xt) --------------
+function idbOpen() {
+  return new Promise((res, rej) => {
+    const rq = indexedDB.open("rulite-magnet", 1);
+    rq.onupgradeneeded = () => rq.result.createObjectStore("snapshots");
+    rq.onsuccess = () => res(rq.result);
+    rq.onerror = () => rej(rq.error);
+  });
+}
+async function cacheGet(xt) {
+  try {
+    const db = await idbOpen();
+    return await new Promise((res, rej) => {
+      const rq = db.transaction("snapshots").objectStore("snapshots").get(xt);
+      rq.onsuccess = () => res(rq.result || null);
+      rq.onerror = () => rej(rq.error);
+    });
+  } catch { return null; }
+}
+async function cachePut(xt, record) {
+  try {
+    const db = await idbOpen();
+    await new Promise((res, rej) => {
+      const rq = db.transaction("snapshots", "readwrite").objectStore("snapshots").put(record, xt);
+      rq.onsuccess = () => res();
+      rq.onerror = () => rej(rq.error);
+    });
+  } catch { /* cache is best-effort */ }
+}
+async function cacheClear() {
+  try {
+    const db = await idbOpen();
+    await new Promise((res, rej) => {
+      const rq = db.transaction("snapshots", "readwrite").objectStore("snapshots").clear();
+      rq.onsuccess = () => res();
+      rq.onerror = () => rej(rq.error);
+    });
+  } catch { /* ignore */ }
+}
+
+// ---------------- snapshot parsing (rulite-store raw f64 columns) ----------
+// Raw column file: u64 LE row count + rows * f64 LE. (enc flag 0 in MANIFEST.)
+function parseRawColumn(u8) {
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const rows = Number(dv.getBigUint64(0, true));
+  if (u8.byteLength !== 8 + rows * 8) throw new Error(`column file size ${u8.byteLength} != 8 + ${rows}*8`);
+  const out = new Float64Array(rows);
+  for (let i = 0; i < rows; i++) out[i] = dv.getFloat64(8 + i * 8, true);
+  return out;
+}
+// Store table checksum: FNV-1a 64 over, per column in order, each value's
+// f64 bits as LE bytes (crates/store/src/lib.rs `Table::checksum`).
+function tableChecksum(columns) {
+  let h = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n, mask = (1n << 64n) - 1n;
+  const dv = new DataView(new ArrayBuffer(8));
+  for (const col of columns) {
+    for (let i = 0; i < col.length; i++) {
+      dv.setFloat64(0, col[i], true);
+      for (let b = 0; b < 8; b++) { h ^= BigInt(dv.getUint8(b)); h = (h * prime) & mask; }
+    }
+  }
+  return h.toString();
+}
+// Parse the store MANIFEST into { tid -> { ci -> {file, enc} } }.
+function parseStoreTables(storeManifestText) {
+  const tables = {};
+  for (const line of storeManifestText.split("\n")) {
+    const p = line.split(/\s+/);
+    if (p[0] === "col") {
+      const tid = Number(p[1]);
+      (tables[tid] ||= {})[Number(p[2])] = { file: p[4], enc: Number(p[8]) };
+    }
+  }
+  const out = {};
+  for (const [tid, cols] of Object.entries(tables)) {
+    out[tid] = Object.keys(cols).map(Number).sort((a, b) => a - b)
+      .map(ci => ({ ci, file: cols[ci].file, enc: cols[ci].enc }));
+  }
+  return out;
+}
+
+// ---------------- seed sources (primary + untrusted mirror) ----------------
+// Every byte from any source is BLAKE3-verified (manifest vs the link's xt,
+// then every tile), so sources after the first are pure availability
+// fallbacks — a mirror can serve the exact right bytes or fail, never
+// substitute different data. Each dataset has its own seed directory.
+function seedSources(seedDir) {
+  return [
+    { name: "GitHub Pages (this site)", base: "./" + seedDir },
+    { name: "jsDelivr mirror (GitHub main)", base: "https://cdn.jsdelivr.net/gh/AIKitLLC/rul-sqlite@main/docs/magnet/" + seedDir },
+  ];
+}
+let servedBy = null; // name of the source that served the most recent file
+async function fetchSeed(sources, rel) {
+  let lastErr = null;
+  for (const s of sources) {
+    try {
+      const r = await fetch(s.base + rel);
+      if (!r.ok) { lastErr = new Error(`${s.name}: HTTP ${r.status}`); continue; }
+      servedBy = s.name;
+      return new Uint8Array(await r.arrayBuffer());
+    } catch (e) { lastErr = e; }
+  }
+  throw new Error(`all seed sources failed for ${rel} (last: ${lastErr && lastErr.message})`);
+}
+
+// ---------------- main flow -------------------------------------------------
+let engineReady = null;
+async function loadSnapshot() {
+  const btn = $("btn-load");
+  btn.disabled = true;
+  $("verdict").textContent = "—";
+  resetChecks();
+  const t0 = performance.now();
+  try {
+    const mag = parseMagnet($("magnet").value);
+    $("meta").textContent =
+      `link: xt=${mag.hash}\n      dn=${mag.dn} epoch=${mag.epoch} rows=${mag.rows} bytes=${mag.bytes}\n` +
+      `      ticket: ${mag.ticket ? "present — IGNORED in web mode (Iroh transport only)" : "absent (fine for web mode)"}`;
+    const ref = REFERENCE[mag.hash] || null;
+    const dataset = datasetByXt[mag.hash] || DATASETS.events;
+    const sources = seedSources(dataset.seedDir);
+
+    // 1) snapshot bytes: local cache first, else HTTPS seed peer.
+    let record = await cacheGet(mag.hash);
+    let fromCache = !!record;
+    let manifest = null;
+    if (!record) {
+      status("fetching manifest from seed sources (Pages, then jsDelivr mirror)…");
+      const mbytes = await fetchSeed(sources, "manifest.json");
+      status(`manifest served by: ${servedBy}. verifying its BLAKE3 against the link's xt…`);
+
+      // 2) verify manifest hash BEFORE trusting its contents.
+      const mhash = await blake3hex(mbytes);
+      const mok = mhash === mag.hash;
+      addCheck("Manifest BLAKE3 == link xt", mhash.slice(0, 16) + "…", mag.hash.slice(0, 16) + "…", mok);
+      if (!mok) throw new Error(`manifest BLAKE3 ${mhash} != link xt ${mag.hash} — refusing to trust it`);
+      manifest = JSON.parse(new TextDecoder().decode(mbytes));
+      if (manifest.format !== "rulite-magnet/1") throw new Error(`unknown format ${manifest.format}`);
+
+      // 3) tiles: fetch by hash, verify EVERY tile, reassemble files.
+      const totalTiles = manifest.files.reduce((n, f) => n + f.tiles.length, 0);
+      const grid = $("tiles"); grid.innerHTML = "";
+      const cells = [];
+      for (let i = 0; i < totalTiles; i++) {
+        const d = document.createElement("div"); d.className = "tile"; d.textContent = i + 1;
+        grid.appendChild(d); cells.push(d);
+      }
+      let ti = 0, verifiedBytes = 0;
+      const files = {}; // name -> Uint8Array, MANIFEST written last (store publish order)
+      const ordered = [...manifest.files.filter(f => f.name !== "MANIFEST"),
+                         ...manifest.files.filter(f => f.name === "MANIFEST")];
+      for (const f of ordered) {
+        const parts = [];
+        for (const t of f.tiles) {
+          const tb = await fetchSeed(sources, `tiles/${t.hash}`);
+          const th = await blake3hex(tb);
+          if (th !== t.hash || tb.length !== t.size) {
+            cells[ti].className = "tile bad";
+            throw new Error(`tile ${ti + 1} verification FAILED (hash ${th.slice(0, 12)}…, ${tb.length} B)`);
+          }
+          cells[ti].className = "tile done";
+          ti++; verifiedBytes += tb.length;
+          status(`tiles verified: ${ti}/${totalTiles} — ${f.name} (${verifiedBytes.toLocaleString()} B so far, via ${servedBy})`);
+          parts.push(tb);
+        }
+        const data = new Uint8Array(f.size);
+        let off = 0; for (const p of parts) { data.set(p, off); off += p.length; }
+        const fh = await blake3hex(data);
+        if (fh !== f.blake3) throw new Error(`file ${f.name} BLAKE3 mismatch after reassembly`);
+        files[f.name] = data;
+      }
+      addCheck("All tiles BLAKE3-verified", `${totalTiles} tiles, all verified`,
+               ref ? `${ref.tiles} tiles` : "no reference", ref ? totalTiles === ref.tiles : null);
+      record = { manifest: mbytes, files };
+      await cachePut(mag.hash, record);
+      status(`snapshot reassembled & cached locally (${manifest.total_bytes.toLocaleString()} B, epoch ${manifest.snapshot_epoch}, seed source: ${servedBy}). running queries…`);
+    } else {
+      manifest = JSON.parse(new TextDecoder().decode(record.manifest));
+      addCheck("Manifest BLAKE3 == link xt", mag.hash.slice(0, 16) + "… (cached)", mag.hash.slice(0, 16) + "…", true);
+      addCheck("All tiles BLAKE3-verified", "verified at first load, served from IndexedDB", ref ? `${ref.tiles} tiles` : "no reference", null);
+      status("loaded from local cache (IndexedDB, keyed by xt hash) — no downloads. running queries…");
+    }
+
+    // 4) parse the store MANIFEST + raw columns, grouped by table id.
+    const storeManifest = new TextDecoder().decode(record.files["MANIFEST"]);
+    const tables = parseStoreTables(storeManifest); // tid -> [{ci, file, enc}]
+    const tableCols = {}; // tid -> [Float64Array] in column order
+    for (const [tid, cols] of Object.entries(tables)) {
+      tableCols[tid] = cols.map(({ ci, file, enc }) => {
+        if (enc !== 0) throw new Error(`table ${tid} column ${ci} uses enc=${enc} (compressed) — web player v1 reads raw (enc 0) columns only`);
+        return parseRawColumn(record.files[file]);
+      });
+    }
+
+    if (!engineReady) { engineReady = init(); }
+    await engineReady;
+    const engine = new Engine();
+    let exact = null;
+
+    if (ref && ref.kind === "flywire") {
+      // ---- FlyWire: two tables -------------------------------------------
+      const ckN = tableChecksum(tableCols[1]);
+      addCheck("Neurons table checksum (FNV-1a)", ckN, ref.neurons_checksum, ckN === ref.neurons_checksum);
+      const ckC = tableChecksum(tableCols[2]);
+      addCheck("Connections table checksum (FNV-1a)", ckC, ref.connections_checksum, ckC === ref.connections_checksum);
+      engine.create_table("neurons");
+      for (const c of tableCols[1]) engine.add_column("neurons", c);
+      engine.create_table("connections");
+      for (const c of tableCols[2]) engine.add_column("connections", c);
+      const nRows = engine.row_count("neurons");
+      addCheck("Neurons — COUNT(*)", nRows.toLocaleString(), ref.neurons_rows.toLocaleString(), nRows === ref.neurons_rows);
+      const gb = engine.group_by("neurons", 4, 0);
+      const sc = [];
+      for (let i = 0; i < gb.keys.length; i++) if (Number.isFinite(gb.keys[i])) sc.push([gb.keys[i], gb.counts[i]]);
+      const scOk = JSON.stringify(sc) === JSON.stringify(ref.super_class);
+      addCheck("Neurons — GROUP BY super_class", `${sc.length} classes`, `${ref.super_class.length} classes`, scOk);
+      const [cc, cs] = engine.count_sum("connections", 2);
+      addCheck("Connections — COUNT(*)", cc.toLocaleString(), ref.connections_rows.toLocaleString(), cc === ref.connections_rows);
+      addCheck("Connections — SUM(synapses)", cs.toLocaleString(), ref.connections_synapse_sum.toLocaleString(), cs === ref.connections_synapse_sum);
+      const gc = engine.group_by("connections", 0, 2);
+      let hub = -1, hubSum = -1, hubCount = 0;
+      for (let i = 0; i < gc.keys.length; i++) if (gc.sums[i] > hubSum) { hubSum = gc.sums[i]; hub = gc.keys[i]; hubCount = gc.counts[i]; }
+      const hubOk = hub === ref.hub.neuron_idx && hubSum === ref.hub.out_synapses && hubCount === ref.hub.out_partners;
+      addCheck("Hub neuron (max out-synapses)",
+        `idx ${hub.toLocaleString()}: ${hubCount.toLocaleString()} partners, ${hubSum.toLocaleString()} synapses`,
+        `idx ${ref.hub.neuron_idx.toLocaleString()}: ${ref.hub.out_partners.toLocaleString()} partners, ${ref.hub.out_synapses.toLocaleString()} synapses`,
+        hubOk);
+      $("detail").textContent =
+        "Neurons by super-class:\n" +
+        sc.map(([k, c]) => `${ref.super_class_names[k] || k}: ${c.toLocaleString()}`).join("\n") +
+        `\n\nHub neuron: idx ${hub} = root_id ${ref.hub.root_id} (optic) — ${hubCount.toLocaleString()} partners, ${hubSum.toLocaleString()} synapses in the ≥25-synapse backbone.`;
+      exact = scOk && hubOk && nRows === ref.neurons_rows && cc === ref.connections_rows &&
+              cs === ref.connections_synapse_sum && ckN === ref.neurons_checksum && ckC === ref.connections_checksum;
+    } else {
+      // ---- events demo / unknown link: table 1, original flow ------------
+      const columns = tableCols[1] || [];
+      const ck = tableChecksum(columns);
+      if (ref) addCheck("Table checksum (FNV-1a over column values)", ck, ref.checksum, ck === ref.checksum);
+      else addCheck("Table checksum (FNV-1a over column values)", ck, "no reference", null);
+      engine.create_table("events");
+      for (const c of columns) engine.add_column("events", c);
+      const [q1count, q1sum] = engine.count_sum("events", 2);
+      const g = engine.group_by("events", 1, 2);
+      const q5 = [];
+      for (let i = 0; i < g.keys.length; i++) {
+        if (!Number.isFinite(g.keys[i])) continue;
+        q5.push([g.keys[i], g.counts[i], g.sums[i]]);
+      }
+      $("detail").textContent = "Q5 groups (key: count, sum):\n" +
+        q5.map(([k, c, s]) => `${k}: ${c.toLocaleString()}, ${s.toLocaleString()}`).join("\n");
+      if (ref) {
+        const q5ok = q5.length === ref.q5.length &&
+          q5.every((r, i) => r[0] === ref.q5[i][0] && r[1] === ref.q5[i][1] && r[2] === ref.q5[i][2]);
+        addCheck("Q1 — COUNT(*)", q1count.toLocaleString(), ref.q1_count.toLocaleString(), q1count === ref.q1_count);
+        addCheck("Q1 — SUM(amount)", q1sum.toLocaleString(), ref.q1_sum.toLocaleString(), q1sum === ref.q1_sum);
+        addCheck("Q5 — GROUP BY category (groups, counts, sums)", `${q5.length} groups`, `${ref.q5.length} groups`, q5ok);
+        exact = q1count === ref.q1_count && q1sum === ref.q1_sum && q5ok && ck === ref.checksum;
+      } else {
+        addCheck("Q1 — COUNT(*)", q1count.toLocaleString(), "no reference", null);
+        addCheck("Q1 — SUM(col 2)", q1sum.toLocaleString(), "no reference", null);
+        addCheck("Q5 — GROUP BY col 1", `${q5.length} groups`, "no reference", null);
+      }
+    }
+
+    if (ref) {
+      $("verdict").innerHTML = exact
+        ? '<span class="pass">VERDICT: EXACT-EQUAL</span> — hash-verified snapshot, checksums &amp; queries match the source'
+        : '<span class="fail">VERDICT: MISMATCH</span> — see per-check results above';
+    } else {
+      $("verdict").innerHTML = '<span style="color:var(--warn)">Hash chain verified</span> — no reference values for this snapshot hash';
+    }
+    const elapsed = Math.round(performance.now() - t0);
+    status(`done in ${elapsed.toLocaleString()} ms${fromCache ? " (from local cache)" : ` (seed source: ${servedBy})`}. epoch and rows are in the manifest; queries ran in the WASM engine on this machine.`);
+  } catch (e) {
+    status("ERROR: " + e.message);
+    $("verdict").innerHTML = '<span class="fail">LOAD FAILED</span> — ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ---------------- dataset picker ---------------------------------------------
+function selectDataset(key) {
+  const d = DATASETS[key];
+  $("magnet").value = d.link;
+  $("magnet-desc").innerHTML = d.desc;
+  $("ds-events").classList.toggle("active", key === "events");
+  $("ds-flywire").classList.toggle("active", key === "flywire");
+}
+$("ds-events").addEventListener("click", () => selectDataset("events"));
+$("ds-flywire").addEventListener("click", () => selectDataset("flywire"));
+$("btn-flywire").addEventListener("click", () => { selectDataset("flywire"); loadSnapshot(); });
+$("btn-load").addEventListener("click", loadSnapshot);
+$("btn-clear-cache").addEventListener("click", async () => { await cacheClear(); status("local cache cleared."); });
+
+// ---------------- copy buttons (Embed / Share section) -----------------------
+async function copyText(text, btn) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Clipboard API unavailable (non-secure context): textarea fallback.
+    const ta = document.createElement("textarea");
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    document.execCommand("copy"); ta.remove();
+  }
+  const label = btn.textContent;
+  btn.textContent = "Copied ✓"; btn.classList.add("copied");
+  setTimeout(() => { btn.textContent = label; btn.classList.remove("copied"); }, 1500);
+}
+for (const btn of document.querySelectorAll("[data-copy]")) {
+  btn.addEventListener("click", () => copyText($(btn.dataset.copy).textContent, btn));
+}
+
+// ---------------- deep links: ?dataset=…&magnet=… ---------------------------
+// ?dataset=flywire|events selects the dataset and auto-loads it.
+// ?magnet=<url-encoded magnet link> prefills the magnet box (and selects the
+// matching dataset when no dataset param is given). Anything unknown or
+// malformed is shown in the note above and falls back to the events demo —
+// resolveDeepLink() never throws, so a bad link can never break the page.
+const deep = resolveDeepLink(window.location.search);
+if (deep.warnings.length) {
+  const note = $("deeplink-note");
+  note.textContent = deep.warnings.join(" ");
+  note.style.display = "block";
+}
+selectDataset(deep.dataset);
+if (deep.magnet) {
+  $("magnet").value = deep.magnet;
+  if (magnetXt(deep.magnet) !== DATASETS[deep.dataset].xt) {
+    $("magnet-desc").textContent = "custom magnet link from the page URL (?magnet=) — press “Load snapshot” to open it";
+  }
+}
+if (deep.autoload) loadSnapshot();
+</script>
+</body>
+</html>

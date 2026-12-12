@@ -34,7 +34,7 @@ fn main() {
         let n = g
             .edges
             .iter()
-            .filter(|e| g.edge_kind_dict[e.kind as usize] == kind)
+            .filter(|e| g.edge_kind_dict.value(e.kind) == Some(kind))
             .count();
         println!("  {kind:<9} {n}");
     }

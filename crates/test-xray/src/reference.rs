@@ -13,8 +13,11 @@ use crate::{Event, Trace};
 use std::collections::HashMap;
 
 fn events_of<'a>(trace: &'a Trace, run_id: &str, test_id: &str) -> Vec<&'a Event> {
-    let mut evs: Vec<&Event> =
-        trace.events.iter().filter(|e| e.run_id == run_id && e.test_id == test_id).collect();
+    let mut evs: Vec<&Event> = trace
+        .events
+        .iter()
+        .filter(|e| e.run_id == run_id && e.test_id == test_id)
+        .collect();
     evs.sort_by_key(|e| e.logical_seq);
     evs
 }
@@ -45,7 +48,12 @@ fn same_event(a: &Event, b: &Event) -> bool {
 
 /// Naive first-divergence: collect both runs' events into vectors,
 /// sort, zip, compare field by field.
-pub fn reference_first_divergence(trace: &Trace, test_id: &str, run_a: &str, run_b: &str) -> Divergence {
+pub fn reference_first_divergence(
+    trace: &Trace,
+    test_id: &str,
+    run_a: &str,
+    run_b: &str,
+) -> Divergence {
     let a = events_of(trace, run_a, test_id);
     let b = events_of(trace, run_b, test_id);
     let n = a.len().min(b.len());
@@ -60,11 +68,26 @@ pub fn reference_first_divergence(trace: &Trace, test_id: &str, run_a: &str, run
         }
     }
     if a.len() == b.len() {
-        Divergence { kind: DivergenceKind::Identical, position: n, a: None, b: None }
+        Divergence {
+            kind: DivergenceKind::Identical,
+            position: n,
+            a: None,
+            b: None,
+        }
     } else if a.len() > b.len() {
-        Divergence { kind: DivergenceKind::LengthMismatch, position: n, a: Some(summary(a[n])), b: None }
+        Divergence {
+            kind: DivergenceKind::LengthMismatch,
+            position: n,
+            a: Some(summary(a[n])),
+            b: None,
+        }
     } else {
-        Divergence { kind: DivergenceKind::LengthMismatch, position: n, a: None, b: Some(summary(b[n])) }
+        Divergence {
+            kind: DivergenceKind::LengthMismatch,
+            position: n,
+            a: None,
+            b: Some(summary(b[n])),
+        }
     }
 }
 
@@ -84,8 +107,19 @@ pub fn reference_flake_stats(trace: &Trace) -> Vec<FlakeStat> {
         .map(|(test_id, (passes, fails))| {
             let runs = passes + fails;
             let flaky = passes > 0 && fails > 0;
-            let flip_rate = if flaky { 2.0 * passes.min(fails) as f64 / runs as f64 } else { 0.0 };
-            FlakeStat { test_id: test_id.to_string(), runs, passes, fails, flaky, flip_rate }
+            let flip_rate = if flaky {
+                2.0 * passes.min(fails) as f64 / runs as f64
+            } else {
+                0.0
+            };
+            FlakeStat {
+                test_id: test_id.to_string(),
+                runs,
+                passes,
+                fails,
+                flaky,
+                flip_rate,
+            }
         })
         .collect();
     out.sort_by(|a, b| a.test_id.cmp(&b.test_id));

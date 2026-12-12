@@ -1,0 +1,345 @@
+//! Persistence bridge — master plan #108, phase P2(b).
+//!
+//! Code graphs are derived snapshots, and since P2 they persist
+//! through `rulite-store` (the L4 store) instead of living only in
+//! memory: six tables, one atomic `append_multi` commit, the
+//! store's manifest + atomic-rename publish and its kill-9
+//! recovery discipline — the bridge adds no write path of its own.
+//!
+//! Layout (table ids are fixed):
+//! - `cg_nodes` (1): kind/name/path as f64 dictionary codes +
+//!   the embedding as a `Vector(128)` column.
+//! - `cg_edges` (2): src/kind/dst as f64.
+//! - `cg_dict_kind` (3), `cg_dict_name` (4), `cg_dict_path` (5),
+//!   `cg_dict_edge_kind` (6): one Text column each, rows = the
+//!   dictionary values in code order, so a reload rebuilds the
+//!   dictionaries with identical codes and the reloaded graph is
+//!   structurally equal (`PartialEq`) to the saved one — not just
+//!   report-equal.
+//!
+//! v1 contract: one graph per store. `save_graph` refuses a store
+//! whose `cg_nodes` table already holds rows.
+
+use rulite_columns::{Dictionary, VectorColumn};
+use rulite_store::{ColKind, Column, ColumnBatch, ColumnDef, Store, StoreError};
+
+use crate::{CodeGraph, Edge, Node, EMBED_DIM};
+
+pub const T_NODES: u64 = 1;
+pub const T_EDGES: u64 = 2;
+pub const T_DICT_KIND: u64 = 3;
+pub const T_DICT_NAME: u64 = 4;
+pub const T_DICT_PATH: u64 = 5;
+pub const T_DICT_EDGE_KIND: u64 = 6;
+
+fn f64_col(name: &str) -> ColumnDef {
+    ColumnDef {
+        name: name.to_string(),
+        kind: ColKind::F64,
+    }
+}
+
+fn text_col(name: &str) -> ColumnDef {
+    ColumnDef {
+        name: name.to_string(),
+        kind: ColKind::Text,
+    }
+}
+
+fn dict_batch(d: &Dictionary) -> ColumnBatch {
+    ColumnBatch::Text(d.values().to_vec())
+}
+
+fn codes(nodes: &[Node], pick: impl Fn(&Node) -> u32) -> Vec<f64> {
+    nodes.iter().map(|n| pick(n) as f64).collect()
+}
+
+/// Save `g` into `store` in ONE atomic commit (all six tables land
+/// in the same epoch or none do). Returns the commit epoch.
+pub fn save_graph(store: &Store, g: &CodeGraph) -> Result<u64, StoreError> {
+    let ids = store.table_ids();
+    if !ids.contains(&T_NODES) {
+        store.create_table(
+            T_NODES,
+            "cg_nodes",
+            vec![
+                f64_col("kind"),
+                f64_col("name"),
+                f64_col("path"),
+                ColumnDef {
+                    name: "embedding".to_string(),
+                    kind: ColKind::Vector(EMBED_DIM as u32),
+                },
+            ],
+            vec![],
+        )?;
+        store.create_table(
+            T_EDGES,
+            "cg_edges",
+            vec![f64_col("src"), f64_col("kind"), f64_col("dst")],
+            vec![],
+        )?;
+        for (id, name) in [
+            (T_DICT_KIND, "cg_dict_kind"),
+            (T_DICT_NAME, "cg_dict_name"),
+            (T_DICT_PATH, "cg_dict_path"),
+            (T_DICT_EDGE_KIND, "cg_dict_edge_kind"),
+        ] {
+            store.create_table(id, name, vec![text_col("value")], vec![])?;
+        }
+    } else if store.reader().rows(T_NODES).unwrap_or(0) > 0 {
+        return Err(StoreError::Schema(
+            "store already holds a code graph (v1: one graph per store)".to_string(),
+        ));
+    }
+
+    let flat: Vec<f32> = g.embeddings.as_slice().to_vec();
+    store.append_multi(vec![
+        (
+            T_NODES,
+            vec![
+                ColumnBatch::F64(codes(&g.nodes, |n| n.kind)),
+                ColumnBatch::F64(codes(&g.nodes, |n| n.name)),
+                ColumnBatch::F64(codes(&g.nodes, |n| n.path)),
+                ColumnBatch::Vector(flat),
+            ],
+        ),
+        (
+            T_EDGES,
+            vec![
+                ColumnBatch::F64(g.edges.iter().map(|e| e.src as f64).collect()),
+                ColumnBatch::F64(g.edges.iter().map(|e| e.kind as f64).collect()),
+                ColumnBatch::F64(g.edges.iter().map(|e| e.dst as f64).collect()),
+            ],
+        ),
+        (T_DICT_KIND, vec![dict_batch(&g.kind_dict)]),
+        (T_DICT_NAME, vec![dict_batch(&g.name_dict)]),
+        (T_DICT_PATH, vec![dict_batch(&g.path_dict)]),
+        (T_DICT_EDGE_KIND, vec![dict_batch(&g.edge_kind_dict)]),
+    ])
+}
+
+fn load_dict(store: &Store, id: u64) -> Result<Dictionary, StoreError> {
+    let r = store.reader();
+    let t = r
+        .table(id)
+        .ok_or_else(|| StoreError::Schema(format!("missing dictionary table {id}")))?;
+    let mut d = Dictionary::new();
+    match &t.columns[0] {
+        Column::Text(tc) => {
+            for s in tc.decode_all() {
+                d.intern(&s);
+            }
+        }
+        _ => return Err(StoreError::Schema(format!("table {id} is not Text"))),
+    }
+    Ok(d)
+}
+
+fn f64s(t: &rulite_store::TableData, col: usize) -> Vec<f64> {
+    t.columns[col].as_f64().to_vec()
+}
+
+/// Load the graph saved by [`save_graph`], or `Ok(None)` if the
+/// store holds no code graph. The reconstruction rebuilds the
+/// materialised adjacency exactly as ingest does (edges are stored
+/// in the graph's canonical sorted order).
+pub fn load_graph(store: &Store) -> Result<Option<CodeGraph>, StoreError> {
+    let r = store.reader();
+    let Some(nodes_t) = r.table(T_NODES) else {
+        return Ok(None);
+    };
+    if nodes_t.rows() == 0 {
+        return Ok(None);
+    }
+    let edges_t = r
+        .table(T_EDGES)
+        .ok_or_else(|| StoreError::Schema("cg_nodes present but cg_edges missing".to_string()))?;
+
+    let kind_dict = load_dict(store, T_DICT_KIND)?;
+    let name_dict = load_dict(store, T_DICT_NAME)?;
+    let path_dict = load_dict(store, T_DICT_PATH)?;
+    let edge_kind_dict = load_dict(store, T_DICT_EDGE_KIND)?;
+
+    let kinds = f64s(&nodes_t, 0);
+    let names = f64s(&nodes_t, 1);
+    let paths = f64s(&nodes_t, 2);
+    let nodes: Vec<Node> = (0..nodes_t.rows())
+        .map(|i| Node {
+            kind: kinds[i] as u32,
+            name: names[i] as u32,
+            path: paths[i] as u32,
+        })
+        .collect();
+    let embeddings: VectorColumn = match &nodes_t.columns[3] {
+        Column::Vector(v) => v.clone(),
+        _ => {
+            return Err(StoreError::Schema(
+                "cg_nodes.embedding is not a Vector column".to_string(),
+            ))
+        }
+    };
+
+    let srcs = f64s(&edges_t, 0);
+    let ekinds = f64s(&edges_t, 1);
+    let dsts = f64s(&edges_t, 2);
+    let edges: Vec<Edge> = (0..edges_t.rows())
+        .map(|i| Edge {
+            src: srcs[i] as u32,
+            kind: ekinds[i] as u32,
+            dst: dsts[i] as u32,
+        })
+        .collect();
+
+    let mut out_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nodes.len()];
+    let mut in_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nodes.len()];
+    for e in &edges {
+        out_adj[e.src as usize].push((e.kind, e.dst));
+        in_adj[e.dst as usize].push((e.kind, e.src));
+    }
+
+    Ok(Some(CodeGraph {
+        kind_dict,
+        name_dict,
+        path_dict,
+        edge_kind_dict,
+        nodes,
+        edges,
+        embeddings,
+        out_adj,
+        in_adj,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest_dir;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rulite-cg-store-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A deterministic source tree with cross-file calls, types
+    /// and a trait — big enough for the dictionaries to matter.
+    fn gen_tree(root: &std::path::Path, files: usize) {
+        for f in 0..files {
+            let dir = root.join(format!("crates/m{f:02}/src"));
+            fs::create_dir_all(&dir).unwrap();
+            let next = (f + 1) % files;
+            fs::write(
+                dir.join("lib.rs"),
+                format!(
+                    "\npub trait Shape{f} {{\n    fn area(&self) -> i64;\n}}\n\npub struct Widget{f};\n\npub fn build{f}() -> i64 {{\n    helper{f}() + compute{next}()\n}}\n\npub fn helper{f}() -> i64 {{\n    1\n}}\n\npub fn compute{f}() -> i64 {{\n    helper{f}()\n}}\n"
+                ),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn save_load_roundtrip_structural_and_report_equality() {
+        let src = tmp("src");
+        gen_tree(&src, 12);
+        let g = ingest_dir(&src).unwrap();
+        assert!(g.node_count() > 50);
+
+        let dir = tmp("store");
+        let store = Store::open(&dir).unwrap();
+        let epoch = save_graph(&store, &g).unwrap();
+        assert!(epoch > 0);
+        drop(store);
+
+        // Reload through a FRESH Store::open (the persistence is
+        // on disk, not in the handle).
+        let store = Store::open(&dir).unwrap();
+        let loaded = load_graph(&store).unwrap().expect("graph present");
+        assert_eq!(loaded, g, "reloaded graph must be structurally equal");
+        // Reports byte-identical after reload, both paths.
+        assert_eq!(
+            crate::build_report(&loaded).to_json(),
+            crate::build_report(&g).to_json()
+        );
+        let mut h1 = crate::rul_host::RulHost::new();
+        let mut h2 = crate::rul_host::RulHost::new();
+        assert_eq!(
+            crate::rul_host::report_json_rul(&mut h1, &loaded).unwrap(),
+            crate::rul_host::report_json_rul(&mut h2, &g).unwrap()
+        );
+        // Second save into the same store is refused (v1 contract).
+        assert!(save_graph(&store, &g).is_err());
+        // Empty store loads as None.
+        let empty = Store::open(&tmp("empty")).unwrap();
+        assert!(load_graph(&empty).unwrap().is_none());
+    }
+
+    /// Child-process writer for the kill-9 test: ingests the
+    /// generated tree and saves it into per-iteration sub-stores,
+    /// forever. The parent kills it at random points; every
+    /// sub-store it touched must open cleanly and hold either no
+    /// graph or the complete graph — never a torn one.
+    #[test]
+    fn crash_child_writer() {
+        let Ok(base) = std::env::var("RULITE_CG_CRASH_DIR") else {
+            return; // not running as the crash child
+        };
+        let base = PathBuf::from(base);
+        let src = base.join("src");
+        let g = ingest_dir(&src).unwrap();
+        for i in 0..10_000u32 {
+            let dir = base.join(format!("store{i}"));
+            let store = Store::open(&dir).unwrap();
+            save_graph(&store, &g).unwrap();
+            // marker AFTER a fully published save
+            fs::write(base.join(format!("done{i}")), b"").unwrap();
+        }
+    }
+
+    #[test]
+    fn kill9_mid_save_never_torn() {
+        let base = tmp("crash");
+        let src = base.join("src");
+        gen_tree(&src, 40);
+        let want = ingest_dir(&src).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..8 {
+            let mut child = std::process::Command::new(&exe)
+                .args(["crash_child_writer", "--exact", "--nocapture"])
+                .env("RULITE_CG_CRASH_DIR", &base)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5 + rnd() % 120));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            // Every sub-store the child touched must open, and any
+            // graph in it must be the complete graph.
+            for i in 0..10_000u32 {
+                let dir = base.join(format!("store{i}"));
+                if !dir.exists() {
+                    break;
+                }
+                let store = Store::open(&dir).unwrap_or_else(|e| {
+                    panic!("round {round} store{i}: must open after kill -9: {e}")
+                });
+                if let Some(g) = load_graph(&store).unwrap() {
+                    assert_eq!(g, want, "round {round} store{i}: torn graph");
+                }
+            }
+        }
+    }
+}

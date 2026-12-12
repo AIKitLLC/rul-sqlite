@@ -65,6 +65,8 @@
   .kpis{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0}
   .kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 16px}
   .kpi b{font-size:20px;display:block}.kpi span{color:var(--mut);font-size:12.5px}
+  .scroll{overflow-x:auto}.scroll td,.scroll th{white-space:nowrap}
+  #wasm-version{overflow-wrap:anywhere}
 </style>
 </head>
 <body>
@@ -80,19 +82,10 @@
   the same frames — frames stay the canonical interface.</p>
 
   <div class="claim">
-    “On in-memory, single-table numeric scan and aggregation workloads over 1M rows,
-    rul-sqlite answers pre-compiled frame queries <b>~150× (full-scan COUNT+SUM) to ~347×
-    (GROUP BY) faster than SQLite 3.46</b> and <b>~2.4–4.1× faster than DuckDB 2.0.1's best
-    configuration</b> on the scan/aggregate shapes (Q1/Q2/Q5) on the same machine — with
-    exact-equality correctness checks on every query.”
-    <small>Numbers: bench+compare Phase 6 run, 2026-12-19 (run executed 2026-12-09; re-measured after every
-    feature — see the benchmark protocol in the repo). Evidence:
-    <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/bench_compare_2026-12-19.md">docs/bench_compare_2026-12-19.md</a>.</small>
-    <small>Every qualifier is load-bearing: in-memory · single-table · numeric · scan/aggregation ·
-    1M rows · pre-compiled frames (not SQL) · versioned baselines · same machine · correctness-gated.
-    Unscoped versions of this claim would be misleading — see the caveats under each table.
-    The discipline behind these numbers, on one page:
-    <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/benchmarks_honestly.md">benchmarks, honestly</a>.</small>
+    <b>One million rows. Five queries. Check the results yourself.</b>
+    <small><a href="#benchmarks">Compare native engines</a> or
+    <a href="#wasm-live">run WebAssembly on this device</a>. The input and query keys
+    are deterministic. Timings depend on the machine and load.</small>
   </div>
 
   <div class="links">
@@ -100,20 +93,16 @@
     <a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/docs">Docs &amp; raw benchmark files</a>
     <a href="https://github.com/AIKitLLC/rul">AIKitLLC/rul (fork of rul-lang/rul)</a>
     <a href="#demo">▼ Live WASM demo</a>
+    <a href="./magnet/">🧲 Magnet player — open a rulite snapshot from a magnet link</a>
   </div>
 </header>
 
 <!-- ============================ LIVE DEMO ============================ -->
-<h2 id="demo">Live demo — the real engine, in your browser, persisted in web storage</h2>
-<p>This is not a mock-up. The panel below loads the production <code>rul-sqlite-wasm</code>
-module (406,649 B raw / 129,820 B gzip, <code>+simd128</code>), generates the exact
-deterministic benchmark dataset (splitmix64, seed <code>0xA17_5EED_0000_0001</code>;
-columns <code>id</code>, <code>category</code> 0–15, <code>amount</code> 1–10000), and runs
-the benchmark's five query shapes through the WASM frame API. You can save the three column
-buffers into <b>IndexedDB</b>, reload this page, and load them back <i>without regenerating</i> —
-the status line reports the stored bytes and save time as proof. Timings are
-<code>performance.now()</code>, median of 5 runs after 1 warmup, measured on <i>your</i>
-machine — expect them to differ from the server-VM numbers in the tables below.</p>
+<h2 id="demo">Interactive queries · WebAssembly in this browser</h2>
+<p>Each WASM button runs the compiled engine locally. The two plain JS buttons time JavaScript.
+The interactive demo reports the median of five calls after one warmup. Choose a generated
+dataset or reload the column buffers from IndexedDB. The <a href="#wasm-live">full benchmark</a>
+below always uses a separate one-million-row dataset.</p>
 
 <div class="panel">
   <div>
@@ -160,6 +149,7 @@ machine — expect them to differ from the server-VM numbers in the tables below
       <button data-q="q5" disabled>Run Q5</button>
       <button data-q="q5js" disabled>Run Q5 in plain JS</button>
       <div class="res" id="r-q5">—</div>
+      <div class="res" id="r-q5js"></div>
       <div id="q5-chart" style="margin-top:8px"></div>
     </div>
     <div class="qcard">
@@ -176,321 +166,56 @@ machine — expect them to differ from the server-VM numbers in the tables below
 </div>
 
 <!-- ============================ BENCHMARKS ============================ -->
-<h2>Benchmarks — native engine vs SQLite, DuckDB, Polars</h2>
-<p>Dataset: 1,000,000 rows, <code>events(id PK, category 0–15, amount integer cents 1–10000)</code>.
-SQLite baseline: rusqlite bundled amalgamation, SQLite 3.46.0. rul pinned at
-<code>AIKitLLC/rul @ ca578a4</code>. Method: medians, warmup 3, same process/machine
-(shared VM, AMD EPYC 9D25, ~1.5 shared vCPUs effective). Exact equality vs SQLite was required
-before any timing — all workloads PASS in every run.</p>
+<h2 id="benchmarks">Head-to-head · native engines</h2>
+<p>One million events generated with SplitMix64. Each cell shows the median of 15 measured
+calls after three warmups. Every measured result must match the integer reference, including
+counts and sums for all 16 groups. Hover over a cell for the individual samples.</p>
+<p id="measured" class="status" aria-live="polite">Loading recorded samples…</p>
+<div class="scroll" id="native-table"></div>
+<p class="cap">Q1 counts rows and sums amounts. Q2 applies amount &gt; 9900. Q3 covers IDs
+[500000, 501000). Q4 looks up 15 different keys, one per sample. Q5 groups by category.
+Q3 and Q4 include substantial API overhead. Shorter times are better.</p>
+<p class="cap">rul-sqlite uses prepared reductions, a sorted index and a single-pass group kernel.
+SQLite uses prepared SQL in memory with an integer primary key. DuckDB runs SQL through Python
+in memory and over Parquet. Polars uses lazy Parquet queries. t1 and t4 indicate thread settings.
+Setup, loading and index construction are excluded. The interfaces and physical layouts differ. Concurrent machine load can skew these sequential measurements.</p>
+<div class="links"><a href="./benchmark.json">Raw samples and reference results</a>
+<a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/scripts/bench_compare">Reproduce the run</a>
+<a href="https://github.com/AIKitLLC/rul-sqlite/tree/6a2fa09/docs">Historical reports</a></div>
 
-<h3>Current baseline — bench+compare 2026-12-19 (Phase 6 run, executed 2026-12-09; re-run after every feature)</h3>
-<table>
-<tr><th>Query</th><th class="num">SQLite (best)</th><th class="num">rul-sqlite (best)</th><th class="num">Ratio</th></tr>
-<tr><td>Q1 full-scan COUNT+SUM</td><td class="num">59.85 ms</td><td class="num">399 µs (rul Tier-2)</td><td class="num">~150×</td></tr>
-<tr><td>Q2 filter amount&gt;9900 (~1%) COUNT+SUM</td><td class="num">51.75 ms</td><td class="num">0.831 ms (rul + zone map)</td><td class="num">~62×</td></tr>
-<tr><td>Q3 PK range 1,000 rows</td><td class="num">68 µs (B-tree)</td><td class="num">2 µs (v2 index + rul slice sum)</td><td class="num">~34×</td></tr>
-<tr><td>Q4-diag mixed keys, per lookup (10k random keys)</td><td class="num">16 µs (prepared)</td><td class="num">334 ns (v2 index)</td><td class="num">~48×</td></tr>
-<tr><td>Q5 GROUP BY 16 groups</td><td class="num">427.0 ms</td><td class="num"><b>1.23 ms</b> (single-pass glue)</td><td class="num">~347×</td></tr>
-</table>
-<p class="cap"><b>Phase 6 — F2 vector columns + exact NearestK (PR #30, merged 2026-12-09):</b>
-the exact stage of F2 — a fixed-dimension f32 vector column type (<code>rulite-columns::vector</code>,
-row-major SoA; the dimension is fixed at column creation and mismatched-dimension inserts/loads
-are hard errors) plus the frame shape <code>NearestK { vector_col, query, k, filter? }</code>
-(<code>rulite-index::vector</code>): exact brute-force search over squared-L2 and cosine distances
-(f64 accumulation, deterministic (distance, row-id) tie-break), with filter-then-search composing
-with the predicate/F5-pruning selection paths — distances are computed only over selected rows.
-Acceptance: results <b>identical to an independent reference brute force</b> at 100k × 128 in the
-gated tests (harness Q26; k=1/10/100, both metrics, duplicates and query-equals-stored cases,
-filtered subset) <b>and at the full 1M × 128 estimate scale</b> in <code>vector_bench</code>
-(k=10, both metrics). Measured exact throughput at 1M × 128 (median of 21): L2 <b>9.86
-queries/s</b>, cosine 8.44 q/s, filtered to a 62,500-row selection 89.77 q/s; at 100k × 128,
-225.67 q/s. Persistence shipped: vector columns ride the Phase-4 store (manifest v4,
-<code>.vec</code> files, round-trip bit-exact). The ANN (IVF/HNSW) stage is <b>not built</b> —
-the roadmap builds it only when a measured workload needs it; its recorded bar is recall@10
-≥0.95 at ≥49.3 q/s (5× the measured exact number), and <a href="https://github.com/AIKitLLC/rul-sqlite/issues/9">#9</a>
-stays open for it. Frame path vs the Phase 6 F9 baseline: Q1 −1.2%, Q2 +7.1% (shown to be
-session drift — the unmodified baseline binary measured the same range in the same session;
-see the bench doc's delta note), Q3 unchanged, Q4 −13.0%, Q5 −0.1% — no regression
-attributable to F2.</p>
-<p class="cap"><b>Phase 6 — F9 full-text search (PR #29, merged 2026-12-09):</b>
-a token inverted index over L1 dictionary text in <code>rulite-index::fts</code> — tokenisation is
-Unicode lowercase with maximal alphanumeric runs; posting lists are stored as F1-compressed delta
-series and decoded by prefix-sum at lookup. The frame shape <code>TextMatch { text_col, terms,
-mode: any|all|phrase }</code> returns sorted row ids that feed the existing aggregate path
-(<code>agg_over_indices</code>), so search-then-sum/count composes. Acceptance (release tests):
-on a <b>1M-doc</b> synthetic corpus the posting sets equal the independent reference <b>exactly</b>
-(rare/common/absent and unicode terms; vocabulary size equal), and on a 10k-doc sample phrase,
-ANY and ALL all equal a brute-force scan over the raw text; the composition test checks
-search-then-sum against brute force over the decoded city/status values. Measured at 1M docs
-(512-token vocabulary, ~20 tokens/doc): build <b>3.78 s</b>; index <b>112.3 MB vs 99.0 MB</b> raw
-text (F1 posting payload 28.2 MB; the rest is the flat per-doc token-id sequences phrase mode
-needs); term lookup median <b>1.1 µs</b> at df 242 and 282 µs at df 73,810 (decode-bound).
-Lifecycle v1: build-at-load, in-RAM, over an immutable snapshot — not yet persisted in store
-snapshots (documented follow-up). Frame path vs the Phase 6 F3 baseline: Q1 −5.9%, Q2 +0.4%,
-Q5 +0.5% — no regression.</p>
-<p class="cap"><b>Phase 6 — F3 maintained aggregates (PR #28, merged 2026-12-09):</b>
-a maintained-aggregate registry in <code>rulite-store</code> — a table registers COUNT+SUM,
-GROUP BY count/sum, or an F4 HyperLogLog approx-count-distinct via
-<code>Store::register_aggregate</code>; registrations persist in the manifest (v3). Appends
-fold only the appended rows into each state, per row in row order, and the updated state is
-written to an immutable per-epoch <code>.agg</code> file published by the <b>same atomic
-manifest rename</b> as the data — no published epoch pairs new data with a stale aggregate.
-States live in the snapshot, so a reader pinned to an old epoch sees that epoch's state.
-Acceptance (store tests, release): maintained Q5 state after <b>1M appends == from-scratch
-exactly</b> (GROUP BY, COUNT/SUM, and HLL register bytes); maintained-query latency
-<b>0.028 µs at 100k rows / 0.043 µs at 1M rows</b> (bound &lt;10 µs, O(groups) instead of the
-1.23 ms from-scratch Q5 scan); incremental cost <b>13.3 ns/row ≤ 15.1–15.6 ns/row</b> scan
-cost; kill-9 mid-commit with aggregates registered <b>12/12</b> rounds consistent. UPDATE/DELETE
-commits rebuild state from scratch (documented v1 behaviour). Store API only — no SQL surface.
-Frame path vs the Phase 6 F1 baseline: Q1 +2.0%, Q2 −4.8%, Q5 −1.4% — no regression (F3 does
-not touch the frame path).</p>
-<p class="cap"><b>Phase 6 — F1 column compression codecs (PR #27, merged 2026-12-09):</b>
-per-tile (1,024-row) codec choice in <code>rulite-columns::codec</code> — Delta and DoubleDelta
-as frame-of-reference fixed-width lanes, Gorilla/XOR over raw f64 bits, LZ4 (<code>lz4_flex</code>)
-as general fallback, Raw always a candidate so incompressible tiles never grow beyond framing;
-the smallest encoding wins per tile at write time. Persisted by <code>rulite-store</code> as
-<code>.ccol</code> sidecar files (per-tile codec ids in the sidecar header; manifest v2 references
-them via a per-column <code>enc</code> flag; checksums stay over decoded values) under the same
-temp→fsync→rename commit ordering. Acceptance at 1M rows (<code>codec_bench</code>, same session):
-storage vs raw f64 — id <b>0.27%</b>, amount <b>25.24%</b>, category 12.76% (bound ≤50%); tile-loop
-scans vs uncompressed slice scans — Q1 <b>1.00×</b>, Q2 1.06–1.08× (bound ≤1.10×); compressed store
-round-trip bit-exact. No canonicalisation: Delta-family codecs are only eligible for integer-valued
-f64 in (−2^53, 2^53) excluding −0.0, and Gorilla/LZ4/Raw work on raw bits, so NaN payloads and ±0.0
-round-trip exactly. Frame path vs the Phase 6 F4 baseline: Q1 −1.2%, Q2 −0.7%, Q5 −1.2% — no
-regression (compression does not touch the frame path).</p>
-<p class="cap"><b>Phase 6 — F4 approximate aggregates (PR #26, merged 2026-12-09):</b> new frame
-shapes <code>ApproxCountDistinct</code> (HyperLogLog, p=14 — serialised state <b>exactly
-16,384 B</b>; merge = register max, byte-identical to the union sketch) and
-<code>ApproxQuantile</code> (t-digest-style centroid sketch, ≤1,000 centroids, state
-≤<b>16,016 B</b>), plus an explicitly-named SQL <code>APPROX_COUNT_DISTINCT</code> kept out of
-the 228-statement exact parity suite. Acceptance at 1M rows (harness Q24/Q25 + kernels tests
-over five distributions, deterministic): count-distinct relative error ≤<b>0.800%</b> (bound
-&lt;2%); quantile rank error p50 ≤0.171% / p99 ≤0.012% single-pass and ≤0.368% merged
-(bound ≤1%). Approximate results are type/name-firewalled from every exact gate. Frame path
-vs the Phase 6 F5 baseline: Q1 +8.7% (single-run noise band; no F4 code on the frame path),
-Q2 +0.5%, Q5 +2.3% — no attributable regression (the run's first attempt was discarded:
-Q2 +105.9% with flat SQLite calibration = the Phase 0 missing-RUSTFLAGS artifact).</p>
-<p class="cap"><b>Phase 6 — F5 pruning &amp; membership (PR #25, merged 2026-12-09):</b> per-tile
-zone maps on <b>any</b> column (not just the rul arena-0 fast path), a sparse primary index (per-tile
-min/max over the sorted PK) and per-tile bloom filters, all in a new <code>pruning</code> module in
-<code>rulite-index</code>. Acceptance at 1M rows (harness Q21–Q23): clustered-by-category filter on the
-category column — 915/977 tiles skipped, glue scan 1.149 ms → <b>82 µs</b>; sparse-PK bounds identical to
-the binary-search bounds (which still dominate it on the sorted array itself — stated honestly in the
-PR); bloom point-existence on missing keys — <b>2,000/2,000 answered with 0 column bytes read (100%,
-target ≥99%)</b>, 0 false-positive tiles, no false negatives. Pruned == unpruned == SQLite on every gate.
-Frame path vs the Phase 6 F7 baseline: Q1 −8.7%, Q2 −52.4%, Q5 −3.3% — no regression.</p>
-<p class="cap"><b>Phase 6 — F7 data interchange (PR #24, merged 2026-12-09):</b> new crate
-<code>rulite-interchange</code> (arrow/arrow-ipc/parquet 57.3) — CSV ingest (header row, whole-column
-f64-vs-TEXT inference, malformed-row errors naming the 1-based row), JSONL ingest (flat numeric/string
-objects; missing field = error with line number), Arrow IPC <b>file format</b> export/import (f64 = Float64,
-TEXT = Dictionary(UInt32, Utf8)) and Parquet import <i>and</i> export via the parquet crate’s Arrow bridge.
-Every ingest lands via the normal Phase-4 writer path (<code>create_table</code> + <code>append</code>, epoch
-commits) — no side door. Acceptance: 1M-row events dataset rulite → Arrow IPC → rulite round-trip exact
-(table checksum incl. TEXT dictionaries, aggregates, spot rows); CSV and JSONL loads of the same logical
-dataset reproduce rusqlite reference aggregates exactly; a Parquet fixture (written with the Rust parquet
-crate’s Arrow writer — no pyarrow on this machine) reproduces its reference aggregate exactly vs SQLite.
-Ingest throughput at 1M rows (in-session, context not gated): CSV ~517k rows/s, Arrow IPC ~2.43M rows/s.
-Frame path vs the Phase 5 baseline: Q1 −3.6%, Q2 −0.6%, Q5 +0.8% — no regression.</p>
-<p class="cap"><b>Phase 5 — L3 SQL frontend (PR #23, merged 2026-12-09):</b> new crate
-<code>rulite-sql</code> — a SQL frontend on sqlparser-rs that compiles the supported subset
-<i>down to the same frames and kernels</i> (never a parallel execution path): SELECT with
-COUNT/SUM/MIN/MAX/AVG + COUNT DISTINCT, WHERE comparisons/AND/IN/BETWEEN on numeric and TEXT
-columns, GROUP BY (numeric + TEXT, multi-column), ORDER BY + LIMIT over row/grouped/aggregate
-output, SELECT DISTINCT, one two-table inner equi-join, plus CREATE TABLE / INSERT for loading
-and UPDATE/DELETE mapped to the Phase-4 snapshot-rebuild model. Anything outside the subset
-returns a typed UNSUPPORTED error naming the construct. Correctness is a self-built statement
-suite run against both rulite-sql and real SQLite on identical data: <b>228/228</b> positive
-statements exact, <b>24/24</b> out-of-subset statements UNSUPPORTED. Frame path vs the Phase 4
-baseline: Q1 +4.5% and Q2 +4.0% in the single bench+compare run, Q5 +1.8%, Q3/Q4 unchanged —
-a repeat harness run measured Q1 at 0.385 ms, i.e. inside this VM's run-to-run noise; the SQL
-crate sits entirely outside the frame execution path.</p>
-<p class="cap"><b>Phase 4 — L4 persistence + write path (PR #22, merged 2026-12-09):</b> new crate
-<code>rulite-store</code> — per-table column files plus a MANIFEST (tables, columns, row counts,
-per-column checksums, global epoch), with a crash-safe commit protocol (temp files → fsync →
-immutable epoch-named files → directory fsync → manifest written, fsynced and atomically renamed
-into place → directory fsync; the rename is the single publish point). The write path implements
-the decided model: a single writer <b>per table</b> (same-table writers queue, different tables
-proceed concurrently), multi-table commits lock in increasing table-id order and publish one
-global epoch only after all table swaps, readers pin an epoch and read immutable snapshots, DDL
-takes a separate global lock, and cross-table FK existence is checked at commit. Append is a
-row-batch API; UPDATE/DELETE are snapshot-rebuild commits over the existing frame predicate
-shapes, exact vs SQLite after every scripted step. New harness gates Q18–Q20 (store round-trip
-of the full 1M-row dataset — disk → reload bit-exact, aggregates and 16 groups exact vs SQLite;
-update/delete/append steps on the store-backed dataset; pinned-epoch + multi-table publish), and
-a kill -9 mid-commit recovery test passed <b>20/20 rounds</b> (after every kill the store opens
-as either the old or the new manifest, fully consistent — never torn). Frame path vs the Phase 3
-baseline: Q1 +2.8%, Q2 −1.0%, Q5 +0.2% — no regression (run 1 of this bench+compare was discarded
-as a noisy window; the store sits outside the frame execution path).</p>
-<p class="cap"><b>Phase 3 — L2 hash JOIN (PR #21, merged 2026-12-09):</b> inner equi-join on one
-key column pair, built as a glue hash join (hash table on the smaller side's key column, probe
-with the larger side, joined row-index pairs emitted; the usual frame aggregates then run over
-gathered columns — rul's DAG has no join node, so the join lives in glue, modelled on rul's own
-<code>cas.rs</code> hash-join helper). Aggregates COUNT/SUM/MIN/MAX/AVG over columns from either
-side and GROUP BY a column from either side over the joined rows are exact-equality gated vs
-SQLite on 1M rows (new harness gates Q15–Q17; dataset adds a 20-row dimension table and a
-20,000-row fact table with non-unique keys, so the bucket join fans out to 16,762,000 joined
-rows with duplicate keys on both sides, and keys present on one side only drop out of the inner
-join exactly as in SQLite). Same-run medians (SQLite given indexes on every join key — its best
-case, index nested-loop; SQLite has no hash join): join agg events⋈dim 16.9 ms vs 181.2 ms;
-fan-out join agg 345.7 ms vs 52,556 ms (SQLite's fan-out number is highly variable on this VM —
-83,005 ms in a direct harness run the same day); join GROUP BY 49.7 ms vs 441.9 ms. Join
-build+probe alone: 8.2 ms for the 1M-row dim join, 161 ms for the 16.76M-row fan-out join.
-Outer/cross/multi-way/non-equality joins stay out of L2 scope. Frame path vs the Phase 2
-baseline: Q1 −2.0%, Q2 +0.4%, Q5 −2.4% — no regression (run 1 of this bench+compare was
-discarded as a noisy window; SQLite's own Q5 moved +55% in it).</p>
-<p class="cap"><b>Phase 2 — L1 dictionary TEXT (PR #20, merged 2026-12-09):</b> TEXT columns are
-stored as a dictionary (unique strings once) + an f64 code column, so text equality is code
-equality in the same SoA/SIMD layout. New frame shapes — equality filter feeding
-COUNT/SUM/MIN/MAX/AVG (rul masked-reduce over the code column), IN filter, GROUP BY on a text
-column returning string keys, and point lookup by text key through a sorted code index — all
-exact-equality gated vs SQLite on 1M rows (new harness gates Q11–Q14; dataset adds a city
-column, ~200 distinct values incl. unicode and the empty string, and a 12-value status
-column). Re-run medians (2026-12-10, median of 3 harness invocations;
-<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/bench_l1_text_2026-12-10.md">docs/bench_l1_text_2026-12-10.md</a>):
-text equality agg 2.251 ms vs SQLite 13.244 ms (index SEARCH);
-GROUP BY city 32.156 ms vs 2269.152 ms (SQLite plan: index-ordered scan, index does not cover the
-payload); point-by-key 0.24 µs vs 26 µs. LIKE/substring/collation/case-insensitive stay out of
-L1 scope and return a typed UNSUPPORTED error. Frame path vs the Phase 1 baseline: Q1 −3.4%,
-Q2 +0.1%, Q5 −25.7% — no regression (an earlier run in a throttled VM window was discarded;
-SQLite's own Q5 moved +278% in it).</p>
-<p class="cap"><b>Phase 1 (PR #19, merged 2026-12-09):</b> MIN/MAX, AVG, exact COUNT DISTINCT,
-multi-predicate AND filters and multi-column GROUP BY shipped as new frame shapes, all
-exact-equality gated vs SQLite on this dataset (harness gates Q6–Q10, in addition to the
-original 9/9), plus the F8 pre-verified plan cache (repeated slice query 3.03 → 2.17 µs;
-repeated 32-program group-by prepare 62 → 4.9 µs per round). Frame path vs the Phase 0
-baseline: Q1 +1.5%, Q2 −3.5%, Q5 −2.4% — no regression. The F8 ≤1 µs slice target is
-<b>not</b> met: rul re-verifies inside every execute (~0.65 µs by its own telemetry) with
-no public skip-verify API, so the execute-only floor is ~1.9 µs — issue #8 stays open on
-that upstream gap.</p>
-<p class="cap">Source: <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/bench_compare_2026-12-17.md">docs/bench_compare_2026-12-17.md</a>,
-generated by <code>scripts/bench_compare/</code> under the
-<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/benchmark_protocol.md">benchmark protocol</a>:
-after every feature, this table is regenerated from one run whose results are exact-equality-checked
-across all engines. Historical v1–v3 tables live in the repo docs. <b>Q2 flag — RESOLVED (Phase 0 bisect):</b> the 1.66–1.72 ms readings (vs 773 µs at v3) were
-VM noise, not a refactor regression: interleaved same-session A/B measured Q2 medians of 814 µs
-(HEAD) vs 824 µs (v3), with the Q2 code path source-identical across the split — see
-<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/phase0_q2_bisect.md">docs/phase0_q2_bisect.md</a>.
-Single runs on this VM still land anywhere in ~0.8–1.7 ms for Q2 depending on neighbour load. Absolute numbers vary ±20–50% between runs on this shared
-VM — compare ratios within one run.</p>
+<h2 id="wasm-live">WebAssembly · recorded and live</h2>
+<p>Both rows execute the compiled WASM engine through its JavaScript bindings.
+Only the live row measures your browser. For Q3 and Q4 it reports the median of 15
+batch averages per call, including loop and binding overhead. Q3 repeats the range.
+Q4 rotates through the same 15 keys each batch. These are warm throughput measurements,
+not isolated request latencies.</p>
+<p class="cap" id="wasm-version"></p>
+<div class="scroll" id="node-table"></div>
+<div class="panel">
+  <button id="run-all" class="primary" disabled>Run Q1–Q5 in this browser · 1M rows</button>
+  <p id="live-status" role="status">Runs locally. The page may pause briefly.</p>
+  <div class="scroll" id="browser-table"></div>
+  <a hidden id="download-run" download="rul-sqlite-browser.json">Download this browser run (JSON)</a>
+</div>
 
-<div class="caveat"><b>Terrain caveat:</b> this is a columnar analytics engine vs a row-store OLTP engine
-on scan workloads — SQLite's weakest terrain, on a baseline schema with no secondary indexes, and
-SQLite's Q5 goes through a sorter (a SQLite worst case). The gap is real but <i>normal for
-columnar engines</i>: published columnar-vs-SQLite gaps on scans run 10–100× (Abadi et al.,
-SIGMOD 2008) up to ~695× aggregate on ClickBench at 100M rows. Conversely, on indexed point
-lookups through SQL, SQLite beats DuckDB ~27× in our own head-to-head — columnar does not
-“replace” SQLite. Full calibration: <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/market_and_studio_application_2026-12-09.md">market report</a>.</div>
+<h2>Project visibility — modules, roadmap, tests</h2>
 
-<h3>Head-to-head vs the real competitors — DuckDB 2.0.1 &amp; Polars 2.2.0 (bench+compare Phase 6 run, 2026-12-19)</h3>
-<table>
-<tr><th>Query</th><th class="num">SQLite 3.46</th><th class="num">DuckDB native (t1 / t4)</th><th class="num">DuckDB Parquet t4</th><th class="num">Polars Parquet (t1 / t4)</th><th class="num">rul-sqlite</th><th class="num">rul vs best competitor</th></tr>
-<tr><td>Q1 COUNT+SUM</td><td class="num">59.85 ms</td><td class="num">1.97 / 1.00 ms</td><td class="num">3.00 ms</td><td class="num">3.58 / 2.12 ms</td><td class="num"><b>0.399 ms</b></td><td class="num">~2.5×</td></tr>
-<tr><td>Q2 filter agg</td><td class="num">51.75 ms</td><td class="num">3.00 / 2.00 ms</td><td class="num">4.00 ms</td><td class="num">5.51 / 2.83 ms</td><td class="num"><b>0.831 ms</b></td><td class="num">~2.4×</td></tr>
-<tr><td>Q5 GROUP BY 16</td><td class="num">427.0 ms</td><td class="num">14.00 / 5.00 ms</td><td class="num">7.00 ms</td><td class="num">16.19 / 5.82 ms</td><td class="num"><b>1.23 ms</b></td><td class="num">~4.1×</td></tr>
-<tr><td>Q3 range (indexed) †</td><td class="num">0.068 ms</td><td class="num">0.836 / 1.00 ms</td><td class="num">4.00 ms</td><td class="num">2.20 / 2.62 ms</td><td class="num"><b>0.002 ms</b></td><td class="num">~34.0× †</td></tr>
-<tr><td>Q4 point, per lookup †</td><td class="num">0.016 ms</td><td class="num">0.516 / 1.00 ms</td><td class="num">3.00 ms</td><td class="num">2.06 / 2.43 ms</td><td class="num"><b>0.000334 ms</b></td><td class="num">~47.9× †</td></tr>
-</table>
-<p class="cap">† Overhead-dominated: the DuckDB/Polars Q3/Q4 numbers are almost entirely per-statement
-parse/plan/API cost — they prove the frame API's fixed-cost advantage in a many-small-queries
-regime, and are <b>not</b> kernel comparisons; do not quote them as such. On scans, the honest
-reading of this run is: rul-sqlite leads the best competitor configuration by ~1.2–3.1× at 1M rows,
-mostly by removing the SQL front door (~0.5–3 ms fixed cost per query at this scale); Q2 was
-flagged as a regression and bisected in Phase 0 — verdict: VM noise, not the refactor (see the
-baseline table above). DuckDB's CLI timer has a
-1 ms floor (whole-millisecond cells); its Q1/Q3/Q4 native-t1 values are batch-refined. At 100M rows
-and wider/string shapes, DuckDB is expected to narrow or reverse the gap (ESTIMATE — the scale
-&amp; shape matrix is test #1 on the program). Dataset replication was verified by exact result
-equality on all five queries, in this run and by construction of the tooling.</p>
-
-<h3>Parallel scaling (measured, ranges over 2 runs — this VM is shared and throttled)</h3>
-<table>
-<tr><th>Axis</th><th>Result</th></tr>
-<tr><td>Q1 MultiCore ÷ single-core (rul)</td><td>1M rows: 0.72–0.90 · 4M: 0.38–0.48 (up to ~2.6× win) · 16M: 0.53–0.70. One small program at 1M still loses to thread-spawn cost (SUM-only: 427 µs single vs 555 µs MC) — the effect is shape-dependent.</td></tr>
-<tr><td>Q5 glue group-by, threaded chunks (prototype)</td><td>4-thread speedup 1.85–2.37× @1M, 2.25–2.87× @4M, 2.95–2.96× @16M; 8 threads adds nothing (bandwidth + throttle ceiling).</td></tr>
-<tr><td>Concurrency — point lookups, aggregate ops/s</td><td>SQLite (WAL readers, its best setup): ~100k @1 client → 157–180k @2 → <b>83–90k @8 (below its own 1-client level)</b>. rul-sqlite: 1.86–2.56M @1 → ~4.05M @2 → flat ~3.9–4.0M.</td></tr>
-<tr><td>Concurrency — full scans</td><td>Both saturate memory bandwidth by ~2 clients; rul-sqlite flat 2.4–3.4k scans/s at all client counts (one scan already streams at the kernel's ~21 GB/s). Stock SQLite has <b>no</b> intra-query parallelism — multi-client throughput is the only parallel axis it has.</td></tr>
-</table>
-
-<h3>WASM build (Node 24, 1M rows — the same module the demo above loads)</h3>
-<table>
-<tr><th>Item</th><th class="num">Value</th></tr>
-<tr><td>.wasm size, scalar build</td><td class="num">373,967 B raw / 113,651 B gzip</td></tr>
-<tr><td>.wasm size, +simd128 build (production crate, used here)</td><td class="num">406,649 B raw / 129,820 B gzip</td></tr>
-<tr><td>Q1 SUM — WASM scalar / simd128 vs native 0.427 ms</td><td class="num">0.544 ms / 0.481–0.490 ms (1.13–1.27× of native)</td></tr>
-<tr><td>Q5 glue group-by — WASM vs native 1.659 ms</td><td class="num">1.70–1.91 ms (~native speed)</td></tr>
-<tr><td>Q5 rul 32-program path — WASM vs native 28.7 ms</td><td class="num">92–194 ms (~3–7× slower, noisy — per-execute re-verify dominates; the F8 plan cache shipped in Phase 1 removes build+verify at our layer, but rul's internal per-execute re-verify remains — upstream gap, issue #8)</td></tr>
-<tr><td>Exactness in WASM</td><td class="num">Q1 sum identical to native: 5,005,159,729</td></tr>
-</table>
-<p class="cap">Pristine rul does not compile for wasm32-unknown-unknown (15 errors, all in Tier-0 OS
-code in <code>engine.rs</code>; zero in the Tier-2 kernel/verifier) and <code>Instant::now()</code>
-panics at runtime there; an ~82-line cfg patch (<code>wasm-spike/rul-wasm.patch</code>) fixes both.
-The kernel has no SIMD intrinsics — LLVM auto-vectorises its 8 scalar accumulators, so
-<code>+simd128</code> needed zero source changes and bought ~10% on Q1.</p>
-
-<h3>History — v1, where SQLite still won (kept on purpose)</h3>
-<table>
-<tr><th>Query</th><th class="num">SQLite</th><th class="num">rul (Tier-2)</th><th>Winner</th></tr>
-<tr><td>Q1 full-scan COUNT+SUM</td><td class="num">89.674 ms</td><td class="num">0.530 ms</td><td>rul ~169×</td></tr>
-<tr><td>Q2 filter ~1%</td><td class="num">81.453 ms</td><td class="num">0.986 ms</td><td>rul ~83×</td></tr>
-<tr><td>Q2c clustered + zone map</td><td class="num">82.505 ms</td><td class="num">0.615 ms</td><td>rul ~134×</td></tr>
-<tr><td>Q3 PK range 1,000 rows</td><td class="num">71 µs (B-tree)</td><td class="num">2.066 ms (scan)</td><td><b>SQLite ~29×</b></td></tr>
-<tr><td>Q4 point lookup</td><td class="num">12 µs (B-tree)</td><td class="num">1.288 ms (scan)</td><td><b>SQLite ~107×</b></td></tr>
-<tr><td>Q5 GROUP BY 16 groups</td><td class="num">626.056 ms</td><td class="num">28.297 ms (32 passes)</td><td>rul ~22×</td></tr>
-</table>
-<p class="cap">v2 closed exactly the two indexed-lookup gaps with the PK sorted-array index layer
-(our glue, not rul): all five workloads then beat SQLite best-vs-best (Q1 ~302×, Q2 ~123×,
-Q2c ~166×, Q3 ~34×, Q5 ~13×; Q4 headline ~150× on a repeated warm key, ~34× on the honest
-mixed-key audit). v3 implemented the perf audit's four DO NOW items (single-pass group-by,
-zero-copy column inputs, MultiCore size gate, uniform black_box + built-in mixed-key diagnostic).</p>
-
-<!-- ============================ VISIBILITY ============================ -->
-<h2>Project visibility — modules, ARCADE scores, roadmap, tests</h2>
-
-<h3>Module map (Cargo workspace, one-directional dependencies, 0 cycles)</h3>
+<h3>Module map</h3>
 <div class="mods">
-  <div class="mod"><b>rulite-bench</b> <span class="loc">796 LOC</span><p>Harness binaries + helpers. The <i>only</i> crate with rusqlite.</p></div>
+  <div class="mod"><b>rulite-bench</b><p>Harness binaries + helpers. The <i>only</i> crate with rusqlite.</p></div>
   <div class="arrow">↓</div>
-  <div class="mod"><b>rulite-engine</b> <span class="loc">146 LOC</span><p>Thin facade: Engine, inputs_for, curated re-exports.</p></div>
+  <div class="mod"><b>rulite-engine</b><p>Thin facade: Engine, inputs_for, curated re-exports.</p></div>
   <div class="arrow">↓</div>
-  <div class="mod"><b>rulite-index</b> <span class="loc">104 LOC</span><p>v2 PK sorted-array index → depends on columns.</p></div>
-  <div class="mod"><b>rulite-kernels</b> <span class="loc">117 LOC</span><p>Group-by single-pass + threaded chunks, on raw slices. Depends on nothing.</p></div>
-  <div class="mod"><b>rulite-rul</b> <span class="loc">210 LOC</span><p>The <i>only</i> native crate depending on rul: frame→program, verify, Tier-2, zone maps → depends on frames.</p></div>
+  <div class="mod"><b>rulite-index</b><p>v2 PK sorted-array index → depends on columns.</p></div>
+  <div class="mod"><b>rulite-kernels</b><p>Group-by single-pass + threaded chunks, on raw slices. Depends on nothing.</p></div>
+  <div class="mod"><b>rulite-rul</b><p>The <i>only</i> native crate depending on rul: frame→program, verify, Tier-2, zone maps → depends on frames.</p></div>
   <div class="arrow">↓</div>
-  <div class="mod"><b>rulite-columns</b> <span class="loc">152 LOC</span><p>SoA storage, splitmix64 generation, column-file IO. Depends on nothing.</p></div>
-  <div class="mod"><b>rulite-frames</b> <span class="loc">294 LOC</span><p>Query/Pred shapes, the real 16-byte frame codec, arena rules. Depends on nothing.</p></div>
-  <div class="mod"><b>rul-sqlite-wasm</b> <span class="loc">354 LOC</span><p>Standalone workspace: wasm-bindgen frame API (the module this page runs). Depends on vendored patched rul, not on engine — see smell S1.</p></div>
+  <div class="mod"><b>rulite-columns</b><p>SoA storage, splitmix64 generation, column-file IO. Depends on nothing.</p></div>
+  <div class="mod"><b>rulite-frames</b><p>Query/Pred shapes, the real 16-byte frame codec, arena rules. Depends on nothing.</p></div>
+  <div class="mod"><b>rul-sqlite-wasm</b><p>Standalone workspace: wasm-bindgen frame API (the module this page runs). Depends on vendored patched rul, not on engine.</p></div>
 </div>
-<p class="cap">8 internal dependency edges in the native workspace. Instability rises monotonically
-0.00 (frames / columns / kernels) → 0.50 (index, rul) → 0.83 (engine) → 1.00 (bench);
-no Stable-Dependencies-Principle violations.</p>
-
-<h3>ARCADE-style evaluation (measured from the tree; rubric published in the doc)</h3>
-<div class="kpis">
-  <div class="kpi"><b>83.7</b><span>workspace linkage score</span></div>
-  <div class="kpi"><b>0</b><span>errors · cycles · unresolved</span></div>
-  <div class="kpi"><b>0</b><span>layering violations</span></div>
-  <div class="kpi"><b>2</b><span>smells (named below)</span></div>
-  <div class="kpi"><b>21/21</b><span>unit tests pass</span></div>
-  <div class="kpi"><b>9/9</b><span>exact-equality gates, ×3 runs</span></div>
-</div>
-<table>
-<tr><th>Module</th><th class="num">LOC</th><th class="num">Score /100</th><th>Note</th></tr>
-<tr><td>rulite-kernels</td><td class="num">117</td><td class="num"><b>100</b></td><td>—</td></tr>
-<tr><td>rulite-columns</td><td class="num">152</td><td class="num"><b>98</b></td><td>—</td></tr>
-<tr><td>rulite-index</td><td class="num">104</td><td class="num"><b>96</b></td><td>—</td></tr>
-<tr><td>rulite-frames</td><td class="num">294</td><td class="num"><b>91</b></td><td>—</td></tr>
-<tr><td>rulite-rul</td><td class="num">210</td><td class="num"><b>91</b></td><td>—</td></tr>
-<tr><td>rulite-bench</td><td class="num">796</td><td class="num"><b>81</b></td><td>size outlier — smell S2</td></tr>
-<tr><td>rul-sqlite-wasm</td><td class="num">354</td><td class="num"><b>78</b></td><td>standalone; independence points are vacuous (shares nothing) — read with smell S1</td></tr>
-<tr><td>rulite-engine</td><td class="num">146</td><td class="num"><b>74</b></td><td>facade tax (Ce=5 + re-export API) — watch-item, not a defect</td></tr>
-</table>
-<p class="cap"><b>Smells, shown not hidden — S1 (main):</b> the wasm crate re-implements ~354 LOC of
-builders / PK index / group-by across the workspace boundary instead of consuming the engine
-crates (pristine rul can't build for wasm32, so it vendors a patched copy; the two
-implementations must be kept in sync by hand). <b>S2 (minor):</b> bench is a size outlier
-(796 LOC, one ~430-line driver). Post-refactor perf check: Q1 400 → 386 µs, Q5 1.69 → 1.61 ms
-vs the pre-refactor tree — no regression, well inside the 3% frame-path gate.
-Full report: <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/module_arcade_2026-12-09.md">module_arcade_2026-12-09.md</a>.</p>
+<p class="cap">For historical module scores and methodology see the
+<a href="https://github.com/AIKitLLC/rul-sqlite/tree/6a2fa09/docs">project archive</a>.</p>
 
 <h3>Roadmap — compatibility layers (frame-first rule: SQL compiles down to frames, never a parallel engine; no feature may regress the frame path &gt;3%)</h3>
 <table>
@@ -522,27 +247,11 @@ distributed-systems product of its own). Already core, no workstream needed: vec
 execution (that <i>is</i> Tier-2) and MVCC (that <i>is</i> the L4 snapshot + commit-epoch design).</p>
 
 <h3>Test-suite status</h3>
-<table>
-<tr><th>Item</th><th>Result</th></tr>
-<tr><td>SQLite built from official source (sqlite/sqlite mirror)</td><td><b>SQLite 3.56.0</b>, CLI 7,582,072 B, smoke test PASS</td></tr>
-<tr><td>SQLite TCL suite — 25 core files of 1,211 in-tree <code>*.test</code> files</td><td><b>19,050 tests, 0 errors</b> (on the built 3.56.0 product, via its own testfixture)</td></tr>
-<tr><td>TH3 (SQLite's full-coverage harness)</td><td>Proprietary, licence required — verified on sqlite.org; cannot be pulled</td></tr>
-<tr><td>sqllogictest corpus</td><td>Cloned but <b>not run</b> — flagged by an execution-risk check; awaiting explicit confirmation. No counts claimed.</td></tr>
-<tr><td>rul-sqlite vs the official suites</td><td>Applicable fraction structurally <b>~0%</b> (no SQL/Tcl interface — 0 of the 25 TCL files can address it). Its own harness: <b>9/9 exact-equality gates PASS</b>. No real bugs found in either engine; every gap is expected-unsupported scope.</td></tr>
-</table>
-<p class="cap">Intended applications in AI Kit Studio (from the market report, scored there):
-flagship = analytics over Dynamic App collections served via each app's dynamic MCP
-(lumilink-be #7950, booking-app pilot); dogfood = Fleet/agent telemetry store and Studio
-platform analytics; then browser-side WASM analytics in Dynamic Apps. Governing rule:
-rul-sqlite holds <b>derived, rebuildable snapshots only</b> — D1 / doc store stays the source
-of truth. Not for: OLTP source of truth, multi-writer state, anything needing SQL today,
-larger-than-RAM data.</p>
-
+<p><a href="https://github.com/AIKitLLC/rul-sqlite/actions/workflows/ci.yml">View current test runs on GitHub Actions</a></p>
 <div class="foot">
   Built by <b>AI Kit LLC</b> · Engine &amp; this site: <a href="https://github.com/AIKitLLC/rul-sqlite">AIKitLLC/rul-sqlite</a>
   (site source: <code>docs/</code> in that repo, served by GitHub Pages) ·
-  All benchmark numbers measured 2026-12-09 on a shared VM (~1.5 effective vCPUs) unless a table says otherwise ·
-  Demo timings are measured live on your machine.
+  Native results are recorded. Interactive timings come from your browser.
 </div>
 
 </div>
@@ -550,27 +259,7 @@ larger-than-RAM data.</p>
 <script type="module">
 import init, { Engine } from "./wasm/rul_sqlite_wasm.js";
 
-// ---------------- dataset generation: identical to the native harness ----
-// splitmix64, seed 0xA17_5EED_0000_0001; per row: id = index (no RNG draw),
-// category = next % 16, amount = 1 + next % 10000.
-const MASK = (1n << 64n) - 1n;
-function genColumns(n) {
-  let state = 0xA175EED00000001n;
-  const next = () => {
-    state = (state + 0x9E3779B97F4A7C15n) & MASK;
-    let z = state;
-    z = ((z ^ (z >> 30n)) * 0xBF58476D1CE4E5B9n) & MASK;
-    z = ((z ^ (z >> 27n)) * 0x94D049BB133111EBn) & MASK;
-    return z ^ (z >> 31n);
-  };
-  const id = new Float64Array(n), category = new Float64Array(n), amount = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    id[i] = i;
-    category[i] = Number(next() % 16n);
-    amount[i] = Number(1n + (next() % 10000n));
-  }
-  return { id, category, amount };
-}
+import { genColumns, timeBatches } from "./workload.mjs";
 
 // ---------------- state ---------------------------------------------------
 let engine = null;          // wasm Engine with table "events" loaded
@@ -590,6 +279,13 @@ function medianMs(fn) {
   ts.sort((a, b) => a - b);
   return ts[2];
 }
+function timedLookup(fn) {
+  const {first, ns, calls} = timeBatches(fn, () => Math.round(performance.now()*1e6), [0], 5, 1);
+  const median = ns.sort((a,b) => a-b)[2];
+  const value = median === 0 ? "Below timer resolution" :
+    median < 1000 ? median.toFixed(1)+" ns" : (median / 1000).toFixed(2)+" µs";
+  return [first[0], value+" per call (median of 5 batches × "+calls+" repeats)"];
+}
 function setQueryButtons(on) {
   document.querySelectorAll("[data-q]").forEach(b => b.disabled = !on);
   $("#btn-save").disabled = !on;
@@ -597,6 +293,7 @@ function setQueryButtons(on) {
 function rangeFor(n) { const lo = Math.floor(n / 2); return [lo, lo + Math.max(100, Math.floor(n / 1000))]; }
 
 function loadIntoEngine(c, label) {
+  engine?.free();
   engine = new Engine();
   engine.create_table("events");
   let t = performance.now();
@@ -614,6 +311,10 @@ function loadIntoEngine(c, label) {
   setQueryButtons(true);
   status(`${label}: ${fmt(curN)} rows loaded into WASM engine in ${loadMs.toFixed(1)} ms; ` +
          `PK index built in ${idxMs.toFixed(1)} ms. Ready — run the queries below.`);
+  checkQ1 = checkQ5 = null;
+  for (let i = 1; i <= 5; i++) $("#r-q" + i).textContent = "—";
+  $("#r-q5js").textContent = "";
+  $("#q5-chart").innerHTML = "";
   $("#r-check").textContent = "run Q1 and Q5 to verify";
 }
 
@@ -660,7 +361,10 @@ async function refreshStorageStatus() {
 }
 
 // ---------------- wiring ----------------------------------------------------
+import {showMeasurements, enableLive} from "./benchmark.mjs";
+const recorded = showMeasurements();
 await init();
+enableLive(Engine, await recorded);
 status("WASM module loaded. Generate data, or load a previously saved dataset from web storage.");
 await refreshStorageStatus();
 
@@ -702,12 +406,29 @@ function jsRef() { // independent plain-JS references over the same arrays
   let sum = 0; for (let i = 0; i < curN; i++) sum += cols.amount[i];
   return sum;
 }
+function jsGroups() {
+  const counts = new Float64Array(16), sums = new Float64Array(16);
+  for (let i = 0; i < curN; i++) {
+    const c = cols.category[i];
+    counts[c]++;
+    sums[c] += cols.amount[i];
+  }
+  return { counts, sums };
+}
+
+function groupsMatch(groups, ref) {
+  return groups.length === ref.counts.length &&
+    new Set(groups.map(g => g.k)).size === groups.length &&
+    groups.every(({ k, c, s }) => Number.isInteger(k) &&
+      c === ref.counts[k] && s === ref.sums[k]);
+}
+
 let checkQ1 = null, checkQ5 = null;
 function updateCheck() {
   if (checkQ1 === null || checkQ5 === null) return;
   const parts = [];
   parts.push(`Q1 sum vs JS reference: ${checkQ1 ? "PASS" : "FAIL"}`);
-  parts.push(`Q5 totals (Σ counts = rows, Σ sums = Q1 sum) vs JS reference: ${checkQ5 ? "PASS" : "FAIL"}`);
+  parts.push(`Q5 count and sum for each category vs JS reference: ${checkQ5 ? "PASS" : "FAIL"}`);
   $("#r-check").innerHTML = parts.map(p =>
     `<span class="${p.includes("PASS") ? "pass" : "fail"}">${p}</span>`).join("\n");
 }
@@ -731,46 +452,40 @@ const handlers = {
   },
   q3() {
     const [lo, hi] = rangeFor(curN);
-    let out;
-    const ms = medianMs(() => { out = engine.range_count_sum("events", lo, hi, 2); });
-    $("#r-q3").textContent = `count = ${fmt(out[0])}\nsum(amount) = ${fmt(out[1])}\nmedian ${ms.toFixed(3)} ms`;
+    const [out, timing] = timedLookup(() => engine.range_count_sum("events", lo, hi, 2));
+    $("#r-q3").textContent = `count = ${fmt(out[0])}\nsum(amount) = ${fmt(out[1])}\n${timing}`;
   },
   q4() {
     const idWanted = Number($("#q4-id").value);
-    let v;
-    const ms = medianMs(() => { v = engine.point("events", idWanted, 2); });
+    const [v, timing] = timedLookup(() => engine.point("events", idWanted, 2));
     const ref = (idWanted >= 0 && idWanted < curN) ? cols.amount[idWanted] : NaN;
     const ok = (Number.isNaN(v) && Number.isNaN(ref)) || v === ref;
     $("#r-q4").innerHTML =
-      `amount(id=${fmt(idWanted)}) = ${Number.isNaN(v) ? "not found (NaN)" : fmt(v)}\nmedian ${ms.toFixed(3)} ms · JS reference: ${Number.isNaN(ref) ? "not found" : fmt(ref)} · <span class="${ok ? "pass" : "fail"}">${ok ? "MATCH" : "MISMATCH"}</span>`;
+      `amount(id=${fmt(idWanted)}) = ${Number.isNaN(v) ? "not found (NaN)" : fmt(v)}\n${timing} · JS reference: ${Number.isNaN(ref) ? "not found" : fmt(ref)} · <span class="${ok ? "pass" : "fail"}">${ok ? "MATCH" : "MISMATCH"}</span>`;
   },
   q5() {
     let g;
     const ms = medianMs(() => { g = engine.group_by("events", 1, 2); });
-    let totC = 0, totS = 0, rows = [];
+    const rows = [];
     const groups = [];
     for (let i = 0; i < g.keys.length; i++) {
       if (!Number.isFinite(g.keys[i]) || !Number.isFinite(g.counts[i]) || !Number.isFinite(g.sums[i])) continue;
       groups.push({ k: g.keys[i], c: g.counts[i], s: g.sums[i] });
     }
-    for (const gr of groups) { totC += gr.c; totS += gr.s; rows.push(`cat ${gr.k}: count=${fmt(gr.c)} sum=${fmt(gr.s)}`); }
-    $("#r-q5").textContent = `${groups.length} groups in median ${ms.toFixed(3)} ms\n` + rows.join("\n");
+    for (const gr of groups) { rows.push(`cat ${gr.k}: count=${fmt(gr.c)} sum=${fmt(gr.s)}`); }
+    $("#r-q5").textContent = `WASM: ${groups.length} groups in median ${ms.toFixed(3)} ms\n` + rows.join("\n");
     const max = Math.max(...groups.map(gr => gr.s));
     $("#q5-chart").innerHTML = groups.map(gr =>
       `<div class="bar-row"><span class="lab">cat ${gr.k} · ${fmt(gr.c)}</span>` +
       `<div class="bar" style="width:${Math.max(2, (gr.s / max) * 55)}%"></div>` +
       `<span class="val">${fmt(gr.s)}</span></div>`).join("");
-    checkQ5 = (totC === curN && totS === jsRef()); updateCheck();
+    checkQ5 = groupsMatch(groups, jsGroups()); updateCheck();
   },
   q5js() {
-    let counts, sums;
-    const ms = medianMs(() => {
-      counts = new Float64Array(16); sums = new Float64Array(16);
-      for (let i = 0; i < curN; i++) { const c = cols.category[i]; counts[c]++; sums[c] += cols.amount[i]; }
-    });
-    let tot = 0; for (let i = 0; i < 16; i++) tot += sums[i];
-    $("#r-q5").textContent = `plain JS: 16 groups, Σ sums = ${fmt(tot)}\nmedian ${ms.toFixed(3)} ms`;
-    $("#q5-chart").innerHTML = "";
+    let ref;
+    const ms = medianMs(() => { ref = jsGroups(); });
+    const tot = ref.sums.reduce((sum, value) => sum + value, 0);
+    $("#r-q5js").textContent = `plain JS: 16 groups, Σ sums = ${fmt(tot)}\nmedian ${ms.toFixed(3)} ms`;
   },
 };
 document.querySelectorAll("[data-q]").forEach(b =>

@@ -59,3 +59,45 @@ Cosine 8.44 q/s, filtered to a 62,500-row selection 89.77 q/s;
 at 100k × 128 L2Squared 225.67 q/s. Full-scale exactness
 (1M × 128, k=10, both metrics) verified identical to the
 reference brute force in `vector_bench`.
+
+## Addendum — MCP frame extension (issue #93, Slice 1, 2026-12-10)
+
+New crate `rulite-mcp` exposes the snapshot over MCP (stdio
+JSON-RPC): `rulite.describe` / `rulite.run_frame` / `rulite.run_rul`.
+BEFORE (direct engine, `prepare_cached` + `run_scalar`) vs AFTER
+(the same queries as `run_frame` calls over stdio), identical
+1,000,000-row dataset, medians of 15 rounds, AFTER asserted
+bit-exact vs BEFORE per program: Q1 2.579 → 2.945 ms (1.1x),
+Q2 1.842 → 2.127 ms (1.2x), Q5 (32-program rul path — NOT the
+1.23 ms glue row above) 195.021 → 218.271 ms (1.1x). Exact gate:
+PASS (workspace tests 133/133, incl. Q1/Q2/Q5 exact-equality via
+both run_frame and run_rul against a brute-force oracle).
+Caution: the VM was heavily loaded during this measurement
+(load avg 2.3–4.7 on ~1.5 vCPU; Q1 BEFORE read 2.369–6.154 ms
+across three runs), so the absolute numbers are NOT comparable
+to the table above — only the within-session BEFORE→AFTER
+relationship is. Full report: `docs/mcp_frame_extension_2026-12-10.md`.
+Frame-path gate: no frame-path code changed (additive diff only);
+a quiet-VM re-run is owed before any absolute MCP number is quoted.
+
+## Addendum — rulite-vec Slice 1 (issue #102, 2026-12-10)
+
+New crate `rulite-vec`: embeddable vector collections on
+rulite-store snapshots; filter-then-search with the filter as a
+CAP_NONE Rul mask program and `rulite-index::nearest_k` as the
+distance kernel. BEFORE (raw NearestK frame path; filtered =
+`rulite_kernels::select_indices` + `nearest_k`) vs AFTER
+(rulite-vec search), `gen_embeddings` dataset, k = 10, medians
+of 11, AFTER asserted bit-exact vs BEFORE per round. At 1M×128
+(two same-session runs): L2 unfiltered +4.5…+8.4% overhead,
+L2 filtered −3.2…+9.9% — inside the spec's ≤10% target and
+inside this VM's noise; cosine rows not interpretable (BEFORE
+medians swung 175–289 ms across runs). At 1M×768 the AFTER side
+is blocked on this VM by rulite-store's ~2×-column commit/open
+memory peaks (OOM-killed repeatedly; quantified in the full
+report); substitute 500k×768 measurement: −9.9% / −5.8%
+(no measurable overhead beyond noise). Exact gates: 6/6 +
+kill -9 recovery PASS. Full report:
+`docs/rulite_vec_slice1_2026-12-10.md`. Frame-path gate: no
+frame-path code changed (rul-adapter additive only); the full
+bench_compare harness run remains the issue close-out step.

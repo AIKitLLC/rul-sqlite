@@ -18,12 +18,22 @@ fn fixture() -> PathBuf {
 }
 
 fn run(args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_ask_csv")).args(args).output().unwrap();
-    (out.status.success(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    let out = Command::new(env!("CARGO_BIN_EXE_ask_csv"))
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
 }
 
 fn tmp_csv(tag: &str, text: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("rulite-ask-csv-test-{tag}-{}.csv", std::process::id()));
+    let p = std::env::temp_dir().join(format!(
+        "rulite-ask-csv-test-{tag}-{}.csv",
+        std::process::id()
+    ));
     std::fs::write(&p, text).unwrap();
     p
 }
@@ -31,9 +41,23 @@ fn tmp_csv(tag: &str, text: &str) -> PathBuf {
 #[test]
 fn aggregates_exact_vs_hand_computed_reference() {
     let f = fixture();
-    let (ok, stdout, stderr) = run(&[f.to_str().unwrap(), "--count", "--sum", "amount", "--min", "amount", "--max", "amount", "--avg", "amount"]);
+    let (ok, stdout, stderr) = run(&[
+        f.to_str().unwrap(),
+        "--count",
+        "--sum",
+        "amount",
+        "--min",
+        "amount",
+        "--max",
+        "amount",
+        "--avg",
+        "amount",
+    ]);
     assert!(ok, "stderr: {stderr}");
-    assert_eq!(stdout, "count=8\nsum(amount)=1250\nmin(amount)=50\nmax(amount)=300\navg(amount)=156.25\n");
+    assert_eq!(
+        stdout,
+        "count=8\nsum(amount)=1250\nmin(amount)=50\nmax(amount)=300\navg(amount)=156.25\n"
+    );
 }
 
 #[test]
@@ -52,8 +76,14 @@ fn ragged_csv_fails_with_row_number_and_no_partial_output() {
     let p = tmp_csv("ragged", "id,city,amount\n1,Hue,100\n2,Hanoi\n");
     let (ok, stdout, stderr) = run(&[p.to_str().unwrap(), "--count"]);
     assert!(!ok, "must exit non-zero");
-    assert!(stdout.is_empty(), "no partial results may be printed, got: {stdout}");
-    assert!(stderr.contains("row 3"), "error must name the file row, got: {stderr}");
+    assert!(
+        stdout.is_empty(),
+        "no partial results may be printed, got: {stdout}"
+    );
+    assert!(
+        stderr.contains("row 3"),
+        "error must name the file row, got: {stderr}"
+    );
     let _ = std::fs::remove_file(p);
 }
 

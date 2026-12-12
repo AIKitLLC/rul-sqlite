@@ -43,7 +43,12 @@ fn part_a() {
 
         // Q1 = COUNT+SUM as two rul programs (count = amount>0 count prog).
         let q_sum = Query::SumAll { value_col: 2 };
-        let q_cnt = Query::FilterAgg { filter_col: 2, pred: Pred::Gt, thr: 0.0, count: true };
+        let q_cnt = Query::FilterAgg {
+            filter_col: 2,
+            pred: Pred::Gt,
+            thr: 0.0,
+            count: true,
+        };
         let (p_sum, _) = build_program(n, &q_sum, false);
         let p_sum = p_sum.unwrap();
         let (_, p_cnt) = build_program(n, &q_cnt, false);
@@ -57,10 +62,26 @@ fn part_a() {
 
         // correctness vs plain Rust reference
         let ref_sum: f64 = ds.amount.iter().sum();
-        assert_eq!(run_scalar(&p_sum, &inp_sum), ref_sum, "Q1 sum mismatch n={n}");
-        assert_eq!(run_scalar(&p_sum_mc, &inp_sum), ref_sum, "Q1 MC sum mismatch n={n}");
-        assert_eq!(run_scalar(&p_cnt, &inp_cnt) as i64, n as i64, "Q1 count mismatch n={n}");
-        assert_eq!(run_scalar(&p_cnt_mc, &inp_cnt) as i64, n as i64, "Q1 MC count mismatch n={n}");
+        assert_eq!(
+            run_scalar(&p_sum, &inp_sum),
+            ref_sum,
+            "Q1 sum mismatch n={n}"
+        );
+        assert_eq!(
+            run_scalar(&p_sum_mc, &inp_sum),
+            ref_sum,
+            "Q1 MC sum mismatch n={n}"
+        );
+        assert_eq!(
+            run_scalar(&p_cnt, &inp_cnt) as i64,
+            n as i64,
+            "Q1 count mismatch n={n}"
+        );
+        assert_eq!(
+            run_scalar(&p_cnt_mc, &inp_cnt) as i64,
+            n as i64,
+            "Q1 MC count mismatch n={n}"
+        );
 
         let reps_q1 = if n >= 16_000_000 { 9 } else { 15 };
         let t_q1_1 = median_time(reps_q1, || {
@@ -82,9 +103,15 @@ fn part_a() {
         let mk_progs = |mc: bool| -> Vec<(rulite_engine::RulProgram, rulite_engine::RulProgram)> {
             (0..16)
                 .map(|g| {
-                    let qs = Query::GroupAgg { group: g as f64, count: false };
+                    let qs = Query::GroupAgg {
+                        group: g as f64,
+                        count: false,
+                    };
                     let (ps, _) = build_program(n, &qs, mc);
-                    let qc = Query::GroupAgg { group: g as f64, count: true };
+                    let qc = Query::GroupAgg {
+                        group: g as f64,
+                        count: true,
+                    };
                     let (_, pc) = build_program(n, &qc, mc);
                     (ps.unwrap(), pc.unwrap())
                 })
@@ -92,7 +119,14 @@ fn part_a() {
         };
         let progs_1 = mk_progs(false);
         let progs_mc = mk_progs(true);
-        let inp5 = inputs_for(&Query::GroupAgg { group: 0.0, count: false }, &ds, None);
+        let inp5 = inputs_for(
+            &Query::GroupAgg {
+                group: 0.0,
+                count: false,
+            },
+            &ds,
+            None,
+        );
         let run32 = |progs: &Vec<(rulite_engine::RulProgram, rulite_engine::RulProgram)>| {
             for (ps, pc) in progs {
                 std::hint::black_box(run_scalar(ps, &inp5));
@@ -102,13 +136,23 @@ fn part_a() {
         // correctness: rul 32-pass vs glue single-pass
         let (gc, gs) = group_by_single_pass(&cat_u8, &ds.amount);
         for (g, (ps, pc)) in progs_1.iter().enumerate() {
-            assert_eq!(run_scalar(pc, &inp5) as i64, gc[g], "Q5 count mismatch n={n} g={g}");
+            assert_eq!(
+                run_scalar(pc, &inp5) as i64,
+                gc[g],
+                "Q5 count mismatch n={n} g={g}"
+            );
             assert_eq!(run_scalar(ps, &inp5), gs[g], "Q5 sum mismatch n={n} g={g}");
         }
         let (pc4, ps4) = group_by_parallel(&cat_u8, &ds.amount, 4);
         assert_eq!((pc4, ps4), (gc, gs), "Q5 parallel glue mismatch n={n}");
 
-        let reps_q5 = if n >= 16_000_000 { 3 } else if n >= 4_000_000 { 5 } else { 7 };
+        let reps_q5 = if n >= 16_000_000 {
+            3
+        } else if n >= 4_000_000 {
+            5
+        } else {
+            7
+        };
         let t_q5_1 = median_time(reps_q5, || run32(&progs_1));
         let t_q5_mc = median_time(reps_q5, || run32(&progs_mc));
         let reps_glue = if n >= 16_000_000 { 7 } else { 11 };
@@ -219,7 +263,9 @@ fn part_b(db_path: &PathBuf) {
     // deterministic per-client key streams
     let mk_keys = |seed: u64| -> Vec<i64> {
         let mut rng = SplitMix64(seed);
-        (0..4096).map(|_| (rng.next_u64() % (B_N as u64)) as i64).collect()
+        (0..4096)
+            .map(|_| (rng.next_u64() % (B_N as u64)) as i64)
+            .collect()
     };
 
     // correctness spot check: sqlite vs rul index on the same key
@@ -228,9 +274,17 @@ fn part_b(db_path: &PathBuf) {
         let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .expect("open ro sqlite");
         let got: f64 = conn
-            .query_row("SELECT amount FROM events_pk WHERE id = ?1", params![k0], |r| r.get(0))
+            .query_row(
+                "SELECT amount FROM events_pk WHERE id = ?1",
+                params![k0],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(got, pk.point(k0 as f64).unwrap(), "part B sqlite/rul point mismatch");
+        assert_eq!(
+            got,
+            pk.point(k0 as f64).unwrap(),
+            "part B sqlite/rul point mismatch"
+        );
         let (cnt, sum) = sqlite_ref(&conn);
         assert_eq!(cnt as usize, B_N);
         assert_eq!(sum, ref_sum);
@@ -298,11 +352,15 @@ fn part_b(db_path: &PathBuf) {
 }
 
 fn main() {
-    let cores = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
+    let cores = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1);
     println!("# parallel_bench");
     println!(
         "available_parallelism = {cores}; loadavg = {}",
-        std::fs::read_to_string("/proc/loadavg").unwrap_or_default().trim()
+        std::fs::read_to_string("/proc/loadavg")
+            .unwrap_or_default()
+            .trim()
     );
     let part = std::env::var("PARBENCH_PART").unwrap_or_else(|_| "all".to_string());
     if part == "a" || part == "all" {

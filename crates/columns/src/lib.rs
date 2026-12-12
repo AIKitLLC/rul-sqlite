@@ -60,7 +60,11 @@ impl Dataset {
         let mut order: Vec<usize> = (0..self.amount.len()).collect();
         order.sort_by(|&a, &b| self.amount[a].partial_cmp(&self.amount[b]).unwrap());
         let pick = |col: &[f64]| order.iter().map(|&i| col[i]).collect::<Vec<f64>>();
-        ClusteredDataset { id: pick(&self.id), category: pick(&self.category), amount: pick(&self.amount) }
+        ClusteredDataset {
+            id: pick(&self.id),
+            category: pick(&self.category),
+            amount: pick(&self.amount),
+        }
     }
 }
 
@@ -80,7 +84,12 @@ pub fn gen_columns(n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
 
 pub fn gen_dataset(n: usize) -> Dataset {
     let (id, category, amount) = gen_columns(n);
-    Dataset { n, id, category, amount }
+    Dataset {
+        n,
+        id,
+        category,
+        amount,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -188,13 +197,18 @@ impl TextColumn {
 
     /// The string stored at `row`.
     pub fn value_at(&self, row: usize) -> &str {
-        self.dict.value(self.codes[row] as u32).expect("row code in dictionary")
+        self.dict
+            .value(self.codes[row] as u32)
+            .expect("row code in dictionary")
     }
 
     /// Decode every row back to its string (test/reference helper —
     /// query paths never materialise this).
     pub fn decode_all(&self) -> Vec<String> {
-        self.codes.iter().map(|&c| self.dict.value(c as u32).unwrap().to_string()).collect()
+        self.codes
+            .iter()
+            .map(|&c| self.dict.value(c as u32).unwrap().to_string())
+            .collect()
     }
 }
 
@@ -214,20 +228,30 @@ pub struct TextDataset {
 /// `CITY_CARDINALITY` distinct values.
 pub const CITY_CARDINALITY: usize = 200;
 pub const STATUS_VALUES: [&str; 12] = [
-    "completed", "pending", "failed", "refunded", "shipped", "processing",
-    "cancelled", "on_hold", "delivered", "returned", "paid", "unpaid",
+    "completed",
+    "pending",
+    "failed",
+    "refunded",
+    "shipped",
+    "processing",
+    "cancelled",
+    "on_hold",
+    "delivered",
+    "returned",
+    "paid",
+    "unpaid",
 ];
 
 fn city_pool() -> Vec<String> {
     let mut pool: Vec<String> = [
-        "",           // empty string is a real value, not a NULL
-        "Zürich",     // non-ASCII (2-byte UTF-8)
-        "São Paulo",  // multi-word + non-ASCII
-        "Đà Nẵng",    // Vietnamese diacritics (3-byte UTF-8 sequences)
+        "",          // empty string is a real value, not a NULL
+        "Zürich",    // non-ASCII (2-byte UTF-8)
+        "São Paulo", // multi-word + non-ASCII
+        "Đà Nẵng",   // Vietnamese diacritics (3-byte UTF-8 sequences)
         "München",
         "New York",
         "San Francisco",
-        "東京",        // CJK
+        "東京",          // CJK
         "naïve café ☕", // mixed scripts + symbol
     ]
     .iter()
@@ -269,7 +293,11 @@ pub fn gen_text_dataset(n: usize) -> TextDataset {
             statuses.push(STATUS_VALUES[(rng.next_u64() % 12) as usize].to_string());
         }
     }
-    TextDataset { base, city: TextColumn::from_strings(&cities), status: TextColumn::from_strings(&statuses) }
+    TextDataset {
+        base,
+        city: TextColumn::from_strings(&cities),
+        status: TextColumn::from_strings(&statuses),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -321,7 +349,11 @@ pub fn gen_join_dataset(n: usize) -> JoinDataset {
     let dim_key: Vec<f64> = (0..DIM_KEYS).map(|k| k as f64).collect();
     let dim_bonus: Vec<f64> = (0..DIM_KEYS).map(|k| ((k + 1) * 10) as f64).collect();
     let dim_tier: Vec<f64> = (0..DIM_KEYS).map(|k| (k / 5) as f64).collect();
-    let bucket: Vec<f64> = events.id.iter().map(|&id| (id as u64 % BUCKET_COUNT) as f64).collect();
+    let bucket: Vec<f64> = events
+        .id
+        .iter()
+        .map(|&id| (id as u64 % BUCKET_COUNT) as f64)
+        .collect();
     let m = n / 50;
     let mut rng = SplitMix64(SEED ^ 0x2012_0000_0000_0001);
     let mut fact_key = Vec::with_capacity(m);
@@ -333,7 +365,16 @@ pub fn gen_join_dataset(n: usize) -> JoinDataset {
         fact_score.push((1 + rng.next_u64() % 5_000) as f64);
         fact_region.push((k % 8) as f64);
     }
-    JoinDataset { events, dim_key, dim_bonus, dim_tier, bucket, fact_key, fact_score, fact_region }
+    JoinDataset {
+        events,
+        dim_key,
+        dim_bonus,
+        dim_tier,
+        bucket,
+        fact_key,
+        fact_score,
+        fact_region,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -354,7 +395,9 @@ pub fn read_col(path: &Path) -> Vec<f64> {
     let n = u64::from_le_bytes(buf[0..8].try_into().unwrap()) as usize;
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        out.push(f64::from_le_bytes(buf[8 + i * 8..16 + i * 8].try_into().unwrap()));
+        out.push(f64::from_le_bytes(
+            buf[8 + i * 8..16 + i * 8].try_into().unwrap(),
+        ));
     }
     out
 }
@@ -415,7 +458,10 @@ mod tests {
 
     #[test]
     fn text_column_roundtrips_strings() {
-        let vals: Vec<String> = ["a", "b", "a", "", "Zürich", "a", ""].iter().map(|s| s.to_string()).collect();
+        let vals: Vec<String> = ["a", "b", "a", "", "Zürich", "a", ""]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let col = TextColumn::from_strings(&vals);
         assert_eq!(col.len(), 7);
         assert_eq!(col.dict.len(), 4);
@@ -433,10 +479,17 @@ mod tests {
         let b = gen_text_dataset(50_000);
         assert_eq!(a.city, b.city);
         assert_eq!(a.status, b.status);
-        assert_eq!(a.base.amount, b.base.amount, "base columns match gen_dataset");
+        assert_eq!(
+            a.base.amount, b.base.amount,
+            "base columns match gen_dataset"
+        );
         assert_eq!(a.city.len(), 50_000);
         // cardinality in the roadmap's 50..=500 band for city; status duplicate-heavy
-        assert!((50..=500).contains(&a.city.dict.len()), "city cardinality {}", a.city.dict.len());
+        assert!(
+            (50..=500).contains(&a.city.dict.len()),
+            "city cardinality {}",
+            a.city.dict.len()
+        );
         assert_eq!(a.status.dict.len(), 12);
         // specials are present in the dictionary
         for s in ["", "Zürich", "São Paulo", "Đà Nẵng"] {
@@ -457,7 +510,13 @@ mod tests {
         assert_eq!(a.dim_key.len(), DIM_KEYS);
         // dim keys 16..19 are dim-side only (events categories are 0..15)
         assert!(a.events.category.iter().all(|&c| c < 16.0));
-        assert_eq!(*a.dim_key.iter().max_by(|x, y| x.partial_cmp(y).unwrap()).unwrap(), 19.0);
+        assert_eq!(
+            *a.dim_key
+                .iter()
+                .max_by(|x, y| x.partial_cmp(y).unwrap())
+                .unwrap(),
+            19.0
+        );
         // bucket is id % 1000, consistent with the events ids
         for i in (0..50_000).step_by(991) {
             assert_eq!(a.bucket[i], (i as u64 % BUCKET_COUNT) as f64);
@@ -468,8 +527,13 @@ mod tests {
         let mut sorted = a.fact_key.clone();
         sorted.sort_by(|x, y| x.partial_cmp(y).unwrap());
         sorted.dedup();
-        assert!(sorted.len() < a.fact_key.len(), "fact keys must be non-unique");
-        assert!(sorted.iter().all(|&k| (0.0..FACT_KEY_RANGE as f64).contains(&k)));
+        assert!(
+            sorted.len() < a.fact_key.len(),
+            "fact keys must be non-unique"
+        );
+        assert!(sorted
+            .iter()
+            .all(|&k| (0.0..FACT_KEY_RANGE as f64).contains(&k)));
         for i in 0..a.fact_key.len() {
             assert_eq!(a.fact_region[i], (a.fact_key[i] as u64 % 8) as f64);
             assert!((1.0..=5_000.0).contains(&a.fact_score[i]));

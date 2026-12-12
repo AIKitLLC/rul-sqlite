@@ -126,12 +126,15 @@ change when that lands.
 
 ## Gaps found in the existing APIs (recorded, not worked around silently)
 
-- `rulite-columns` has no standalone reusable dictionary-column
+- ~~`rulite-columns` has no standalone reusable dictionary-column
   type usable outside the store/engine frame paths, so
-  `rulite-codegraph` keeps its own small dictionaries
-  (`kind_dict` / `name_dict` / `path_dict`) following the L1
-  dictionary idea. If a shared dictionary type is extracted later,
-  this crate should adopt it.
+  `rulite-codegraph` keeps its own small dictionaries~~ —
+  **CLOSED by #108 P2**: `rulite_columns::Dictionary` already
+  existed as the shared type; `rulite-codegraph` now uses it for
+  all four dictionaries (`kind_dict` / `name_dict` / `path_dict` /
+  `edge_kind_dict`). Migration oracle: on a fixed external tree,
+  the ARCADE report (Rust path and Rul path) is byte-identical
+  before and after the migration.
 - `nearest_k` is otherwise sufficient as-is: the kind filter maps
   directly onto its `filter` row selection, and its (distance,
   row) total order is what makes the hybrid result canonical.
@@ -267,7 +270,29 @@ https://github.com/rul-lang/rul/discussions/68
   that scans (group, value) columns once and outputs the
   per-group count vector (a `ColumnF64` output shape already
   exists). Today: O(V·E) per-group scalar runs. RFC-first per
-  Discussion #68.
+  Discussion #68. **Status 2026-12-10 (#108 P2c): PARTIALLY
+  CLOSED downstream.** RFC posted as Discussion #78. The
+  program-level gap stands (at the pinned rul rev the CAS
+  catalog has no opcode / assembler syntax / executor dispatch,
+  and the FFI declaration route is barred by our own CAP_NONE
+  gate), BUT the metrics path now uses rul's existing CAS
+  builtin `std::group_by_bucket_sum_i64` directly from the
+  host for every count family whose keys are dense
+  (≤ 65,536 groups): `build_report_rul_fast` = grouped path
+  with automatic fallback to the per-group programs. Measured
+  on the same dogfood graph (925 / 3,059): **1.63 ms, 8
+  passes, 22,338 row-visits** vs 295 ms / 9,767 runs /
+  29.85M row-visits per-group in the same session — the
+  report is byte-identical (gate test
+  `grouped_report_exact_and_cheap`). Honest limits: the
+  intrinsic is a host-side stdlib call, not a verified
+  program — the RFC remains the proper fix; bucket-modulo
+  semantics are exact only under the checked dense-key
+  precondition; > 65,536 groups (e.g. fan families past
+  16,384 nodes) fall back to the slow path. BFS expand still
+  uses per-group programs (its keys are frontier-dependent,
+  not a static grouping). Design + evidence:
+  `docs/rfc_group_by_prototype.md`.
 - **G2 — graph traversal / transitive closure.** Wanted: a
   reachability primitive so SCC (and multi-hop expansion
   without the O(F·V·E) blow-up) can be Rul programs. Today:
@@ -301,3 +326,23 @@ driving, the instability/cosine scalar assembly, and JSON
 presentation. Embeddings are computed at ingest by the host
 (gap G4); SCC is computed by the oracle (gap G2) and labelled
 as such in every report.
+
+## Addendum 2026-12-10 (#108 P5): scale findings
+
+Measured with `examples/scale_bench.rs` (synthetic seeded
+trees; full table in `docs/benchmarks.md`):
+
+- Full report JSON is 2.51 MB at 10,200 nodes and 25.41 MB
+  at 102,000 — too large for an MCP text payload. A summary
+  mode (`report_summary_json_rul`, MCP `mode="summary"`)
+  ships: headline blocks + top-50 fans, 20.5 KB at 10k.
+- The grouped counting path (P2c) is exact up to 16,384
+  nodes; above that the fan per-kind family exceeds the
+  intrinsic's 65,536-group cap and the report falls back to
+  per-group programs. RFC #78's segmented reduction is the
+  fix; the ceiling is checked, never silent.
+- BFS over Rul count programs (expand / blast radius)
+  remains gap G2 with hard numbers now: one hop at 10k
+  nodes = 1.02e9 row-visits (3.7 s); blast radius 18.0 s vs
+  1.85 ms for the adjacency path. A traversal primitive is
+  the single highest-leverage upstream ask after group-by.

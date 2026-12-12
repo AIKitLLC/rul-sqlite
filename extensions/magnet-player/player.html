@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rulite Magnet Player — Chrome extension</title>
+<style>
+  :root{
+    --bg:#0b0e13; --panel:#12161f; --panel2:#171c28; --line:#232b3a;
+    --txt:#dbe2ee; --mut:#8b96a9; --acc:#5ec8f2; --acc2:#c792ea;
+    --ok:#3fb96f; --bad:#e5534b; --warn:#e0a83e;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);
+    font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    line-height:1.55;font-size:15px}
+  a{color:var(--acc);text-decoration:none} a:hover{text-decoration:underline}
+  .wrap{max-width:1080px;margin:0 auto;padding:0 20px 64px}
+  header{padding:48px 0 8px}
+  h1{font-size:34px;margin:0 0 6px;letter-spacing:-.5px}
+  h1 .thin{color:var(--acc)}
+  .tag{color:var(--mut);font-size:16px;max-width:780px}
+  h2{font-size:21px;margin:36px 0 6px;padding-top:20px;border-top:1px solid var(--line)}
+  p{max-width:840px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px;margin:16px 0}
+  .caveat{background:#1d1810;border:1px solid #3a2f1a;border-left:3px solid var(--warn);
+    padding:10px 16px;border-radius:8px;margin:14px 0;font-size:14px;max-width:920px}
+  button{background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:8px;
+    padding:8px 14px;font-size:14px;cursor:pointer;margin:3px 4px 3px 0}
+  button:hover{border-color:var(--acc)} button:disabled{opacity:.45;cursor:default}
+  button.primary{background:#123a4d;border-color:#1f5b78}
+  textarea{width:100%;background:var(--panel2);color:var(--txt);border:1px solid var(--line);
+    border-radius:8px;padding:10px 12px;font-size:13px;font-family:ui-monospace,Menlo,Consolas,monospace;
+    word-break:break-all}
+  .status{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;background:#0a0d12;
+    border:1px solid var(--line);border-radius:8px;padding:10px 14px;white-space:pre-wrap;
+    word-break:break-word;min-height:44px;margin:10px 0}
+  .tiles{display:flex;flex-wrap:wrap;gap:5px;margin:10px 0}
+  .tile{width:34px;height:22px;border:1px solid var(--line);border-radius:4px;background:var(--panel2);
+    font-size:10px;color:var(--mut);display:flex;align-items:center;justify-content:center;
+    font-family:ui-monospace,Menlo,Consolas,monospace}
+  .tile.done{background:#123a2d;border-color:var(--ok);color:var(--ok)}
+  .tile.bad{background:#3d1512;border-color:var(--bad);color:var(--bad)}
+  table{border-collapse:collapse;width:100%;margin:12px 0;font-size:14px}
+  th,td{border:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top}
+  th{background:var(--panel2);font-weight:600}
+  td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+  .pass{color:var(--ok);font-weight:700}.fail{color:var(--bad);font-weight:700}
+  .verdict{font-size:19px;font-weight:700;margin:10px 0}
+  code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em;background:#0a0d12;padding:1px 5px;border-radius:4px}
+  .foot{color:var(--mut);font-size:13px;margin-top:48px;border-top:1px solid var(--line);padding-top:16px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>rulite <span class="thin">magnet player</span></h1>
+  <p class="tag">Open a <b>rulite snapshot</b> from a magnet link, right in your browser.
+  The snapshot travels as BLAKE3-hashed <b>tiles</b> listed in a signed-by-hash manifest
+  (format <code>rulite-magnet/1</code>): this page verifies the manifest against the link's
+  <code>xt</code> hash <i>before trusting it</i>, verifies <b>every tile</b>, reassembles the
+  original <code>rulite-store</code> snapshot files byte-for-byte, then loads the columns into
+  the production rulite WASM engine and runs real queries against them.
+</p>
+</header>
+
+<div class="caveat">
+  <b>Extension mode, honestly:</b> you are running the player as a <b>Chrome extension page</b>.
+  Tiles are served over <b>HTTPS from the AI Kit Pages site</b>, which acts as the <i>seed peer</i>
+  (the same seed as the web player). The magnet link's <code>ticket</code> parameter belongs to the
+  Iroh transport used by the native prototype and is <b>ignored here</b> — extensions cannot open
+  Iroh/QUIC sockets either. Everything else is the real magnet flow: same manifest, same tiles, same
+  BLAKE3 verification, same snapshot bytes. Verified snapshots are cached in the extension's
+  IndexedDB, so reopening the same link works <b>offline</b>.
+</div>
+
+<div class="panel">
+  <label for="magnet"><b>Magnet link</b> (prefilled with the recorded seed snapshot —
+  table <code>events</code>, epoch&nbsp;2, 100,000 rows):</label>
+  <textarea id="magnet" rows="4" spellcheck="false">magnet:?xt=urn:blake3:57c3ad1d80a7cd59603164605fd5cebb7dab837034bd2738f8d229b4a61e9d42&amp;dn=rulite-events-e2&amp;epoch=2&amp;rows=100000&amp;bytes=2400293&amp;ticket=blobaa55gvbe7w7ekia3m2wadp5xokqc3vvwliszylzveryja3nmfljwwaiwnb2hi4b2f4xtcmrxfyyc4mboge5dgmzugaxqcaggcmaafvwramafpq5ndwakptkzmaywiyc72xhlw7nlqnydjpjhhd4neknuuypj2qq</textarea>
+  <div>
+    <button id="btn-load" class="primary">Load snapshot</button>
+    <button id="btn-clear-cache">Clear local cache</button>
+  </div>
+  <div class="status" id="meta">link: not parsed yet</div>
+  <div class="tiles" id="tiles"></div>
+  <div class="status" id="status">idle — press “Load snapshot”.</div>
+</div>
+
+<h2>Verification &amp; queries</h2>
+<div class="panel">
+  <div class="verdict" id="verdict">—</div>
+  <table>
+    <tr><th>Check</th><th>From snapshot</th><th>Expected (reference)</th><th>Result</th></tr>
+    <tr><td>Manifest BLAKE3 == link <code>xt</code></td><td class="num" id="v-manifest-got">—</td><td class="num" id="v-manifest-exp">—</td><td id="v-manifest-res">—</td></tr>
+    <tr><td>All tiles BLAKE3-verified</td><td class="num" id="v-tiles-got">—</td><td class="num">13 tiles</td><td id="v-tiles-res">—</td></tr>
+    <tr><td>Table checksum (FNV-1a over column values)</td><td class="num" id="v-ck-got">—</td><td class="num" id="v-ck-exp">—</td><td id="v-ck-res">—</td></tr>
+    <tr><td>Q1 — COUNT(*)</td><td class="num" id="v-q1c-got">—</td><td class="num" id="v-q1c-exp">—</td><td id="v-q1c-res">—</td></tr>
+    <tr><td>Q1 — SUM(amount)</td><td class="num" id="v-q1s-got">—</td><td class="num" id="v-q1s-exp">—</td><td id="v-q1s-res">—</td></tr>
+    <tr><td>Q5 — GROUP BY category (groups, counts, sums)</td><td class="num" id="v-q5-got">—</td><td class="num" id="v-q5-exp">—</td><td id="v-q5-res">—</td></tr>
+  </table>
+  <div class="status" id="q5-detail">Q5 detail will appear here.</div>
+  <p style="color:var(--mut);font-size:13px">Reference values are the prototype's recorded
+  source-side results for this exact snapshot hash (<code>integrations/magnet-iroh/results_2026-12-09.json</code>).
+  For any other magnet link, the reference column shows “no reference” and only the hash
+  verification chain (manifest → tiles → files) applies.</p>
+</div>
+
+<div class="foot">
+  Seed snapshot: <code>https://aikitllc.github.io/rul-sqlite/magnet/seed/</code> (manifest + 13 tiles, 2,402,872 B served).
+  BLAKE3 in this page: vendored hash-wasm build (MIT, WASM inlined — no CDN), byte-identical to the web player's copy.
+  Web version of this player: <a href="https://aikitllc.github.io/rul-sqlite/magnet/">aikitllc.github.io/rul-sqlite/magnet</a>.
+  Built by <b>AI Kit LLC</b> · <a href="https://github.com/AIKitLLC/rul-sqlite">AIKitLLC/rul-sqlite</a>
+</div>
+
+</div>
+
+<script src="./blake3.umd.min.js"></script>
+<script type="module" src="./player.js"></script>
+</body>
+</html>

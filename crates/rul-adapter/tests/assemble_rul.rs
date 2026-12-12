@@ -46,7 +46,10 @@ fn assemble_rul_rejects_garbage_and_capabilities() {
     let q = Query::SumAll { value_col: 2 };
     let (built, _) = rulite_rul::build_program(col.len(), &q, false);
     let src = program_to_rls(&built.unwrap());
-    assert!(src.contains("cap 0x0"), "built programs are CAP_NONE: {src}");
+    assert!(
+        src.contains("cap 0x0"),
+        "built programs are CAP_NONE: {src}"
+    );
     let cap_src = src.replacen("cap 0x0", "cap 0x10", 1);
     let err = assemble_rul(&cap_src).expect_err("CAP_FS_READ program must be rejected");
     assert!(err.contains("CAP_NONE"), "gate message: {err}");
