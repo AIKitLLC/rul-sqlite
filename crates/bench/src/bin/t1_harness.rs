@@ -230,9 +230,9 @@ fn oracle_join_pairs(build: &[f64], probe: &[f64]) -> Vec<(u32, u32)> {
             while j2 < p.len() && p[j2].0 == key {
                 j2 += 1;
             }
-            for x in i..i2 {
-                for y in j..j2 {
-                    out.push((b[x].1, p[y].1));
+            for &(_, build_row) in &b[i..i2] {
+                for &(_, probe_row) in &p[j..j2] {
+                    out.push((build_row, probe_row));
                 }
             }
             i = i2;
@@ -604,4 +604,12 @@ fn main() {
         );
         std::process::exit(1);
     }
+}
+
+#[test]
+fn oracle_join_preserves_duplicate_cross_product() {
+    assert_eq!(
+        oracle_join_pairs(&[3., 9., 3.], &[3., 3., 5.]),
+        vec![(0, 0), (0, 1), (2, 0), (2, 1)]
+    );
 }
