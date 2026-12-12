@@ -433,3 +433,71 @@ fn compressed_round_trip_bit_exact_and_smaller() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cursor_refreshes_after_publication_and_keeps_owned_pins() {
+    let dir = tmpdir("cursor");
+    let db = Store::open(&dir).unwrap();
+    let mut c = db.cursor();
+    assert!(c.current().table_ref(1).is_none());
+    for id in 1..=2 {
+        db.create_table(id, "events", f64defs(&["amount"]), vec![])
+            .unwrap();
+    }
+    let old = c.current().clone();
+    db.append(1, vec![]).unwrap_err();
+    assert_eq!(c.current().epoch(), old.epoch());
+    for i in 1..=8 {
+        let a = batch(vec![vec![i as f64]]);
+        let b = batch(vec![vec![-(i as f64)]]);
+        let epoch = db.append_multi(vec![(1, a), (2, b)]).unwrap();
+        let r = c.current();
+        assert_eq!(r.epoch(), epoch);
+        for (id, sign) in [(1, 1.), (2, -1.)] {
+            assert_eq!(r.rows(id), Some(i));
+            assert_eq!(
+                r.table_ref(id).unwrap().columns[0].as_f64()[i - 1],
+                sign * i as f64
+            );
+            assert_eq!(old.rows(id), Some(0));
+        }
+        assert_eq!(c.current().epoch(), epoch);
+    }
+    let epoch = db.epoch();
+    drop(db);
+    let reopened = Store::open(&dir).unwrap();
+    assert_eq!(reopened.cursor().current().epoch(), epoch);
+    assert_eq!(reopened.cursor().current().rows(2), Some(8));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cursor_wait_does_not_lose_early_or_concurrent_publications() {
+    use std::time::Duration;
+    let dir = tmpdir("cursor-wake");
+    let db = Store::open(&dir).unwrap();
+    let mut c = db.cursor();
+    assert!(!c.wait_for_change(Duration::from_millis(1)));
+    db.create_table(1, "events", f64defs(&["x"]), vec![])
+        .unwrap();
+    assert!(c.wait_for_change(Duration::ZERO));
+    let old = c.current().clone();
+    let gate = std::sync::Barrier::new(5);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut cursor = db.cursor();
+                gate.wait();
+                assert!(cursor.wait_for_change(Duration::from_secs(10)));
+                assert_eq!(cursor.current().rows(1), Some(1));
+                assert!(!cursor.wait_for_change(Duration::ZERO));
+            });
+        }
+        gate.wait();
+        db.append(1, batch(vec![vec![42.]])).unwrap();
+    });
+    assert_eq!(old.rows(1), Some(0));
+    assert!(c.wait_for_change(Duration::ZERO));
+    assert_eq!(c.current().rows(1), Some(1));
+    std::fs::remove_dir_all(dir).unwrap();
+}
