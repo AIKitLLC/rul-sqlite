@@ -1,5 +1,7 @@
 //! rulite-columns — SoA column storage for rul-sqlite.
 //!
+//! Columns are immutable once built; build a new column to change data.
+//!
 //! Data lives in structure-of-arrays `f64` columns. On disk each column
 //! is a raw little-endian binary file (8-byte u64 row count + n * 8
 //! bytes of f64 LE) — no text format anywhere.
