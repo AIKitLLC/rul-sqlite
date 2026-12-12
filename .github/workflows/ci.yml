@@ -69,11 +69,49 @@ jobs:
           git rev-parse HEAD > reference.log
           rustc -Vv >> reference.log
           cargo run --locked --release --bin rul-sqlite -- --check-only 2>&1 | tee -a reference.log
+      - name: Gate dense ranges, graph scale and full-probe IVF
+        shell: bash
+        run: |
+          cargo run --locked --release --bin range_pairs > ranges.json
+          cargo run --locked --release -p rulite-codegraph --example scale_bench > graph.log
+          cargo run --locked --release -p rulite-codegraph --example ann_recall -- crates > recall.tsv
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: native-reference
-          path: reference.log
+          path: |
+            reference.log
+            ranges.json
+            graph.log
+            recall.tsv
+          if-no-files-found: error
+
+  mcp-package:
+    name: Linux MCP package smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mcp-package
+      - name: Check the unpacked release binary in isolation
+        shell: bash
+        run: |
+          cargo build --locked --release --bin rulite-mcp
+          mkdir bundle
+          cp target/release/rulite-mcp LICENSE-MIT bundle/
+          git rev-parse HEAD > bundle/REVISION
+          tar -C bundle -czf rulite-mcp-linux-x86_64.tar.gz .
+          sha256sum rulite-mcp-linux-x86_64.tar.gz > SHA256SUMS
+          unpack=$(mktemp -d)
+          tar -C "$unpack" -xzf rulite-mcp-linux-x86_64.tar.gz
+          python3 scripts/smoke_mcp.py --binary "$unpack/rulite-mcp"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rulite-mcp-linux-x86_64
+          path: |
+            rulite-mcp-linux-x86_64.tar.gz
+            SHA256SUMS
           if-no-files-found: error
 
   wasm:

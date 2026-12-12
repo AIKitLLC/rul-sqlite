@@ -82,6 +82,7 @@ pub fn inputs_for<'a>(
 pub struct Engine {
     ds: Dataset,
     pk: PkIndex,
+    dense_ids: bool,
     /// Interior-mutable so the cached query paths stay `&self`, like
     /// the rest of the read API (callers hold dataset borrows across
     /// queries; the cache is not Sync and the engine is single-thread
@@ -91,12 +92,19 @@ pub struct Engine {
     dataset_version: u64,
 }
 
+// Checked once per immutable snapshot. The public index also supports
+// arbitrary sorted keys, including fractional values and gaps.
+fn zero_based_ids(pk: &PkIndex) -> bool {
+    pk.ids.iter().enumerate().all(|(i, &id)| id == i as f64)
+}
+
 impl Engine {
     /// Build the engine (and its one-time PK index) over a dataset.
     pub fn new(ds: Dataset) -> Engine {
         let pk = rulite_index::build_pk_index(&ds);
         Engine {
             ds,
+            dense_ids: zero_based_ids(&pk),
             pk,
             cache: std::cell::RefCell::new(PlanCache::new()),
             schema_epoch: 0,
@@ -139,6 +147,7 @@ impl Engine {
     /// no program built for the old dataset generation is served.
     pub fn set_dataset(&mut self, ds: Dataset) {
         self.pk = rulite_index::build_pk_index(&ds);
+        self.dense_ids = zero_based_ids(&self.pk);
         self.ds = ds;
         self.dataset_version += 1;
         self.cache.borrow_mut().invalidate();
@@ -355,6 +364,14 @@ impl Engine {
 
     /// PK-index range bounds: contiguous [start, end) with lo <= id < hi.
     pub fn range_bounds(&self, lo: f64, hi: f64) -> (usize, usize) {
+        if self.dense_ids {
+            let bound = |x: f64| (x.ceil() as usize).min(self.pk.ids.len());
+            let start = bound(lo);
+            // Float-to-usize conversion saturates at both ends. As on
+            // the binary-search path NaN denotes an empty interval.
+            let end = if hi > lo { bound(hi) } else { start };
+            return (start, end);
+        }
         self.pk.range_bounds(lo, hi)
     }
 

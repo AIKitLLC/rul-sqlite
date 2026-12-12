@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use rulite_codegraph::rul_host::{
-    build_report_rul_fast, expand_rul, nearest_rul, report_json_rul, report_summary_json_rul,
+    build_report_rul_grouped, expand_rul, nearest_rul, report_json_rul, report_summary_json_rul,
     semantic_blast_radius_rul, RulHost,
 };
 use rulite_codegraph::{build_report, ingest_dir};
@@ -97,11 +97,8 @@ fn run_scale(label: &str, files: usize, fns_per_file: usize, calls_per_fn: usize
     )
     .expect("nearest rul");
     let n_rul = ms(t);
-    assert_eq!(
-        direct.iter().map(|n| n.row).collect::<Vec<_>>(),
-        via_rul.iter().map(|n| n.row).collect::<Vec<_>>(),
-        "nearest top-k rows must agree"
-    );
+    assert_eq!(direct, via_rul, "nearest scores and rows must agree");
+    assert_eq!(host.runs, 32 * (v as u64 + 1).div_ceil(512));
     println!("nearest k=10: direct {n_direct:.2} ms | rul {n_rul:.2} ms (rows agree)");
 
     // expand direct, hops 1..=3
@@ -157,11 +154,13 @@ fn run_scale(label: &str, files: usize, fns_per_file: usize, calls_per_fn: usize
     let t = Instant::now();
     let oracle = build_report(&g);
     let o_ms = ms(t);
-    if v * 4 <= 65_536 {
+    {
         let mut host = RulHost::new();
         let t = Instant::now();
-        let fast = build_report_rul_fast(&mut host, &g).expect("report grouped");
+        let fast = build_report_rul_grouped(&mut host, &g).expect("report grouped");
         let f_ms = ms(t);
+        assert_eq!(host.row_visits, (7 * e + v) as u64);
+        println!("grouped runs={} row_visits={}", host.runs, host.row_visits);
         assert_eq!(fast, oracle, "grouped report must equal oracle at scale");
         let mut host = RulHost::new();
         let full = report_json_rul(&mut host, &g).expect("full json");
@@ -171,18 +170,6 @@ fn run_scale(label: &str, files: usize, fns_per_file: usize, calls_per_fn: usize
             "arcade report: oracle {o_ms:.1} ms | rul grouped {f_ms:.1} ms (equal) | full JSON {:.2} MB | summary JSON {:.1} KB",
             full.len() as f64 / 1e6,
             summary.len() as f64 / 1e3
-        );
-    } else {
-        // The grouped path's dense precondition fails here
-        // (fan per-kind needs V*K groups over the 65,536 cap),
-        // so the Rul report falls back to per-group programs —
-        // ~10^11 row-visits at this scale, NOT RUN. Sizes come
-        // from the oracle report (the Rul report is byte-equal
-        // by gate, so its size is the same).
-        println!(
-            "arcade report: oracle {o_ms:.1} ms | rul paths NOT RUN (grouped precondition fails at V={v}: fan per-kind needs {} groups > 65,536; per-group fallback projects to ~1e11 row-visits) | full JSON {:.2} MB (oracle; Rul byte-equal by gate)",
-            v * 4,
-            oracle.to_json().len() as f64 / 1e6
         );
     }
     let _ = std::fs::remove_dir_all(&root);

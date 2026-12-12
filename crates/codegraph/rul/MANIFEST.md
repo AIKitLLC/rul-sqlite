@@ -34,9 +34,14 @@ frontier size, H = BFS hops.
 | `expand.rl` | select endpoint + 1 by edge kind, zero for padding and rejected lanes | 2 columns, len 256 | O(256) | O(256) |
 | `count_eq2.rl` | count of rows where col0 == A ∧ col1 == B | 2 columns, len N | O(N) | O(N) |
 | `count_eq3.rl` | count of rows where col0 == A ∧ col1 == B ∧ col2 == C | 3 columns, len N | O(N) | O(N) |
-| `dot_row.rl` | dot(row, query) over D dims | 2 rows, len D | O(D) | O(D) |
-| `sumsq_row.rl` | Σ row_d² over D dims | 1 row, len D | O(D) | O(D) |
-| `dist_l2_row.rl` | Σ (row_d − query_d)² over D dims | 2 rows, len D | O(D) | O(D) |
+| `dot8.rl` | ordered dot product or norm accumulator over 8 dimensions | accumulator and 16 columns | O(N) | O(N) |
+| `l2_8.rl` | ordered squared distance over 8 dimensions | accumulator and 16 columns | O(N) | O(N) |
+
+The scalar row programs remain as historical references. For the batch
+programs N is a power of two from 8 to 512. A lane holds one candidate.
+The first cosine block reserves one lane for the query norm. Unused
+tail lanes are independent and excluded from selection. Ordering the
+adds by dimension preserves the direct API's accumulation order.
 
 ## Program → metric mapping
 
@@ -51,17 +56,8 @@ frontier size, H = BFS hops.
 | coupling per kind per pair | `count_eq3` over (src-module, dst-module, kind) | ≤ M·(M−1)·K (only pairs with total > 0) | O(M²·K·E) | O(E) |
 | afferent / efferent per module | host sums of the Rul coupling counts above | 0 | O(M²) | O(M²) |
 | instability per module | host scalar division of Rul counts (same caller-side assembly as the frame engine's AVG) | 0 | O(M) | O(M) |
-| NearestK, cosine | `dot_row` + `sumsq_row` per candidate row (+ `sumsq_row` once for the query); host combines into 1 − dot/(|a||b|) and sorts | 2·V + 1 | O(V·D) | O(V + D) |
-
-> Nearest precision caveat: top-k rows are exact vs the
-> oracle, but distances are not guaranteed bit-identical —
-> the Tier-2 `ReduceSum` association differs from the
-> oracle's sequential loop (squared-norm sums diverged on
-> ~1/3 of dogfood rows, final cosine distances on ~2%,
-> observed deltas ≤ 1 ulp). This is upstream gap G3 in the
-> ADR. Integer counts (fan / coupling) are exact in f64 and
-> carry no such caveat.
-| NearestK, L2² | `dist_l2_row` per candidate row; host sorts / top-k | V | O(V·D) | O(V + D) |
+| NearestK, cosine | `dot8` for dots and squared norms, host scalar division and top-k | 32 per block | O(V·D + selection) | O(k + 512·D) |
+| NearestK, L2² | `l2_8` plus host top-k | 16 per block | O(V·D + selection) | O(k + 512·D) |
 | BFS expand, per hop | `expand.rl` over incident rows of frontier vertices (A rows) | ceil(A/256) | O(F + A) | O(V) |
 | SCC / self-loops | **no program — GAP** (Rust oracle; see ADR) | — | O(V + E) (oracle) | O(V + E) |
 | lexical embedding (FNV-1a + splitmix) | **no program — GAP** (host ingest glue; see ADR) | — | O(total tokens · token bytes) (host) | O(D) |
@@ -85,29 +81,18 @@ frontier size, H = BFS hops.
    deterministic writer; the additive `stats` / `complexity` /
    `provenance` blocks are appended by the host.
 
-## Bottleneck headline (full analysis in the ADR)
+## Grouped counting
 
-The per-group scalar shape makes fan-in/out **O(V·E)**: on the
-dogfood graph (V = 864, E = 2,845) that is ≈ 2.46M row-visits
-for one direction's totals, ≈ 24.6M for the full fan block
-(totals + per-kind, both directions). It breaks at product
-scale (V = 100k, E = 1M → 10¹¹ row-visits). The fix — a
-single-pass group-by / count-per-group in the kernel — is not
-expressible in Rul today and is recorded as an upstream gap
-(RFC-first, per the Discussion #68 steer), NOT worked around
-in Rust.
-
-## Update 2026-12-10 (#108 P2c): grouped counting path
-
-The count programs above remain the fallback and the semantic
-reference. The default report path (`build_report_rul_fast`)
-first tries ONE grouped pass per count family via rul's CAS
-builtin `std::group_by_bucket_sum_i64` (dense keys, ≤ 65,536
-groups, precondition checked per family): fan-in/out O(E) per
-family, coupling O(E), module counts O(V) — 8 passes and
-7·E + V row-visits total, report bytes identical. Design,
-measurements and the remaining program-level blocker:
-`docs/rfc_group_by_prototype.md`.
+The table above describes the scalar reference path for counts.
+The default path partitions dense IDs into segments of at most 65,536
+buckets, then counts each nonempty segment with Rul's CAS intrinsic.
+Counts are concatenated in key order, preserving empty ranges. Each
+input contributes once per family, for 7·E + V intrinsic row visits
+on graphs with edges. The call count depends on populated segments.
+Module pairs are interned before counting and sorted by source and
+destination for output. With P observed pairs this needs O(E + P·K)
+scratch space and O(E + P log P) expected time for coupling. SCCs
+and self-loops still come from the direct report.
 
 ## BM25 file search
 
