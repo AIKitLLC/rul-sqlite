@@ -1034,3 +1034,44 @@ mod tests {
 
 mod diagnostics;
 pub use diagnostics::ERROR_CATALOG;
+
+/// Output-first traversal of the verified column DAG. Stop at complete records.
+pub fn program_context(source: &str, budget: usize) -> Result<(String, bool), String> {
+    use std::collections::VecDeque;
+    use Opcode::*;
+    let program = assemble_rul(source)?;
+    let mut queue = VecDeque::from([program.output_node]);
+    let mut seen = vec![false; program.nodes.len()];
+    let mut digest = String::new();
+    while let Some(id) = queue.pop_front() {
+        if std::mem::replace(&mut seen[id as usize], true) {
+            continue;
+        }
+        let node = &program.nodes[id as usize];
+        let mut line = format!("{id} {:?}", node.opcode);
+        match node.opcode {
+            ArenaInput => line.push_str(&format!(
+                " arena={} rows={}",
+                node.in_a, program.arenas[node.in_a as usize].element_count
+            )),
+            ConstF64 | ConstI64 => {}
+            Abs | Sqrt | Floor | Ceil | Ln | Exp | MaskNot | Cast | ReduceSum | ReduceMax
+            | ReduceMin => {
+                queue.push_back(node.in_a);
+                line.push_str(&format!(" <- {}", node.in_a));
+            }
+            Add | Sub | Mul | Div | CmpGt | CmpLt | CmpEq | SelectZero | MaskAnd | MaskOr
+            | Gather => {
+                queue.extend([node.in_a, node.in_b]);
+                line.push_str(&format!(" <- {} {}", node.in_a, node.in_b));
+            }
+            other => return Err(format!("unsupported context opcode {other:?}")),
+        }
+        if digest.len() + line.len() + 1 > budget {
+            return Ok((digest, true));
+        }
+        digest.push_str(&line);
+        digest.push('\n');
+    }
+    Ok((digest, false))
+}

@@ -346,7 +346,32 @@ impl McpServer {
         Some(json::stringify(&resp))
     }
 
-    fn tools_call(&self, params: Option<&Value>) -> Result<Value, (f64, String)> {
+    fn context(&self, budget: usize, source: Option<&str>) -> Result<Value, String> {
+        let (digest, truncated) = if let Some(source) = source {
+            rulite_engine::program_context(source, budget)?
+        } else {
+            // The dataset has one BFS level under the table root.
+            let root = format!("{TABLE_NAME} rows={}\n", self.rows);
+            let mut digest = String::new();
+            let mut truncated = false;
+            for row in
+                std::iter::once(root).chain(COLUMN_NAMES.iter().map(|name| format!("{name} f64\n")))
+            {
+                if digest.len() + row.len() > budget {
+                    truncated = true;
+                    break;
+                }
+                digest.push_str(&row);
+            }
+            (digest, truncated)
+        };
+        Ok(self.result_obj(vec![
+            ("digest", Value::Str(digest)),
+            ("truncated", Value::Bool(truncated)),
+        ]))
+    }
+
+    pub fn tools_call(&self, params: Option<&Value>) -> Result<Value, (f64, String)> {
         let params = params.ok_or((-32602.0, "missing params".to_string()))?;
         let name = params
             .get("name")

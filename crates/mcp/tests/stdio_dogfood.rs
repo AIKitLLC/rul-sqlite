@@ -182,7 +182,7 @@ fn full_mcp_flow_on_this_repo() {
         "exactly the two meta-tools: {names:?}"
     );
     // the catalog behind the meta-tools: empty search returns
-    // every operation (11 at the top of the #108 stack)
+    // every built-in operation
     let cat = c.search("");
     let ops: Vec<&str> = structured(&cat)
         .get("results")
@@ -191,8 +191,9 @@ fn full_mcp_flow_on_this_repo() {
         .iter()
         .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
         .collect();
-    assert_eq!(ops.len(), 11, "full catalog: {ops:?}");
+    assert_eq!(ops.len(), 12, "full catalog: {ops:?}");
     for op in [
+        "context",
         "describe",
         "run_frame",
         "run_rul",
