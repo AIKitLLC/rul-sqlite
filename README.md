@@ -53,12 +53,12 @@ filters (F5), CSV/JSONL/Arrow/Parquet interchange (F7), a pre-verified
 plan cache (F8, partial — see below), full-text search (F9), and exact
 vector search (F2 exact stage).
 
-Still open, stated plainly: the F8 ≤1 µs slice-latency acceptance is
-blocked on an upstream rul verify-once API (issue #8); the ANN stage of
-F2 is not built (issue #9, with its measured acceptance bar recorded);
-generated columns + snapshot TTL are not built (issue #13); SQLite
-`.db` file-format compatibility is a separate decision, **not** implied
-by L4. Full capability matrix vs SQLite:
+The F8 target of a 1 µs median remains under evaluation (#8).
+Dense zero-based keys use arithmetic range bounds. Rul still verifies
+execution. IVF and HNSW are experimental (#9). The default vector
+search remains exact. Generated columns and snapshot TTL are tracked
+in #13. L4 uses its own format and cannot open SQLite database files.
+Full capability matrix vs SQLite:
 [`docs/feature_matrix_sqlite_2026-12-09.md`](docs/feature_matrix_sqlite_2026-12-09.md).
 
 ## History — the v1 → v3 run records (kept on purpose)

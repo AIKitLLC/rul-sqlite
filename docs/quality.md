@@ -49,7 +49,7 @@ covers Q1–Q5 separately. Shared runner timings are diagnostic.
 | ANN | quality_snapshot_shape rejects stale row counts | Same-size changes still require rebuild. Recall and throughput in #9 remain open |
 | F8 | quality_empty_range, Q3 and plan_cache_verifies_once_and_keys_correctly | Median ≤1 µs on a controlled machine |
 | MCP | quality_query_precision and live stdio smoke | Overhead on small inputs |
-| Codegraph | quality_expand_multiple_blocks and rul_expand_exact_vs_oracle_fixture | Nearest cost and grouped-report ceiling |
+| Codegraph | quality_expand_multiple_blocks and rul_expand_exact_vs_oracle_fixture | Hybrid latency and peak memory |
 
 ## Graph reproduction
 
@@ -67,3 +67,45 @@ To contribute a regression test, run one named test with
 minimal fixture, the expected result from an independent calculation and
 the failure on the parent revision. Test names and logs describe scoped
 checks. They do not yield percentages of product readiness.
+
+## Repeating the scale checks
+
+The native reference job saves the following files alongside reference.log.
+Check the revision before comparing numbers from two runs.
+
+- `ranges.json` contains 1,000 alternating pairs after 32 warmup pairs.
+  Both paths use the same verified Rul slice program at 1,000 changing
+  offsets. The engine uses arithmetic bounds only after checking every
+  ID at snapshot build or replacement. The binary-search baseline and
+  the engine both have to match the expected slice and sum.
+- `graph.log` checks distances, IDs, BFS and complete grouped reports on
+  two synthetic graphs up to 102,000 nodes. It gates work counts. A
+  single nearest or hybrid timing is a diagnostic, never a latency SLA.
+- `recall.tsv` starts with the graph size, partition count and build time.
+  Each following line has a query, probes, hits out of ten and two arrays
+  of nanoseconds for exact and IVF search. The example uses deterministic
+  lexical vectors from the given Rust tree. Full probe must equal exact.
+  Partial recall describes that corpus and those 32 queries only.
+
+```sh
+cargo run --locked --release --bin range_pairs
+cargo run --locked --release -p rulite-codegraph --example ann_recall -- crates
+```
+
+## Linux MCP artifact
+
+For Linux x86-64, download `rulite-mcp-linux-x86_64` from a trusted green
+main CI run. Unzip the Actions artifact in a fresh directory, change into
+that directory and run the commands below. Check REVISION against the
+commit you selected. This is a CI build for testing. The checksum detects
+transfer errors and is not a publisher signature.
+
+```sh
+sha256sum -c SHA256SUMS
+tar xzf rulite-mcp-linux-x86_64.tar.gz
+cat REVISION
+./rulite-mcp --rows 128
+```
+
+The last command listens for newline-delimited JSON-RPC on stdin.
+CI runs the smoke test on a copy unpacked from the archive.
