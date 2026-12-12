@@ -48,6 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let start = Instant::now();
         let index = index.freeze()?;
         eprintln!("freeze {:.6} s", start.elapsed().as_secs_f64());
+        eprintln!("posting bytes {}", index.posting_bytes());
         bench(&files, args, |q| index.search(q, 10))
     } else {
         bench(&files, args, |q| index.search(q, 10))
