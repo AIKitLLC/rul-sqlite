@@ -396,10 +396,13 @@ pub fn write_raw(mut w: impl std::io::Write, col: &[f64]) -> std::io::Result<()>
     Ok(())
 }
 
-/// Validate the file and optional manifest count before allocating the column.
-pub fn try_read_col(path: &Path, expected: Option<usize>) -> std::io::Result<Vec<f64>> {
+/// Open a checked raw column and position the file at the first value.
+/// The header, file length and any supplied manifest count must agree.
+pub fn open_raw_column(
+    path: &Path,
+    expected: Option<usize>,
+) -> std::io::Result<(std::fs::File, usize)> {
     use std::io::{Error, ErrorKind, Read};
-    use zerocopy::IntoBytes;
     let invalid = || Error::new(ErrorKind::InvalidData, "raw column length mismatch");
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -413,6 +416,14 @@ pub fn try_read_col(path: &Path, expected: Option<usize>) -> std::io::Result<Vec
     if expected.is_some_and(|v| v != n) || rows.checked_mul(8) != Some(len - 8) {
         return Err(invalid());
     }
+    Ok((file, n))
+}
+
+/// Validate the file and optional manifest count before allocating the column.
+pub fn try_read_col(path: &Path, expected: Option<usize>) -> std::io::Result<Vec<f64>> {
+    use std::io::{Error, Read};
+    use zerocopy::IntoBytes;
+    let (mut file, n) = open_raw_column(path, expected)?;
     let mut out = Vec::<f64>::new();
     out.try_reserve_exact(n).map_err(Error::other)?;
     out.resize(n, 0.);
