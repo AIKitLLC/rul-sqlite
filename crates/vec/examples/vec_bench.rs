@@ -21,22 +21,16 @@
 //! after 2 warmups; every AFTER result is asserted bit-exact
 //! against its BEFORE result before any timing is accepted.
 //!
-//! Modes (the split exists for memory reasons — see the Slice 1
-//! bench doc: on this shared VM a 1M×768 store OPEN peaks at ~2×
-//! the column bytes inside rulite-store's read path, so BEFORE
-//! and AFTER run in separate processes at dim 768 and the BEFORE
-//! reference results travel through a small text file):
-//!
+//! Modes. At 768 dimensions run the reference and persisted search
+//! in separate processes so the two snapshots never overlap in RAM.
 //! - `vec_bench all <dim>` — both phases in one process (dim 128)
 //! - `vec_bench before <dim>` — BEFORE phase; writes the ref file
 //! - `vec_bench after <dim>` — AFTER phase; reads the ref file,
 //!   asserts bit-exactness, prints the combined table
 //!
-//! Stores are prebuilt: dim 128 by `vec_ingest` (the product
-//! insert/flush path), dim 768 by `vec_materialize` (streaming
-//! writer for the store's own formats — the product flush OOMs
-//! this VM inside the store's commit serialisation; both facts
-//! are documented in the bench doc).
+//! Use vec_ingest for the product insert/flush path at either width.
+//! Historical Slice 1 results at 768 used vec_materialize after
+//! memory exhaustion with the older buffered store.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
