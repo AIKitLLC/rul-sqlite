@@ -700,40 +700,6 @@ fn read_vec(bytes: &[u8], expect_dim: u32) -> Result<VectorColumn> {
         .map_err(|e| StoreError::Corrupt(format!("vec data: {e}")))
 }
 
-fn read_raw_column(bytes: &[u8], expected: usize) -> Result<Vec<f64>> {
-    let (header, data) = bytes
-        .split_at_checked(8)
-        .ok_or_else(|| StoreError::Corrupt("missing raw column header".into()))?;
-    let (values, tail) = data.as_chunks::<8>();
-    if u64::from_le_bytes(header.try_into().unwrap()) != expected as u64
-        || values.len() != expected
-        || !tail.is_empty()
-    {
-        return Err(StoreError::Corrupt("raw column length mismatch".into()));
-    }
-    Ok(values.iter().copied().map(f64::from_le_bytes).collect())
-}
-
-#[test]
-fn raw_column_requires_exact_length() {
-    let bytes = col_bytes(&[1.0, 2.0]);
-    assert_eq!(read_raw_column(&bytes, 2).unwrap(), [1.0, 2.0]);
-    for len in 0..bytes.len() {
-        assert!(read_raw_column(&bytes[..len], 2).is_err());
-    }
-    assert!(read_raw_column(&bytes, 1).is_err());
-    assert!(read_raw_column(&[255; 8], usize::MAX).is_err());
-}
-
-fn col_bytes(col: &[f64]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(8 + col.len() * 8);
-    buf.extend_from_slice(&(col.len() as u64).to_le_bytes());
-    for v in col {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    buf
-}
-
 fn dict_bytes(d: &Dictionary) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.extend_from_slice(&(d.len() as u32).to_le_bytes());
@@ -838,7 +804,14 @@ impl Store {
                             let vals = if cm.enc == 1 {
                                 read_ccol(&std::fs::read(dir.join(&cm.file))?)?
                             } else {
-                                read_raw_column(&std::fs::read(dir.join(&cm.file))?, cm.rows)?
+                                rulite_columns::try_read_col(&dir.join(&cm.file), Some(cm.rows))
+                                    .map_err(|e| match e.kind() {
+                                        std::io::ErrorKind::InvalidData
+                                        | std::io::ErrorKind::UnexpectedEof => {
+                                            StoreError::Corrupt(e.to_string())
+                                        }
+                                        _ => StoreError::Io(e),
+                                    })?
                             };
                             if vals.len() != cm.rows {
                                 return Err(StoreError::Corrupt(format!(
@@ -1186,19 +1159,15 @@ impl Store {
                     // F1 compression does not apply to them in v1.
                     Column::Vector(vc) => (
                         format!("t{}_c{}_e{}.vec", t.id, ci, new_epoch),
-                        vec_bytes(vc),
+                        Some(vec_bytes(vc)),
                         0u8,
                     ),
                     _ if self.compress => (
                         format!("t{}_c{}_e{}.ccol", t.id, ci, new_epoch),
-                        ccol_bytes(col.as_f64()),
+                        Some(ccol_bytes(col.as_f64())),
                         1u8,
                     ),
-                    _ => (
-                        format!("t{}_c{}_e{}.col", t.id, ci, new_epoch),
-                        col_bytes(col.as_f64()),
-                        0u8,
-                    ),
+                    _ => (format!("t{}_c{}_e{}.col", t.id, ci, new_epoch), None, 0u8),
                 };
                 let tmp = self.dir.join(format!(
                     "{}.tmp-{}-{}",
@@ -1206,7 +1175,13 @@ impl Store {
                     std::process::id(),
                     new_epoch
                 ));
-                write_fsynced(&tmp, &bytes)?;
+                if let Some(bytes) = bytes {
+                    write_fsynced(&tmp, &bytes)?;
+                } else {
+                    let mut f = std::fs::File::create(&tmp)?;
+                    rulite_columns::write_raw(&mut f, col.as_f64())?;
+                    f.sync_all()?;
+                }
                 std::fs::rename(&tmp, self.dir.join(&fname))?;
                 let dict_file = match col {
                     Column::Text(tc) => {
