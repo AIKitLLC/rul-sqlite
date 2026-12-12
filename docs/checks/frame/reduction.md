@@ -14,7 +14,7 @@ The same sum feeds AVG, followed by division by the count. The tree accepts
 only frame operations with no multiply or FMA and uses strict floating
 addition. The packed Q2 integer path has a separate proof that every sum is
 exact through 2^53. No unordered mode is enabled. The dense 16-bucket
-frame splits the row interval at the midpoint until at most 8,192 rows
+frame splits the row interval at the midpoint until at most 65,536 rows
 remain. Both builds use the same count and sum merge code.
 
 Scope is the existing Rul scalar frame path and dense group frame.

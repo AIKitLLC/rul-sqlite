@@ -9,18 +9,25 @@ fn join(mut a: Groups, b: Groups) -> Groups {
     a
 }
 
+// Keep the hot loop independent of the scoped-thread machinery.
+#[inline(never)]
+fn scan<K: Copy + Into<u32>>(keys: &[K], values: &[f64]) -> Groups {
+    let mut counts = [0i64; 16];
+    let mut sums = [0.; 16];
+    let keys = &keys[..values.len()];
+    for (&key, &value) in keys.iter().zip(values) {
+        let k = key.into() as usize;
+        counts[k] += 1;
+        sums[k] += value;
+    }
+    (counts, sums)
+}
+
 pub fn reduce<K: Copy + Sync + Into<u32>>(keys: &[K], values: &[f64], workers: usize) -> Groups {
-    const BLOCK: usize = 8192;
+    const BLOCK: usize = 65536;
     let n = values.len();
     if n <= BLOCK {
-        let mut counts = [0; 16];
-        let mut sums = [0.; 16];
-        for (i, &v) in values.iter().enumerate() {
-            let key = keys[i].into() as usize;
-            counts[key] += 1;
-            sums[key] += v;
-        }
-        return (counts, sums);
+        return scan(keys, values);
     }
     let (kl, kr) = keys.split_at(n / 2);
     let (vl, vr) = values.split_at(n / 2);
