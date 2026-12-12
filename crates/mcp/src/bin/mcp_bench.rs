@@ -314,9 +314,17 @@ fn main() {
         // exactness gate first: both AFTER paths must equal BEFORE bit-for-bit
         let before_vals = run_direct(set);
         let frame_vals = run_mcp(&mut server, set);
-        assert_eq!(before_vals, frame_vals, "{} run_frame results differ", set_data.0);
+        assert_eq!(
+            before_vals, frame_vals,
+            "{} run_frame results differ",
+            set_data.0
+        );
         let rul_vals = run_mcp_rul(&mut server, set);
-        assert_eq!(before_vals, rul_vals, "{} run_rul results differ", set_data.0);
+        assert_eq!(
+            before_vals, rul_vals,
+            "{} run_rul results differ",
+            set_data.0
+        );
         for _ in 0..3 {
             let _ = run_direct(set);
             let _ = run_mcp(&mut server, set);
@@ -346,6 +354,8 @@ fn main() {
             mr / mb
         );
     }
-    println!("\nexact-equality gate (run_frame == direct == run_rul, every program, bit-exact): PASS");
+    println!(
+        "\nexact-equality gate (run_frame == direct == run_rul, every program, bit-exact): PASS"
+    );
     println!("note: MCP paths pay JSON + pipe round-trip per call on top of the same engine execution (run_frame adds base64 + frame decode; run_rul adds server-side assemble + verify of the resent .rls source); BEFORE is the unchanged frame path (prepare_cached + run_scalar).");
 }
