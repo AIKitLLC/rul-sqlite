@@ -50,6 +50,18 @@ pub struct PkIndex {
 
 pub fn build_pk_index(ds: &Dataset) -> PkIndex {
     let t = std::time::Instant::now();
+    // A monotone input already has stable key order. Avoid the row permutation
+    // and sort workspace, preserving payload order even for equal keys.
+    if ds.id.len() == ds.n
+        && ds.amount.len() == ds.n
+        && ds.id.windows(2).all(|pair| pair[0] <= pair[1])
+    {
+        return PkIndex {
+            ids: ds.id.clone(),
+            amounts: ds.amount.clone(),
+            build_time: t.elapsed(),
+        };
+    }
     let mut order: Vec<usize> = (0..ds.n).collect();
     order.sort_by(|&a, &b| ds.id[a].partial_cmp(&ds.id[b]).unwrap());
     let ids: Vec<f64> = order.iter().map(|&i| ds.id[i]).collect();

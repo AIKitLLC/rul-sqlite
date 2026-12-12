@@ -78,6 +78,9 @@ jobs:
         run: |
           cargo run --locked --release --bin range_pairs > ranges.json
           cargo run --locked --release --bin point_pairs > points.json
+          cargo build --locked --release --bin rss_probe
+          python3 scripts/bench_compare/test_rss.py
+          python3 scripts/bench_compare/rss.py target/release/rss_probe --pairs 2 > rss.json
           cargo run --locked --release -p rulite-codegraph --example scale_bench > graph.log
           cargo run --locked --release -p rulite-codegraph --example ann_recall -- crates > recall.tsv
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -88,6 +91,7 @@ jobs:
             reference.log
             ranges.json
             points.json
+            rss.json
             graph.log
             recall.tsv
           if-no-files-found: error
