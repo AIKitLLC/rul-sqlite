@@ -17,3 +17,5 @@ wasm-spike/target-simd/
 /wasm/pkg-bundler/
 /wasm/target/
 /wasm/examples/workers/.wrangler/
+
+__pycache__/
