@@ -43,12 +43,28 @@ contains no SIMD intrinsics — it is scalar Rust with 8 accumulators
 that LLVM auto-vectorises; simd128 bought ~10% on Q1 in the spike for
 free (docs/parallel_and_wasm_2026-12-09.md).
 
-## Sizes (measured 2026-12-09, this build)
+## Browser module size budget
 
-| artifact | raw | gzip |
+CI measures the packaged web binary and the copy shipped on Pages independently.
+The budget covers the WASM binary only. JavaScript bindings and the Workers
+bundle are separate artifacts.
+
+| Artifact | Raw bytes | gzip level 9 bytes |
 |---|---:|---:|
-| `rul_sqlite_wasm_bg.wasm` | 406,649 B | 129,820 B |
-| Workers bundle total upload (wrangler dry-run) | 408.92 KiB | 130.19 KiB |
+| Web module at [430d002](https://github.com/AIKitLLC/rul-sqlite/commit/430d002) | 406,677 | 128,812 |
+| Maximum (inclusive) | 419,000 | 133,000 |
+
+The reference is a release build with Rust 1.100.1, SIMD128 and wasm-bindgen
+0.2.130 on Apple M1. The ceilings allow about 3% for build and compression
+variation. The check runs offline after toolchain setup and packaging.
+Reproduce from the repository root with Python 3.9+ using a zero gzip timestamp.
+
+```sh
+bash wasm/build.sh
+python3 wasm/test_size.py
+python3 wasm/check_size.py wasm/pkg-web/rul_sqlite_wasm_bg.wasm
+python3 wasm/check_size.py docs/wasm/rul_sqlite_wasm_bg.wasm
+```
 
 ## API surface (wasm-bindgen, class `Engine`)
 
