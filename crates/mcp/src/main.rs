@@ -40,6 +40,12 @@ fn topics() -> impl Iterator<Item = (&'static str, &'static str)> {
 fn main() {
     let argv: Vec<_> = std::env::args().skip(1).collect();
     match argv.first().map(String::as_str) {
+        Some("explain") if argv.len() == 3 && argv[2] == "--json" => {
+            let entry = rulite_mcp::explain(&argv[1])
+                .unwrap_or_else(|| fail(format!("unknown diagnostic {}", argv[1])));
+            println!("{}", rulite_mcp::json::stringify(&entry));
+            return;
+        }
         Some("skills") if argv.len() == 1 => {
             for (name, _) in topics() {
                 println!("{name}");

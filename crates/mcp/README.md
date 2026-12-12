@@ -162,3 +162,16 @@ NHTSA pack, WMI lookup (snapshot built by nhtsa-edge-api):
   unblocks in-Worker use; server-side use is unaffected.
 - Vector columns are described but not equality-searchable,
   and are rendered as `null` in lookup row objects.
+
+## Explain a rejection offline
+
+Read `result.structuredContent.code` when `isError` is true. Run
+`rulite-mcp explain RUL-E022 --json` to inspect the cause and two example
+states. Only `verified_repair` contains a tested source transformation.
+A null repair means manual review. Never grant new capabilities to fix a query.
+
+[The append-only catalog](../rul-adapter/errors.psv) stores code, name, cause,
+invalid state and valid state. Keep the Rul assembler and verifier identifiers.
+Allocate fresh RUL-R identifiers for runtime variants and RUL-H for host checks.
+Never recycle retired identifiers. RUL-H010 covers generic tool validation.
+JSON-RPC protocol errors retain their standard numeric codes.

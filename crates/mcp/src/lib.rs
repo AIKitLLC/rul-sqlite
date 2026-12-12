@@ -246,11 +246,14 @@ impl McpServer {
         for name in columns {
             inputs.push(
                 column_by_name(ds, name)
-                    .ok_or_else(|| format!("unknown snapshot column {name:?}"))?,
+                    .ok_or_else(|| format!("[RUL-H009] unknown snapshot column {name:?}"))?,
             );
         }
         let prog = assemble_rul(source)?;
         let v = run_assembled(&prog, &inputs)?;
+        if !v.is_finite() {
+            return Err("[RUL-H011] non-finite scalar output".into());
+        }
         Ok(self.result_obj(vec![("value", json::num(v))]))
     }
 
@@ -417,7 +420,20 @@ impl McpServer {
 /// The MCP tool-error envelope: the message as text content with
 /// `isError: true` (a tool failure, not a protocol error).
 fn wrap_tool_error(msg: &str) -> Value {
+    let code = msg
+        .strip_prefix('[')
+        .and_then(|m| m.split_once(']'))
+        .map(|pair| pair.0)
+        .filter(|code| catalog_entry(code).is_some())
+        .unwrap_or("RUL-H010");
     json::obj(vec![
+        (
+            "structuredContent",
+            json::obj(vec![
+                ("code", Value::Str(code.into())),
+                ("message", Value::Str(msg.into())),
+            ]),
+        ),
         (
             "content",
             Value::Arr(vec![json::obj(vec![
@@ -1003,4 +1019,46 @@ mod tests {
         let out = srv.run_frame(&frames_b64(&empty)).unwrap();
         assert_eq!(out.get("value"), Some(&Value::Null));
     }
+}
+
+fn catalog_entry(code: &str) -> Option<&'static [&'static str; 4]> {
+    use std::{collections::HashMap, sync::OnceLock};
+    static INDEX: OnceLock<HashMap<&str, [&str; 4]>> = OnceLock::new();
+    INDEX
+        .get_or_init(|| {
+            rulite_engine::ERROR_CATALOG
+                .lines()
+                .map(|line| {
+                    let (id, row) = line.split_once('|').unwrap();
+                    (id, row.split('|').collect::<Vec<_>>().try_into().unwrap())
+                })
+                .collect()
+        })
+        .get(code)
+}
+
+/// State examples illustrate the contract. Only the tested source pair is a repair.
+pub fn explain(code: &str) -> Option<Value> {
+    let &[name, cause, bad, good] = catalog_entry(code)?;
+    let repair = if code == "RUL-H001" {
+        let source = include_str!("../SKILL.md")
+            .split_once("```rls\n")?
+            .1
+            .split_once("```")?
+            .0;
+        json::obj(vec![
+            ("before", Value::Str(source.replace("cap 0x0", "cap 0x1"))),
+            ("after", Value::Str(source.into())),
+        ])
+    } else {
+        Value::Null
+    };
+    Some(json::obj(vec![
+        ("code", Value::Str(code.into())),
+        ("description", Value::Str(name.into())),
+        ("cause", Value::Str(cause.into())),
+        ("invalid", Value::Str(bad.into())),
+        ("valid", Value::Str(good.into())),
+        ("verified_repair", repair),
+    ]))
 }

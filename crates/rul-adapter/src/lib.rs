@@ -39,7 +39,12 @@ pub fn build_zone_map(col: &[f64]) -> ArenaZoneMap {
 pub fn verify_program(prog: &RulProgram) -> Result<(), String> {
     rul::verifier::verify_program(prog)
         .map(|_| ())
-        .map_err(|e| format!("{e:?}"))
+        .map_err(|e| {
+            format!(
+                "[{}] {e:?}",
+                rul::diagnostics::diagnose_verify_error_detached(&e).code
+            )
+        })
 }
 
 /// Serialised `.rl` size of a built program, in bytes.
@@ -432,18 +437,18 @@ pub fn program_to_rls(prog: &RulProgram) -> String {
 pub fn check_cap_none(prog: &RulProgram) -> Result<(), String> {
     if prog.capability_mask != CAP_NONE {
         return Err(format!(
-            "rejected: capability_mask {:#x} != CAP_NONE ({:#x}); only CAP_NONE programs may run on a snapshot",
+            "[RUL-H001] rejected: capability_mask {:#x} != CAP_NONE ({:#x}); only CAP_NONE programs may run on a snapshot",
             prog.capability_mask, CAP_NONE
         ));
     }
     if !prog.ffi_meta.is_empty() {
         return Err(
-            "rejected: program carries an FFI import table (ffi_meta); FFI is not CAP_NONE"
+            "[RUL-H002] rejected: program carries an FFI import table (ffi_meta); FFI is not CAP_NONE"
                 .to_string(),
         );
     }
     if !prog.export_meta.is_empty() {
-        return Err("rejected: program carries a C-ABI export table (export_meta); exports are not CAP_NONE".to_string());
+        return Err("[RUL-H003] rejected: program carries a C-ABI export table (export_meta); exports are not CAP_NONE".to_string());
     }
     Ok(())
 }
@@ -457,8 +462,12 @@ pub fn check_cap_none(prog: &RulProgram) -> Result<(), String> {
 /// `.rl` source files, executed by the rul engine, with Rust as
 /// a thin host only.
 pub fn assemble_rul(source: &str) -> Result<RulProgram, String> {
-    let prog =
-        rul::transpiler::assemble_rls(source).map_err(|e| format!("assemble failed: {e}"))?;
+    let prog = rul::transpiler::assemble_rls(source).map_err(|e| {
+        format!(
+            "[{}] assemble failed: {e}",
+            rul::diagnostics::diagnose_rls_error(&e).code
+        )
+    })?;
     check_cap_none(&prog)?;
     verify_program(&prog)?;
     Ok(prog)
@@ -478,7 +487,7 @@ pub fn run_assembled_value(
     check_cap_none(prog)?;
     if inputs.len() != prog.arenas.len() {
         return Err(format!(
-            "input count {} does not match program arena count {}",
+            "[RUL-H004] input count {} does not match program arena count {}",
             inputs.len(),
             prog.arenas.len()
         ));
@@ -486,7 +495,7 @@ pub fn run_assembled_value(
     for (i, (arena, col)) in prog.arenas.iter().zip(inputs.iter()).enumerate() {
         if arena.element_count as usize != col.len() {
             return Err(format!(
-                "arena {i} expects {} rows, input column has {}",
+                "[RUL-H005] arena {i} expects {} rows, input column has {}",
                 arena.element_count,
                 col.len()
             ));
@@ -497,8 +506,13 @@ pub fn run_assembled_value(
     }));
     match out {
         Ok(Ok(rep)) => Ok(rep.output),
-        Ok(Err(e)) => Err(format!("rul execution failed: {e}")),
-        Err(_) => Err("rul execution panicked (caught at the host boundary)".to_string()),
+        Ok(Err(e)) => Err(format!(
+            "[{}] rul execution failed: {e}",
+            diagnostics::runtime_code(&e)
+        )),
+        Err(_) => {
+            Err("[RUL-H006] rul execution panicked (caught at the host boundary)".to_string())
+        }
     }
 }
 
@@ -506,7 +520,7 @@ pub fn run_assembled_value(
 pub fn run_assembled_column(prog: &RulProgram, inputs: &[&[f64]]) -> Result<Vec<f64>, String> {
     match run_assembled_value(prog, inputs)? {
         rul::engine::RuntimeValue::ColumnF64(values) => Ok(values),
-        _ => Err("expected f64 column output".into()),
+        _ => Err("[RUL-H007] expected f64 column output".into()),
     }
 }
 
@@ -515,7 +529,7 @@ pub fn run_assembled_column(prog: &RulProgram, inputs: &[&[f64]]) -> Result<Vec<
 pub fn run_assembled(prog: &RulProgram, inputs: &[&[f64]]) -> Result<f64, String> {
     match run_assembled_value(prog, inputs)? {
         rul::engine::RuntimeValue::Scalar(v) => Ok(v),
-        other => Err(format!("expected scalar output, got {other:?}")),
+        other => Err(format!("[RUL-H008] expected scalar output, got {other:?}")),
     }
 }
 
@@ -582,33 +596,11 @@ pub fn build_filter_mask_program(
 /// checks, same panic-to-`Err` conversion — an external program
 /// must never take the host down with it.
 pub fn run_assembled_mask(prog: &RulProgram, inputs: &[&[f64]]) -> Result<Vec<bool>, String> {
-    check_cap_none(prog)?;
-    if inputs.len() != prog.arenas.len() {
-        return Err(format!(
-            "input count {} does not match program arena count {}",
-            inputs.len(),
-            prog.arenas.len()
-        ));
-    }
-    for (i, (arena, col)) in prog.arenas.iter().zip(inputs.iter()).enumerate() {
-        if arena.element_count as usize != col.len() {
-            return Err(format!(
-                "arena {i} expects {} rows, input column has {}",
-                arena.element_count,
-                col.len()
-            ));
-        }
-    }
-    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rul::engine::execute_tier2_fused(prog, inputs)
-    }));
-    match out {
-        Ok(Ok(rep)) => match rep.output {
-            rul::engine::RuntimeValue::ColumnMask(m) => Ok(m),
-            other => Err(format!("expected column-mask output, got {other:?}")),
-        },
-        Ok(Err(e)) => Err(format!("rul execution failed: {e:?}")),
-        Err(_) => Err("rul execution panicked; program rejected".to_string()),
+    match run_assembled_value(prog, inputs)? {
+        rul::engine::RuntimeValue::ColumnMask(m) => Ok(m),
+        other => Err(format!(
+            "[RUL-H012] expected column-mask output, got {other:?}"
+        )),
     }
 }
 
@@ -1039,3 +1031,6 @@ mod tests {
         assert!(run_assembled_mask(&prog, &[&col_a, &col_b[..100]]).is_err());
     }
 }
+
+mod diagnostics;
+pub use diagnostics::ERROR_CATALOG;
