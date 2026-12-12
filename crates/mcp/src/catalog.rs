@@ -140,6 +140,13 @@ pub fn catalog() -> Vec<OpDef> {
     vec![
         // ---- core frame engine ----
         OpDef {
+            name: "context",
+            channel:"core",
+            description:"Bounded BFS digest of the demo dataset or a verified column program. One UTF-8 byte per token as a conservative bound.",
+            properties:vec![("budget",num_prop("integer token limit, 0..65536")),("source",str_prop("optional .rls source"))],
+            required:&["budget"],
+        },
+        OpDef {
             name: "describe",
             channel: "core",
             description: "Schema (table/columns) and epoch of the rulite snapshot.",
@@ -553,6 +560,10 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
     validate_args(&op, args)?;
     let payload = |v: Value| Dispatch::Payload(v);
     Ok(match op.name {
+        "context" => payload(server.context(
+            channels::arg_usize(args, "budget", 0, 65536)?,
+            args.get("source").and_then(Value::as_str),
+        )?),
         "describe" => payload(server.describe()),
         "run_frame" => payload(server.run_frame(channels::arg_str(args, "frames_b64")?)?),
         "run_rul" => {
@@ -732,7 +743,7 @@ mod tests {
             .all(|e| { e.get("channel").and_then(Value::as_str) == Some("graph") }));
         assert_eq!(r.len(), 6);
         let r = search("", Some("core"), MAX_SEARCH_RESULTS).unwrap();
-        assert_eq!(r.len(), 3);
+        assert_eq!(r.len(), 4);
         // unknown channel is a clean error
         assert!(search("", Some("nope"), MAX_SEARCH_RESULTS).is_err());
         // limit bounds the result count

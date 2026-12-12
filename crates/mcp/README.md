@@ -175,3 +175,32 @@ invalid state and valid state. Keep the Rul assembler and verifier identifiers.
 Allocate fresh RUL-R identifiers for runtime variants and RUL-H for host checks.
 Never recycle retired identifiers. RUL-H010 covers generic tool validation.
 JSON-RPC protocol errors retain their standard numeric codes.
+
+## CLI and MCP parity
+
+Both CLI verbs call the server dispatcher and print the complete tool result.
+Pass the same JSON arguments as MCP. Repeat verbs on one command line to
+keep the graph in memory between ingestion and lookup. Use the same
+`--rows`, `--pack` and environment settings. No MCP-only operations remain.
+
+| MCP tool | CLI verb | Coverage |
+| --- | --- | --- |
+| rulite.search | search | All catalogs, channels, limits and pack discovery |
+| rulite.execute | execute | describe, context, run_frame, run_rul |
+| rulite.execute | execute | sql_query, vector_search |
+| rulite.execute | execute | graph_ingest, graph_lookup, graph_expand, graph_blast_radius, arcade_report, arcade_delta |
+| rulite.execute | execute | Dynamic pack operations with their discovered names and arguments |
+
+```sh
+rulite-mcp search '{"query":"context"}' execute '{"op":"context","arguments":{"budget":32}}'
+rulite-mcp context --budget 128 --source query.rls
+```
+
+Omit the source to walk the demo table and its columns. For verified Rul
+column programs, walk from the output in breadth-first order, visiting shared
+nodes once. Unsupported opcodes return an error. The decoded digest uses at
+most one UTF-8 byte per budget unit, a conservative bound for byte-based
+tokenizers. The JSON envelope is separate. Whole lines only, so a tiny
+budget can yield an empty digest with `truncated=true`. The range is 0–65536.
+
+Run `./xtask check-dag` to validate workspace layers and the Rul adapter boundary.

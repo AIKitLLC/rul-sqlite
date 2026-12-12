@@ -20,8 +20,11 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use rulite_mcp::packs;
 use rulite_mcp::McpServer;
+use rulite_mcp::{
+    json::{self, Value},
+    packs,
+};
 
 fn fail(msg: String) -> ! {
     eprintln!("rulite-mcp: {msg}");
@@ -77,9 +80,53 @@ fn main() {
             }
         }
     }
+    let mut calls = vec![];
     let mut args = argv.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
+            "context" => {
+                if args.next().as_deref() != Some("--budget") {
+                    fail("expected context --budget N".into());
+                }
+                let n = args
+                    .next()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or_else(|| fail("invalid budget".into()));
+                let mut fields = vec![("budget", json::num(n as f64))];
+                if args.as_slice().first().is_some_and(|v| v == "--source") {
+                    args.next();
+                    let path = args
+                        .next()
+                        .unwrap_or_else(|| fail("missing source path".into()));
+                    fields.push((
+                        "source",
+                        Value::Str(
+                            std::fs::read_to_string(path).unwrap_or_else(|e| fail(e.to_string())),
+                        ),
+                    ));
+                }
+                calls.push((
+                    "rulite.execute",
+                    json::obj(vec![
+                        ("op", Value::Str("context".into())),
+                        ("arguments", json::obj(fields)),
+                    ]),
+                ));
+            }
+            "search" | "execute" => {
+                let raw = args
+                    .next()
+                    .unwrap_or_else(|| fail(format!("{a} needs JSON arguments")));
+                let args = json::parse(&raw).unwrap_or_else(|e| fail(e.to_string()));
+                calls.push((
+                    if a == "search" {
+                        "rulite.search"
+                    } else {
+                        "rulite.execute"
+                    },
+                    args,
+                ));
+            }
             "--rows" => {
                 let v = args
                     .next()
@@ -130,6 +177,21 @@ fn main() {
     // dataset is served alongside only on explicit --rows.
     let rows = rows.unwrap_or(if packs.is_empty() { 1_000_000 } else { 0 });
     let server = McpServer::new_with_packs(rows, packs);
+    if !calls.is_empty() {
+        let mut failed = false;
+        for (name, args) in calls {
+            let params = json::obj(vec![("name", Value::Str(name.into())), ("arguments", args)]);
+            let response = server
+                .tools_call(Some(&params))
+                .unwrap_or_else(|(_, e)| fail(e));
+            failed |= response.get("isError") == Some(&Value::Bool(true));
+            println!("{}", json::stringify(&response));
+        }
+        if failed {
+            std::process::exit(1);
+        }
+        return;
+    }
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
