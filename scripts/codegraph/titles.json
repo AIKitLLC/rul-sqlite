@@ -1,0 +1,22 @@
+{
+  "bebd2fdf6d3b826642e29d890695e370cfceb620": "perf(derive): Reduce unoptimized stack usage",
+  "f733b73a1ca3d815aa76681b96838adfab16f6a1": "fix(derive): avoid unused result for optional flatten",
+  "4201754a400f676c9744da66383c89eb9f41af88": "docs(clap_mangen):\u00a0use `generate_to` in example in README",
+  "406918d795c271deac27808a5891a716d899c47b": "perf(parser): Find overriders in one pass",
+  "ccaeed534ccd7e7278f4f0e8e0240260ae278962": "fix(derive): Avoid an unused_result",
+  "db2ba033207e7ad0a116b33a5d195262752c3be3": "chore: Update from _rust template",
+  "61d7b6f190f4dbb05dbda1c4dd8b2c9487795148": "style: Make linters happy",
+  "54605ceeee4d932f169546a708444062f2b7cf4b": "chore: Ugrade compatible",
+  "6cde7384bc47913bdbf456cd2f0e3ebb94cb3557": "chore(ci): Pin actions",
+  "34430008f695f43d37364ce47cce5156febb1c52": "fix(clap_complete): Fix value escape in zsh completion",
+  "5be4690236e16d8a16d80f76703e59091ac3be2e": "Remove `automatically_derived` attribute on inherent impls",
+  "b7a429fdd70757cb23353c8f524783efe325a780": "Synchronize serde's rust-version with serde_derive's",
+  "0db9b3b504bcb0a7fa9cf001429869519afd3e9a": "Resolve deprecated_attributes_without_since pedantic clippy lint",
+  "6d6e9a11101354ce769a3438a088b6b9305c1863": "Update to syn 3",
+  "e65b3e742063c7353ff5b1feea61aef5030b92bc": "serde_derive: reduce llvm-lines in ser.rs, reuse fn field_i",
+  "9d17f29523a06fdb43b5795fd7a39661a08ef481": "serde_derive: rewrite fields_from_ast with less llvm-lines",
+  "789334771f879ce86383cd1cf4698458b3592551": "typo: tokenenizable to tokenizable",
+  "3587aed5d424cb2e9be0b632e3844e64654be709": "serde_derive: rewrite with_bound without filter/chain/vec allocation",
+  "888de679213921716e4528d5ec5ff8a0d3b9c3e6": "serde_derive: rewrite .iter().filter_map() with less llvm-lines",
+  "d17902059e77e371d8a7f83ff403f9e760b70f45": "chore: improve code comments clarity"
+}
