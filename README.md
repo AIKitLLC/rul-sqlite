@@ -20,6 +20,13 @@ same process.
 This is an independent check of rul's self-reported performance claims — not
 marketing. Where SQLite wins, this README says so, with numbers.
 
+## Try the MCP server locally
+
+From this checkout, run `python3 scripts/smoke_mcp.py` with Rust and
+Python 3 installed. It builds the pinned server and checks both tools on a
+128-row demo. See [installation and quality checks](docs/quality.md)
+for the standalone binary and the scope of the release checks.
+
 ## Reproducible benchmarks
 
 [Compare native engines](https://aikitllc.github.io/rul-sqlite/#benchmarks) ·

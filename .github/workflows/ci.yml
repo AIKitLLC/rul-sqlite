@@ -50,7 +50,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: python3 scripts/codegraph/score.py
       - run: python3 scripts/codegraph/test_rank.py
-      - run: cargo test --workspace
+      - run: cargo test --locked --workspace
+      - run: python3 scripts/smoke_mcp.py
+
+  reference:
+    name: Native Q1–Q26 reference checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-reference
+      - name: Run assertions on a fresh million-row fixture
+        shell: bash
+        run: |
+          export RULITE_HOME="$(mktemp -d)" RULITE_N=1000000
+          git rev-parse HEAD > reference.log
+          rustc -Vv >> reference.log
+          cargo run --locked --release --bin rul-sqlite -- --check-only 2>&1 | tee -a reference.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-reference
+          path: reference.log
+          if-no-files-found: error
 
   wasm:
     name: wasm build

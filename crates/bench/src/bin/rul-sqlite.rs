@@ -1604,6 +1604,11 @@ fn main() {
         );
         assert!(got.iter().all(|x| x.row % 16 == 7));
         println!("Q26 PASS filtered NearestK (category==7 selection, {} rows) == reference over the subset", sel.len());
+        // Exit only after every reference comparison above has run. The
+        // CI job checks the exit status and archives the comparison log.
+        if std::env::args().any(|arg| arg == "--check-only") {
+            return;
+        }
         // informational throughput at the gated scale (the 1M
         // number lives in vector_bench).
         let frame = NearestK {
