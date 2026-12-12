@@ -487,3 +487,45 @@ fn kill9_mid_commit_maintained_consistency() {
     println!("kill9 maintained-agg recovery: {CRASH_ROUNDS}/{CRASH_ROUNDS} rounds consistent");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn category_slots_preserve_existing_sums_and_raw_key_bits() {
+    let spec = AggSpec::GroupBy {
+        key_col: 0,
+        value_col: 1,
+    };
+    for boundary in [0, 1, 127, 128, 160, 256] {
+        let mut keys: Vec<f64> = (0..256).map(|i| (i % 16) as f64).collect();
+        if boundary < keys.len() {
+            for (k, special) in keys[boundary..].iter_mut().zip([
+                -0.0,
+                0.25,
+                16.,
+                f64::INFINITY,
+                f64::from_bits(0x7ff8_0000_0000_0001),
+                f64::from_bits(0x7ff8_0000_0000_0002),
+                -1.,
+                0.,
+            ]) {
+                *k = special;
+            }
+        }
+        let mut vals = vec![1.; 256];
+        vals[240] = -1e18;
+        let cols = [Column::F64(keys), Column::F64(vals)];
+        let mut state = compute_agg_state(
+            &spec,
+            &[Column::F64(vec![0., 40.]), Column::F64(vec![1e18, 9.])],
+        );
+        let mut expected = state.groups().unwrap().clone();
+        for i in 0..256 {
+            let g = expected
+                .entry(cols[0].as_f64()[i].to_bits())
+                .or_insert((0, 0.));
+            g.0 += 1;
+            g.1 += cols[1].as_f64()[i];
+        }
+        state.apply_appended(&spec, &cols, 0);
+        assert_eq!(state.groups().unwrap(), &expected);
+    }
+}

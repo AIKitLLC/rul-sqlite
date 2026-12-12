@@ -230,7 +230,34 @@ impl AggState {
             (AggSpec::GroupBy { key_col, value_col }, AggState::GroupBy(groups)) => {
                 let keys = columns[*key_col].as_f64();
                 let vals = columns[*value_col].as_f64();
-                for i in start..keys.len() {
+                // Large categorical batches avoid a hash lookup per row.
+                // Seed each touched slot from the existing state to preserve
+                // the exact order of floating-point additions across commits.
+                let mut i = start;
+                if keys.len().saturating_sub(start) >= 128 {
+                    let mut slots = [None; 16];
+                    while i < keys.len() {
+                        let key = keys[i];
+                        let k = key as usize;
+                        // Bit identity matters for -0.0, NaNs and fractional keys.
+                        if k >= slots.len() || (k as f64).to_bits() != key.to_bits() {
+                            break;
+                        }
+                        let e = slots[k].get_or_insert_with(|| {
+                            groups.get(&key.to_bits()).copied().unwrap_or((0, 0.0))
+                        });
+                        e.0 += 1;
+                        e.1 += vals[i];
+                        i += 1;
+                    }
+                    for (k, entry) in slots.into_iter().enumerate() {
+                        if let Some(e) = entry {
+                            groups.insert((k as f64).to_bits(), e);
+                        }
+                    }
+                }
+                // Resume at the first non-dense key without reprocessing rows.
+                for i in i..keys.len() {
                     let e = groups.entry(keys[i].to_bits()).or_insert((0, 0.0));
                     e.0 += 1;
                     e.1 += vals[i];
