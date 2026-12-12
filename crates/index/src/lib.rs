@@ -136,7 +136,10 @@ impl PkIndex {
     /// Contiguous [start, end) slice of rows with lo <= id < hi.
     pub fn range_bounds(&self, lo: f64, hi: f64) -> (usize, usize) {
         let start = self.ids.partition_point(|&v| v < lo);
-        let end = self.ids.partition_point(|&v| v < hi);
+        if hi.is_nan() || lo.is_nan() || hi <= lo {
+            return (start, start);
+        }
+        let end = start + self.ids[start..].partition_point(|&v| v < hi);
         (start, end)
     }
 }
@@ -164,14 +167,14 @@ mod tests {
     fn range_bounds_match_brute_force() {
         let ds = gen_dataset(1_000);
         let pk = build_pk_index(&ds);
-        // contract: lo <= hi (an inverted range is a caller error, as in
-        // the pre-refactor harness — bounds would cross and not slice).
+        // Empty and inverted intervals must produce a sliceable range.
         for (lo, hi) in [
             (0.0, 1_000.0),
             (10.0, 20.0),
             (500.0, 500.0),
             (999.0, 5_000.0),
             (0.5, 999.5),
+            (900., 100.),
         ] {
             let (s, e) = pk.range_bounds(lo, hi);
             let brute: Vec<f64> = (0..ds.n)

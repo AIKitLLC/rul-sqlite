@@ -109,6 +109,12 @@ struct InTable {
 }
 
 fn land(store: &Store, id: u64, name: &str, t: InTable) -> Result<u64> {
+    let mut names = std::collections::HashSet::new();
+    for def in &t.defs {
+        if !names.insert(&def.name) {
+            return Err(fmt_err(format!("duplicate column name: {}", def.name)));
+        }
+    }
     store.create_table(id, name, t.defs, vec![])?;
     if t.cols
         .first()

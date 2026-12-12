@@ -203,7 +203,7 @@ pub fn arg_query_vec(args: &Value, key: &str) -> Result<Vec<f32>, String> {
             a.iter()
                 .enumerate()
                 .map(|(i, v)| match v {
-                    Value::Num(n) if n.is_finite() => Ok(*n as f32),
+                    Value::Num(n) if (*n as f32).is_finite() => Ok(*n as f32),
                     _ => Err(format!("{key}[{i}] must be a finite number")),
                 })
                 .collect()
@@ -728,5 +728,19 @@ mod p4_tests {
         let _ = fs::remove_dir_all(&ts_dir);
         let _ = fs::remove_dir_all(&base_dir);
         let _ = fs::remove_dir_all(&head_dir);
+    }
+}
+
+#[test]
+fn quality_query_precision() {
+    let parse = |n| {
+        arg_query_vec(
+            &json::obj(vec![("q", Value::Arr(vec![Value::Num(n); EMBED_DIM]))]),
+            "q",
+        )
+    };
+    assert!(parse(f32::MAX as f64).is_ok());
+    for n in [1e100, -1e100] {
+        assert!(parse(n).is_err());
     }
 }

@@ -136,3 +136,14 @@ fn ingest_tsv_file_round_trip() {
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0][1], "1HG");
 }
+
+#[test]
+fn quality_duplicate_headers() {
+    let path = tmpdir("duplicate");
+    let store = Store::open(&path).unwrap();
+    let epoch = store.epoch();
+    assert!(ingest_tsv_str(&store, 1, "t", "#a\ta\n1\t2").is_err());
+    assert!(rulite_interchange::ingest_csv_str(&store, 1, "t", "a,a\n1,2").is_err());
+    assert_eq!(store.epoch(), epoch);
+    std::fs::remove_dir_all(path).unwrap();
+}
