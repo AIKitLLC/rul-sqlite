@@ -79,6 +79,20 @@ pub fn inputs_for<'a>(
 /// pair once and serves it from the cache afterwards; bumping the
 /// schema epoch or swapping the dataset invalidates every entry (the
 /// key carries both counters, and the map is cleared as well).
+///
+/// # Example
+///
+/// Prepare a sum once and supply the column slices in frame order.
+///
+/// ```
+/// use rulite_engine::{gen_dataset, run_scalar, Engine, Query};
+/// let engine = Engine::new(gen_dataset(100));
+/// let query = Query::SumAll { value_col: 2 };
+/// let plan = engine.prepare_cached(&query, false).0.unwrap();
+/// let inputs = engine.inputs(&query, None);
+/// let sum = run_scalar(&plan, &inputs);
+/// assert_eq!(sum, engine.dataset().amount.iter().sum::<f64>());
+/// ```
 pub struct Engine {
     ds: Dataset,
     pk: PkIndex,
@@ -126,6 +140,7 @@ impl Engine {
         }
     }
 
+    /// Borrow the current snapshot in its original row order.
     pub fn dataset(&self) -> &Dataset {
         &self.ds
     }
@@ -152,6 +167,7 @@ impl Engine {
         (self.schema_epoch << 32) | self.dataset_version
     }
 
+    /// Borrow the sorted primary keys and the amounts in key order.
     pub fn pk_index(&self) -> &PkIndex {
         &self.pk
     }
@@ -431,6 +447,7 @@ impl Engine {
 /// this error rather than ever producing a wrong result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextError {
+    /// The operation requires text semantics outside dictionary equality.
     Unsupported(String),
 }
 
@@ -456,6 +473,15 @@ pub struct TextEngine {
 }
 
 impl TextEngine {
+    /// Build both code indexes for an immutable text snapshot.
+    ///
+    /// ```
+    /// use rulite_engine::{gen_text_dataset, TextEngine, COL_CITY};
+    /// let engine = TextEngine::new(gen_text_dataset(100));
+    /// let groups = engine.text_group_by(COL_CITY);
+    /// let rows: i64 = groups.iter().map(|(_, count, _)| *count).sum();
+    /// assert_eq!(rows, 100);
+    /// ```
     pub fn new(tds: TextDataset) -> TextEngine {
         let city_index = build_code_index(&tds.city.codes);
         let status_index = build_code_index(&tds.status.codes);
@@ -467,10 +493,12 @@ impl TextEngine {
         }
     }
 
+    /// Borrow the numeric data and both dictionary-encoded columns.
     pub fn text_dataset(&self) -> &TextDataset {
         &self.tds
     }
 
+    /// Borrow just the numeric columns in the same row order as the text codes.
     pub fn dataset(&self) -> &Dataset {
         &self.tds.base
     }
@@ -727,15 +755,29 @@ impl TextEngine {
 // when a measured workload needs it) — every result here is exact.
 // ---------------------------------------------------------------------------
 
+/// Exact nearest-neighbor search over an immutable vector column.
+///
+/// ```
+/// use rulite_engine::{NearestK, VectorColumn, VectorEngine, VectorMetric};
+/// let col = VectorColumn::from_flat(2, vec![0., 0., 3., 4.]).unwrap();
+/// let engine = VectorEngine::new(col);
+/// let hits = engine.nearest_k(&NearestK {
+///     vector_col: 0, query: vec![3., 3.], k: 1,
+///     metric: VectorMetric::L2Squared, filter: None,
+/// }).unwrap();
+/// assert_eq!((hits[0].row, hits[0].distance), (1, 1.));
+/// ```
 pub struct VectorEngine {
     col: VectorColumn,
 }
 
 impl VectorEngine {
+    /// Take ownership of a validated vector column without building an ANN index.
     pub fn new(col: VectorColumn) -> VectorEngine {
         VectorEngine { col }
     }
 
+    /// Borrow the vectors in the row order used by search results.
     pub fn column(&self) -> &VectorColumn {
         &self.col
     }
@@ -782,15 +824,29 @@ impl VectorEngine {
 // semantics, like the rest of the engine).
 // ---------------------------------------------------------------------------
 
+/// Hash joins between events and their dimension or fact table.
+///
+/// ```
+/// use rulite_engine::{gen_join_dataset, JoinEngine};
+/// let engine = JoinEngine::new(gen_join_dataset(100));
+/// let pairs = engine.events_dim_join();
+/// let ds = engine.join_dataset();
+/// assert_eq!(pairs.left.len(), 100);
+/// for (&event, &dim) in pairs.left.iter().zip(&pairs.right) {
+///     assert_eq!(ds.events.category[event as usize], ds.dim_key[dim as usize]);
+/// }
+/// ```
 pub struct JoinEngine {
     jds: JoinDataset,
 }
 
 impl JoinEngine {
+    /// Take ownership of the input tables. Each join builds its own hash table.
     pub fn new(jds: JoinDataset) -> JoinEngine {
         JoinEngine { jds }
     }
 
+    /// Borrow the inputs for looking up rows by the indices in a join result.
     pub fn join_dataset(&self) -> &JoinDataset {
         &self.jds
     }
