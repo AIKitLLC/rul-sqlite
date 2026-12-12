@@ -96,6 +96,11 @@ Output EXACTLY these three markdown sections, nothing else:
 ## Consistency findings
 - (one bullet per problem: a claim in the description that the diff does not
   support, or a change in the diff the description never mentions.
+  EVERY finding bullet MUST use exactly this format:
+  - Body says: "<a sentence copied word-for-word from the PR description>" — Diff shows: "<lines copied from the diff, or the changed-file list>" — <one short sentence explaining the mismatch>
+  A finding without BOTH quoted parts is invalid and will be discarded.
+  If you cannot copy an exact sentence from the description that the diff
+  contradicts, do not report the finding at all.
   If there are no problems, write exactly: - None found.)
 
 ## Notes
@@ -131,20 +136,39 @@ no consistency findings were generated for this run."
 fi
 
 # --- Post-process the model output -------------------------------------------
-# Two mechanical corrections for failure modes measured in #132:
+# Mechanical corrections for failure modes measured in #132:
 #  (1) Summary cap: the prompt asks for at most 3 bullets but the model does
 #      not reliably obey (9 bullets on PR #147) — enforce the cap here.
 #  (2) Mention check: the dominant false-positive class was bullets claiming
-#      the description "does not mention X" when X is plainly in the body
-#      (the measured FP class). Any such bullet in Consistency findings or
-#      Notes whose X actually appears in the PR body is dropped; the drop
-#      count is reported in the report header.
+#      the description "does not mention X" when X is plainly in the body.
+#      The pattern set covers the phrasings actually recorded in #132 —
+#      the original four ("does not mention", "fails to mention",
+#      "no mention of", "never mentions") plus the variant that escaped
+#      round 2 ("do not mention", PR #128 Notes) and the rest of the
+#      negation+mention family ("not mentioned", "nowhere in the
+#      description", "without mentioning", ...). Detection is therefore
+#      structural — a mention word plus a negation cue — not a phrase list.
+#      Any such bullet in Consistency findings or Notes whose X actually
+#      appears in the PR body is dropped.
+#  (3) Diff-claim check: round 2 recorded a new FP class — bullets claiming
+#      something about the diff itself ("the diff does not include changes
+#      to Cargo.lock / main.rs") when the named file IS in the diff. Any
+#      such bullet naming a file that is in the changed-file list is
+#      dropped.
+#  (4) Evidence check: the prompt now requires every Consistency finding to
+#      quote the exact body sentence it contradicts. A finding bullet with
+#      no double-quoted span that appears verbatim in the PR body is
+#      dropped — a finding that cannot quote its evidence is not posted.
+#  All drop counts are reported in the report header.
 PROCESSED_FILE="$(mktemp)"
 SECTION_FILE="$(mktemp)"
 MENTION_DROPS=0
+DIFF_DROPS=0
+QUOTE_DROPS=0
 SECTION=""
 SECTION_HAS_BULLET="no"
 SUMMARY_BULLETS=0
+BODY_NORM="$(printf '%s' "$BODY" | tr '[:upper:]' '[:lower:]' | tr -s '[:space:]' ' ')"
 
 flush_section() {
   if [ "$SECTION" = "## Consistency findings" ] && [ "$SECTION_HAS_BULLET" = "no" ]; then
@@ -180,6 +204,83 @@ mention_in_body() {
   [ "$ntok" -gt 0 ] && [ "$missing" -eq 0 ]
 }
 
+mention_claim_rest() {
+  # $1 = lowercased bullet. If the bullet claims the description fails to
+  # mention something (mention word + negation cue, any recorded phrasing),
+  # print the claimed-missing phrase X; otherwise print nothing.
+  local low="$1" rest=""
+  case "$low" in
+    *mention*) ;;
+    *) return 0 ;;
+  esac
+  case "$low" in
+    *" not "*|*" no "*|*"n't"*|*never*|*fails*|*without*|*nowhere*|*lack*|*omit*|*missing*) ;;
+    *) return 0 ;;
+  esac
+  # X normally follows the mention word ("does not mention X",
+  # "no mention of X", "never mentions X", "without mentioning X").
+  rest="$(printf '%s' "$low" | sed -n 's/.*mention[a-z]* *//p')"
+  rest="${rest#of }"
+  # "X is not mentioned" puts X first; fall back to the text before the
+  # mention word when nothing usable follows it.
+  if [ -z "$rest" ] || [ "${#rest}" -lt 3 ]; then
+    rest="$(printf '%s' "$low" | sed 's/mention.*//')"
+    rest="${rest##*description }"
+    rest="${rest##*body }"
+  fi
+  printf '%s' "$rest"
+}
+
+diff_claim_contradicted() {
+  # $1 = lowercased bullet. Returns 0 when the bullet claims the diff lacks
+  # a change to a file that IS in the changed-file list (the FP class
+  # recorded on PR #147 Notes in #132).
+  local low="$1" tok base f
+  case "$low" in
+    *"diff does not include"*|*"diff doesn't include"*|*"diff does not contain"*|\
+    *"diff has no"*|*"does not include changes"*|*"does not include any changes"*|\
+    *"no changes to"*|*"no change to"*|*"no modifications to"*|\
+    *"not included in the diff"*|*"does not modify"*|*"does not change"*|\
+    *"does not touch"*) ;;
+    *) return 1 ;;
+  esac
+  # Candidate file tokens: anything containing "/" or a filename-like dot.
+  # The bullet is already lowercased; FILES is matched case-insensitively
+  # and token edges are trimmed ("Cargo.lock." -> "cargo.lock").
+  for tok in $(printf '%s' "$low" | tr -c 'A-Za-z0-9_./-' ' '); do
+    case "$tok" in
+      */*|*.*) ;;
+      *) continue ;;
+    esac
+    case "$tok" in
+      *.*.*.*) continue ;;  # version numbers, not files
+    esac
+    while [[ "$tok" == *. ]]; do tok="${tok%?}"; done
+    base="${tok##*/}"
+    while IFS= read -r f; do
+      f="$(printf '%s' "$f" | tr '[:upper:]' '[:lower:]')"
+      if [ "$f" = "$tok" ] || [ "${f##*/}" = "$base" ]; then return 0; fi
+    done <<< "$FILES"
+  done
+  return 1
+}
+
+finding_has_body_quote() {
+  # $1 = bullet line (original case). Returns 0 when the bullet contains a
+  # double-quoted span (>= 12 normalised chars) that appears verbatim in
+  # the PR body — the evidence the prompt now requires for every finding.
+  local rest="$1" span norm
+  while [[ "$rest" =~ \"([^\"]{12,})\" ]]; do
+    span="${BASH_REMATCH[1]}"
+    norm="$(printf '%s' "$span" | tr '[:upper:]' '[:lower:]' | tr -s '[:space:]' ' ')"
+    case " $BODY_NORM " in
+      *"$norm"*) return 0 ;;
+    esac
+    rest="${rest#*"${BASH_REMATCH[0]}"}"
+  done
+  return 1
+}
+
 while IFS= read -r line; do
   case "$line" in
     "## "*)
@@ -200,13 +301,7 @@ while IFS= read -r line; do
   fi
   if [ "$SECTION" = "## Consistency findings" ] || [ "$SECTION" = "## Notes" ]; then
     low="$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]')"
-    rest=""
-    case "$low" in
-      *"does not mention"*) rest="${low#*does not mention}" ;;
-      *"fails to mention"*) rest="${low#*fails to mention}" ;;
-      *"never mentions"*)   rest="${low#*never mentions}" ;;
-      *"no mention of"*)    rest="${low#*no mention of}" ;;
-    esac
+    rest="$(mention_claim_rest "$low")"
     if [ -n "$rest" ]; then
       rest="${rest%%,*}"
       rest="${rest%%;*}"
@@ -219,6 +314,23 @@ while IFS= read -r line; do
         continue
       fi
     fi
+    if diff_claim_contradicted "$low"; then
+      DIFF_DROPS=$((DIFF_DROPS + 1))
+      echo "Post-check: dropped a claim about the diff contradicted by the changed-file list: $line"
+      continue
+    fi
+  fi
+  if [ "$SECTION" = "## Consistency findings" ]; then
+    case "$low" in
+      *"none found"*) ;;
+      *)
+        if ! finding_has_body_quote "$line"; then
+          QUOTE_DROPS=$((QUOTE_DROPS + 1))
+          echo "Post-check: dropped a finding with no quoted body evidence: $line"
+          continue
+        fi
+        ;;
+    esac
   fi
   if [ "$SECTION" = "## Consistency findings" ]; then
     SECTION_HAS_BULLET="yes"
@@ -227,7 +339,7 @@ while IFS= read -r line; do
 done <<< "$MODEL_TEXT"
 flush_section
 MODEL_TEXT="$(cat "$PROCESSED_FILE")"
-echo "Post-check: $MENTION_DROPS 'not mentioned' claim(s) dropped."
+echo "Post-check: $MENTION_DROPS 'not mentioned' claim(s), $DIFF_DROPS diff claim(s), $QUOTE_DROPS unquoted finding(s) dropped."
 
 # --- Assemble the report -----------------------------------------------------
 {
@@ -242,6 +354,7 @@ echo "Post-check: $MENTION_DROPS 'not mentioned' claim(s) dropped."
   echo "- Diff analysed: $DIFF_SAMPLED of $DIFF_TOTAL chars (per-file sampling, cap $PER_FILE_CAP/file, Cargo.lock cap $LOCKFILE_CAP; truncated: $TRUNCATED)"
   echo "- Mechanical flags: Rust source changed: $SRC_CHANGED · test/bench files changed: $TEST_CHANGED"
   echo "- Mechanical post-check: $MENTION_DROPS 'not mentioned' claim(s) dropped as contradicted by the PR description (see #132)"
+  echo "- Mechanical post-check: $DIFF_DROPS claim(s) about the diff dropped as contradicted by the changed-file list; $QUOTE_DROPS finding(s) dropped for lack of a quoted body sentence (see #132)"
   echo
   echo "$MODEL_TEXT"
 } > "$REPORT_FILE"
