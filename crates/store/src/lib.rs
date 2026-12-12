@@ -1273,6 +1273,8 @@ impl Store {
             );
         }
         fsync_dir(&self.dir)?;
+        #[cfg(all(test, unix))]
+        crash_gate::checkpoint(&self.dir, "columns");
         // Steps 4–5: manifest tmp + fsync, atomic rename, dir fsync.
         let mut all_map: BTreeMap<u64, TableMeta> = self.state.read().unwrap().metas.clone();
         for (id, m) in &metas {
@@ -1287,8 +1289,14 @@ impl Store {
             .dir
             .join(format!("MANIFEST.tmp-{}-{}", std::process::id(), new_epoch));
         write_fsynced(&mtmp, render_manifest(&manifest).as_bytes())?;
+        #[cfg(all(test, unix))]
+        crash_gate::checkpoint(&self.dir, "staged");
         std::fs::rename(&mtmp, self.dir.join("MANIFEST"))?;
+        #[cfg(all(test, unix))]
+        crash_gate::checkpoint(&self.dir, "renamed");
         fsync_dir(&self.dir)?;
+        #[cfg(all(test, unix))]
+        crash_gate::checkpoint(&self.dir, "synced");
         // Publish: swap all tables, then bump epoch + record history.
         let mut st = self.state.write().unwrap();
         for t in news {
@@ -1848,3 +1856,6 @@ fn quality_snapshot_integrity() {
     bytes[22..26].copy_from_slice(&0u32.to_le_bytes());
     assert!(read_ccol(&bytes).is_err());
 }
+
+#[cfg(all(test, unix))]
+mod crash_gate;

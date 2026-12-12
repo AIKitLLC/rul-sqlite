@@ -623,6 +623,55 @@ mod tests {
         (0..n).map(|i| (i / 2) as f64).collect()
     }
 
+    #[test]
+    fn adversarial_f4() {
+        let mut rng = Rng(70);
+        let mut total = 0.;
+        let cdf: Vec<_> = (1..=10_000)
+            .map(|i| {
+                total += (i as f64).powf(-1.1);
+                total
+            })
+            .collect();
+        let zipf: Vec<_> = (0..N)
+            .map(|_| {
+                let target = (rng.next() >> 11) as f64 / (1u64 << 53) as f64 * total;
+                (1 + cdf.partition_point(|&v| v <= target)) as f64
+            })
+            .collect();
+        let mut rng = Rng(71);
+        let near = (0..N)
+            .map(|i| {
+                let offset = if i % 100 == 0 {
+                    16 + rng.next() % 8192
+                } else {
+                    rng.next() % 16
+                };
+                f64::from_bits(1f64.to_bits() + offset)
+            })
+            .collect();
+        for (name, col) in [("zipf", zipf), ("near", near)] {
+            let (a, b) = col.split_at(N / 2);
+            let mut h = HyperLogLog::from_column(a);
+            h.merge(&HyperLogLog::from_column(b));
+            assert_eq!(h, HyperLogLog::from_column(&col));
+            assert_eq!(h.state_bytes(), 16384);
+            let mut merged = QuantileSketch::from_column(a);
+            merged.merge(&QuantileSketch::from_column(b));
+            let mut sorted = col.clone();
+            sorted.sort_by(f64::total_cmp);
+            for mut sk in [QuantileSketch::from_column(&col), merged] {
+                assert_eq!(sk.count(), N as u64);
+                let errors =
+                    [0.5, 0.9, 0.99].map(|q| rank_error(&sorted, sk.quantile(q).unwrap(), q));
+                eprintln!("{name} rank errors={errors:?} bytes={}", sk.state_bytes());
+                assert!(sk.state_bytes() <= TDIGEST_MAX_STATE_BYTES);
+                assert!(errors.iter().all(|&e| e <= 0.01));
+            }
+            check_case(name, &col);
+        }
+    }
+
     fn distributions() -> Vec<(&'static str, Vec<f64>)> {
         vec![
             ("benchmark amount (10k distinct)", dist_benchmark(N)),
