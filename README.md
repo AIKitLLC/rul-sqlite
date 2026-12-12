@@ -38,6 +38,8 @@ are deterministic. Each of the 15 timed calls per query must match the integer r
 The page reports medians after three warmups. Native Rust, SQLite, DuckDB and Polars
 use different interfaces. Node.js WASM and live browser WASM are shown separately.
 See the [reproduction instructions](scripts/bench_compare/README.md).
+The [paired Q2 benchmark](docs/q2.md) rotates the original and single-pass
+Rul plans with DuckDB memory and Parquet on the same machine.
 
 ## Status — what exists now (SQLite-parity program, completed 2026-12-09)
 
@@ -217,7 +219,9 @@ Findings, all verified in code or by experiment:
    in scalar opcodes and in `src/cas.rs`. Our INTEGER columns are therefore
    f64-encoded integers. No TEXT columns, no NULLs.
 2. **One scalar output per program.** SQL's `SELECT COUNT(*), SUM(x)` is one
-   statement; in rul it is **two programs and two passes**. `GROUP BY` with
+   statement. Generic scalar execution uses two programs. The native
+   [prepared amount filter](docs/q2.md) uses one verified reduction
+   when both integer aggregates can be encoded exactly. `GROUP BY` with
    16 groups is **32 programs / 32 passes** (we do exactly that in Q5 — and
    rul still wins, because each pass over an 8 MB cache-resident column is
    ~1 ms, but the design doesn't scale to high-cardinality group-by).
