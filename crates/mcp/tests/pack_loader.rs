@@ -336,6 +336,7 @@ fn pack_loads_and_serves_search_execute() {
                     ("table", Value::Str("mime_types".into())),
                     ("column", Value::Str("mime_type".into())),
                     ("value", Value::Str("application/json".into())),
+                    ("version", Value::Str("fixture-1".into())),
                 ]),
             ),
         ]),
@@ -845,14 +846,10 @@ fn devref_acceptance_from_canonical_tsv() {
     }
     let mime_ms = t_mime.elapsed().as_secs_f64() * 1000.0;
 
-    // PSL parity: every non-plain row (wildcards + exceptions)
-    // plus a stride sample of plain rows.
+    // PSL parity across every canonical row.
     let t_psl = std::time::Instant::now();
     let mut checked = 0usize;
-    for (i, row) in psl_rows.iter().enumerate() {
-        if row[2] == "plain" && i % 13 != 0 {
-            continue;
-        }
+    for row in &psl_rows {
         let sc = lookup("public_suffixes", "suffix", &row[0]);
         assert!(
             sc.get("count").and_then(Value::as_f64) >= Some(1.0),
@@ -877,4 +874,13 @@ fn devref_acceptance_from_canonical_tsv() {
          PSL parity {checked} lookups {psl_ms:.1} ms; total {:?}",
         t_start.elapsed()
     );
+}
+
+#[test]
+fn refuses_stale_snapshot_version() {
+    let (_root, server) = devref_server();
+    let args = json::parse(r#"{"op":"dev-reference.lookup","arguments":{"table":"mime_types","column":"mime_type","value":"application/json","version":"older"}}"#).unwrap();
+    let response = tool_call(&server, 1, "rulite.execute", args);
+    let body = json::stringify(&response);
+    assert!(body.contains("snapshot version mismatch"), "{body}");
 }

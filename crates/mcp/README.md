@@ -78,7 +78,7 @@ manifest).
    becomes an empty store).
 2. `sha256(store/MANIFEST)` must equal `manifest_sha256`. The
    store MANIFEST in turn pins every column file by row count +
-   checksum, and `Store::open` verifies those — pack-level
+   checksum, and `Store::read_snapshot` verifies those — pack-level
    integrity over store-level integrity.
 3. The opened store's table set and row counts must match the
    manifest exactly.
@@ -98,12 +98,13 @@ For a pack named `N`:
   `metadata_level`: `catalog` (pack documentation) or `schema`
   (derived from the schema alone).
 - `N.lookup` — exact-equality lookup:
-  `{table, column, value, limit?}` → matching rows with TEXT
+  `{table, column, value, limit?, version?}` → matching rows with TEXT
   resolved through the dictionary. TEXT matching is exact and
   case-sensitive (dictionary code equality); f64 columns parse
   `value` as a number. `count` always reports the full match
   count; `limit` (default 100, cap 1000) bounds the returned
-  rows. Every result echoes the snapshot name, version and
+  rows. Supply `version` to reject a mismatch before the scan.
+  Every result echoes the snapshot name, version and
   store epoch — the request names its snapshot explicitly and
   calls are stateless.
 

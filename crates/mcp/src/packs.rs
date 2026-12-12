@@ -30,7 +30,7 @@
 //!    existence is checked here, before the store is touched);
 //! 2. sha256(MANIFEST bytes) must equal the pinned digest
 //!    (the store MANIFEST in turn pins every column file by
-//!    row count + checksum, which `Store::open` verifies —
+//!    row count + checksum, which `Store::read_snapshot` verifies —
 //!    two integrity layers, pack-level over store-level);
 //! 3. the opened store's table set and row counts must match
 //!    the manifest exactly.
@@ -249,18 +249,12 @@ pub fn load_pack(manifest_path: &Path) -> Result<LoadedPack, String> {
              the snapshot this pack manifest describes"
         ));
     }
-    // Open the store: this verifies every referenced column
-    // file (row count + checksum) before returning.
-    let store = Store::open(&store_dir)
+    let text = std::str::from_utf8(&manifest_bytes)
+        .map_err(|e| format!("pack {name:?} {ctx}: invalid MANIFEST: {e}"))?;
+    let (epoch, tables) = Store::read_snapshot(&store_dir, text)
         .map_err(|e| format!("pack {name:?} {ctx}: store open failed: {e}"))?;
-    let epoch = store.epoch();
-    let reader = store.reader();
-    let mut tables: Vec<Arc<TableData>> = Vec::new();
-    let mut seen_names: Vec<String> = Vec::new();
-    for id in store.table_ids() {
-        let t = reader
-            .table(id)
-            .ok_or_else(|| format!("pack {name:?} {ctx}: store table id {id} unreadable"))?;
+    let mut seen_names = Vec::new();
+    for t in &tables {
         if seen_names.contains(&t.name) {
             return Err(format!(
                 "pack {name:?} {ctx}: duplicate table name {:?} in store",
@@ -268,12 +262,7 @@ pub fn load_pack(manifest_path: &Path) -> Result<LoadedPack, String> {
             ));
         }
         seen_names.push(t.name.clone());
-        tables.push(t);
     }
-    // The Store is dropped here on purpose: only the pinned,
-    // immutable table snapshots are kept (read-only by
-    // construction).
-    drop(store);
 
     // (3) Table set + row counts must match the manifest.
     if tables.len() != expected_tables.len() {
@@ -504,6 +493,10 @@ pub fn dyn_ops(packs: &[LoadedPack]) -> Vec<DynOpDef> {
                     str_prop("exact value to match (a number rendered as text for f64 columns)"),
                 ),
                 (
+                    "version".to_string(),
+                    str_prop("optional snapshot version, must match the loaded pack exactly"),
+                ),
+                (
                     "limit".to_string(),
                     num_prop("max rows to return (default 100, cap 1000); count always reports the full match count"),
                 ),
@@ -717,6 +710,14 @@ pub fn describe(pack: &LoadedPack) -> Value {
 /// store directly by construction (the parity gate in the
 /// integration tests asserts exactly that).
 pub fn lookup(pack: &LoadedPack, args: &Value) -> Result<Value, String> {
+    if let Some(version) = args.get("version") {
+        if version.as_str() != Some(pack.version.as_str()) {
+            return Err(format!(
+                "snapshot version mismatch for {:?}, loaded {:?}",
+                pack.name, pack.version
+            ));
+        }
+    }
     let table_name = channels::arg_str(args, "table")?;
     let column_name = channels::arg_str(args, "column")?;
     let value = channels::arg_str(args, "value")?;
@@ -748,38 +749,38 @@ pub fn lookup(pack: &LoadedPack, args: &Value) -> Result<Value, String> {
             )
         })?;
     let column = &table.columns[ci];
-    // Row indices whose column value equals `value`, exactly.
-    let matches: Vec<usize> = match column {
-        Column::F64(vals) => {
-            let want: f64 = value.parse().map_err(|_| {
+    // Count all matches but retain at most the requested page.
+    let (values, want) = match column {
+        Column::F64(vals) => (
+            vals.as_slice(),
+            Some(value.parse::<f64>().map_err(|_| {
                 format!("value {value:?} is not a number; column {column_name:?} is f64")
-            })?;
-            vals.iter()
-                .enumerate()
-                .filter(|(_, v)| **v == want)
-                .map(|(i, _)| i)
-                .collect()
-        }
-        Column::Text(tc) => match tc.dict.code(value) {
-            None => Vec::new(),
-            Some(code) => tc
-                .codes
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| **c == code as f64)
-                .map(|(i, _)| i)
-                .collect(),
-        },
+            })?),
+        ),
+        Column::Text(tc) => (
+            tc.codes.as_slice(),
+            tc.dict.code(value).map(|code| code as f64),
+        ),
         Column::Vector(_) => {
             return Err(format!(
                 "column {column_name:?} is a vector column; exact-equality lookup is not supported"
             ))
         }
     };
-    let count = matches.len();
+    let mut matches = Vec::new();
+    let mut count = 0;
+    if let Some(want) = want {
+        for (i, &v) in values.iter().enumerate() {
+            if v == want {
+                count += 1usize;
+                if matches.len() < limit {
+                    matches.push(i);
+                }
+            }
+        }
+    }
     let rows: Vec<Value> = matches
         .iter()
-        .take(limit)
         .map(|&ri| {
             let fields: Vec<(String, Value)> = table
                 .defs
