@@ -1,0 +1,554 @@
+[
+  [
+    "contexts",
+    1,
+    "What is the default pack lookup limit?",
+    "mcp/src/packs.rs:77",
+    "100",
+    {
+      "rg": [
+        "Rust source:\nuse crate::sha256::sha256_hex;\n\n/// Per-call cap on rows returned by one `<name>.lookup`.\npub const MAX_LOOKUP_LIMIT: usize = 1000;\n/// Default rows returned by one `<name>.lookup`.\npub const DEFAULT_LOOKUP_LIMIT: usize = 100;\n\n/// Per-table documentation lifted from a pack catalog.json.\n#[derive(Clone, Debug)]\npub struct PackTableDoc {\n    pub name: String,\n--\n        }\n    }\n    let table_name = channels::arg_str(args, \"table\")?;\n    let column_name = channels::arg_str(args, \"column\")?;\n    let value = channels::arg_str(args, \"value\")?;\n    let limit = channels::arg_usize(args, \"limit\", DEFAULT_LOOKUP_LIMIT, MAX_LOOKUP_LIMIT)?;\n    let table = pack.table(table_name).ok_or_else(|| {\n        format!(\n            \"snapshot {:?} has no table {table_name:?} (tables: {})\",\n            pack.name,\n            pack.tables\n",
+        "DEFAULT_LOOKUP_LIMIT",
+        3623,
+        15157,
+        8
+      ],
+      "graph": [
+        "Rust source:\nuse crate::sha256::sha256_hex;\n\n/// Per-call cap on rows returned by one `<name>.lookup`.\npub const MAX_LOOKUP_LIMIT: usize = 1000;\n/// Default rows returned by one `<name>.lookup`.\npub const DEFAULT_LOOKUP_LIMIT: usize = 100;\n\n/// Per-table documentation lifted from a pack catalog.json.\n#[derive(Clone, Debug)]\npub struct PackTableDoc {\n    pub name: String,\n--\n        }\n    }\n    let table_name = channels::arg_str(args, \"table\")?;\n    let column_name = channels::arg_str(args, \"column\")?;\n    let value = channels::arg_str(args, \"value\")?;\n    let limit = channels::arg_usize(args, \"limit\", DEFAULT_LOOKUP_LIMIT, MAX_LOOKUP_LIMIT)?;\n    let table = pack.table(table_name).ok_or_else(|| {\n        format!(\n            \"snapshot {:?} has no table {table_name:?} (tables: {})\",\n            pack.name,\n            pack.tables\n",
+        "DEFAULT_LOOKUP_LIMIT",
+        3520,
+        15157,
+        8
+      ]
+    }
+  ],
+  [
+    "contexts",
+    2,
+    "How many rows are in a pruning tile?",
+    "index/src/pruning.rs:19",
+    "1024",
+    {
+      "rg": [
+        "Rust source:\npub mod vector;\npub use vector::{nearest_k, Metric as VectorMetric, NearestK, Neighbor};\npub mod pruning;\npub use pruning::{\n    exists_via_bloom, filter_agg_pruned, ColumnPruning, ColumnZoneMap, ExistenceResult, PrunePred,\n    PruneStats, SparsePkIndex, TablePruning, TableZoneMaps, TileBloom, BLOOM_BITS, BLOOM_K, TILE,\n};\n\nuse std::time::Duration;\n\nuse rulite_columns::Dataset;\n--\n//!\n//! Correctness invariant: metadata NEVER changes results. Zone/bloom\n//! may only skip work that provably cannot contribute; bloom false\n//! positives only cost a tile scan that then finds nothing.\n\npub const TILE: usize = 1024;\n/// Bloom bits per tile: 65536 bits = 8 KiB. With <=1024 keys/tile and\n/// k=7, per-tile FP ~= (1-e^{-7*1024/65536})^7 ~= 1.3e-7, so a missing\n/// key survives ~977 tiles at 1M rows with FP prob ~1.3e-4 (measured\n/// in the harness Q23 gate, target >=99% bloom-only negatives).\npub const BLOOM_BITS: usize = 65_536;\n--\n\nimpl ColumnZoneMap {\n    pub fn build(col: &[f64]) -> Self {\n        let mut mins = Vec::new();\n        let mut maxs = Vec::new();\n        for tile in col.chunks(TILE) {\n            let mut mn = f64::INFINITY;\n            let mut mx = f64::NEG_INFINITY;\n            for &v in tile {\n                if v < mn {\n                    mn = v;\n--\n    }\n    pub fn tiles(&self) -> usize {\n        self.mins.len()\n    }\n    pub fn tile_range(&self, t: usize) -> (usize, usize) {\n        (t * TILE, ((t + 1) * TILE).min(self.n))\n    }\n    pub fn can_skip(&self, t: usize, pred: PrunePred) -> bool {\n        pred.disjoint(self.mins[t",
+        "1024",
+        4212,
+        15408,
+        6
+      ],
+      "graph": [
+        "Rust source:\npub mod vector;\npub use vector::{nearest_k, Metric as VectorMetric, NearestK, Neighbor};\npub mod pruning;\npub use pruning::{\n    exists_via_bloom, filter_agg_pruned, ColumnPruning, ColumnZoneMap, ExistenceResult, PrunePred,\n    PruneStats, SparsePkIndex, TablePruning, TableZoneMaps, TileBloom, BLOOM_BITS, BLOOM_K, TILE,\n};\n\nuse std::time::Duration;\n\nuse rulite_columns::Dataset;\n--\n//!\n//! Correctness invariant: metadata NEVER changes results. Zone/bloom\n//! may only skip work that provably cannot contribute; bloom false\n//! positives only cost a tile scan that then finds nothing.\n\npub const TILE: usize = 1024;\n/// Bloom bits per tile: 65536 bits = 8 KiB. With <=1024 keys/tile and\n/// k=7, per-tile FP ~= (1-e^{-7*1024/65536})^7 ~= 1.3e-7, so a missing\n/// key survives ~977 tiles at 1M rows with FP prob ~1.3e-4 (measured\n/// in the harness Q23 gate, target >=99% bloom-only negatives).\npub const BLOOM_BITS: usize = 65_536;\n--\n\nimpl ColumnZoneMap {\n    pub fn build(col: &[f64]) -> Self {\n        let mut mins = Vec::new();\n        let mut maxs = Vec::new();\n        for tile in col.chunks(TILE) {\n            let mut mn = f64::INFINITY;\n            let mut mx = f64::NEG_INFINITY;\n            for &v in tile {\n                if v < mn {\n                    mn = v;\n--\n    }\n    pub fn tiles(&self) -> usize {\n        self.mins.len()\n    }\n    pub fn tile_range(&self, t: usize) -> (usize, usize) {\n        (t * TILE, ((t + 1) * TILE).min(self.n))\n    }\n    pub fn can_skip(&self, t: usize, pred: PrunePred) -> bool {\n        pred.disjoint(self.mins[t",
+        "1024",
+        3187,
+        15408,
+        6
+      ]
+    }
+  ],
+  [
+    "contexts",
+    3,
+    "What numeric frame tag is assigned to MINMAX?",
+    "frames/src/lib.rs:34",
+    "6",
+    {
+      "rg": [
+        "Rust source:\npub const KIND_FILTER: u8 = 2;\npub const KIND_RANGE: u8 = 3;\npub const KIND_GROUP: u8 = 4;\npub const KIND_POINT: u8 = 5;\n/// Phase 1: MIN/MAX over a whole column (aux: 1.0 = MAX, 0.0 = MIN).\npub const KIND_MINMAX: u8 = 6;\n/// Phase 1: AVG over a whole column (composed SUM+COUNT frame).\npub const KIND_AVG: u8 = 7;\n/// Phase 1: single-predicate filter feeding one aggregate (aux = Agg::code).\npub const KIND_FILTER_REDUCE: u8 = 8;\n/// Phase 1: multi-predicate AND filter (one frame per predicate,\n--\n                pred: Pred::Eq.code(),\n                threshold: *target_id,\n                aux: 0.0,\n            }],\n            Query::MinMaxAll { value_col, max } => vec![Frame {\n                kind: KIND_MINMAX,\n                value_col: *value_col as u8,\n                filter_col: 0,\n                pred: Pred::Eq.code(),\n                threshold: 0.0,\n                aux: if *max { 1.0 } else { 0.0 },\n--\n                count,\n            }),\n            KIND_POINT if frames.len() == 1 => Some(Query::PointLookup {\n                target_id: f.threshold,\n            }),\n            KIND_MINMAX if frames.len() == 1 => Some(Query::MinMaxAll {\n                value_col: f.value_col as usize,\n                max: f.aux != 0.0,\n            }),\n            KIND_AVG if frames.len() == 1 => Some(Query::AvgAll {\n                value_col: f.value_col as usize,\n",
+        "6",
+        5896,
+        15325,
+        5
+      ],
+      "graph": [
+        "Rust source:\npub const KIND_FILTER: u8 = 2;\npub const KIND_RANGE: u8 = 3;\npub const KIND_GROUP: u8 = 4;\npub const KIND_POINT: u8 = 5;\n/// Phase 1: MIN/MAX over a whole column (aux: 1.0 = MAX, 0.0 = MIN).\npub const KIND_MINMAX: u8 = 6;\n/// Phase 1: AVG over a whole column (composed SUM+COUNT frame).\npub const KIND_AVG: u8 = 7;\n/// Phase 1: single-predicate filter feeding one aggregate (aux = Agg::code).\npub const KIND_FILTER_REDUCE: u8 = 8;\n/// Phase 1: multi-predicate AND filter (one frame per predicate,\n--\n                pred: Pred::Eq.code(),\n                threshold: *target_id,\n                aux: 0.0,\n            }],\n            Query::MinMaxAll { value_col, max } => vec![Frame {\n                kind: KIND_MINMAX,\n                value_col: *value_col as u8,\n                filter_col: 0,\n                pred: Pred::Eq.code(),\n                threshold: 0.0,\n                aux: if *max { 1.0 } else { 0.0 },\n--\n                count,\n            }),\n            KIND_POINT if frames.len() == 1 => Some(Query::PointLookup {\n                target_id: f.threshold,\n            }),\n            KIND_MINMAX if frames.len() == 1 => Some(Query::MinMaxAll {\n                value_col: f.value_col as usize,\n                max: f.aux != 0.0,\n            }),\n            KIND_AVG if frames.len() == 1 => Some(Query::AvgAll {\n                value_col: f.value_col as usize,\n",
+        "6",
+        3244,
+        15325,
+        5
+      ]
+    }
+  ],
+  [
+    "contexts",
+    4,
+    "What is the dimension of a lexical embedding?",
+    "codegraph/src/lib.rs:70",
+    "128",
+    {
+      "rg": [
+        "Rust source:\n//!   `kind`  : dictionary id into [`CodeGraph::kind_dict`]\n//!             (file | module | function | type | trait)\n//!   `name`  : dictionary id into [`CodeGraph::name_dict`]\n//!   `path`  : dictionary id into [`CodeGraph::path_dict`]\n//!   `embedding` : the F2 vector column (row-major f32, dim\n//!             [`EMBED_DIM`])\n//!\n//! Edges table — sorted by (src, kind, dst), deduplicated:\n//!   `src`, `dst` : node ids\n//!   `kind` : dictionary id into [`CodeGraph::edge_kind_dict`]\n//!            (calls | imports | uses | inherits)\n--\npub mod rul_host;\npub mod store_bridge;\npub use arcade::{build_report, module_of_path, Report};\n\n/// Embedding dimension for v1 lexical embeddings.\npub const EMBED_DIM: usize = 128;\n\n/// Fixed seed folded into every token hash (determinism contract).\nconst EMBED_SEED: u64 = 0xC0DE_6A17_0000_0092;\n\n// ---------------------------------------------------------------------------\n--\n/// L2-normalised (a zero-token text yields the zero vector, whose\n/// cosine distance is the F2-defined 1.0). Deterministic by\n/// construction — no RNG state, no iteration-order dependence\n/// (accumulation is over the token SEQUENCE, in order).\npub fn embed_tokens(tokens: &[String]) -> Vec<f32> {\n    let mut v = vec![0.0f32; EMBED_DIM];\n    for t in tokens {\n        let h = fnv1a(t);\n        let idx = (h % EMBED_DIM as u64) as usize;\n        let sign = if (h >> 63) == 1 { -1.0f32 } else { 1.0f32 };\n        v[idx] += sign;\n    }\n    let norm = v\n        .iter()\n--\n    }\n    let kind_id = |k: NodeKind| k as u32;\n    let edge_kind_id = |k: EdgeKind| k as u32;\n\n    let mut nodes: Vec<Node",
+        "128",
+        4446,
+        15418,
+        5
+      ],
+      "graph": [
+        "Rust source:\n//!   `kind`  : dictionary id into [`CodeGraph::kind_dict`]\n//!             (file | module | function | type | trait)\n//!   `name`  : dictionary id into [`CodeGraph::name_dict`]\n//!   `path`  : dictionary id into [`CodeGraph::path_dict`]\n//!   `embedding` : the F2 vector column (row-major f32, dim\n//!             [`EMBED_DIM`])\n//!\n//! Edges table — sorted by (src, kind, dst), deduplicated:\n//!   `src`, `dst` : node ids\n//!   `kind` : dictionary id into [`CodeGraph::edge_kind_dict`]\n//!            (calls | imports | uses | inherits)\n--\npub mod rul_host;\npub mod store_bridge;\npub use arcade::{build_report, module_of_path, Report};\n\n/// Embedding dimension for v1 lexical embeddings.\npub const EMBED_DIM: usize = 128;\n\n/// Fixed seed folded into every token hash (determinism contract).\nconst EMBED_SEED: u64 = 0xC0DE_6A17_0000_0092;\n\n// ---------------------------------------------------------------------------\n--\n/// L2-normalised (a zero-token text yields the zero vector, whose\n/// cosine distance is the F2-defined 1.0). Deterministic by\n/// construction — no RNG state, no iteration-order dependence\n/// (accumulation is over the token SEQUENCE, in order).\npub fn embed_tokens(tokens: &[String]) -> Vec<f32> {\n    let mut v = vec![0.0f32; EMBED_DIM];\n    for t in tokens {\n        let h = fnv1a(t);\n        let idx = (h % EMBED_DIM as u64) as usize;\n        let sign = if (h >> 63) == 1 { -1.0f32 } else { 1.0f32 };\n        v[idx] += sign;\n    }\n    let norm = v\n        .iter()\n--\n    }\n    let kind_id = |k: NodeKind| k as u32;\n    let edge_kind_id = |k: EdgeKind| k as u32;\n\n    let mut nodes: Vec<Node",
+        "128",
+        3693,
+        15418,
+        5
+      ]
+    }
+  ],
+  [
+    "contexts",
+    5,
+    "Which function directly calls read_raw_column when opening a store (exclude tests)?",
+    "store/src/lib.rs:822",
+    "from_manifest",
+    {
+      "rg": [
+        "Rust source:\n    }\n    VectorColumn::from_flat(dim as usize, data)\n        .map_err(|e| StoreError::Corrupt(format!(\"vec data: {e}\")))\n}\n\nfn read_raw_column(bytes: &[u8], expected: usize) -> Result<Vec<f64>> {\n    let (header, data) = bytes\n        .split_at_checked(8)\n        .ok_or_else(|| StoreError::Corrupt(\"missing raw column header\".into()))?;\n    let (values, tail) = data.as_chunks::<8>();\n    if u64::from_le_bytes(header.try_into().unwrap()) != expected as u64\n--\n}\n\n#[test]\nfn raw_column_requires_exact_length() {\n    let bytes = col_bytes(&[1.0, 2.0]);\n    assert_eq!(read_raw_column(&bytes, 2).unwrap(), [1.0, 2.0]);\n    for len in 0..bytes.len() {\n        assert!(read_raw_column(&bytes[..len], 2).is_err());\n    }\n    assert!(read_raw_column(&bytes, 1).is_err());\n    assert!(read_raw_column(&[255; 8], usize::MAX).is_err());\n}\n\nfn col_bytes(col: &[f64]) -> Vec<u8> {\n    let mut buf = Vec::with_capacity(8 + col.len() * 8);\n    buf.extend_from_slice(&(col.len() as u64).to_le_bytes());\n--\n                        }\n                        _ => {\n                            let vals = if cm.enc == 1 {\n                                read_ccol(&std::fs::read(dir.join(&cm.file))?)?\n                            } else {\n                                read_raw_column(&std::fs::read(dir.join(&cm.file))?, cm.rows)?\n                            };\n                            if vals.len() != cm.rows {\n                                return Err(StoreError::Corrupt(format!(\n                                    \"table {} col {ci}: file rows {} != manifest {}\",\n                                    tm.id,\n",
+        "`open_store`",
+        4875,
+        15362,
+        8
+      ],
+      "graph": [
+        "Call graph (heuristic):\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::read_raw_column\nstore/src/lib.rs::raw_column_requires_exact_length calls store/src/lib.rs::read_raw_column\nstore/src/lib.rs::read_raw_column calls store/src/lib.rs::is_empty\nstore/src/lib.rs::read_raw_column calls store/src/lib.rs::len\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::col_checksum\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::from_bytes\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::len\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::new\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::parse_manifest\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::read_ccol\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::read_dict\nstore/src/lib\nRust source:\n    }\n    VectorColumn::from_flat(dim as usize, data)\n        .map_err(|e| StoreError::Corrupt(format!(\"vec data: {e}\")))\n}\n\nfn read_raw_column(bytes: &[u8], expected: usize) -> Result<Vec<f64>> {\n    let (header, data) = bytes\n        .split_at_checked(8)\n        .ok_or_else(|| StoreError::Corrupt(\"missing raw column header\".into()))?;\n    let (values, tail) = data.as_chunks::<8>();\n    if u64::from_le_bytes(header.try_into().unwrap()) != expected as u64\n--\n}\n\n#[test]\nfn raw_column_requires_exact_length() {\n    let bytes = col_bytes(&[1.0, 2.0]);\n    assert_eq!(read_raw_column(&bytes, 2).unwrap(), [1.0, 2.0]);\n    for len in 0..bytes.len() {\n        assert!(read_raw_column(&bytes[..len], 2).is_err());\n    }\n    assert!(read_raw_column(&bytes, 1).is_err());\n    assert!(read_raw_column(&[255; 8], usize::MAX).is_err());\n}\n\nfn col_bytes(col: &[f64]) -> Vec<u8> {\n    let mut buf = Vec::with_capacity(8 + col.len",
+        "from_manifest",
+        3688,
+        15432,
+        6
+      ]
+    }
+  ],
+  [
+    "contexts",
+    6,
+    "Which function directly calls render_manifest when persisting a commit?",
+    "store/src/lib.rs:1263",
+    "commit_locked",
+    {
+      "rg": [
+        "Rust source:\n            tables: all,\n        };\n        let mtmp = self\n            .dir\n            .join(format!(\"MANIFEST.tmp-{}-{}\", std::process::id(), new_epoch));\n        write_fsynced(&mtmp, render_manifest(&manifest).as_bytes())?;\n        std::fs::rename(&mtmp, self.dir.join(\"MANIFEST\"))?;\n        fsync_dir(&self.dir)?;\n        // Publish: swap all tables, then bump epoch + record history.\n        let mut st = self.state.write().unwrap();\n        for t in news {\n--\n            None => Err(StoreError::Corrupt(format!(\"bad kind token {tok}\"))),\n        },\n    }\n}\n\nfn render_manifest(m: &Manifest) -> String {\n    let mut s = String::new();\n    s.push_str(\"RULITE-MANIFEST 4\\n\");\n    s.push_str(&format!(\"epoch {}\\n\", m.epoch));\n    for t in &m.tables {\n        s.push_str(&format!(\"table {} {} {}\\n\", t.id, t.name, t.rows));\n",
+        "commit_batch",
+        4495,
+        15178,
+        6
+      ],
+      "graph": [
+        "Call graph (heuristic):\nstore/src/lib.rs::commit_locked calls store/src/lib.rs::render_manifest\nstore/src/lib.rs::render_manifest calls store/src/lib.rs::kind_token\nstore/src/lib.rs::render_manifest calls store/src/lib.rs::new\nstore/src/lib.rs::append calls store/src/lib.rs::commit_locked\nstore/src/lib.rs::append_multi calls store/src/lib.rs::commit_locked\nstore/src/lib.rs::commit calls store/src/lib.rs::commit_locked\nstore/src/lib.rs::commit_locked calls store/src/lib.rs::as_f64\nstore/src/lib.rs::commit_locked calls store/src/lib.rs::ccol_bytes\nstore/src/lib.rs::commit_locked calls store/src/lib.rs::check_fks\nstore/src/lib.rs::commit_locked calls store/src/lib.rs::col_bytes\nstore/src/lib.rs::commit_locked calls store/src/lib.rs::col_checksum\nstore/src/lib.rs::commit_locked\nRust source:\n            tables: all,\n        };\n        let mtmp = self\n            .dir\n            .join(format!(\"MANIFEST.tmp-{}-{}\", std::process::id(), new_epoch));\n        write_fsynced(&mtmp, render_manifest(&manifest).as_bytes())?;\n        std::fs::rename(&mtmp, self.dir.join(\"MANIFEST\"))?;\n        fsync_dir(&self.dir)?;\n        // Publish: swap all tables, then bump epoch + record history.\n        let mut st = self.state.write().unwrap();\n        for t in news {\n--\n            None => Err(StoreError::Corrupt(format!(\"bad kind token {tok}\"))),\n        },\n    }\n}\n\nfn render_manifest(m: &Manifest) -> String {\n    let mut s = String::new();\n    s.push_str(\"RULITE-MANIFEST 4\\n\");\n    s.push_str(&format!(\"epoch {}\\n\", m.epoch));\n    for t in &m.tables {\n        s.push_str(&format!(\"table {} {} {}\\n\", t.id, t.name, t.rows));\n",
+        "commit_locked",
+        3678,
+        15368,
+        6
+      ]
+    }
+  ],
+  [
+    "contexts",
+    7,
+    "Which function in mcp/src/lib.rs calls validate_dyn_args directly?",
+    "mcp/src/lib.rs:150",
+    "execute_dyn",
+    {
+      "rg": [
+        "Rust source:\n        Some((|| {\n            // DocOnly entries carry no argument schema (they\n            // are discovery entries); everything else goes\n            // through the same strict validator as built-ins.\n            if !matches!(op.action, packs::DynAction::DocOnly { .. }) {\n                packs::validate_dyn_args(&op, args)?;\n            }\n            packs::run_dyn_op(&self.packs, &op, args)\n        })())\n    }\n\n--\n}\n\n/// Validate arguments for one dynamic operation with the\n/// catalog's shared F5 validator (same discipline and\n/// message shapes as the built-in operations).\npub fn validate_dyn_args(op: &DynOpDef, args: &Value) -> Result<(), String> {\n    let props: Vec<(&str, &Value)> = op.properties.iter().map(|(n, v)| (n.as_str(), v)).collect();\n    let required: Vec<&str> = op.required.iter().map(|r| r.as_str()).collect();\n    catalog::validate_parts(&op.name, &props, &required, args)\n}\n\n",
+        "mcp/src/lib.rs",
+        10034,
+        15180,
+        9
+      ],
+      "graph": [
+        "Call graph (heuristic):\nmcp/src/packs.rs::validate_dyn_args calls mcp/src/catalog.rs::validate_parts\nmcp/src/catalog.rs::validate_args calls mcp/src/catalog.rs::validate_parts\nRust source:\n        Some((|| {\n            // DocOnly entries carry no argument schema (they\n            // are discovery entries); everything else goes\n            // through the same strict validator as built-ins.\n            if !matches!(op.action, packs::DynAction::DocOnly { .. }) {\n                packs::validate_dyn_args(&op, args)?;\n            }\n            packs::run_dyn_op(&self.packs, &op, args)\n        })())\n    }\n\n--\n}\n\n/// Validate arguments for one dynamic operation with the\n/// catalog's shared F5 validator (same discipline and\n/// message shapes as the built-in operations).\npub fn validate_dyn_args(op: &DynOpDef, args: &Value) -> Result<(), String> {\n    let props: Vec<(&str, &Value)> = op.properties.iter().map(|(n, v)| (n.as_str(), v)).collect();\n    let required: Vec<&str> = op.required.iter().map(|r| r.as_str()).collect();\n    catalog::validate_parts(&op.name, &props, &required, args)\n}\n\n",
+        "run_dyn_op",
+        3449,
+        15224,
+        7
+      ]
+    }
+  ],
+  [
+    "contexts",
+    8,
+    "Which function in index/src/vector.rs directly computes distance for a row and pushes a candidate into the heap?",
+    "index/src/vector.rs:190",
+    "topk",
+    {
+      "rg": [
+        "Rust source:\n//! dataset by a wide margin (see `docs/benchmarks.md`).\n//!\n//! Design (per #35): layered NSW graph, deterministic\n//! construction given a seed — fixed SplitMix64 stream, fixed\n//! insertion order (row order), all tie-breaks by\n//! (distance, row). `ef`-parameterised search returning the\n//! exact path's `Neighbor` shape; returned distances are\n//! always the exact path's f64 distances (only the candidate\n//! set is approximate). The graph is built for ONE metric\n//! (the metric is part of the index); searching with another\n//! metric is an error, not a silent mismatch. Persistence is\n--\nuse std::cmp::Reverse;\nuse std::collections::{BinaryHeap, HashSet};\n\nuse rulite_columns::{VectorColumn, VectorError};\n\nuse crate::vector::{distance, validate, Metric, NearestK, Neighbor};\n\n/// Build parameters. Deterministic given `seed`.\n#[derive(Clone, Copy, Debug, PartialEq)]\npub struct HnswParams {\n    /// Max links per node on layers > 0 (layer 0 gets 2*M).\n--\n    }\n}\n\nimpl HnswIndex {\n    /// Build the graph. Big O (expected): O(n · ef_c · log n ·\n    /// dim) distance work; memory O(n · M) links.\n    pub fn build(col: &VectorColumn, params: HnswParams) -> Result<HnswIndex, VectorError> {\n        let n = col.len();\n        let dim = col.dim();\n        let m = params.m.max(2);\n        let ml = 1.0 / (m as f64).ln();\n--\n        }\n        Ok(idx)\n    }\n\n    fn dist(&self, col: &VectorColumn, query: &[f32], row: u32) -> f64 {\n        distance(self.metric, col.row(row as usize), query)\n    }\n\n    fn insert(&mut self, col: &VectorColumn, node: u32, level: usize, ef_c: usize) {\n        let query: Vec<f32> = col.row(node as usize).to_vec();\n        // Register the node with empty adjacency first so\n--\n            self.entry = Some(node);\n       ",
+        "Insufficient information",
+        4275,
+        15437,
+        7
+      ],
+      "graph": [
+        "Call graph (heuristic):\nindex/src/hnsw.rs::dist calls index/src/vector.rs::distance\nindex/src/hnsw.rs::high_ef_recall_and_exact_scoring calls index/src/vector.rs::distance\nindex/src/ivf.rs::partial_probe_results_are_exact_scored calls index/src/vector.rs::distance\nindex/src/hnsw.rs::insert calls index/src/hnsw.rs::dist\nindex/src/hnsw.rs::high_ef_recall_and_exact_scoring calls index/src/hnsw.rs::build\nindex/src/hnsw.rs::high_ef_recall_and_exact_scoring calls index/src/hnsw.rs::params\nindex/src/hnsw.rs::high_ef_recall_and_exact_scoring calls index/src/hnsw.rs::search\nindex/src/ivf.rs::partial_probe_results_are_exact_scored calls index/src/ivf.rs::build\nindex/src/ivf.rs::partial_probe_results\nRust source:\n//! dataset by a wide margin (see `docs/benchmarks.md`).\n//!\n//! Design (per #35): layered NSW graph, deterministic\n//! construction given a seed — fixed SplitMix64 stream, fixed\n//! insertion order (row order), all tie-breaks by\n//! (distance, row). `ef`-parameterised search returning the\n//! exact path's `Neighbor` shape; returned distances are\n//! always the exact path's f64 distances (only the candidate\n//! set is approximate). The graph is built for ONE metric\n//! (the metric is part of the index); searching with another\n//! metric is an error, not a silent mismatch. Persistence is\n--\nuse std::cmp::Reverse;\nuse std::collections::{BinaryHeap, HashSet};\n\nuse rulite_columns::{VectorColumn, VectorError};\n\nuse crate::vector::{distance, validate, Metric, NearestK, Neighbor};\n\n/// Build parameters. Deterministic given `seed`.\n#[derive(Clone, Copy, Debug, PartialEq)]\npub struct HnswParams {\n    /// Max links per node on layers > 0 (layer 0 gets 2*M).\n--\n    }\n}\n\nimpl HnswIndex {\n    /// Build the graph. Big O (expected): O(n · ef_c · log n ·\n    /// dim) distance work; memory O(n · M) links.\n   ",
+        "Insufficient evidence",
+        3689,
+        15451,
+        7
+      ]
+    }
+  ],
+  [
+    "contexts",
+    9,
+    "Starting in load_packs, which digest function is called by the single-pack loader to check the manifest?",
+    "mcp/src/packs.rs:338,244",
+    "sha256_hex",
+    {
+      "rg": [
+        "Rust source:\n        McpServer::new_with_packs(rows, Vec::new())\n    }\n\n    /// Build a server over the demo snapshot PLUS the given\n    /// external packs (already loaded + verified by\n    /// [`packs::load_packs`]). With `rows == 0` and at least one\n    /// pack this is effectively a pack-only server: the demo\n    /// engine serves an empty `events` table.\n    pub fn new_with_packs(rows: usize, packs: Vec<packs::LoadedPack>) -> McpServer {\n        McpServer {\n            engine: Engine::new(gen_dataset(rows)),\n--\n\n    let packs = if pack_paths.is_empty() {\n        Vec::new()\n    } else {\n        let t0 = Instant::now();\n        let loaded = packs::load_packs(&pack_paths)\n            .unwrap_or_else(|e| fail(format!(\"external snapshot load refused: {e}\")));\n        let ms = t0.elapsed().as_secs_f64() * 1000.0;\n        for p in &loaded {\n            eprintln!(\n                \"rulite-mcp: loaded snapshot {:?} version {:?} ({} tables, {} rows, store epoch {})\",\n--\n    })\n}\n\n/// Load several packs, refusing duplicate snapshot names (an\n/// ambiguous namespace must never serve).\npub fn load_packs(paths: &[PathBuf]) -> Result<Vec<LoadedPack>, String> {\n    let mut packs: Vec<LoadedPack> = Vec::with_capacity(paths.len());\n    for p in paths {\n        let pack = load_pack(p)?;\n        if packs.iter().any(|q| q.name == pack.name) {\n            return Err(format!(\n",
+        "sha256_file",
+        8674,
+        15312,
+        7
+      ],
+      "graph": [
+        "Call graph (heuristic):\nmcp/src/main.rs::main calls mcp/src/packs.rs::load_packs\nmcp/src/packs.rs::load_packs calls mcp/src/packs.rs::load_pack\nmcp/src/bin/channel_bench.rs::main calls mcp/src/bin/channel_bench.rs::call\nmcp/src/bin/channel_bench.rs::main calls mcp/src/bin/channel_bench.rs::median\nmcp/src/bin/channel_bench.rs::main calls mcp/src/catalog.rs::execute\nmcp/src/bin/channel_bench.rs::main calls mcp/src/channels/sql.rs::build_snapshot_sqldb\nmcp/src/bin/channel_bench.rs::main calls mcp/src/json.rs::get\nmcp/src/bin/channel_bench.rs::main calls mcp/src/json.rs::num\nmcp/src/bin/channel_bench.rs::main calls mcp/src/json.rs::obj\n\nRust source:\n        McpServer::new_with_packs(rows, Vec::new())\n    }\n\n    /// Build a server over the demo snapshot PLUS the given\n    /// external packs (already loaded + verified by\n    /// [`packs::load_packs`]). With `rows == 0` and at least one\n    /// pack this is effectively a pack-only server: the demo\n    /// engine serves an empty `events` table.\n    pub fn new_with_packs(rows: usize, packs: Vec<packs::LoadedPack>) -> McpServer {\n        McpServer {\n            engine: Engine::new(gen_dataset(rows)),\n--\n\n    let packs = if pack_paths.is_empty() {\n        Vec::new()\n    } else {\n        let t0 = Instant::now();\n        let loaded = packs::load_packs(&pack_paths)\n            .unwrap_or_else(|e| fail(format!(\"external snapshot load refused: {e}\")));\n        let ms = t0.elapsed().as_secs_f64() * 1000.0;\n        for p in &loaded {\n            eprintln!(\n                \"rulite-mcp: loaded snapshot {:?} version {:?} ({} tables, {} rows, store epoch {})\",\n--\n    })\n}\n\n/// Load several packs, refusing duplicate snapshot names (an\n/// ambiguous namespace must never serve).\npub fn load_packs(paths: &[",
+        "I can’t determine this from the provided Rust evidence.",
+        3571,
+        15436,
+        15
+      ]
+    }
+  ],
+  [
+    "contexts",
+    10,
+    "Starting at read_snapshot, which helper does its manifest loader call to decode text dictionaries?",
+    "store/src/lib.rs:786,838",
+    "read_dict",
+    {
+      "rg": [
+        "Rust source:\n        Self::from_manifest(dir, compress, text.as_deref())\n    }\n\n    /// Load immutable tables from the exact manifest bytes verified by a caller.\n    /// Never create a store, reopen MANIFEST or expose a writer.\n    pub fn read_snapshot(dir: &Path, manifest: &str) -> Result<(u64, Vec<Arc<TableData>>)> {\n        let store = Self::from_manifest(dir, false, Some(manifest))?;\n        let state = store.state.read().unwrap();\n        Ok((state.epoch, state.tables.values().cloned().collect()))\n    }\n\n",
+        "Insufficient Rust evidence",
+        4210,
+        15083,
+        8
+      ],
+      "graph": [
+        "Call graph (heuristic):\nstore/src/lib.rs::read_snapshot calls store/src/lib.rs::from_manifest\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::col_checksum\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::from_bytes\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::len\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::new\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::parse_manifest\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::read_ccol\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::read_dict\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::read_raw_column\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::read_vec\nstore/src/lib.rs::from_manifest calls store/src/lib.rs::rows\nstore/src/lib.rs::open_inner calls store\nRust source:\n        Self::from_manifest(dir, compress, text.as_deref())\n    }\n\n    /// Load immutable tables from the exact manifest bytes verified by a caller.\n    /// Never create a store, reopen MANIFEST or expose a writer.\n    pub fn read_snapshot(dir: &Path, manifest: &str) -> Result<(u64, Vec<Arc<TableData>>)> {\n        let store = Self::from_manifest(dir, false, Some(manifest))?;\n        let state = store.state.read().unwrap();\n        Ok((state.epoch, state.tables.values().cloned().collect()))\n    }\n\n",
+        "store/src/lib.rs::read_dict",
+        3271,
+        15274,
+        11
+      ]
+    }
+  ],
+  [
+    "contexts",
+    11,
+    "From semantic_blast_radius_text, which function does the next graph method call to follow graph edges from seed IDs?",
+    "codegraph/src/lib.rs:324,312",
+    "expand",
+    {
+      "rg": [
+        "Rust source:\n        let nodes = self.expand(&seed_ids, hops, None);\n        Ok(BlastRadius { seeds, nodes })\n    }\n\n    /// Text convenience form of [`CodeGraph::semantic_blast_radius`].\n    pub fn semantic_blast_radius_text(\n        &self,\n        text: &str,\n        k: usize,\n        hops: usize,\n    ) -> Result<BlastRadius, VectorError> {\n--\n        // the F2 search entry point itself must be in the graph\n        let _ = find(&g, NodeKind::Function, \"nearest_k\");\n        // a semantic query about vector search must surface a\n        // vector-related seed in its top hits\n        let blast = g\n            .semantic_blast_radius_text(\"vector nearest neighbour search distance\", 5, 1)\n            .unwrap();\n        assert_eq!(blast.seeds.len(), 5);\n        assert!(blast.nodes.len() >= blast.seeds.len());\n    }\n}\n",
+        "expand",
+        5318,
+        15165,
+        5
+      ],
+      "graph": [
+        "Call graph (heuristic):\ncodegraph/src/lib.rs::dogfood_ingest_of_this_repo calls codegraph/src/lib.rs::semantic_blast_radius_text\ncodegraph/src/lib.rs::dogfood_ingest_of_this_repo calls codegraph/src/lib.rs::count_kind\ncodegraph/src/lib.rs::dogfood_ingest_of_this_repo calls codegraph/src/lib.rs::edge_count\ncodegraph/src/lib.rs::dogfood_ingest_of_this_repo calls codegraph/src/lib.rs::find\ncodegraph/src/lib.rs::dogfood_ingest_of_this_repo calls codegraph/src/lib.rs::ingest_dir\ncodegraph/src/lib.rs::dogfood_ingest_of_this_repo calls codegraph/src/lib.rs::node_count\ncodegraph/src/lib.rs::dogfood_ingest_of_this_repo calls codegraph/src/rul_host.rs::new\nRust source:\n        let nodes = self.expand(&seed_ids, hops, None);\n        Ok(BlastRadius { seeds, nodes })\n    }\n\n    /// Text convenience form of [`CodeGraph::semantic_blast_radius`].\n    pub fn semantic_blast_radius_text(\n        &self,\n        text: &str,\n        k: usize,\n        hops: usize,\n    ) -> Result<BlastRadius, VectorError> {\n--\n        // the F2 search entry point itself must be in the graph\n        let _ = find(&g, NodeKind::Function, \"nearest_k\");\n        // a semantic query about vector search must surface a\n        // vector-related seed in its top hits\n        let blast = g\n            .semantic_blast_radius_text(\"vector nearest neighbour search distance\", 5, 1)\n            .unwrap();\n        assert_eq!(blast.seeds.len(), 5);\n        assert!(blast.nodes.len() >= blast.seeds.len());\n    }\n}\n",
+        "expand",
+        3782,
+        15336,
+        5
+      ]
+    }
+  ],
+  [
+    "contexts",
+    12,
+    "For a filtered nearest_k request, which helper does the row-ranking routine call to compute each row score?",
+    "index/src/vector.rs:243,190",
+    "distance",
+    {
+      "rg": [
+        "Rust source:\n            query: query.clone(),\n            k: 10,\n            metric: Metric::L2Squared,\n            filter: None,\n        };\n        let exact = crate::vector::nearest_k(&col, &q).unwrap();\n        let ann = idx.search(&col, &q, 800).unwrap();\n        let want: HashSet<u32> = exact.iter().map(|n| n.row).collect();\n        let hits = ann.iter().filter(|n| want.contains(&n.row)).count();\n        assert!(\n            hits >= 9,\n--\n                query: query.clone(),\n                k: 10,\n                metric,\n                filter: None,\n            };\n            let exact = crate::vector::nearest_k(&col, &q).unwrap();\n            let ann = idx.search(&col, &q, 32).unwrap();\n            assert_eq!(ann, exact, \"full-probe IVF must equal exact ({metric:?})\");\n        }\n        // Filtered, full probe: also exact.\n        let sel: Vec<u32> = (0..5_000u32).filter(|r| r % 7 == 3).collect();\n--\n            query,\n            k: 10,\n            metric: Metric::L2Squared,\n            filter: Some(sel),\n        };\n        let exact = crate::vector::nearest_k(&col, &q).unwrap();\n        let ann = idx.search(&col, &q, 32).unwrap();\n        assert_eq!(ann, exact, \"filtered full-probe IVF must equal exact\");\n    }\n\n    /// Partial-probe recall on the bench generator is measured\n--\npub mod hnsw;\npub use hnsw::{HnswIndex, HnswParams};\npub mod ivf;\npub use ivf::{IvfIndex, IvfParams};\npub mod vector;\npub use vector::{nearest_k, Metric as VectorMetric, NearestK, Neighbor};\npub mod pruning;\npub use pruning::{\n    exists_via_bloom, filter_agg_pruned, ColumnPruning, ColumnZoneMap, ExistenceResult, PrunePred,\n    PruneStats, SparsePkIndex, TablePruning, TableZoneMaps, TileBloom, BLOOM_BITS, BLOOM_K, TILE,\n};\n--\n",
+        "distance_for",
+        8809,
+        15431,
+        7
+      ],
+      "graph": [
+        "Call graph (heuristic):\nindex/src/vector.rs::duplicates_and_query_equal_to_stored_vector calls index/src/vector.rs::nearest_k\nindex/src/vector.rs::errors_are_hard_and_specific calls index/src/vector.rs::nearest_k\nindex/src/vector.rs::exact_vs_reference_both_metrics_many_k calls index/src/vector.rs::nearest_k\nindex/src/vector.rs::filtered_search_equals_reference_over_subset calls index/src/vector.rs::nearest_k\nindex/src/vector.rs::gated_scale_100k_x_128_exact_vs_reference calls index/src/vector.rs::nearest_k\nindex/src/vector.rs::nearest_k calls index/src/vector.rs::merge_topk\nindex/src/vector.rs::nearest_k calls index/src/vector.rs::topk\nindex/src/vector.rs::nearest_k calls index/src/vector.rs::validate\nindex/src/vector.rs::zero_vectors_have_defined_cosine_distance calls index/src/vector.rs::nearest_k\nindex/src\nRust source:\n            query: query.clone(),\n            k: 10,\n            metric: Metric::L2Squared,\n            filter: None,\n        };\n        let exact = crate::vector::nearest_k(&col, &q).unwrap();\n        let ann = idx.search(&col, &q, 800).unwrap();\n        let want: HashSet<u32> = exact.iter().map(|n| n.row).collect();\n        let hits = ann.iter().filter(|n| want.contains(&n.row)).count();\n        assert!(\n            hits >= 9,\n--\n                query: query.clone(),\n                k: 10,\n                metric,\n                filter: None,\n            };\n            let exact = crate::vector::nearest_k(&col, &q).unwrap();\n            let ann = idx.search(&col, &q, 32).unwrap();\n            assert_eq!(ann, exact, \"full-probe IVF must equal exact ({metric:?})\");\n        }\n        // Filtered, full probe: also exact.\n        let sel: Vec<u32> = (0..5_000u32).filter(|r| r % 7 == 3).collect();\n--\n            query,\n            k: 10,\n            metric: Metric::L2Squared,\n            filter: Some(sel),\n        };\n        let exact = crate::vector::nearest_k",
+        "metric.distance",
+        5391,
+        15430,
+        7
+      ]
+    }
+  ],
+  [
+    "focused_contexts",
+    1,
+    "What is the default pack lookup limit?",
+    "mcp/src/packs.rs:77",
+    "100",
+    {
+      "rg": [
+        "Rust matches:\nmcp/src/packs.rs: pub const DEFAULT_LOOKUP_LIMIT: usize = 100;",
+        "100",
+        3990,
+        14973,
+        5
+      ],
+      "graph": [
+        "Rust matches:\nmcp/src/packs.rs: pub const DEFAULT_LOOKUP_LIMIT: usize = 100;",
+        "100",
+        11040,
+        14973,
+        5
+      ]
+    }
+  ],
+  [
+    "focused_contexts",
+    2,
+    "How many rows are in a pruning tile?",
+    "index/src/pruning.rs:19",
+    "1024",
+    {
+      "rg": [
+        "Rust matches:\nindex/src/pruning.rs: pub const TILE: usize = 1024;",
+        "1024",
+        3097,
+        14971,
+        6
+      ],
+      "graph": [
+        "Rust matches:\nindex/src/pruning.rs: pub const TILE: usize = 1024;",
+        "1024",
+        4773,
+        14971,
+        6
+      ]
+    }
+  ],
+  [
+    "focused_contexts",
+    3,
+    "What numeric frame tag is assigned to MINMAX?",
+    "frames/src/lib.rs:34",
+    "6",
+    {
+      "rg": [
+        "Rust matches:\nframes/src/lib.rs: pub const KIND_MINMAX: u8 = 6;",
+        "6",
+        3395,
+        14973,
+        5
+      ],
+      "graph": [
+        "Rust matches:\nframes/src/lib.rs: pub const KIND_MINMAX: u8 = 6;",
+        "6",
+        2750,
+        14973,
+        5
+      ]
+    }
+  ],
+  [
+    "focused_contexts",
+    4,
+    "What is the dimension of a lexical embedding?",
+    "codegraph/src/lib.rs:70",
+    "128",
+    {
+      "rg": [
+        "Rust matches:\ncodegraph/src/lib.rs: pub const EMBED_DIM: usize = 128;",
+        "128",
+        2784,
+        14972,
+        5
+      ],
+      "graph": [
+        "Rust matches:\ncodegraph/src/lib.rs: pub const EMBED_DIM: usize = 128;",
+        "128",
+        3232,
+        14972,
+        5
+      ]
+    }
+  ],
+  [
+    "focused_contexts",
+    5,
+    "Which function directly calls read_raw_column when opening a store (exclude tests)?",
+    "store/src/lib.rs:822",
+    "from_manifest",
+    {
+      "rg": [
+        "Rust matches:\nstore/src/lib.rs: raw_column_requires_exact_length | assert_eq!(read_raw_column(&bytes, 2).unwrap(), [1.0, 2.0]);\nstore/src/lib.rs: raw_column_requires_exact_length | assert!(read_raw_column(&bytes[..len], 2).is_err());\nstore/src/lib.rs: raw_column_requires_exact_length | assert!(read_raw_column(&bytes, 1).is_err());\nstore/src/lib.rs: raw_column_requires_exact_length | assert!(read_raw_column(&[255; 8], usize::MAX).is_err());\nstore/src/lib.rs: from_manifest | read_raw_column(&std::fs::read(dir.join(&cm.file))?, cm.rows)?",
+        "from_manifest",
+        3167,
+        15105,
+        6
+      ],
+      "graph": [
+        "Call graph:\nfrom_manifest calls read_raw_column\nraw_column_requires_exact_length calls read_raw_column\nRust matches:\nstore/src/lib.rs: raw_column_requires_exact_length | assert_eq!(read_raw_column(&bytes, 2).unwrap(), [1.0, 2.0]);\nstore/src/lib.rs: raw_column_requires_exact_length | assert!(read_raw_column(&bytes[..len], 2).is_err());\nstore/src/lib.rs: raw_column_requires_exact_length | assert!(read_raw_column(&bytes, 1).is_err());\nstore/src/lib.rs: raw_column_requires_exact_length | assert!(read_raw_column(&[255; 8], usize::MAX).is_err());\nstore/src/lib.rs: from_manifest | read_raw_column(&std::fs::read(dir.join(&cm.file))?, cm.rows)?",
+        "from_manifest",
+        3932,
+        15125,
+        6
+      ]
+    }
+  ],
+  [
+    "focused_contexts",
+    6,
+    "Which function directly calls render_manifest when persisting a commit?",
+    "store/src/lib.rs:1263",
+    "commit_locked",
+    {
+      "rg": [
+        "Rust matches:\nstore/src/lib.rs: commit_locked | write_fsynced(&mtmp, render_manifest(&manifest).as_bytes())?;",
+        "commit_locked",
+        4484,
+        14983,
+        6
+      ],
+      "graph": [
+        "Call graph:\ncommit_locked calls render_manifest\nRust matches:\nstore/src/lib.rs: commit_locked | write_fsynced(&mtmp, render_manifest(&manifest).as_bytes())?;",
+        "commit_locked",
+        3181,
+        14992,
+        6
+      ]
+    }
+  ],
+  [
+    "focused_contexts",
+    7,
+    "Which function in mcp/src/lib.rs calls validate_dyn_args directly?",
+    "mcp/src/lib.rs:150",
+    "execute_dyn",
+    {
+      "rg": [
+        "Rust matches:\nmcp/src/lib.rs: execute_dyn | packs::validate_dyn_args(&op, args)?;",
+        "execute_dyn",
+        5000,
+        14979,
+        6
+      ],
+      "graph": [
+        "Rust matches:\nmcp/src/lib.rs: execute_dyn | packs::validate_dyn_args(&op, args)?;",
+        "execute_dyn",
+        3001,
+        14979,
+        6
+      ]
+    }
+  ],
+  [
+    "focused_contexts",
+    8,
+    "Which function in index/src/vector.rs directly computes distance for a row and pushes a candidate into the heap?",
+    "index/src/vector.rs:190",
+    "topk",
+    {
+      "rg": [
+        "Rust matches:\nindex/src/hnsw.rs:  | use crate::vector::{distance, validate, Metric, NearestK, Neighbor};\nindex/src/hnsw.rs: dist | distance(self.metric, col.row(row as usize), query)\nindex/src/hnsw.rs: search_layer | distance: s.dist,\nindex/src/hnsw.rs: search_layer | out.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));\nindex/src/hnsw.rs: high_ef_recall_and_exact_scoring | let d = distance(Metric::L2Squared, col.row(nb.row as usize), &query);\nindex/src/hnsw.rs: high_ef_recall_and_exact_scoring | assert_eq!(d, nb.distance);\nindex/src/ivf.rs:  | use crate::vector::{distance, topk, validate, Metric, NearestK, Neighbor};\nindex/src/ivf.rs: search | (distance(q.metric, cen, &q.query), c)\nindex/src/ivf.rs: partial_probe_results_are_exact_scored | assert!(w[0].distance <= w[1].distance);\nindex/src/ivf.rs: partial_probe_results_are_exact_scored | let d = distance(Metric::L2Squared, col.row(nb.row as usize), &q.query);\nindex/src/ivf.rs: partial_probe_results_are_exact_scored | d, nb.distance,\nindex/src/vector.rs:  | pub distance: f64,",
+        "Need the `index/src/vector.rs` matches; the supplied evidence does not identify that function.",
+        8272,
+        15277,
+        23
+      ],
+      "graph": [
+        "Call graph:\ndist calls distance\nhigh_ef_recall_and_exact_scoring calls distance\npartial_probe_results_are_exact_scored calls distance\nRust matches:\nindex/src/hnsw.rs:  | use crate::vector::{distance, validate, Metric, NearestK, Neighbor};\nindex/src/hnsw.rs: dist | distance(self.metric, col.row(row as usize), query)\nindex/src/hnsw.rs: search_layer | distance: s.dist,\nindex/src/hnsw.rs: search_layer | out.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));\nindex/src/hnsw.rs: high_ef_recall_and_exact_scoring | let d = distance(Metric::L2Squared, col.row(nb.row as usize), &query);\nindex/src/hnsw.rs: high_ef_recall_and_exact_scoring | assert_eq!(d, nb.distance);\nindex/src/ivf.rs:  | use crate::vector::{distance, topk, validate, Metric, NearestK, Neighbor};\nindex/src/ivf.rs: search | (distance(q.metric, cen, &q.query), c)\nindex/src/ivf.rs: partial_probe_results_are_exact_scored | assert!(w[0].distance <= w[1].distance);\nindex/src/ivf.rs: partial_probe_results_are_exact_scored | let d = distance(Metric::L2Squared, col.row(nb.row as usize), &q.query);\nindex/src/ivf.rs: partial_probe_results_are_exact_scored | d, nb.distance,\nindex/src/vector.rs:  | pub distance: f64,",
+        "vector search unavailable",
+        3072,
+        15306,
+        7
+      ]
+    }
+  ],
+  [
+    "focused_contexts",
+    9,
+    "Starting in load_packs, which digest function is called by the single-pack loader to check the manifest?",
+    "mcp/src/packs.rs:338,244",
+    "sha256_hex",
+    {
+      "rg": [
+        "Rust matches:\nmcp/src/main.rs: main | let loaded = packs::load_packs(&pack_paths)\nmcp/src/packs.rs: load_packs | pub fn load_packs(paths: &[PathBuf]) -> Result<Vec<LoadedPack>, String> {",
+        "Insufficient evidence",
+        3353,
+        15019,
+        7
+      ],
+      "graph": [
+        "Call graph:\nload_packs calls load_pack\nload_pack calls as_f64\nload_pack calls get\nload_pack calls parse\nload_pack calls parse_catalog\nload_pack calls req_str\nload_pack calls valid_snapshot_name\nload_pack calls sha256_hex\nRust matches:\nmcp/src/main.rs: main | let loaded = packs::load_packs(&pack_paths)\nmcp/src/packs.rs: load_packs | pub fn load_packs(paths: &[PathBuf]) -> Result<Vec<LoadedPack>, String> {",
+        "sha256_hex",
+        3584,
+        15072,
+        7
+      ]
+    }
+  ],
+  [
+    "focused_contexts",
+    10,
+    "Starting at read_snapshot, which helper does its manifest loader call to decode text dictionaries?",
+    "store/src/lib.rs:786,838",
+    "read_dict",
+    {
+      "rg": [
+        "Rust matches:\nstore/src/lib.rs: read_snapshot | pub fn read_snapshot(dir: &Path, manifest: &str) -> Result<(u64, Vec<Arc<TableData>>)> {",
+        "Insufficient evidence",
+        5137,
+        14999,
+        7
+      ],
+      "graph": [
+        "Call graph:\nread_snapshot calls from_manifest\nfrom_manifest calls col_checksum\nfrom_manifest calls from_bytes\nfrom_manifest calls len\nfrom_manifest calls new\nfrom_manifest calls parse_manifest\nfrom_manifest calls read_ccol\nfrom_manifest calls read_dict\nfrom_manifest calls read_raw_column\nfrom_manifest calls read_vec\nfrom_manifest calls rows\nRust matches:\nstore/src/lib.rs: read_snapshot | pub fn read_snapshot(dir: &Path, manifest: &str) -> Result<(u64, Vec<Arc<TableData>>)> {",
+        "from_manifest",
+        3062,
+        15067,
+        6
+      ]
+    }
+  ],
+  [
+    "focused_contexts",
+    11,
+    "From semantic_blast_radius_text, which function does the next graph method call to follow graph edges from seed IDs?",
+    "codegraph/src/lib.rs:324,312",
+    "expand",
+    {
+      "rg": [
+        "Rust matches:\ncodegraph/src/lib.rs: semantic_blast_radius_text | pub fn semantic_blast_radius_text(\ncodegraph/src/lib.rs: dogfood_ingest_of_this_repo | .semantic_blast_radius_text(\"vector nearest neighbour search distance\", 5, 1)",
+        "dogfood_ingest_of_this_repo",
+        2912,
+        15022,
+        11
+      ],
+      "graph": [
+        "Rust matches:\ncodegraph/src/lib.rs: semantic_blast_radius_text | pub fn semantic_blast_radius_text(\ncodegraph/src/lib.rs: dogfood_ingest_of_this_repo | .semantic_blast_radius_text(\"vector nearest neighbour search distance\", 5, 1)",
+        "dogfood_ingest_of_this_repo",
+        3129,
+        15022,
+        11
+      ]
+    }
+  ],
+  [
+    "focused_contexts",
+    12,
+    "For a filtered nearest_k request, which helper does the row-ranking routine call to compute each row score?",
+    "index/src/vector.rs:243,190",
+    "distance",
+    {
+      "rg": [
+        "Rust matches:\nindex/src/hnsw.rs: high_ef_recall_and_exact_scoring | let exact = crate::vector::nearest_k(&col, &q).unwrap();\nindex/src/ivf.rs: full_probe_equals_exact | let exact = crate::vector::nearest_k(&col, &q).unwrap();\nindex/src/ivf.rs: full_probe_equals_exact | let exact = crate::vector::nearest_k(&col, &q).unwrap();\nindex/src/lib.rs:  | pub use vector::{nearest_k, Metric as VectorMetric, NearestK, Neighbor};\nindex/src/vector.rs: nearest_k | pub fn nearest_k(col: &VectorColumn, q: &NearestK) -> Result<Vec<Neighbor>, VectorError> {\nindex/src/vector.rs: exact_vs_reference_both_metrics_many_k | let got = nearest_k(&col, &q(query.clone(), k, metric)).unwrap();\nindex/src/vector.rs: duplicates_and_query_equal_to_stored_vector | let got = nearest_k(&col, &q(a.to_vec(), 3, metric)).unwrap();\nindex/src/vector.rs: duplicates_and_query_equal_to_stored_vector | let got5 = nearest_k(&col, &q(a.to_vec(), 5, metric)).unwrap();\nindex/src/vector.rs: duplicates_and_query_equal_to_stored_vector | let got9 = nearest_k(&col, &q(a.to_vec(), 9, metric)).unwrap();\nindex/src/vector.rs: duplicates_and_query_equal_to_stored_vector | assert!(nearest_k(&col, &q(a.to_vec(), 0, metric))\nindex/src/vector.rs: filtered_search_equals_reference_over_subset | let got = nearest_k(&col, &nq).unwrap();\nindex/src/vector.rs: filtered_search_equals_reference_over_subset | assert!(nearest_k(&col, &nq).unwrap().is_empty());",
+        "distance_for_metric",
+        3234,
+        15344,
+        7
+      ],
+      "graph": [
+        "Call graph:\nnearest_k calls merge_topk\nnearest_k calls topk\nnearest_k calls validate\nmerge_topk calls cmp\nRust matches:\nindex/src/hnsw.rs: high_ef_recall_and_exact_scoring | let exact = crate::vector::nearest_k(&col, &q).unwrap();\nindex/src/ivf.rs: full_probe_equals_exact | let exact = crate::vector::nearest_k(&col, &q).unwrap();\nindex/src/ivf.rs: full_probe_equals_exact | let exact = crate::vector::nearest_k(&col, &q).unwrap();\nindex/src/lib.rs:  | pub use vector::{nearest_k, Metric as VectorMetric, NearestK, Neighbor};\nindex/src/vector.rs: nearest_k | pub fn nearest_k(col: &VectorColumn, q: &NearestK) -> Result<Vec<Neighbor>, VectorError> {\nindex/src/vector.rs: exact_vs_reference_both_metrics_many_k | let got = nearest_k(&col, &q(query.clone(), k, metric)).unwrap();\nindex/src/vector.rs: duplicates_and_query_equal_to_stored_vector | let got = nearest_k(&col, &q(a.to_vec(), 3, metric)).unwrap();\nindex/src/vector.rs: duplicates_and_query_equal_to_stored_vector | let got5 = nearest_k(&col, &q(a.to_vec(), 5, metric)).unwrap();\nindex/src/vector.rs: duplicates_and_query_equal_to_stored_vector | let got9 = nearest_k(&col, &q(a.to_vec(), 9, metric)).unwrap();\nindex/src/vector.rs: duplicates_and_query_equal_to_stored_vector | assert!(nearest_k(&col, &q(a.to_vec(), 0, metric))\nindex/src/vector.rs: filtered_search_equals_reference_over_subset | let got = nearest_k(&col, &nq).unwrap();\nindex/src/vector.rs: filtered_search_equals_reference_over_subset | assert!(nearest_k(&col, &nq).unwrap().is_empty());",
+        "topk",
+        8208,
+        15371,
+        6
+      ]
+    }
+  ]
+]

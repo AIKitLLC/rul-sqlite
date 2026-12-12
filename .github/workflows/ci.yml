@@ -48,6 +48,8 @@ jobs:
       - name: Install pinned toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      - run: python3 scripts/codegraph/score.py
+      - run: python3 scripts/codegraph/test_rank.py
       - run: cargo test --workspace
 
   wasm:
