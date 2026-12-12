@@ -173,7 +173,10 @@ counts and sums for all 16 groups. Hover over a cell for the individual samples.
 <p id="measured" class="status" aria-live="polite">Loading recorded samples…</p>
 <div class="scroll" id="native-table"></div>
 <p class="note">Vs best divides the fastest competing native median by the rul-sqlite median for each query. Above 1× favors rul-sqlite. Below 1× favors the named competitor.</p>
-<p class="cap">Q1 counts rows and sums amounts. Q2 applies amount &gt; 9900. Q3 covers IDs
+<p class="cap">Q1 counts rows and sums amounts. Q2 applies amount &gt; 9900. On this integer dataset native
+rul-sqlite verifies the bounds at preparation and computes both values in
+<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/q2.md">one Rul reduction</a>. Compare the
+<a href="checks/q2-linux.json">interleaved before/after samples</a> separately. Q3 covers IDs
 [500000, 501000). Q4 looks up 15 different keys, one per sample. The native engine checks at
 snapshot build that sorted IDs equal their zero-based positions. Q4 then uses
 direct offsets on this dataset and binary search on other key layouts. Q5 groups by category.
