@@ -372,27 +372,25 @@ impl McpServer {
     }
 
     pub fn tools_call(&self, params: Option<&Value>) -> Result<Value, (f64, String)> {
-        let params = params.ok_or((-32602.0, "missing params".to_string()))?;
+        let params = params.ok_or_else(|| (-32602.0, "missing params".to_string()))?;
         let name = params
             .get("name")
             .and_then(Value::as_str)
-            .ok_or((-32602.0, "missing tool name".to_string()))?;
-        let args = params
-            .get("arguments")
-            .cloned()
-            .unwrap_or(Value::Obj(vec![]));
+            .ok_or_else(|| (-32602.0, "missing tool name".to_string()))?;
+        let empty = Value::Obj(Vec::new());
+        let args = params.get("arguments").unwrap_or(&empty);
         // Exactly two tools exist (see `catalog`): search the
         // operation catalog, or execute one operation from it.
         // Everything else is an unknown tool.
         let out: Result<catalog::Dispatch, String> = match name {
             "rulite.search" => (|| {
-                let query = channels::arg_str(&args, "query")?;
+                let query = channels::arg_str(args, "query")?;
                 let channel = match args.get("channel") {
                     None => None,
                     Some(v) => Some(v.as_str().ok_or("argument channel must be a string")?),
                 };
                 let limit = channels::arg_usize(
-                    &args,
+                    args,
                     "limit",
                     catalog::MAX_SEARCH_RESULTS,
                     catalog::MAX_SEARCH_RESULTS,
@@ -406,9 +404,9 @@ impl McpServer {
                 ])))
             })(),
             "rulite.execute" => (|| {
-                let op = channels::arg_str(&args, "op")?;
-                let op_args = args.get("arguments").cloned().unwrap_or(Value::Obj(vec![]));
-                catalog::execute(self, op, &op_args)
+                let op = channels::arg_str(args, "op")?;
+                let op_args = args.get("arguments").unwrap_or(&empty);
+                catalog::execute(self, op, op_args)
             })(),
             other => return Err((-32602.0, format!("unknown tool: {other}"))),
         };
@@ -437,14 +435,14 @@ impl McpServer {
                 ("structuredContent", structured),
                 ("isError", Value::Bool(false)),
             ]),
-            Err(msg) => wrap_tool_error(&msg),
+            Err(msg) => wrap_tool_error(msg),
         })
     }
 }
 
 /// The MCP tool-error envelope: the message as text content with
 /// `isError: true` (a tool failure, not a protocol error).
-fn wrap_tool_error(msg: &str) -> Value {
+fn wrap_tool_error(msg: String) -> Value {
     let code = msg
         .strip_prefix('[')
         .and_then(|m| m.split_once(']'))
@@ -456,14 +454,14 @@ fn wrap_tool_error(msg: &str) -> Value {
             "structuredContent",
             json::obj(vec![
                 ("code", Value::Str(code.into())),
-                ("message", Value::Str(msg.into())),
+                ("message", Value::Str(msg.clone())),
             ]),
         ),
         (
             "content",
             Value::Arr(vec![json::obj(vec![
                 ("type", Value::Str("text".into())),
-                ("text", Value::Str(msg.to_string())),
+                ("text", Value::Str(msg)),
             ])]),
         ),
         ("isError", Value::Bool(true)),
