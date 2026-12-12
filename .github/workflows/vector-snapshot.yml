@@ -25,7 +25,7 @@ jobs:
     env:
       RUSTFLAGS: -C target-cpu=native
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Record host and build the reference and product paths
         run: |
           mkdir evidence
@@ -48,7 +48,7 @@ jobs:
           measure reopen target/release/examples/vec_bench after 768 1000000
           cp target/vec-bench-768-ref.txt evidence/
           sha256sum target/vec-bench-768/*.vec > evidence/vectors.sha256
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: vector-snapshot
