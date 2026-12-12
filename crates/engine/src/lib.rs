@@ -44,7 +44,7 @@ pub use rulite_kernels::{cmp_eq, cmp_ge, cmp_gt, cmp_le, cmp_lt, select_indices,
 pub use rulite_rul::{
     assemble_rul, build_program, build_zone_map, check_cap_none, frame_hash, mc_allowed,
     program_size_bytes, program_to_rls, run_assembled, run_scalar, run_scalar_report,
-    run_scalar_zm, verify_program, ArenaZoneMap, PlanCache, PlanKey, RulProgram,
+    run_scalar_zm, verify_program, AmountGt, ArenaZoneMap, PlanCache, PlanKey, RulProgram,
 };
 pub use rulite_store::{
     ColKind, Column, ColumnBatch, ColumnDef, ForeignKey, Reader as StoreReader, Store, TableData,
@@ -369,6 +369,11 @@ impl Engine {
         clustered: Option<&'a ClusteredDataset>,
     ) -> Vec<&'a [f64]> {
         inputs_for(q, &self.ds, clustered)
+    }
+
+    /// Prepare both aggregates for amount > threshold against this snapshot.
+    pub fn prepare_amount_gt(&self, threshold: f64) -> Result<AmountGt<'_>, String> {
+        AmountGt::prepare(&self.ds.amount, threshold)
     }
 
     /// Direct offsets for verified zero-based IDs, binary search otherwise.

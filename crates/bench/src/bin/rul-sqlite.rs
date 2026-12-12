@@ -350,6 +350,10 @@ fn main() {
         100.0 * sq2_cnt as f64 / n as f64
     );
 
+    let amount_gt = engine.prepare_amount_gt(thr).unwrap();
+    assert_eq!(amount_gt.execute(), (sq2_cnt as u64, sq2_sum));
+    println!("Q2 prepared exact, packed={}", amount_gt.is_packed());
+
     // Q2c clustered layout
     let (sq2c_cnt, sq2c_sum) = sqlite_count_sum(
         &conn,
@@ -1695,6 +1699,13 @@ fn main() {
         median_time(21, || {
             std::hint::black_box(run_scalar_zm(&p2s, &inp2, &zm_amount));
             std::hint::black_box(run_scalar_zm(&p2c, &inp2, &zm_amount));
+        }),
+    );
+    add(
+        "Q2 filter agg ~1%",
+        "rul Tier2 prepared amount GT",
+        median_time(21, || {
+            std::hint::black_box(amount_gt.execute());
         }),
     );
     add(

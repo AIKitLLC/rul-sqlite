@@ -161,8 +161,11 @@ jobs:
       - run: python -m pip install -r scripts/bench_compare/requirements.txt
       - run: node --test scripts/bench_compare/batches.test.mjs
       - run: python scripts/bench_compare/snapshot.py --verify
+      - run: python scripts/bench_compare/q2_pairs.py > target/q2-pairs.json
       - uses: actions/upload-artifact@v4
         with:
           name: verified-benchmark
-          path: target/benchmark.json
+          path: |
+            target/benchmark.json
+            target/q2-pairs.json
           if-no-files-found: error

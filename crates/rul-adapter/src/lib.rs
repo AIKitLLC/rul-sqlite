@@ -7,9 +7,11 @@
 //! (`execute_tier2_fused` / `execute_tier2_with_zonemap`). If rul's API
 //! changes, this is the only crate that has to move.
 //!
-//! Each scalar aggregation has one output, so COUNT+SUM
-//! in one SQL statement becomes TWO rul programs here. That asymmetry
-//! is part of the findings — see the project README.
+//! Generic COUNT+SUM uses two scalar programs. [`AmountGt`] can encode
+//! both in one exact reduction for bounded integer amounts.
+
+mod count_sum;
+pub use count_sum::AmountGt;
 
 use rul::bytecode::{ExecPolicy, Opcode, ScheduleHint, TypeLane, CAP_NONE};
 use rul::engine::execute_tier2_fused;

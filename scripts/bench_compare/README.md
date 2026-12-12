@@ -43,7 +43,10 @@ the interactive demo and IndexedDB untouched.
   and the WASM digest. Latency and machine load vary. The page displays medians
   and makes no cross-machine speed claims.
 
-Each successful CI benchmark job uploads target/benchmark.json as the
+The [Q2 comparison](../../docs/q2.md) measures preparation separately
+and tests both plans on the same column against four DuckDB configurations.
+Each successful CI benchmark job uploads target/benchmark.json and
+target/q2-pairs.json in the
 verified-benchmark artifact. The [first published run](https://github.com/AIKitLLC/rul-sqlite/actions/runs/48892537675/job/150362557798)
 used the PR merge revision on a GitHub-hosted Linux runner. To refresh the site,
 review a successful run for the intended source revision and copy its artifact
