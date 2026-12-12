@@ -558,11 +558,14 @@ fn col_checksum(col: &Column) -> u64 {
 // Store
 // ---------------------------------------------------------------------------
 
+// Pin a whole published epoch with one reference count, even for wide catalogs.
+type PublishedTables = Arc<BTreeMap<u64, Arc<TableData>>>;
+
 struct State {
     epoch: u64,
-    tables: BTreeMap<u64, Arc<TableData>>,
+    tables: PublishedTables,
     /// epoch -> tables snapshot, for pinned-epoch readers (session).
-    history: BTreeMap<u64, BTreeMap<u64, Arc<TableData>>>,
+    history: BTreeMap<u64, PublishedTables>,
     /// Per-table manifest metadata for the files the current epoch
     /// references (unchanged tables keep their original epoch files).
     metas: BTreeMap<u64, TableMeta>,
@@ -990,6 +993,7 @@ impl Store {
             .keys()
             .map(|&id| (id, Arc::new(Mutex::new(()))))
             .collect();
+        let tables = Arc::new(tables);
         let mut history = BTreeMap::new();
         history.insert(epoch, tables.clone());
         Ok(Store {
@@ -1273,7 +1277,8 @@ impl Store {
         // The FK check and publication share the same immutable tables.
         // Cloning TableData here would duplicate every column until commit.
         let news: Vec<_> = news.into_iter().map(Arc::new).collect();
-        let mut post: BTreeMap<u64, Arc<TableData>> = self.state.read().unwrap().tables.clone();
+        let mut post: BTreeMap<u64, Arc<TableData>> =
+            self.state.read().unwrap().tables.as_ref().clone();
         for t in &news {
             post.insert(t.id, Arc::clone(t));
         }
@@ -1397,7 +1402,7 @@ impl Store {
         crash_gate::checkpoint(&self.dir, "synced");
         // Publish: swap all tables, then bump epoch + record history.
         let mut st = self.state.write().unwrap();
-        st.tables = post;
+        st.tables = Arc::new(post);
         st.epoch = new_epoch;
         st.metas = all_map;
         let snap = st.tables.clone();
@@ -1614,7 +1619,7 @@ fn build_filter(cur: &TableData, preds: &Predicates, keep_matches: bool) -> Resu
 #[derive(Clone)]
 pub struct Reader {
     epoch: u64,
-    tables: BTreeMap<u64, Arc<TableData>>,
+    tables: PublishedTables,
 }
 impl Reader {
     pub fn epoch(&self) -> u64 {
