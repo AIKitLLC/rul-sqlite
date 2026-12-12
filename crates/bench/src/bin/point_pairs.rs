@@ -11,7 +11,7 @@ fn main() {
     let mut out = [None; BATCH];
     for i in 0..108usize {
         let keys: [f64; BATCH] =
-            std::array::from_fn(|j| ((731947 + (i * BATCH + j) * 104729) % N) as f64);
+            std::array::from_fn(|j| ((731947 + (i * BATCH + j) as u64 * 104729) % N as u64) as f64);
         for mode in [i % 2, 1 - i % 2] {
             let start = Instant::now();
             for (slot, &key) in out.iter_mut().zip(black_box(&keys)) {

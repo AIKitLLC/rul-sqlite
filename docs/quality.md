@@ -109,3 +109,21 @@ cat REVISION
 
 The last command listens for newline-delimited JSON-RPC on stdin.
 CI runs the smoke test on a copy unpacked from the archive.
+
+## Q4 point lookup
+
+The native engine proves the sorted keys are exactly 0 through n−1
+when it builds or replaces the immutable snapshot. Only that layout
+can use the key as a direct offset. If the source is already in ID order
+it reads the same amount column used by scans. Shuffled dense IDs use the
+sorted payload. Other layouts retain binary search.
+The published Q4 measurement calls Engine::point once per key on the
+million-event dataset. It includes allocating the output row. The
+other databases use their own adapters on the same key sequence.
+
+For an isolated comparison run `cargo run --release --locked --bin point_pairs`.
+The native CI artifact contains points.json. Both paths use the same
+snapshot and alternating order. Each batch checks all 1,024 results
+against the source column. After eight warmup pairs the harness records
+100 pairs in nanoseconds per batch. Dividing by 1,024 gives amortized
+lookup cost. Use the separate browser measurement for WebAssembly.
