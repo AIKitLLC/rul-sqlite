@@ -13,7 +13,7 @@
 //!    [`rulite_rul::assemble_rul`] (CAP_NONE gate + verifier),
 //!    and run them on the rul engine.
 //! 3. Collect the scalar outputs, sort / top-k, drive the BFS
-//!    iteration (each step is Rul count programs), and assemble
+//!    iteration (each step uses Rul endpoint selection), and assemble
 //!    report values — including the caller-side scalar assembly
 //!    of instability and of the cosine distance from the Rul
 //!    dot / sum-of-squares outputs (the same precedent as the
@@ -44,10 +44,6 @@ use crate::{module_of_path, BlastRadius, CodeGraph, EdgeKind, NodeKind, EMBED_DI
 const COUNT_EQ1: &str = include_str!("../rul/count_eq1.rl");
 const COUNT_EQ2: &str = include_str!("../rul/count_eq2.rl");
 const COUNT_EQ3: &str = include_str!("../rul/count_eq3.rl");
-const DOT_ROW: &str = include_str!("../rul/dot_row.rl");
-const SUMSQ_ROW: &str = include_str!("../rul/sumsq_row.rl");
-const DIST_L2_ROW: &str = include_str!("../rul/dist_l2_row.rl");
-
 /// Format an id as an f64 literal for a `.rl` const (`7` ->
 /// `7.0`). Ids are far below 2^53, so this is exact.
 fn id_lit(v: usize) -> String {
@@ -55,8 +51,7 @@ fn id_lit(v: usize) -> String {
 }
 
 /// The host: a cache of assembled programs keyed by their
-/// instantiated source (row programs assemble once and are
-/// reused for every row; count programs are unique per group
+/// instantiated source (distance programs are reused by block size, count programs are unique per group
 /// and assemble per run — assembly is data-constant
 /// instantiation, not logic).
 #[derive(Default)]
@@ -127,39 +122,40 @@ impl RulHost {
         Ok(self.run(src, &[c0, c1, c2])? as usize)
     }
 
-    /// One row-program run (dot / sumsq / L2 distance): the
-    /// source has no placeholders; the arena length is
-    /// EMBED_DIM, asserted by the callers.
-    fn run_row(&mut self, template: &str, inputs: &[&[f64]]) -> Result<f64, String> {
-        self.run(template.to_string(), inputs)
-    }
-
-    /// One grouped count pass (#108 P2c prototype): exact
-    /// per-key counts from the rul CAS intrinsic
-    /// `std::group_by_bucket_sum_i64`, ONE pass over `keys`
-    /// instead of one program run per group. Exactness
-    /// precondition (checked, never assumed): `buckets` must be
-    /// in 1..=65_536 and every key must satisfy
-    /// `0 <= key < buckets`, making the upstream bucket mapping
-    /// the identity. Violations return Err so the caller falls
-    /// back to the per-group program path. Counted in the same
-    /// diagnostics as program runs (1 run, keys.len() visits).
+    /// Partition by high bits once. Each intrinsic sees only local
+    /// keys, so its bucket mapping remains the identity, even on the tail.
     fn grouped_count(&mut self, keys: &[i64], buckets: usize) -> Result<Vec<i64>, String> {
+        const CAP: usize = 65536;
+        if keys.iter().any(|&k| k < 0 || k as u64 >= buckets as u64) {
+            return Err("grouped path: key outside dense range".into());
+        }
         if buckets == 0 {
             return Ok(Vec::new());
         }
-        if buckets > 65_536 {
-            return Err(format!(
-                "grouped path: {buckets} groups over the 65,536 intrinsic cap"
-            ));
+        let mut counts = Vec::with_capacity(buckets);
+        let mut ones = Vec::new();
+        let mut append = |ids: &[i64], width: usize| {
+            if ids.is_empty() {
+                counts.resize(counts.len() + width, 0);
+                return;
+            }
+            self.runs += 1;
+            self.row_visits += ids.len() as u64;
+            ones.resize(ids.len(), 1_i64);
+            counts.extend(group_by_bucket_sum_i64(ids, &ones, width));
+        };
+        if buckets <= CAP {
+            append(keys, buckets);
+        } else {
+            let mut parts = vec![Vec::new(); buckets.div_ceil(CAP)];
+            for &id in keys {
+                parts[id as usize / CAP].push(id % CAP as i64);
+            }
+            for (i, part) in parts.into_iter().enumerate() {
+                append(&part, CAP.min(buckets - i * CAP));
+            }
         }
-        if keys.iter().any(|&k| k < 0 || k as usize >= buckets) {
-            return Err("grouped path: key outside dense range".to_string());
-        }
-        self.runs += 1;
-        self.row_visits += keys.len() as u64;
-        let ones = vec![1_i64; keys.len()];
-        Ok(group_by_bucket_sum_i64(keys, &ones, buckets))
+        Ok(counts)
     }
 }
 
@@ -347,13 +343,8 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
 
 /// The grouped variant of [`build_report_rul`] (#108 P2c
 /// prototype): identical report, but every count family is ONE
-/// grouped pass of the rul CAS intrinsic over dense keys instead
-/// of one program run per group — fan-in/out O(E) per family,
-/// coupling O(E), module counts O(V). The dense-group
-/// precondition (≤ 65,536 groups per family, keys = dense ids)
-/// is checked per family; the first family that violates it
-/// aborts the whole grouped build with Err and the caller falls
-/// back — a report is never mixed from two paths.
+/// grouped Rul intrinsic over segmented dense keys. Each family
+/// processes each input once, regardless of the number of segments.
 pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Report, String> {
     let oracle = crate::arcade::build_report(g);
     let cols = columns_of(g);
@@ -422,49 +413,43 @@ pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Rep
         });
     }
 
-    // --- coupling: totals in one packed pass (key = smod*M+dmod,
-    // buckets M*M); per-kind in one packed pass (key =
-    // pair*K+kind, buckets M*M*K). Entries keep the oracle's
-    // canonical (from, to) order and zero-total pairs are skipped,
-    // exactly as the per-group path does.
-    let mut coupling: Vec<CouplingEntry> = Vec::new();
+    // Compact observed pairs before counting. A graph with many modules
+    // and few cross-module edges must not allocate an M x M matrix.
+    let mut coupling = Vec::new();
     if e > 0 {
-        let totals = host.grouped_count(&packed2(&cols.edge_smod, &cols.edge_dmod, m), m * m)?;
-        let per_kind = host.grouped_count(
-            &cols
-                .edge_smod
-                .iter()
-                .zip(cols.edge_dmod.iter())
-                .zip(cols.edge_kind.iter())
-                .map(|((&a, &b), &k)| ((a as i64 * m as i64 + b as i64) * K as i64) + k as i64)
-                .collect::<Vec<i64>>(),
-            m * m * K,
-        )?;
-        for a in 0..m {
-            for b in 0..m {
-                if a == b {
-                    continue;
-                }
-                let total = totals[a * m + b] as usize;
-                if total == 0 {
-                    continue;
-                }
-                let mut by_kind = [0usize; K];
-                for (k, slot) in by_kind.iter_mut().enumerate() {
-                    *slot = per_kind[(a * m + b) * K + k] as usize;
-                }
-                if by_kind.iter().sum::<usize>() != total {
-                    return Err(format!(
-                        "internal: coupling {a}->{b} per-kind sum != total ({total})"
-                    ));
-                }
-                coupling.push(CouplingEntry {
-                    from: cols.module_names[a].clone(),
-                    to: cols.module_names[b].clone(),
-                    by_kind,
-                    total,
-                });
+        let mut ids = HashMap::new();
+        let mut pairs = Vec::new();
+        let mut keys = Vec::with_capacity(e);
+        for (&src, &dst) in cols.edge_smod.iter().zip(&cols.edge_dmod) {
+            let pair = (src as usize, dst as usize);
+            let id = *ids.entry(pair).or_insert_with(|| {
+                let id = pairs.len();
+                pairs.push((pair, id));
+                id
+            });
+            keys.push(id as i64);
+        }
+        let totals = host.grouped_count(&keys, pairs.len())?;
+        for (key, &kind) in keys.iter_mut().zip(&cols.edge_kind) {
+            *key = *key * K as i64 + kind as i64;
+        }
+        let per_kind = host.grouped_count(&keys, pairs.len() * K)?;
+        pairs.sort_unstable();
+        for ((a, b), id) in pairs {
+            if a == b {
+                continue;
             }
+            let total = totals[id] as usize;
+            let by_kind = std::array::from_fn(|k| per_kind[id * K + k] as usize);
+            if by_kind.iter().sum::<usize>() != total {
+                return Err(format!("inconsistent coupling {a}->{b}"));
+            }
+            coupling.push(CouplingEntry {
+                from: cols.module_names[a].clone(),
+                to: cols.module_names[b].clone(),
+                by_kind,
+                total,
+            });
         }
     }
 
@@ -704,10 +689,10 @@ pub fn report_summary_json_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Stri
 }
 
 const COMPLEXITY_JSON: &str = "{\
-\"fan_in_out\":{\"time\":\"O(E) grouped\",\"space\":\"O(V*K)\",\"note\":\"one grouped pass per family via the rul CAS intrinsic when the dense-group precondition holds (<=65536 groups); fallback O(V*K*E) per-group Rul count programs\"},\
-\"coupling\":{\"time\":\"O(E) grouped\",\"space\":\"O(M^2*K)\",\"note\":\"packed-key grouped passes; fallback one Rul count run per ordered module pair O(M^2*K*E)\"},\
+\"fan_in_out\":{\"time\":\"O(E) grouped\",\"space\":\"O(V*K)\",\"note\":\"segmented Rul counts over dense ids; fallback O(V*K*E) per-group Rul count programs\"},\
+\"coupling\":{\"time\":\"O(E+P log P) grouped\",\"space\":\"O(E+P*K)\",\"note\":\"P observed module pairs sorted after grouped passes; fallback one Rul count run per ordered module pair O(M^2*K*E)\"},\
 \"module_node_counts\":{\"time\":\"O(V) grouped\",\"space\":\"O(M)\",\"note\":\"one grouped pass; fallback O(M*V) per-group programs\"},\
-\"nearest\":{\"time\":\"O(V*D)\",\"space\":\"O(V+D)\",\"note\":\"one Rul dot/sumsq/distance program run per candidate row; host sorts\"},\
+\"nearest\":{\"time\":\"O(V*D)\",\"space\":\"O(V+D)\",\"note\":\"ordered Rul reductions across batches of 512 and bounded top-k selection\"},\
 \"expand\":{\"time\":\"O(V+E) traversal plus O(V log V) output sort\",\"space\":\"O(V)\",\"note\":\"Rul filters incident adjacency rows in blocks of 256\"},\
 \"scc\":{\"time\":\"O(V+E)\",\"space\":\"O(V+E)\",\"note\":\"Rust oracle — GAP: not expressible in Rul today, see ADR\"}}";
 
@@ -726,31 +711,41 @@ const PROVENANCE_JSON: &str = "{\
 fn check_dim(g: &CodeGraph) -> Result<(), String> {
     if g.embeddings.dim() != EMBED_DIM {
         return Err(format!(
-            "embedding dim {} != EMBED_DIM {EMBED_DIM} baked into the .rl row programs",
+            "embedding dim {} != EMBED_DIM {EMBED_DIM} required by the graph schema",
             g.embeddings.dim()
         ));
     }
     Ok(())
 }
 
-fn row_f64(g: &CodeGraph, row: u32) -> Vec<f64> {
-    g.embedding_of(row).iter().map(|&x| x as f64).collect()
+/// Accumulate eight dimensions per verified call, in oracle order.
+/// Every lane holds one independent candidate. For norms both input
+/// groups alias the same data. No query-specific program enters the cache.
+fn accumulate8(
+    host: &mut RulHost,
+    program: &RulProgram,
+    acc: &mut Vec<f64>,
+    left: &[f64],
+    right: &[f64],
+) -> Result<(), String> {
+    let n = acc.len();
+    let mut inputs = [&[][..]; 17];
+    inputs[0] = acc;
+    for i in 0..8 {
+        inputs[1 + i] = &left[i * n..(i + 1) * n];
+        inputs[9 + i] = &right[i * n..(i + 1) * n];
+    }
+    *acc = rulite_rul::run_assembled_column(program, &inputs)?;
+    host.runs += 1;
+    host.row_visits += n as u64;
+    if acc.len() != n {
+        return Err("unexpected distance column length".into());
+    }
+    Ok(())
 }
 
-/// Nearest neighbours computed by Rul programs — the Rul port
-/// of [`CodeGraph::nearest_with_metric`]. Distances come from
-/// `dot_row` / `sumsq_row` (cosine) or `dist_l2_row` (L2²)
-/// program runs, one per candidate row; the host only selects
-/// the candidate rows (the kind filter, exactly the oracle's
-/// row selection), combines the cosine scalars (oracle formula,
-/// caller-side assembly), sorts by (distance, row) and takes
-/// the top k. Gate tests assert the top-k ROWS are exactly
-/// the oracle's; distances are bit-identical on the fixture
-/// and on most dogfood rows, but NOT guaranteed bit-identical
-/// in general — the Tier-2 ReduceSum association differs from
-/// the oracle's sequential loop (reduction-order gap, measured
-/// in the ADR). The counts/report gate has no such caveat:
-/// integer counts are exact.
+/// Compute exact distances in verified Rul blocks, then select the
+/// smallest (distance, row) pairs. Candidates are filtered before scoring.
 pub fn nearest_rul(
     host: &mut RulHost,
     g: &CodeGraph,
@@ -766,34 +761,92 @@ pub fn nearest_rul(
             query.len()
         ));
     }
-    let q64: Vec<f64> = query.iter().map(|&x| x as f64).collect();
-    let nb = match metric {
-        VectorMetric::Cosine => host.run_row(SUMSQ_ROW, &[&q64])?,
-        VectorMetric::L2Squared => 0.0,
+    if query.iter().any(|x| !x.is_finite()) {
+        return Err("non-finite query component".into());
+    }
+    if g.embeddings.len() != g.node_count() {
+        return Err("embedding row count mismatch".into());
+    }
+    if k == 0 {
+        return Ok(Vec::new());
+    }
+    const BLOCK: usize = 512;
+    const _: () = assert!(EMBED_DIM.is_multiple_of(8));
+    let cosine = metric == VectorMetric::Cosine;
+    let source = if cosine {
+        include_str!("../rul/dot8.rl")
+    } else {
+        include_str!("../rul/l2_8.rl")
     };
-    let mut out: Vec<Neighbor> = Vec::new();
-    for row in 0..g.node_count() as u32 {
-        if let Some(kinds) = kind_filter {
-            if !kinds.contains(&g.kind_of(row)) {
-                continue;
+    let mut candidates = (0..g.node_count() as u32)
+        .filter(|&row| kind_filter.is_none_or(|ks| ks.contains(&g.kind_of(row))))
+        .peekable();
+    let mut out = Vec::new();
+    let mut query_norm = None;
+    let mut full_program = None;
+    let mut ids = Vec::with_capacity(BLOCK);
+    let mut data = vec![0.; 8 * BLOCK];
+    let mut repeated = vec![0.; 8 * BLOCK];
+    let order =
+        |a: &Neighbor, b: &Neighbor| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row));
+    while candidates.peek().is_some() {
+        // Reserve the first lane once to compute the query's own norm.
+        let offset = usize::from(cosine && query_norm.is_none());
+        ids.clear();
+        ids.extend(candidates.by_ref().take(BLOCK - offset));
+        let n = (ids.len() + offset).next_power_of_two().max(8);
+        let tail;
+        let program = if n == BLOCK {
+            if full_program.is_none() {
+                full_program = Some(host.program(source.replace("__N__", &n.to_string()))?);
             }
-        }
-        let e64 = row_f64(g, row);
-        let distance = match metric {
-            VectorMetric::Cosine => {
-                let dot = host.run_row(DOT_ROW, &[&e64, &q64])?;
-                let na = host.run_row(SUMSQ_ROW, &[&e64])?;
-                if na == 0.0 || nb == 0.0 {
-                    1.0
-                } else {
-                    1.0 - dot / (na.sqrt() * nb.sqrt())
+            full_program
+                .as_ref()
+                .expect("initialized full block program")
+        } else {
+            tail = host.program(source.replace("__N__", &n.to_string()))?;
+            &tail
+        };
+        let mut scores = vec![0.; n];
+        let mut norms = vec![0.; n];
+        for d in (0..EMBED_DIM).step_by(8) {
+            for j in 0..8 {
+                let q = f64::from(query[d + j]);
+                repeated[j * n..(j + 1) * n].fill(q);
+                if offset == 1 {
+                    data[j * n] = q;
                 }
             }
-            VectorMetric::L2Squared => host.run_row(DIST_L2_ROW, &[&e64, &q64])?,
-        };
-        out.push(Neighbor { row, distance });
+            for (i, &row) in ids.iter().enumerate() {
+                let v = g.embedding_of(row);
+                for j in 0..8 {
+                    data[j * n + i + offset] = f64::from(v[d + j]);
+                }
+            }
+            accumulate8(host, program, &mut scores, &data, &repeated)?;
+            if cosine {
+                accumulate8(host, program, &mut norms, &data, &data)?;
+            }
+        }
+        if offset == 1 {
+            query_norm = Some(norms[0]);
+        }
+        for (i, &row) in ids.iter().enumerate() {
+            let j = i + offset;
+            let distance = match query_norm {
+                Some(nb) if nb == 0. || norms[j] == 0. => 1.,
+                Some(nb) => 1. - scores[j] / (norms[j].sqrt() * nb.sqrt()),
+                None => scores[j],
+            };
+            out.push(Neighbor { row, distance });
+        }
+        // Amortize selection across blocks when k itself is large.
+        if out.len() > k.saturating_mul(2) {
+            out.select_nth_unstable_by(k, order);
+            out.truncate(k);
+        }
     }
-    out.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
+    out.sort_unstable_by(order);
     out.truncate(k);
     Ok(out)
 }
@@ -953,6 +1006,13 @@ mod tests {
                 .unwrap();
             assert_eq!(got_f, want_f, "metric {metric:?} filtered");
         }
+        let bad = vec![f32::INFINITY; EMBED_DIM];
+        assert!(nearest_rul(&mut host, &g, &bad, 1, None, VectorMetric::Cosine).is_err());
+        assert!(
+            nearest_rul(&mut host, &g, &q, 1, Some(&[]), VectorMetric::Cosine)
+                .unwrap()
+                .is_empty()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -964,6 +1024,27 @@ mod tests {
             .collect();
         fs::write(dir.join("crates/aa/src/callers.rs"), source).unwrap();
         let g = ingest_dir(&dir).unwrap();
+        for metric in [VectorMetric::Cosine, VectorMetric::L2Squared] {
+            for q in [
+                vec![0.; EMBED_DIM],
+                CodeGraph::embed_text("caller_1"),
+                (0..EMBED_DIM)
+                    .map(|d| ((d * 37 % 101) as f32 - 50.) / 13.)
+                    .collect(),
+            ] {
+                let mut host = RulHost::new();
+                let got = nearest_rul(&mut host, &g, &q, usize::MAX, None, metric).unwrap();
+                assert_eq!(
+                    got,
+                    g.nearest_with_metric(&q, usize::MAX, None, metric).unwrap()
+                );
+                assert!(host.runs <= 64);
+                assert_eq!(
+                    nearest_rul(&mut host, &g, &q, 5, None, metric).unwrap(),
+                    got[..5]
+                );
+            }
+        }
         let seed = find(&g, NodeKind::Function, "ping_cycle");
         let mut host = RulHost::new();
         let kinds = Some(&[EdgeKind::Calls][..]);
@@ -1018,8 +1099,7 @@ mod tests {
     /// the oracle report — this is the issue-#104 hard gate; a
     /// mismatch here blocks, no rounding. Rul nearest on the
     /// standard query must return exactly the oracle's top-k
-    /// rows; its distances carry the documented reduction-order
-    /// caveat (see the assertions below and the ADR).
+    /// rows and distances, including the order of tied neighbors.
     #[test]
     fn rul_report_and_nearest_exact_vs_oracle_dogfood() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1041,42 +1121,12 @@ mod tests {
             host.runs, host.row_visits
         );
 
-        // Nearest on the dogfood graph: the ROWS (top-k set and
-        // order) must be exactly the oracle's. The DISTANCES are
-        // Rul-computed but are NOT bit-exact against the oracle
-        // in general: the Tier-2 ReduceSum association differs
-        // from the oracle's sequential f64 loop, so squared-norm
-        // sums diverge on ~1/3 of rows and final distances by
-        // ~1 ulp on a few percent of rows (measured and recorded
-        // as a reduction-order gap in the ADR — NOT rounded
-        // away). The bound asserted here is 1e-12 relative, far
-        // above the observed 1-ulp deltas and far below any
-        // ranking-relevant gap on this data.
+        // Each lane accumulates dimensions in the exact reference order.
         let q = CodeGraph::embed_text("exact nearest neighbour vector search distance");
         for metric in [VectorMetric::Cosine, VectorMetric::L2Squared] {
             let got = nearest_rul(&mut host, &g, &q, 5, None, metric).unwrap();
             let want = g.nearest_with_metric(&q, 5, None, metric).unwrap();
-            assert_eq!(
-                got.iter().map(|n| n.row).collect::<Vec<_>>(),
-                want.iter().map(|n| n.row).collect::<Vec<_>>(),
-                "dogfood {metric:?} top-k rows mismatch"
-            );
-            let mut exact = 0usize;
-            for (a, b) in got.iter().zip(&want) {
-                if a.distance == b.distance {
-                    exact += 1;
-                }
-                assert!(
-                    (a.distance - b.distance).abs() <= 1e-12 * b.distance.abs().max(1.0),
-                    "dogfood {metric:?} distance delta too large: {} vs {}",
-                    a.distance,
-                    b.distance
-                );
-            }
-            eprintln!(
-                "dogfood {metric:?}: {exact}/{} distances bit-exact",
-                got.len()
-            );
+            assert_eq!(got, want, "dogfood {metric:?} distances and row order");
         }
 
         // One bounded BFS check on the dogfood graph: a single
@@ -1110,6 +1160,21 @@ mod tests {
         assert!(json.contains("\"provenance\":{"));
         assert!(json.contains("\"sccs\":\"rust-oracle (gap"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segmented_counts_preserve_gaps_and_boundaries() {
+        let mut host = RulHost::new();
+        let keys = [0, 65535, 65536, 65536, 196608, 196610];
+        let mut expected = vec![0; 196611];
+        for k in keys {
+            expected[k as usize] += 1;
+        }
+        assert_eq!(host.grouped_count(&keys, expected.len()).unwrap(), expected);
+        assert_eq!((host.runs, host.row_visits), (3, 6));
+        assert!(host.grouped_count(&[-1], 4).is_err());
+        assert!(host.grouped_count(&[65536], 65536).is_err());
+        assert!(host.grouped_count(&[0], 0).is_err());
     }
 
     /// P2c gate (#108): the grouped single-pass report is
