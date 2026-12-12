@@ -1,0 +1,7 @@
+# Frozen PR localization protocol v1
+
+Use every entry in holdout.json in file order. Query with PR title alone. Rank existing UTF-8 Rust files at the first parent of the pinned merge. Score the intersection with paths changed from that parent to the merge (no rename detection). Report empty intersections as ineligible, never replace them. No patch text, head files, or outcome labels in prompts.
+
+Primary metric is paired Hit@5. Secondary metrics are Hit@1, Recall@5 and MRR. Compare the existing BM25 and heuristic graph baselines with a hybrid. Use the same one-hop neighbor weight and top-ten seeds as ranking.py on the union of heuristic and syntax edges. Add 0.25 times the maximum BM25 score times the fraction of distinct query terms matched by function names in a file. Resolve bare calls by unique candidate and simple qualified calls by unique owner. Avoid guessing unknown receiver types. Keep extraction errors visible.
+
+For each eligible PR run GPT-6 Luna low on the top ten from BM25 and hybrid, alternating order by fixture index. Supply paths and up to eight sorted function names matching the query per file, identical format. Return a permutation of indices. Reject malformed rankings, retain the original order on failure and report it. No tools. Compute model MRR on the top ten only. Record timings and tokens separately. These are file localization proxies, not patch generation. Treat the set as spent after this run.
