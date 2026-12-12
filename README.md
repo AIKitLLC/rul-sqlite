@@ -180,7 +180,7 @@ One Rust binary (the harness) that:
    equality, then times both (median, warmup 3).
 
 Queries are not SQL text on the rul side: a query is a typed value decoded
-from a fixed 16-byte frame (byte 0 kind, byte 1 value column, byte 2 filter
+from a fixed 20-byte frame (byte 0 kind, byte 1 value column, byte 2 filter
 column, byte 3 predicate, bytes 4–12 threshold `f64` LE; range queries are a
 frame pair). That frame format is **our glue code**, not rul's format — the
 rul program built from it is 100% real rul.
