@@ -1,0 +1,50 @@
+name: Portable MCP packages
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'crates/mcp/**'
+      - '.github/workflows/packages.yml'
+      - 'scripts/bundle.py'
+      - 'scripts/bench_compare/pack_start.py'
+      - 'scripts/mcp_clients/package-lock.json'
+      - 'scripts/smoke_mcp.py'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/mcp/**'
+      - '.github/workflows/packages.yml'
+      - 'scripts/bundle.py'
+      - 'scripts/bench_compare/pack_start.py'
+      - 'scripts/mcp_clients/package-lock.json'
+      - 'scripts/smoke_mcp.py'
+permissions:
+  contents: read
+jobs:
+  archive:
+    name: Verify MCP on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci --prefix scripts/mcp_clients --ignore-scripts --no-audit --no-fund
+      - run: cargo build --locked --release -p rulite-mcp --bin rulite-mcp --example mime_store
+      - run: python scripts/bundle.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rulite-mcp-${{ matrix.os }}-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
