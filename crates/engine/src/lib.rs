@@ -82,7 +82,7 @@ pub fn inputs_for<'a>(
 pub struct Engine {
     ds: Dataset,
     pk: PkIndex,
-    dense_ids: bool,
+    layout: KeyLayout,
     /// Interior-mutable so the cached query paths stay `&self`, like
     /// the rest of the read API (callers hold dataset borrows across
     /// queries; the cache is not Sync and the engine is single-thread
@@ -94,8 +94,22 @@ pub struct Engine {
 
 // Checked once per immutable snapshot. The public index also supports
 // arbitrary sorted keys, including fractional values and gaps.
-fn zero_based_ids(pk: &PkIndex) -> bool {
-    pk.ids.iter().enumerate().all(|(i, &id)| id == i as f64)
+#[derive(Clone, Copy, PartialEq)]
+enum KeyLayout {
+    DenseSource,
+    DenseIndex,
+    Sparse,
+}
+
+fn key_layout(ds: &Dataset, pk: &PkIndex) -> KeyLayout {
+    let dense = |ids: &[f64]| ids.iter().enumerate().all(|(i, &id)| id == i as f64);
+    if ds.id.len() == ds.n && ds.amount.len() == ds.n && dense(&ds.id) {
+        KeyLayout::DenseSource
+    } else if dense(&pk.ids) {
+        KeyLayout::DenseIndex
+    } else {
+        KeyLayout::Sparse
+    }
 }
 
 impl Engine {
@@ -103,8 +117,8 @@ impl Engine {
     pub fn new(ds: Dataset) -> Engine {
         let pk = rulite_index::build_pk_index(&ds);
         Engine {
+            layout: key_layout(&ds, &pk),
             ds,
-            dense_ids: zero_based_ids(&pk),
             pk,
             cache: std::cell::RefCell::new(PlanCache::new()),
             schema_epoch: 0,
@@ -147,7 +161,7 @@ impl Engine {
     /// no program built for the old dataset generation is served.
     pub fn set_dataset(&mut self, ds: Dataset) {
         self.pk = rulite_index::build_pk_index(&ds);
-        self.dense_ids = zero_based_ids(&self.pk);
+        self.layout = key_layout(&ds, &self.pk);
         self.ds = ds;
         self.dataset_version += 1;
         self.cache.borrow_mut().invalidate();
@@ -357,14 +371,26 @@ impl Engine {
         inputs_for(q, &self.ds, clustered)
     }
 
-    /// PK-index point lookup (binary search, no scan).
+    /// Direct offsets for verified zero-based IDs, binary search otherwise.
     pub fn point(&self, target_id: f64) -> Option<f64> {
-        self.pk.point(target_id)
+        let amounts = match self.layout {
+            // Reuse the payload touched by scans instead of a second working set.
+            KeyLayout::DenseSource => &self.ds.amount,
+            KeyLayout::DenseIndex => &self.pk.amounts,
+            KeyLayout::Sparse if target_id.is_nan() => return None,
+            KeyLayout::Sparse => return self.pk.point(target_id),
+        };
+        // Casts saturate and truncate. Reject non-integers and preserve -0.
+        let row = target_id as usize;
+        if row as f64 != target_id {
+            return None;
+        }
+        amounts.get(row).copied()
     }
 
     /// PK-index range bounds: contiguous [start, end) with lo <= id < hi.
     pub fn range_bounds(&self, lo: f64, hi: f64) -> (usize, usize) {
-        if self.dense_ids {
+        if self.layout != KeyLayout::Sparse {
             let bound = |x: f64| (x.ceil() as usize).min(self.pk.ids.len());
             let start = bound(lo);
             // Float-to-usize conversion saturates at both ends. As on

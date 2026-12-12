@@ -94,7 +94,7 @@ fn main() -> rusqlite::Result<()> {
             run_scalar(&slice_sum, &[&index.amounts[lo..hi]]),
         ]
     });
-    measure(|key| vec![index.point(key as f64).unwrap()]);
+    measure(|key| vec![engine.point(key as f64).unwrap()]);
     let categories = engine.categories_u8();
     measure(|_| {
         let (counts, sums) = group_by_single_pass(&categories, &ds.amount);
