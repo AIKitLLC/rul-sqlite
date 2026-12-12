@@ -8,17 +8,13 @@
 #   - module coupling TOTALS per ordered pair: col0 = per-edge
 #     source-module id, col1 = per-edge destination-module id;
 #     constants = (from-module, to-module).
-#   - BFS expand step: col0 = edge src, col1 = edge dst;
-#     constants = (frontier node, candidate node) — a result > 0
-#     means the candidate is one hop from the frontier node.
 #
 # Placeholders (DATA constants only): __N__ = row count,
 # __A__ / __B__ = the two constants compared against.
 #
 # Big O: time O(N) per run, space O(N). Host call patterns:
 # fan per-kind = O(V * K) runs over the edge table (K = 4 kinds)
-# for O(V * K * E) total; BFS one hop = O(F * V) runs (F =
-# frontier size) for O(F * V * E) — quadratic, see ADR.
+# for O(V * K * E) total.
 cap 0x0
 arena 0 len=__N__ lane=f64x8
 arena 1 len=__N__ lane=f64x8

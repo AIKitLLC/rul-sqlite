@@ -4,13 +4,6 @@
 //! blast radius, ARCADE report (oracle + Rul grouped) and
 //! report sizes (full vs summary mode).
 //!
-//! The Rul BFS paths (expand_rul / blast via Rul) are only run
-//! at the 10k scale: their cost model is O(H·F·V·E) program
-//! runs, which at 100k nodes is astronomically beyond a bench
-//! budget — the bench prints the projected row-visit count
-//! instead of running them, and that projection IS the
-//! finding (gap G2/G1-for-BFS, unchanged by P2c).
-//!
 //! Usage: cargo run --release --example scale_bench
 
 use std::fmt::Write as _;
@@ -77,14 +70,8 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-fn run_scale(
-    label: &str,
-    files: usize,
-    fns_per_file: usize,
-    calls_per_fn: usize,
-    run_rul_bfs: bool,
-) {
-    let root = std::env::temp_dir().join(format!("rulite-scale-{label}"));
+fn run_scale(label: &str, files: usize, fns_per_file: usize, calls_per_fn: usize) {
+    let root = std::env::temp_dir().join(format!("rulite-scale-{label}-{}", std::process::id()));
     gen_tree(&root, files, fns_per_file, calls_per_fn, 0x5CA1E);
     let t = Instant::now();
     let g = ingest_dir(&root).expect("ingest synthetic tree");
@@ -128,34 +115,32 @@ fn run_scale(
             out.len()
         );
     }
-    if run_rul_bfs {
+    for hops in 1..=3 {
+        let expected = g.expand(&[seed_node], hops, None);
         let mut host = RulHost::new();
-        let t = Instant::now();
-        let out = expand_rul(&mut host, &g, &[seed_node], 1, None).expect("expand rul");
+        let mut samples = Vec::new();
+        for i in 0..18 {
+            host.row_visits = 0;
+            host.runs = 0;
+            let t = Instant::now();
+            let out = expand_rul(&mut host, &g, &[seed_node], hops, None).expect("expand rul");
+            let ns = t.elapsed().as_nanos();
+            assert_eq!(out, expected);
+            if i >= 3 {
+                samples.push(ns);
+            }
+        }
         println!(
-            "expand rul hops=1: {:.1} ms ({} nodes, {} runs, {} row-visits)",
-            ms(t),
-            out.len(),
+            "expand rul hops={hops}: {} nodes, {} runs, {} row-visits, ns={samples:?}",
+            expected.len(),
             host.runs,
             host.row_visits
         );
-        let mut host = RulHost::new();
-        let t = Instant::now();
-        let br = semantic_blast_radius_rul(&mut host, &g, &query, 5, 1).expect("blast rul");
-        println!(
-            "blast_radius rul k=5 hops=1: {:.1} ms ({} seeds, {} nodes)",
-            ms(t),
-            br.seeds.len(),
-            br.nodes.len()
-        );
-    } else {
-        // Projection: one BFS hop costs ~F*V count-program runs
-        // of E rows each; at this scale even F=1 is 100k runs.
-        let proj = (v as u128) * (e as u128);
-        println!(
-            "expand/blast via Rul: NOT RUN — one hop at F=1 projects to ~{proj:.3e} row-visits (O(F*V*E)); see ADR gap G2"
-        );
     }
+    let mut host = RulHost::new();
+    let t = Instant::now();
+    let rul = semantic_blast_radius_rul(&mut host, &g, &query, 5, 1).expect("blast rul");
+    println!("blast_radius rul k=5 hops=1: {:.3} ms", ms(t));
     let t = Instant::now();
     let br = g.semantic_blast_radius(&query, 5, 1).expect("blast direct");
     println!(
@@ -164,6 +149,9 @@ fn run_scale(
         br.seeds.len(),
         br.nodes.len()
     );
+
+    assert_eq!(rul.nodes, br.nodes);
+    assert_eq!(rul.seeds, br.seeds);
 
     // reports
     let t = Instant::now();
@@ -203,8 +191,8 @@ fn run_scale(
 fn main() {
     // ~10k nodes / ~50k edges: 200 files x 50 fns = 10,000 fns
     // (+200 file nodes); calls 4/fn = 40k call edges + 10k uses.
-    run_scale("10k", 200, 50, 4, true);
+    run_scale("10k", 200, 50, 4);
     // ~100k nodes / ~500k edges: 2000 files x 50 fns = 100,000
     // fns; calls 4/fn = 400k call edges + 100k uses.
-    run_scale("100k", 2000, 50, 4, false);
+    run_scale("100k", 2000, 50, 4);
 }

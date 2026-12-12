@@ -7,9 +7,6 @@
 #   - module coupling PER EDGE KIND: col0 = per-edge
 #     source-module id, col1 = per-edge destination-module id,
 #     col2 = edge kind; constants = (from, to, kind).
-#   - BFS expand step with an edge-kind filter: col0 = edge src,
-#     col1 = edge dst, col2 = edge kind; the host sums this
-#     program's result over the allowed kinds.
 #
 # Placeholders (DATA constants only): __N__ = row count,
 # __A__ / __B__ / __C__ = the three constants compared against.
