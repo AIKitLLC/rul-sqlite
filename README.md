@@ -129,7 +129,7 @@ between runs on this shared VM, so compare within the v3 run):
 
 1. **Single-pass glue group-by (was Q5's 32 rul passes).**
    `group_by_single_pass` reads each row once over a one-time-built u8
-   category array + the f64 amount column, accumulating all 16 groups'
+   category array + the f64 amount column, accumulating all 24 groups'
    count+sum in a single pass. v3 run: **2.189 ms**, vs 28.130 ms for the
    rul 32-pass path and 501.140 ms for SQLite in the same run. It passes
    the same exact-equality gate (`Q5-v3 PASS`). The rul path is kept as
