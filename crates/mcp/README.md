@@ -1,5 +1,15 @@
 # rulite-mcp
 
+## Bootstrap an agent offline
+
+**Why** — Use the prompt shipped with the installed binary to match its Rul revision.
+**What** — [SKILL.md](SKILL.md) is the single source for the schema, topics and tested query.
+**How** — Run `rulite-mcp skill --full` before writing a query. Run
+`rulite-mcp skills` to list topics and `rulite-mcp skill program` for one slice.
+These commands need neither a server nor a pack.
+
+## Server
+
 A stdio JSON-RPC 2.0 MCP server that exposes rulite snapshots to
 agents through exactly two meta-tools (owner decision 2026-12-10 —
 one MCP tool shape across AI Kit):

@@ -28,7 +28,39 @@ fn fail(msg: String) -> ! {
     std::process::exit(2);
 }
 
+const SKILL: &str = include_str!("../SKILL.md");
+
+fn topics() -> impl Iterator<Item = (&'static str, &'static str)> {
+    SKILL
+        .split("\n## ")
+        .skip(1)
+        .map(|section| section.split_once('\n').expect("skill heading"))
+}
+
 fn main() {
+    let argv: Vec<_> = std::env::args().skip(1).collect();
+    match argv.first().map(String::as_str) {
+        Some("skills") if argv.len() == 1 => {
+            for (name, _) in topics() {
+                println!("{name}");
+            }
+            return;
+        }
+        Some("skill") if argv.len() == 2 => {
+            let topic = &argv[1];
+            let text = if topic == "--full" {
+                SKILL
+            } else {
+                topics()
+                    .find(|(name, _)| name == topic)
+                    .unwrap_or_else(|| fail(format!("unknown skill {topic}")))
+                    .1
+            };
+            print!("{text}");
+            return;
+        }
+        _ => {}
+    }
     let mut rows: Option<usize> = None;
     let mut pack_paths: Vec<PathBuf> = Vec::new();
     if let Ok(env) = std::env::var("RULITE_MCP_PACKS") {
@@ -39,7 +71,7 @@ fn main() {
             }
         }
     }
-    let mut args = std::env::args().skip(1);
+    let mut args = argv.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--rows" => {
