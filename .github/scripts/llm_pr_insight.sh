@@ -11,7 +11,9 @@
 # Optional env:
 #   OLLAMA_HOST_URL  default http://127.0.0.1:11434
 #   REPORT_FILE      default llm-pr-insight.md
-#   DIFF_CHAR_BUDGET default 12000
+#   DIFF_CHAR_BUDGET default 12000 (total sampled-diff budget)
+#   PER_FILE_CAP     per-file diff slice cap (default: budget / #files, min 300)
+#   LOCKFILE_CAP     hard cap for Cargo.lock slices, default 400
 set -uo pipefail
 
 PR_NUMBER="${PR_NUMBER:?PR_NUMBER is required}"
@@ -19,6 +21,7 @@ MODEL="${MODEL:?MODEL is required}"
 OLLAMA_HOST_URL="${OLLAMA_HOST_URL:-http://127.0.0.1:11434}"
 REPORT_FILE="${REPORT_FILE:-llm-pr-insight.md}"
 DIFF_CHAR_BUDGET="${DIFF_CHAR_BUDGET:-12000}"
+LOCKFILE_CAP="${LOCKFILE_CAP:-400}"
 MARKER="<!-- llm-pr-insight -->"
 
 echo "Analysing PR #${PR_NUMBER} with local model ${MODEL} on this runner."
@@ -29,9 +32,42 @@ BODY="$(gh pr view "$PR_NUMBER" --json body --jq .body)"
 FILES="$(gh pr view "$PR_NUMBER" --json files --jq '.files[].path')"
 DIFF_FULL="$(gh pr diff "$PR_NUMBER")"
 DIFF_TOTAL=${#DIFF_FULL}
-DIFF="${DIFF_FULL:0:$DIFF_CHAR_BUDGET}"
+
+# Per-file sampling: walk the diff file-by-file and give each file a bounded
+# slice, so every changed file is represented. Previously the prompt used only
+# the first DIFF_CHAR_BUDGET chars of the whole diff, so one huge file —
+# typically Cargo.lock — crowded out everything after it; #132 measured this
+# as the main driver of false "not mentioned" findings on large PRs.
+NFILES="$(printf '%s\n' "$FILES" | grep -c . || true)"
+if [ -z "${PER_FILE_CAP:-}" ]; then
+  PER_FILE_CAP=$(( DIFF_CHAR_BUDGET / (NFILES < 1 ? 1 : NFILES) ))
+  if [ "$PER_FILE_CAP" -lt 300 ]; then PER_FILE_CAP=300; fi
+fi
+DIFF=""
+CURRENT_TAKE=$PER_FILE_CAP
+while IFS= read -r dline; do
+  case "$dline" in
+    "diff --git "*)
+      fname="${dline#diff --git a/}"
+      fname="${fname%% b/*}"
+      if [ "${fname##*/}" = "Cargo.lock" ]; then
+        CURRENT_TAKE=$LOCKFILE_CAP
+      else
+        CURRENT_TAKE=$PER_FILE_CAP
+      fi
+      ;;
+  esac
+  if [ "$CURRENT_TAKE" -gt 0 ]; then
+    DIFF+="$dline"$'\n'
+    CURRENT_TAKE=$((CURRENT_TAKE - ${#dline} - 1))
+  fi
+done <<< "$DIFF_FULL"
+if [ "${#DIFF}" -gt "$DIFF_CHAR_BUDGET" ]; then
+  DIFF="${DIFF:0:$DIFF_CHAR_BUDGET}"
+fi
+DIFF_SAMPLED=${#DIFF}
 TRUNCATED="no"
-if [ "$DIFF_TOTAL" -gt "$DIFF_CHAR_BUDGET" ]; then TRUNCATED="yes"; fi
+if [ "$DIFF_SAMPLED" -lt "$DIFF_TOTAL" ]; then TRUNCATED="yes"; fi
 
 # Mechanical risk flag: source changed but no test file changed.
 SRC_CHANGED="no"; TEST_CHANGED="no"
@@ -68,21 +104,21 @@ Output EXACTLY these three markdown sections, nothing else:
 EOF
   echo "PR title: $TITLE"
   echo
-  echo "PR description:"
-  echo "${BODY:-<empty>}"
-  echo
   echo "Changed files:"
   echo "$FILES"
   echo
-  echo "Diff (first $DIFF_CHAR_BUDGET of $DIFF_TOTAL chars):"
+  echo "Diff (per-file sample: $DIFF_SAMPLED of $DIFF_TOTAL chars):"
   echo "$DIFF"
+  echo
+  echo "PR description:"
+  echo "${BODY:-<empty>}"
 } > "$PROMPT_FILE"
 
 # --- Call the local model ----------------------------------------------------
 RESP_FILE="$(mktemp)"
 jq -n --arg model "$MODEL" --rawfile prompt "$PROMPT_FILE" \
   '{model: $model, prompt: $prompt, stream: false,
-    options: {temperature: 0.2, num_ctx: 8192}}' \
+    options: {temperature: 0.2, num_ctx: 32768}}' \
   | curl -sS --max-time 1200 "$OLLAMA_HOST_URL/api/generate" -d @- > "$RESP_FILE"
 
 MODEL_TEXT="$(jq -r '.response // empty' "$RESP_FILE")"
@@ -94,6 +130,105 @@ The local model call returned no text. This report is a fail-open placeholder:
 no consistency findings were generated for this run."
 fi
 
+# --- Post-process the model output -------------------------------------------
+# Two mechanical corrections for failure modes measured in #132:
+#  (1) Summary cap: the prompt asks for at most 3 bullets but the model does
+#      not reliably obey (9 bullets on PR #147) — enforce the cap here.
+#  (2) Mention check: the dominant false-positive class was bullets claiming
+#      the description "does not mention X" when X is plainly in the body
+#      (the measured FP class). Any such bullet in Consistency findings or
+#      Notes whose X actually appears in the PR body is dropped; the drop
+#      count is reported in the report header.
+PROCESSED_FILE="$(mktemp)"
+SECTION_FILE="$(mktemp)"
+MENTION_DROPS=0
+SECTION=""
+SECTION_HAS_BULLET="no"
+SUMMARY_BULLETS=0
+
+flush_section() {
+  if [ "$SECTION" = "## Consistency findings" ] && [ "$SECTION_HAS_BULLET" = "no" ]; then
+    echo "- None found." >> "$SECTION_FILE"
+  fi
+  cat "$SECTION_FILE" >> "$PROCESSED_FILE"
+  : > "$SECTION_FILE"
+  SECTION_HAS_BULLET="no"
+  SUMMARY_BULLETS=0
+}
+
+mention_in_body() {
+  # $1 = phrase the model claims is missing. Returns 0 (claim is false) when
+  # every significant token of the phrase appears in the PR body.
+  local phrase="$1" tok ntok=0 missing=0
+  phrase="$(printf '%s' "$phrase" | tr -c 'A-Za-z0-9_./#+-' ' ')"
+  for tok in $phrase; do
+    # Trim punctuation glued to the token edges ("--rows" -> "rows",
+    # "flag." -> "flag") while keeping internal dots ("Cargo.lock").
+    while [[ "$tok" == -* || "$tok" == .* ]]; do tok="${tok:1}"; done
+    while [[ "$tok" == *. || "$tok" == *, || "$tok" == *\; || "$tok" == *: ]]; do
+      tok="${tok%?}"
+    done
+    case "${tok,,}" in
+      the|a|an|any|new|its|it|this|that|these|those|pr|pull|request|\
+      description|body|mention|mentions|mentioned|of|in|on|for|to|and|or|\
+      with|without|at|all|whatsoever) continue ;;
+    esac
+    if [ "${#tok}" -lt 3 ]; then continue; fi
+    ntok=$((ntok + 1))
+    if ! printf '%s' "$BODY" | grep -qiF -- "$tok"; then missing=1; fi
+  done
+  [ "$ntok" -gt 0 ] && [ "$missing" -eq 0 ]
+}
+
+while IFS= read -r line; do
+  case "$line" in
+    "## "*)
+      flush_section
+      SECTION="$line"
+      echo "$line" >> "$SECTION_FILE"
+      continue
+      ;;
+  esac
+  case "$line" in
+    "- "*) ;;
+    *) echo "$line" >> "$SECTION_FILE"; continue ;;
+  esac
+  # Bullet line.
+  if [ "$SECTION" = "## What the diff actually does" ]; then
+    SUMMARY_BULLETS=$((SUMMARY_BULLETS + 1))
+    if [ "$SUMMARY_BULLETS" -gt 3 ]; then continue; fi
+  fi
+  if [ "$SECTION" = "## Consistency findings" ] || [ "$SECTION" = "## Notes" ]; then
+    low="$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]')"
+    rest=""
+    case "$low" in
+      *"does not mention"*) rest="${low#*does not mention}" ;;
+      *"fails to mention"*) rest="${low#*fails to mention}" ;;
+      *"never mentions"*)   rest="${low#*never mentions}" ;;
+      *"no mention of"*)    rest="${low#*no mention of}" ;;
+    esac
+    if [ -n "$rest" ]; then
+      rest="${rest%%,*}"
+      rest="${rest%%;*}"
+      rest="${rest%%. *}"
+      rest="${rest%% in the *}"
+      rest="${rest%% anywhere*}"
+      if mention_in_body "$rest"; then
+        MENTION_DROPS=$((MENTION_DROPS + 1))
+        echo "Post-check: dropped a 'not mentioned' claim contradicted by the PR body: $line"
+        continue
+      fi
+    fi
+  fi
+  if [ "$SECTION" = "## Consistency findings" ]; then
+    SECTION_HAS_BULLET="yes"
+  fi
+  echo "$line" >> "$SECTION_FILE"
+done <<< "$MODEL_TEXT"
+flush_section
+MODEL_TEXT="$(cat "$PROCESSED_FILE")"
+echo "Post-check: $MENTION_DROPS 'not mentioned' claim(s) dropped."
+
 # --- Assemble the report -----------------------------------------------------
 {
   echo "$MARKER"
@@ -104,10 +239,9 @@ fi
   echo "never blocks a merge. Design + evidence: #132._"
   echo
   echo "- PR: #$PR_NUMBER — $TITLE"
-  ANALYSED=$DIFF_TOTAL
-  if [ "$DIFF_TOTAL" -gt "$DIFF_CHAR_BUDGET" ]; then ANALYSED=$DIFF_CHAR_BUDGET; fi
-  echo "- Diff analysed: $ANALYSED of $DIFF_TOTAL chars (truncated: $TRUNCATED)"
+  echo "- Diff analysed: $DIFF_SAMPLED of $DIFF_TOTAL chars (per-file sampling, cap $PER_FILE_CAP/file, Cargo.lock cap $LOCKFILE_CAP; truncated: $TRUNCATED)"
   echo "- Mechanical flags: Rust source changed: $SRC_CHANGED · test/bench files changed: $TEST_CHANGED"
+  echo "- Mechanical post-check: $MENTION_DROPS 'not mentioned' claim(s) dropped as contradicted by the PR description (see #132)"
   echo
   echo "$MODEL_TEXT"
 } > "$REPORT_FILE"
