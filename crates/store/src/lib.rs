@@ -843,6 +843,65 @@ fn read_values(dir: &Path, cm: &ColMeta) -> Result<(Vec<f64>, u64)> {
 }
 
 impl Store {
+    /// Fold one raw numeric column from a single manifest epoch, with at
+    /// most 65,536 f64s (512 KiB) of input buffering. Returns (epoch, state).
+    /// The fold may see unverified bytes. Keep all effects in the returned
+    /// accumulator: a late read or checksum error discards the entire result.
+    /// Compressed and non-numeric columns are rejected, never materialized.
+    pub fn fold_raw_column<T>(
+        dir: &Path,
+        table: u64,
+        column: usize,
+        mut state: T,
+        mut fold: impl FnMut(&mut T, &[f64]),
+    ) -> Result<(u64, T)> {
+        use std::io::Read;
+        use zerocopy::IntoBytes;
+        let manifest = parse_manifest(&std::fs::read_to_string(dir.join("MANIFEST"))?)?;
+        let t = manifest
+            .tables
+            .iter()
+            .find(|t| t.id == table)
+            .ok_or(StoreError::NoSuchTable(table))?;
+        if t.defs.len() != t.cols.len() {
+            return Err(StoreError::Corrupt("column count mismatch".into()));
+        }
+        let cm = t
+            .cols
+            .get(column)
+            .ok_or_else(|| StoreError::Schema(format!("unknown column {column}")))?;
+        if cm.kind != t.defs[column].kind || cm.rows != t.rows {
+            return Err(StoreError::Corrupt("inconsistent column metadata".into()));
+        }
+        if cm.kind != ColKind::F64 || cm.enc != 0 {
+            return Err(StoreError::Schema(
+                "fold requires a raw numeric column".into(),
+            ));
+        }
+        let (mut file, mut left) =
+            rulite_columns::open_raw_column(&dir.join(&cm.file), Some(cm.rows))?;
+        let mut buffer = vec![0.0_f64; left.min(65536)];
+        let mut h = Fnv::new();
+        while left != 0 {
+            let n = left.min(buffer.len());
+            let values = &mut buffer[..n];
+            file.read_exact(values.as_mut_bytes())?;
+            h.write(values.as_bytes());
+            #[cfg(target_endian = "big")]
+            for v in values.iter_mut() {
+                *v = f64::from_le_bytes(v.to_ne_bytes());
+            }
+            fold(&mut state, values);
+            left -= n;
+        }
+        if h.0 != cm.checksum {
+            return Err(StoreError::Corrupt(format!(
+                "table {table} col {column}: checksum mismatch"
+            )));
+        }
+        Ok((manifest.epoch, state))
+    }
+
     /// Load only the f64 columns required by a numeric frame. Reads MANIFEST
     /// once from an existing store. Checksums cover selected files only.
     /// Use a full open to validate unrelated columns and maintained aggregates.

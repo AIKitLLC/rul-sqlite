@@ -87,3 +87,66 @@ fn projected_sum_reads_one_of_ten_and_checks_it() {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn bounded_fold_covers_tail_empty_and_integrity_failures() {
+    for compressed in [false, true] {
+        let dir = std::env::temp_dir().join(format!("fold-{}-{compressed}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let db = if compressed {
+            Store::open_compressed(&dir)
+        } else {
+            Store::open(&dir)
+        }
+        .unwrap();
+        db.create_table(
+            1,
+            "t",
+            vec![ColumnDef {
+                name: "v".into(),
+                kind: ColKind::F64,
+            }],
+            vec![],
+        )
+        .unwrap();
+        let scan = || {
+            Store::fold_raw_column(&dir, 1, 0, Vec::new(), |sizes, values| {
+                assert!(values.len() <= 65536);
+                sizes.push((
+                    values.len(),
+                    values[0].to_bits(),
+                    values.last().unwrap().to_bits(),
+                ));
+            })
+        };
+        if compressed {
+            assert!(matches!(scan(), Err(StoreError::Schema(_))));
+        } else {
+            assert_eq!(scan().unwrap(), (1, vec![]));
+            let mut input: Vec<_> = (0..65537).map(|i| i as f64).collect();
+            input[0] = -0.;
+            input[65536] = f64::from_bits(0x7ff8_0000_0000_0001);
+            let epoch = db.append(1, vec![ColumnBatch::F64(input.clone())]).unwrap();
+            let tail = input[65536].to_bits();
+            assert_eq!(
+                scan().unwrap(),
+                (
+                    epoch,
+                    vec![
+                        (65536, (-0f64).to_bits(), 65535f64.to_bits()),
+                        (1, tail, tail)
+                    ]
+                )
+            );
+            let file = dir.join(format!("t1_c0_e{epoch}.col"));
+            let mut bytes = fs::read(&file).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            fs::write(&file, &bytes).unwrap();
+            assert!(matches!(scan(), Err(StoreError::Corrupt(_))));
+            bytes.pop();
+            fs::write(&file, &bytes).unwrap();
+            assert!(scan().is_err());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
