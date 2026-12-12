@@ -286,6 +286,13 @@ impl HnswIndex {
         ef: usize,
     ) -> Result<Vec<Neighbor>, VectorError> {
         validate(col, q)?;
+        // Candidate row ids belong to the original immutable snapshot.
+        if col.len() != self.layers.len() {
+            return Err(VectorError::DimMismatch {
+                expected: self.layers.len(),
+                got: col.len(),
+            });
+        }
         if q.k == 0 || col.is_empty() || self.entry.is_none() {
             return Ok(Vec::new());
         }

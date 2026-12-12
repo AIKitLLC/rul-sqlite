@@ -31,6 +31,7 @@ frontier size, H = BFS hops.
 |---|---|---|---:|---:|
 | `bm25.rl` | BM25 score update per posting | 6 columns, len N | O(N) | O(N) |
 | `count_eq1.rl` | count of rows where col == A | 1 column, len N | O(N) | O(N) |
+| `expand.rl` | select endpoint + 1 by edge kind, zero for padding and rejected lanes | 2 columns, len 256 | O(256) | O(256) |
 | `count_eq2.rl` | count of rows where col0 == A ∧ col1 == B | 2 columns, len N | O(N) | O(N) |
 | `count_eq3.rl` | count of rows where col0 == A ∧ col1 == B ∧ col2 == C | 3 columns, len N | O(N) | O(N) |
 | `dot_row.rl` | dot(row, query) over D dims | 2 rows, len D | O(D) | O(D) |
@@ -61,7 +62,7 @@ frontier size, H = BFS hops.
 > ADR. Integer counts (fan / coupling) are exact in f64 and
 > carry no such caveat.
 | NearestK, L2² | `dist_l2_row` per candidate row; host sorts / top-k | V | O(V·D) | O(V + D) |
-| BFS expand, per hop | `count_eq2` per (frontier node, candidate) — or `count_eq3` summed over allowed kinds when a kind filter is set | F·V (·K filtered) | O(F·V·E) per hop, O(H·F·V·E) total | O(V) |
+| BFS expand, per hop | `expand.rl` over incident rows of frontier vertices (A rows) | ceil(A/256) | O(F + A) | O(V) |
 | SCC / self-loops | **no program — GAP** (Rust oracle; see ADR) | — | O(V + E) (oracle) | O(V + E) |
 | lexical embedding (FNV-1a + splitmix) | **no program — GAP** (host ingest glue; see ADR) | — | O(total tokens · token bytes) (host) | O(D) |
 

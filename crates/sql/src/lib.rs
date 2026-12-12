@@ -919,7 +919,18 @@ impl SqlDb {
         if target.len() != table.cols.len() {
             return unsupported("partial-column INSERT (every column needs a value: L3 columns have no defaults/NULLs)");
         }
-        let mut count = 0usize;
+        // Stage literal values before touching any column or interning text.
+        // A failed statement must leave every column at its original length.
+        let mut covered = vec![false; target.len()];
+        for &ci in &target {
+            if std::mem::replace(&mut covered[ci], true) {
+                return Err(SqlError::Schema(format!(
+                    "duplicate INSERT column {}",
+                    table.cols[ci].0
+                )));
+            }
+        }
+        let mut pending = Vec::new();
         for row in rows_expr {
             if row.len() != target.len() {
                 return Err(SqlError::Schema(format!(
@@ -928,35 +939,35 @@ impl SqlDb {
                     target.len()
                 )));
             }
-            let mut vals: Vec<Option<Lit>> = (0..table.cols.len()).map(|_| None).collect();
-            for (pos, e) in row.iter().enumerate() {
-                vals[target[pos]] = Some(literal(e)?);
-            }
-            for (ci, lit) in vals.into_iter().enumerate() {
-                let lit = lit.expect("all columns covered");
-                match (&mut table.data[ci], lit) {
-                    (ColData::Num(v), Lit::Num(n)) => v.push(n),
-                    (ColData::Txt(t), Lit::Text(s)) => {
-                        let code = t.dict.intern(&s);
-                        t.codes.push(code as f64);
+            for (&ci, e) in target.iter().zip(row) {
+                let lit = literal(e)?;
+                match (&table.data[ci], &lit) {
+                    (ColData::Num(_), Lit::Num(_)) | (ColData::Txt(_), Lit::Text(_)) => {
+                        pending.push(lit)
                     }
-                    (ColData::Num(_), Lit::Text(_)) => {
+                    (ColData::Num(_), _) => {
                         return Err(SqlError::Type(format!(
                             "string value for numeric column {}",
                             table.cols[ci].0
-                        )));
+                        )))
                     }
-                    (ColData::Txt(_), Lit::Num(_)) => {
+                    (ColData::Txt(_), _) => {
                         return Err(SqlError::Type(format!(
                             "numeric value for TEXT column {}",
                             table.cols[ci].0
-                        )));
+                        )))
                     }
                 }
             }
-            count += 1;
         }
-        Ok(ExecResult::Affected(count))
+        for (&ci, lit) in target.iter().cycle().zip(pending) {
+            match (&mut table.data[ci], lit) {
+                (ColData::Num(v), Lit::Num(n)) => v.push(n),
+                (ColData::Txt(t), Lit::Text(s)) => t.codes.push(t.dict.intern(&s) as f64),
+                _ => unreachable!("validated INSERT literals"),
+            }
+        }
+        Ok(ExecResult::Affected(rows_expr.len()))
     }
 
     // -- UPDATE / DELETE (Phase-4 snapshot-rebuild model) ---------------

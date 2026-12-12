@@ -264,6 +264,13 @@ impl IvfIndex {
         nprobe: usize,
     ) -> Result<Vec<Neighbor>, VectorError> {
         validate(col, q)?;
+        // Candidate row ids belong to the original immutable snapshot.
+        if col.len() != self.assignments.len() {
+            return Err(VectorError::DimMismatch {
+                expected: self.assignments.len(),
+                got: col.len(),
+            });
+        }
         if q.k == 0 || col.is_empty() || self.cells.is_empty() {
             return Ok(Vec::new());
         }

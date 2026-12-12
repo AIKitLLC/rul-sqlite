@@ -304,7 +304,10 @@ impl FtsIndex {
         match m.mode {
             MatchMode::Any => {
                 let mut out: Vec<u32> = Vec::new();
-                for id in ids.into_iter().flatten() {
+                let mut unique: Vec<_> = ids.into_iter().flatten().collect();
+                unique.sort_unstable();
+                unique.dedup();
+                for id in unique {
                     out.extend_from_slice(&self.postings[id as usize].decode());
                 }
                 out.sort_unstable();
@@ -317,18 +320,18 @@ impl FtsIndex {
                     return Vec::new();
                 }
                 let ids: Vec<u32> = ids.into_iter().map(Option::unwrap).collect();
-                // Intersect posting lists, shortest first.
-                let mut lists: Vec<Vec<u32>> = ids
-                    .iter()
-                    .map(|&id| self.postings[id as usize].decode())
-                    .collect();
-                lists.sort_by_key(|l| l.len());
-                let mut cand = lists.remove(0);
-                for other in &lists {
-                    cand.retain(|r| other.binary_search(r).is_ok());
+                // Decode each list once, shortest first. Preserve ids for phrase order.
+                let mut unique = ids.clone();
+                unique.sort_unstable();
+                unique.dedup();
+                unique.sort_unstable_by_key(|&id| self.postings[id as usize].len);
+                let mut cand = self.postings[unique[0] as usize].decode();
+                for &id in &unique[1..] {
                     if cand.is_empty() {
-                        return Vec::new();
+                        return cand;
                     }
+                    let other = self.postings[id as usize].decode();
+                    cand.retain(|r| other.binary_search(r).is_ok());
                 }
                 if m.mode == MatchMode::All {
                     return cand;

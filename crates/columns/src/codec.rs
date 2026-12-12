@@ -486,25 +486,72 @@ pub fn encode_with(codec: CodecId, chunk: &[f64]) -> Option<Vec<u8>> {
 }
 
 pub fn decode_tile(codec: CodecId, data: &[u8], len: usize, out: &mut Vec<f64>) {
+    try_decode_tile(codec, data, len, out).expect("invalid internal tile");
+}
+
+/// Decode a serialized tile, checking framing before reading fixed-width lanes.
+/// Discard the scratch buffer on failure. The caller bounds the row count.
+pub fn try_decode_tile(codec: CodecId, data: &[u8], len: usize, out: &mut Vec<f64>) -> Option<()> {
     out.clear();
     match codec {
         CodecId::Raw => {
-            for i in 0..len {
-                out.push(f64::from_le_bytes(
-                    data[i * 8..i * 8 + 8].try_into().unwrap(),
-                ));
+            if data.len() != len.checked_mul(8)? {
+                return None;
             }
+            out.extend(
+                data.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f64::from_le_bytes),
+            );
         }
-        CodecId::Delta => decode_delta(data, len, out, false),
-        CodecId::DoubleDelta => decode_delta(data, len, out, true),
-        CodecId::Gorilla => decode_gorilla(data, len, out),
-        CodecId::Lz4 => {
-            let raw = lz4_flex::block::decompress(data, len * 8).expect("lz4 tile decompress");
-            for i in 0..len {
-                out.push(f64::from_le_bytes(
-                    raw[i * 8..i * 8 + 8].try_into().unwrap(),
-                ));
+        CodecId::Delta | CodecId::DoubleDelta => {
+            if len == 0 {
+                return data.is_empty().then_some(());
             }
+            let double = codec == CodecId::DoubleDelta;
+            let (header, initial) = if double { (25, 2) } else { (17, 1) };
+            let width = *data.get(header - 1)? as usize;
+            if !matches!(width, 0 | 1 | 2 | 4 | 8)
+                || data.len()
+                    != len
+                        .checked_sub(initial)?
+                        .checked_mul(width)?
+                        .checked_add(header)?
+            {
+                return None;
+            }
+            decode_delta(data, len, out, double);
+        }
+        CodecId::Gorilla => decode_gorilla(data, len, out)?,
+        CodecId::Lz4 => {
+            let raw = lz4_flex::block::decompress(data, len.checked_mul(8)?).ok()?;
+            try_decode_tile(CodecId::Raw, &raw, len, out)?;
+        }
+    }
+    (out.len() == len).then_some(())
+}
+
+#[test]
+fn quality_checked_tiles() {
+    let values = [1., 1., 3., 4., 9., 1.];
+    let mut out = vec![];
+    for codec in [
+        CodecId::Raw,
+        CodecId::Delta,
+        CodecId::DoubleDelta,
+        CodecId::Gorilla,
+        CodecId::Lz4,
+    ] {
+        let data = encode_with(codec, &values).unwrap();
+        try_decode_tile(codec, &data, values.len(), &mut out).unwrap();
+        assert_eq!(out, values);
+        for n in 0..data.len() {
+            assert!(
+                try_decode_tile(codec, &data[..n], values.len(), &mut out).is_none(),
+                "{codec:?} prefix {n}"
+            );
         }
     }
 }
@@ -878,17 +925,17 @@ struct BitReader<'a> {
     pos: usize, // bit position
 }
 impl<'a> BitReader<'a> {
-    fn bit(&mut self) -> bool {
-        let b = (self.data[self.pos / 8] >> (7 - (self.pos % 8))) & 1;
+    fn bit(&mut self) -> Option<bool> {
+        let b = (*self.data.get(self.pos / 8)? >> (7 - (self.pos % 8))) & 1;
         self.pos += 1;
-        b == 1
+        Some(b == 1)
     }
-    fn bits(&mut self, n: u32) -> u64 {
+    fn bits(&mut self, n: u32) -> Option<u64> {
         let mut v = 0u64;
         for _ in 0..n {
-            v = (v << 1) | self.bit() as u64;
+            v = (v << 1) | self.bit()? as u64;
         }
-        v
+        Some(v)
     }
 }
 
@@ -931,33 +978,39 @@ fn encode_gorilla(chunk: &[f64]) -> Vec<u8> {
     w.finish()
 }
 
-fn decode_gorilla(data: &[u8], len: usize, out: &mut Vec<f64>) {
+fn decode_gorilla(data: &[u8], len: usize, out: &mut Vec<f64>) -> Option<()> {
     if len == 0 {
-        return;
+        return data.is_empty().then_some(());
     }
     let mut r = BitReader { data, pos: 0 };
-    let mut prev = r.bits(64);
+    let mut prev = r.bits(64)?;
     out.push(f64::from_bits(prev));
     let (mut prev_lead, mut prev_trail) = (0u32, 0u32);
+    let mut has_window = false;
     for _ in 1..len {
-        if !r.bit() {
+        if !r.bit()? {
             out.push(f64::from_bits(prev));
             continue;
         }
-        let xor = if !r.bit() {
+        let xor = if !r.bit()? {
+            if !has_window {
+                return None;
+            }
             let meaningful = 64 - prev_lead - prev_trail;
-            r.bits(meaningful) << prev_trail
+            r.bits(meaningful)? << prev_trail
         } else {
-            let lead = r.bits(5) as u32;
-            let meaningful = r.bits(6) as u32 + 1;
-            let trail = 64 - lead - meaningful;
+            let lead = r.bits(5)? as u32;
+            let meaningful = r.bits(6)? as u32 + 1;
+            let trail = 64u32.checked_sub(lead + meaningful)?;
+            has_window = true;
             prev_lead = lead;
             prev_trail = trail;
-            r.bits(meaningful) << trail
+            r.bits(meaningful)? << trail
         };
         prev ^= xor;
         out.push(f64::from_bits(prev));
     }
+    (r.pos.div_ceil(8) == data.len()).then_some(())
 }
 
 #[cfg(test)]

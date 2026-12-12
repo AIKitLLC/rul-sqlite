@@ -185,7 +185,8 @@ pub(crate) fn topk(
     if k == 0 {
         return Vec::new();
     }
-    let mut heap: BinaryHeap<Cand> = BinaryHeap::with_capacity(k + 1);
+    let mut heap: BinaryHeap<Cand> =
+        BinaryHeap::with_capacity(k.min(rows.size_hint().1.unwrap_or(col.len())));
     for r in rows {
         let d = distance(metric, col.row(r as usize), query);
         let cand = Cand { dist: d, row: r };

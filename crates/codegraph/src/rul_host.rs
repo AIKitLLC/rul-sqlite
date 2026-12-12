@@ -708,7 +708,7 @@ const COMPLEXITY_JSON: &str = "{\
 \"coupling\":{\"time\":\"O(E) grouped\",\"space\":\"O(M^2*K)\",\"note\":\"packed-key grouped passes; fallback one Rul count run per ordered module pair O(M^2*K*E)\"},\
 \"module_node_counts\":{\"time\":\"O(V) grouped\",\"space\":\"O(M)\",\"note\":\"one grouped pass; fallback O(M*V) per-group programs\"},\
 \"nearest\":{\"time\":\"O(V*D)\",\"space\":\"O(V+D)\",\"note\":\"one Rul dot/sumsq/distance program run per candidate row; host sorts\"},\
-\"expand\":{\"time\":\"O(H*F*V*E)\",\"space\":\"O(V)\",\"note\":\"per hop, one Rul count run per (frontier node, candidate) pair\"},\
+\"expand\":{\"time\":\"O(V+E) traversal plus O(V log V) output sort\",\"space\":\"O(V)\",\"note\":\"Rul filters incident adjacency rows in blocks of 256\"},\
 \"scc\":{\"time\":\"O(V+E)\",\"space\":\"O(V+E)\",\"note\":\"Rust oracle — GAP: not expressible in Rul today, see ADR\"}}";
 
 /// Which engine produced each block of this report.
@@ -798,15 +798,8 @@ pub fn nearest_rul(
     Ok(out)
 }
 
-/// BFS expansion computed by Rul count programs — the Rul port
-/// of [`CodeGraph::expand`]. The host drives the level
-/// iteration and the seen-set (host step per issue #104); each
-/// reachability question "(f, v) adjacent?" is answered by
-/// `count_eq2` runs over the edge columns (src==f ∧ dst==v, or
-/// src==v ∧ dst==f), or by `count_eq3` runs summed over the
-/// allowed kinds when a kind filter is set. Cost per hop is
-/// O(F * V) program runs of O(E) each — quadratic, recorded
-/// in the ADR, not hidden.
+/// Stream incident rows from the two adjacency indexes. Rul selects
+/// endpoints by kind. The host schedules levels and deduplicates nodes.
 pub fn expand_rul(
     host: &mut RulHost,
     g: &CodeGraph,
@@ -814,57 +807,59 @@ pub fn expand_rul(
     hops: usize,
     edge_kinds: Option<&[EdgeKind]>,
 ) -> Result<Vec<u32>, String> {
-    let cols = columns_of(g);
-    let mut seen: HashSet<u32> = seeds.iter().copied().collect();
-    let mut frontier: Vec<u32> = seeds.to_vec();
+    const BLOCK: usize = 256;
+    let mut seen = HashSet::new();
+    let mut frontier = Vec::new();
+    for &seed in seeds {
+        if seed as usize >= g.node_count() {
+            return Err(format!("invalid seed node {seed}"));
+        }
+        if seen.insert(seed) {
+            frontier.push(seed);
+        }
+    }
+    let mut source = include_str!("../rul/expand.rl").replace("__N__", &BLOCK.to_string());
+    for kind in [
+        EdgeKind::Calls,
+        EdgeKind::Imports,
+        EdgeKind::Uses,
+        EdgeKind::Inherits,
+    ] {
+        let id = kind as usize;
+        let allowed = edge_kinds.is_none_or(|ks| ks.contains(&kind));
+        // The sentinel cannot equal a dictionary id.
+        source = source.replace(&format!("__K{id}__"), &id_lit(if allowed { id } else { 4 }));
+    }
+    let program = host.program(source)?;
     for _ in 0..hops {
-        if frontier.is_empty() || g.edge_count() == 0 {
+        if frontier.is_empty() {
             break;
         }
-        let mut next: Vec<u32> = Vec::new();
-        for v in 0..g.node_count() as u32 {
-            if seen.contains(&v) {
-                continue;
+        let mut next = Vec::new();
+        let mut rows = frontier
+            .iter()
+            .flat_map(|&f| g.out_adj[f as usize].iter().chain(&g.in_adj[f as usize]))
+            .peekable();
+        while rows.peek().is_some() {
+            let mut kinds = [0.; BLOCK];
+            let mut endpoints = [0.; BLOCK];
+            for (i, &(kind, node)) in rows.by_ref().take(BLOCK).enumerate() {
+                kinds[i] = f64::from(kind);
+                endpoints[i] = f64::from(node) + 1.;
             }
-            let mut reached = false;
-            for &f in &frontier {
-                let hits = match edge_kinds {
-                    None => {
-                        host.count2(&cols.edge_src, &cols.edge_dst, f as usize, v as usize)?
-                            + host.count2(&cols.edge_src, &cols.edge_dst, v as usize, f as usize)?
+            let selected = rulite_rul::run_assembled_column(&program, &[&kinds, &endpoints])?;
+            host.runs += 1;
+            host.row_visits += BLOCK as u64;
+            if selected.len() != BLOCK {
+                return Err("unexpected expansion length".into());
+            }
+            for value in selected {
+                if value != 0. {
+                    let node = (value - 1.) as u32;
+                    if seen.insert(node) {
+                        next.push(node);
                     }
-                    Some(kinds) => {
-                        let mut h = 0usize;
-                        for kind in kinds {
-                            let k = *kind as usize;
-                            h += host.count3(
-                                &cols.edge_src,
-                                &cols.edge_dst,
-                                &cols.edge_kind,
-                                f as usize,
-                                v as usize,
-                                k,
-                            )?;
-                            h += host.count3(
-                                &cols.edge_src,
-                                &cols.edge_dst,
-                                &cols.edge_kind,
-                                v as usize,
-                                f as usize,
-                                k,
-                            )?;
-                        }
-                        h
-                    }
-                };
-                if hits > 0 {
-                    reached = true;
-                    break;
                 }
-            }
-            if reached {
-                seen.insert(v);
-                next.push(v);
             }
         }
         frontier = next;
@@ -961,6 +956,24 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn quality_expand_multiple_blocks() {
+        let dir = write_cycle_fixture("blocks");
+        let source: String = (0..520)
+            .map(|i| format!("pub fn caller_{i}() {{\n ping_cycle();\n}}\n"))
+            .collect();
+        fs::write(dir.join("crates/aa/src/callers.rs"), source).unwrap();
+        let g = ingest_dir(&dir).unwrap();
+        let seed = find(&g, NodeKind::Function, "ping_cycle");
+        let mut host = RulHost::new();
+        let kinds = Some(&[EdgeKind::Calls][..]);
+        let out = expand_rul(&mut host, &g, &[seed], 1, kinds).unwrap();
+        assert_eq!(out, g.expand(&[seed], 1, kinds));
+        assert!(out.len() > 512);
+        assert_eq!((host.runs, host.row_visits), (3, 768));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// GATE (fixture): Rul BFS expansion equals oracle expand
     /// for hops 0..=2, with and without a kind filter.
     #[test]
@@ -979,6 +992,23 @@ mod tests {
                 expand_rul(&mut host, &g, &[entry], hops, Some(&[EdgeKind::Calls])).unwrap(),
                 g.expand(&[entry], hops, Some(&[EdgeKind::Calls])),
                 "hops {hops} calls-only"
+            );
+        }
+        let mut bounded = RulHost::new();
+        let seeds = [entry, entry];
+        assert_eq!(
+            expand_rul(&mut bounded, &g, &seeds, 1, None).unwrap(),
+            g.expand(&seeds, 1, None)
+        );
+        assert_eq!((bounded.runs, bounded.row_visits), (1, 256));
+        assert!(expand_rul(&mut host, &g, &[u32::MAX], 1, None).is_err());
+        for kinds in [
+            &[][..],
+            &[EdgeKind::Calls, EdgeKind::Uses, EdgeKind::Calls][..],
+        ] {
+            assert_eq!(
+                expand_rul(&mut host, &g, &seeds, 10, Some(kinds)).unwrap(),
+                g.expand(&seeds, 10, Some(kinds))
             );
         }
         let _ = fs::remove_dir_all(&dir);
@@ -1050,7 +1080,7 @@ mod tests {
         }
 
         // One bounded BFS check on the dogfood graph: a single
-        // seed, one hop (the full O(F*V*E) cost is in the ADR).
+        // seed, one hop.
         let seed = g.nearest(&q, 1, None).unwrap()[0].row;
         assert_eq!(
             expand_rul(&mut host, &g, &[seed], 1, None).unwrap(),

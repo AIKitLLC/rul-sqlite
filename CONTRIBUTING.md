@@ -11,6 +11,10 @@ translates rul terms (arena, frame, epoch, tile, …) into database
 language, and [`docs/concepts.md`](docs/concepts.md) explains how the
 pieces fit together.
 
+Start with a [focused regression test](docs/quality.md) or
+[file a reproducible bug](https://github.com/AIKitLLC/rul-sqlite/issues/new?template=reproducible-bug.md).
+A small synthetic example is enough to start a discussion.
+
 ## The issue format (LLM-friendly by design)
 
 Community work is organised in rolling batches of ~10 issues (see the

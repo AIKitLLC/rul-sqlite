@@ -1,0 +1,69 @@
+# Product quality checks
+
+Run from the repository root with Python 3 and the pinned Rust toolchain.
+The first build fetches dependencies. These commands use synthetic data.
+
+```sh
+python3 scripts/smoke_mcp.py
+cargo test --locked --workspace quality_
+cargo test --locked --workspace
+RULITE_HOME="$(mktemp -d)" RULITE_N=1000000 cargo run --locked --release --bin rul-sqlite -- --check-only
+```
+
+The smoke check starts a local server with 128 rows, calls search and execute
+and verifies the returned table. To try a binary installed outside the
+checkout, pass `--binary /path/to/rulite-mcp`. To build a standalone copy
+in a fresh directory, run the following on macOS or Linux.
+
+```sh
+prefix=$(mktemp -d)
+cargo install --locked --path crates/mcp --bin rulite-mcp --root "$prefix"
+python3 scripts/smoke_mcp.py --binary "$prefix/bin/rulite-mcp"
+```
+
+## What a green run means
+
+The focused tests use the names below. The native reference job runs
+the benchmark assertions on fresh data and uploads the log with the
+revision and compiler. Q24 and Q25 have error budgets. Q26 checks
+100k vectors with 128 components. The native and WASM comparison job
+covers Q1–Q5 separately. Shared runner timings are diagnostic.
+
+| Area | Evidence | Remaining question |
+|---|---|---|
+| Distribution | Standalone binary smoke command | Registry availability and installs |
+| Community | [Bug report template](../.github/ISSUE_TEMPLATE/reproducible-bug.md) | Independent reproductions and outside contributions |
+| Onboarding | First command checks both MCP tools | First-run time on a clean machine |
+| Verification | Native Q1–Q26 assertions and CI artifact | Independent runners |
+| Maintenance | Locked workspace, focused regression tests | Additional maintainers |
+| Scan and aggregation | Q1–Q10 and quality_skewed_groups_and_join | Wider tables |
+| TEXT | Q11–Q14 and quality_dictionary_integrity | Larger vocabularies |
+| Hash join | Q15–Q17 and skew with both build sides | Peak memory at high fan-out |
+| SQL | quality_atomic_insert and quality_duplicate_targets | Statement-level INSERT only, no multi-statement rollback promise |
+| Persistence | Q18–Q20 and quality_snapshot_integrity | Broader crash and concurrency testing |
+| Full text | quality_repeated_phrase | High-frequency and multilingual workloads |
+| Codecs | quality_checked_tiles checks truncated prefixes for five encodings | More input distributions |
+| Sketches | Q24–Q25 and quality_sketch_integrity | Heavy-tail accuracy |
+| Ingest | quality_duplicate_headers before publishing a table | Wider schemas and nested data |
+| Exact vector | Q26 and quality_unbounded_topk | 768-dimensional workloads |
+| ANN | quality_snapshot_shape rejects stale row counts | Same-size changes still require rebuild. Recall and throughput in #9 remain open |
+| F8 | quality_empty_range, Q3 and plan_cache_verifies_once_and_keys_correctly | Median ≤1 µs on a controlled machine |
+| MCP | quality_query_precision and live stdio smoke | Overhead on small inputs |
+| Codegraph | quality_expand_multiple_blocks and rul_expand_exact_vs_oracle_fixture | Nearest cost and grouped-report ceiling |
+
+## Graph reproduction
+
+Run `cargo run --locked --release -p rulite-codegraph --example scale_bench`.
+For each seeded graph, the example checks each of 15 timed expansions after
+three warmups against the direct traversal, and prints nanoseconds. It also
+checks the hybrid result. The Rul program filters both directions of the
+frontier's adjacency rows, 256 at a time. The host maintains the seen set.
+Traversal visits each reached vertex at most once, then sorts the output.
+The older all-pairs BFS figures in [benchmarks](benchmarks.md) describe the
+previous implementation. Vector ranking still runs before hybrid expansion.
+
+To contribute a regression test, run one named test with
+`cargo test --locked -p rulite-index quality_empty_range`. Include a
+minimal fixture, the expected result from an independent calculation and
+the failure on the parent revision. Test names and logs describe scoped
+checks. They do not yield percentages of product readiness.
