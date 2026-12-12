@@ -13,6 +13,7 @@
 //! wasm32-unknown-unknown there are no threads to spawn).
 
 use std::collections::HashMap;
+use std::cell::RefCell;
 
 use js_sys::{Float64Array, Object, Reflect};
 use rul::bytecode::{Opcode, RulProgram, ScheduleHint, TypeLane, CAP_NONE};
@@ -46,7 +47,25 @@ struct GroupIndex {
     row_group: Vec<u32>,  // per-row index into `keys`
 }
 
+// Programs only capture arena length, layout and literal operands. The
+// table owns the cache and supplies fresh slices on every execution.
+// Separate COUNT and SUM plans. Compare floating-point literals by bits.
+#[derive(PartialEq)]
+enum Plan {
+    Sum(usize),
+    Filter(u8, u64, bool, bool),
+    Range(u64, u64, bool, bool),
+    Point(u64, bool),
+}
+
+#[derive(Default)]
+struct Plans {
+    slots: Vec<(Plan, RulProgram)>,
+    builds: u32,
+}
+
 struct Table {
+    plans: RefCell<Plans>,
     cols: Vec<Vec<f64>>,
     n: usize,
     pk: Option<PkIndex>,
@@ -54,6 +73,29 @@ struct Table {
 }
 
 impl Table {
+    fn run(&self, key: Plan, inputs: &[&[f64]]) -> Result<f64, JsError> {
+        const LIMIT: usize = 16;
+        let mut plans = self.plans.borrow_mut();
+        if let Some((_, p)) = plans.slots.iter().find(|(id, _)| id == &key) {
+            return run_scalar(p, inputs);
+        }
+        let program = match key {
+            Plan::Sum(n) => prog_sum_all(n),
+            Plan::Filter(op, threshold, same, count) =>
+                prog_filter(self.n, op, f64::from_bits(threshold), same, count),
+            Plan::Range(lo, hi, same, count) =>
+                prog_range(self.n, f64::from_bits(lo), f64::from_bits(hi), same, count),
+            Plan::Point(id, same) => prog_point_scan(self.n, f64::from_bits(id), same),
+        };
+        let result = run_scalar(&program, inputs)?;
+        if plans.slots.len() == LIMIT {
+            plans.slots.remove(0);
+        }
+        plans.slots.push((key, program));
+        plans.builds = plans.builds.saturating_add(1);
+        Ok(result)
+    }
+
     fn col(&self, idx: usize) -> Result<&[f64], JsError> {
         self.cols
             .get(idx)
@@ -95,19 +137,14 @@ fn prog_sum_all(n: usize) -> RulProgram {
 
 /// Filter aggregate over columns laid out as [filter] (filter == value)
 /// or [filter, value]. pred: Gt | Lt | Eq.
-fn prog_filter(n: usize, pred: &str, thr: f64, same_col: bool, count: bool) -> Result<RulProgram, JsError> {
+fn prog_filter(n: usize, pred: u8, thr: f64, same_col: bool, count: bool) -> RulProgram {
     let (mut b, s) = builder(n as u32, if same_col { 1 } else { 2 });
     b.emit_arena_input("$f", 0, 1, s).expect("filter input");
     if !same_col {
         b.emit_arena_input("$amt", 1, 1, s).expect("value input");
     }
     b.emit_const_f64("$thr", thr, s).expect("const");
-    let op = match pred {
-        "gt" => Opcode::CmpGt,
-        "lt" => Opcode::CmpLt,
-        "eq" => Opcode::CmpEq,
-        other => return Err(JsError::new(&format!("unknown predicate '{other}' (use gt|lt|eq)"))),
-    };
+    let op = [Opcode::CmpGt, Opcode::CmpLt, Opcode::CmpEq][pred as usize];
     b.emit_binary_op("$m", op, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp");
     let val_sym = if same_col { "$f" } else { "$amt" };
     if count {
@@ -117,7 +154,7 @@ fn prog_filter(n: usize, pred: &str, thr: f64, same_col: bool, count: bool) -> R
         b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", val_sym, s).expect("sel");
     }
     b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
-    Ok(b.finish("$sum").expect("finish"))
+    b.finish("$sum").expect("finish")
 }
 
 /// Range aggregate over columns laid out as [key] (key == value) or
@@ -191,7 +228,7 @@ impl Engine {
     /// with `add_column`; column indices are positional (0, 1, 2, …),
     /// exactly like the native frame layouts.
     pub fn create_table(&mut self, name: &str) {
-        self.tables.insert(name.to_string(), Table { cols: Vec::new(), n: 0, pk: None, groups: HashMap::new() });
+        self.tables.insert(name.to_string(), Table { plans: RefCell::default(), cols: Vec::new(), n: 0, pk: None, groups: HashMap::new() });
     }
 
     /// Append one column (copied out of the JS typed array) to a table.
@@ -207,7 +244,13 @@ impl Engine {
         t.cols.push(col);
         t.pk = None; // layout changed; any index is stale
         t.groups.clear();
+        t.plans.get_mut().slots.clear();
         Ok(())
+    }
+
+    /// Successful plan builds since table creation. Eviction never resets it.
+    pub fn plan_builds(&self, table: &str) -> Result<u32, JsError> {
+        Ok(self.table(table)?.plans.borrow().builds)
     }
 
     pub fn row_count(&self, table: &str) -> Result<f64, JsError> {
@@ -225,6 +268,9 @@ impl Engine {
     pub fn build_pk_index(&mut self, table: &str, key_col: usize) -> Result<(), JsError> {
         let t = self.table_mut(table)?;
         let keys = t.col(key_col)?.to_vec();
+        if keys.iter().any(|x| x.is_nan()) {
+            return Err(JsError::new("NaN primary key"));
+        }
         let mut order: Vec<usize> = (0..t.n).collect();
         order.sort_by(|&a, &b| keys[a].partial_cmp(&keys[b]).unwrap());
         let sorted_cols: Vec<Vec<f64>> =
@@ -242,7 +288,7 @@ impl Engine {
     pub fn sum(&self, table: &str, value_col: usize) -> Result<f64, JsError> {
         let t = self.table(table)?;
         let col = t.col(value_col)?;
-        run_scalar(&prog_sum_all(t.n), &[col])
+        t.run(Plan::Sum(t.n), &[col])
     }
 
     /// Frame: [COUNT(*), SUM(value_col)].
@@ -265,10 +311,14 @@ impl Engine {
         let f = t.col(filter_col)?;
         let same = filter_col == value_col;
         let inputs: Vec<&[f64]> = if same { vec![f] } else { vec![f, t.col(value_col)?] };
-        let ps = prog_filter(t.n, pred, thr, same, false)?;
-        let pc = prog_filter(t.n, pred, thr, same, true)?;
-        let sum = run_scalar(&ps, &inputs)?;
-        let cnt = run_scalar(&pc, &inputs)?;
+        let op = match pred {
+            "gt" => 0,
+            "lt" => 1,
+            "eq" => 2,
+            other => return Err(JsError::new(&format!("unknown predicate '{other}' (use gt|lt|eq)"))),
+        };
+        let sum = t.run(Plan::Filter(op, thr.to_bits(), same, false), &inputs)?;
+        let cnt = t.run(Plan::Filter(op, thr.to_bits(), same, true), &inputs)?;
         Ok(Float64Array::from(&[cnt, sum][..]))
     }
 
@@ -283,19 +333,23 @@ impl Engine {
         value_col: usize,
     ) -> Result<Float64Array, JsError> {
         let t = self.table(table)?;
+        t.col(value_col)?;
         if let Some(pk) = &t.pk {
             let keys = &pk.sorted_cols[pk.key_col];
+            if lo.is_nan() || hi.is_nan() || hi <= lo {
+                return Ok(Float64Array::from(&[0., 0.][..]));
+            }
             let start = keys.partition_point(|&v| v < lo);
             let end = keys.partition_point(|&v| v < hi);
             let slice = &pk.sorted_cols[value_col][start..end];
-            let sum = if slice.is_empty() { 0.0 } else { run_scalar(&prog_sum_all(slice.len()), &[slice])? };
+            let sum = if slice.is_empty() { 0.0 } else { t.run(Plan::Sum(slice.len()), &[slice])? };
             return Ok(Float64Array::from(&[(end - start) as f64, sum][..]));
         }
         let k = t.col(0)?;
         let same = value_col == 0;
         let inputs: Vec<&[f64]> = if same { vec![k] } else { vec![k, t.col(value_col)?] };
-        let sum = run_scalar(&prog_range(t.n, lo, hi, same, false), &inputs)?;
-        let cnt = run_scalar(&prog_range(t.n, lo, hi, same, true), &inputs)?;
+        let sum = t.run(Plan::Range(lo.to_bits(), hi.to_bits(), same, false), &inputs)?;
+        let cnt = t.run(Plan::Range(lo.to_bits(), hi.to_bits(), same, true), &inputs)?;
         Ok(Float64Array::from(&[cnt, sum][..]))
     }
 
@@ -305,8 +359,10 @@ impl Engine {
     /// Returns NaN when the key is absent (index path).
     pub fn point(&self, table: &str, key: f64, value_col: usize) -> Result<f64, JsError> {
         let t = self.table(table)?;
+        t.col(value_col)?;
         if let Some(pk) = &t.pk {
             let keys = &pk.sorted_cols[pk.key_col];
+            if key.is_nan() { return Ok(f64::NAN); }
             return Ok(match keys.binary_search_by(|v| v.partial_cmp(&key).unwrap()) {
                 Ok(i) => pk.sorted_cols[value_col][i],
                 Err(_) => f64::NAN,
@@ -315,7 +371,7 @@ impl Engine {
         let k = t.col(0)?;
         let same = value_col == 0;
         let inputs: Vec<&[f64]> = if same { vec![k] } else { vec![k, t.col(value_col)?] };
-        run_scalar(&prog_point_scan(t.n, key, same), &inputs)
+        t.run(Plan::Point(key.to_bits(), same), &inputs)
     }
 
     /// Frame: GROUP BY group_col over value_col — v3 single-pass glue
@@ -327,12 +383,17 @@ impl Engine {
         if !self.table(table)?.groups.contains_key(&group_col) {
             let t = self.table(table)?;
             let gcol = t.col(group_col)?;
+            if gcol.iter().any(|x| x.is_nan()) {
+                return Err(JsError::new("NaN group key"));
+            }
             let mut keys: Vec<f64> = gcol.to_vec();
             keys.sort_by(|a, b| a.partial_cmp(b).unwrap());
             keys.dedup();
-            let pos: HashMap<i64, u32> =
-                keys.iter().enumerate().map(|(i, &k)| (k as i64, i as u32)).collect();
-            let row_group: Vec<u32> = gcol.iter().map(|&v| pos[&(v as i64)]).collect();
+            // Keep fractional and large keys distinct. Both zeros group together.
+            let bits = |x: f64| if x == 0. { 0 } else { x.to_bits() };
+            let pos: HashMap<u64, u32> =
+                keys.iter().enumerate().map(|(i, &k)| (bits(k), i as u32)).collect();
+            let row_group: Vec<u32> = gcol.iter().map(|&v| pos[&bits(v)]).collect();
             self.table_mut(table)?.groups.insert(group_col, GroupIndex { keys, row_group });
         }
         let t = self.table(table)?;

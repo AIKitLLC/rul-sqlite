@@ -135,6 +135,8 @@ jobs:
           echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
       - name: Build and package WASM
         run: bash wasm/build.sh
+      - run: node wasm/cache.test.mjs
+      - run: node wasm/smoke.mjs
       - name: Check raw and gzip budgets offline
         run: |
           python3 wasm/test_size.py

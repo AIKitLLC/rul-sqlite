@@ -45,6 +45,10 @@ export class Engine {
     group_by(table: string, group_col: number, value_col: number): any;
     constructor();
     /**
+     * Successful plan builds since table creation. Eviction never resets it.
+     */
+    plan_builds(table: string): number;
+    /**
      * Frame: value_col of the row whose key == `key`. Uses the PK index
      * when present (binary search, native Q4-v2); otherwise a scan over
      * column 0 as key (unique keys only, native Q4 v1 caveat).
@@ -87,6 +91,7 @@ export interface InitOutput {
     readonly engine_filter_count_sum: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
     readonly engine_group_by: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly engine_new: () => number;
+    readonly engine_plan_builds: (a: number, b: number, c: number) => [number, number, number];
     readonly engine_point: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly engine_range_count_sum: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly engine_row_count: (a: number, b: number, c: number) => [number, number, number];

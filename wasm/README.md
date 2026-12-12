@@ -153,3 +153,13 @@ wasm/
   examples/web/             index.html browser demo (Q1 + Q5, timed)
   vendor/ pkg-*/ target/    generated — gitignored
 ```
+
+### Plan reuse and correctness
+
+Each table keeps up to 16 successful Rul programs in FIFO order. Programs
+capture layout and literals, never column contents. Adding a column clears
+the entries and replacing the table resets its cumulative `plan_builds(name)`
+counter. Execution still verifies each program. Indexed point lookups use
+binary search directly. NaN keys are rejected when building an index.
+After building, run `node wasm/cache.test.mjs` and `node wasm/smoke.mjs`
+from the repository root. Both execute WebAssembly under Node.

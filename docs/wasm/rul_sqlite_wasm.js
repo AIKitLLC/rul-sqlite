@@ -155,6 +155,20 @@ export class Engine {
         return this;
     }
     /**
+     * Successful plan builds since table creation. Eviction never resets it.
+     * @param {string} table
+     * @returns {number}
+     */
+    plan_builds(table) {
+        const ptr0 = passStringToWasm0(table, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.engine_plan_builds(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] >>> 0;
+    }
+    /**
      * Frame: value_col of the row whose key == `key`. Uses the PK index
      * when present (binary search, native Q4-v2); otherwise a scan over
      * column 0 as key (unique keys only, native Q4 v1 caveat).
