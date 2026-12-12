@@ -34,9 +34,10 @@
 //!   no dictionary column type; dictionary encoding is a Parquet
 //!   page-level encoding the writer applies itself).
 //!
-//! Every ingest path creates the table and appends through
-//! `rulite_store::Store::{create_table, append}` — the normal
-//! Phase-4 writer path with epoch commits. There is no side door.
+//! All imports use the durable store writer. File-backed Parquet
+//! publishes the initial rows with the schema in one epoch. Stream
+//! imports retain separate create and append commits. Arrow inputs
+//! must have explicit replacements for missing values before import.
 //!
 //! rul-lang gaps: none — this crate is IO glue over the store API;
 //! no rul programs are built or executed here.
@@ -109,30 +110,38 @@ struct InTable {
 }
 
 fn land(store: &Store, id: u64, name: &str, t: InTable) -> Result<u64> {
+    publish(store, id, name, t, false)
+}
+
+fn publish(store: &Store, id: u64, name: &str, t: InTable, atomic: bool) -> Result<u64> {
     let mut names = std::collections::HashSet::new();
     for def in &t.defs {
         if !names.insert(&def.name) {
             return Err(fmt_err(format!("duplicate column name: {}", def.name)));
         }
     }
-    store.create_table(id, name, t.defs, vec![])?;
-    if t.cols
+    let populated = t
+        .cols
         .first()
         .map(|c| match c {
             InCol::F64(v) => v.len(),
             InCol::Text(v) => v.len(),
         })
         .unwrap_or(0)
-        > 0
-    {
-        let batch = t
-            .cols
-            .into_iter()
-            .map(|c| match c {
-                InCol::F64(v) => ColumnBatch::F64(v),
-                InCol::Text(v) => ColumnBatch::Text(v),
-            })
-            .collect();
+        > 0;
+    let batch = t
+        .cols
+        .into_iter()
+        .map(|c| match c {
+            InCol::F64(v) => ColumnBatch::F64(v),
+            InCol::Text(v) => ColumnBatch::Text(v),
+        })
+        .collect();
+    if atomic {
+        return Ok(store.create_table_with_batch(id, name, t.defs, batch)?);
+    }
+    store.create_table(id, name, t.defs, vec![])?;
+    if populated {
         store.append(id, batch)?;
     }
     Ok(store.epoch())
@@ -596,12 +605,24 @@ pub fn table_to_batch(t: &TableData, dict_text: bool) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?)
 }
 
-/// RecordBatches -> new store table (shared Arrow IPC / Parquet import).
-fn batches_to_table(store: &Store, id: u64, name: &str, batches: &[RecordBatch]) -> Result<u64> {
+/// Decode the common Arrow IPC and Parquet input before publication.
+fn decode_batches(batches: &[RecordBatch]) -> Result<InTable> {
     if batches.is_empty() {
         return Err(fmt_err("no record batches"));
     }
     let schema = batches[0].schema();
+    // Reading Arrow values directly would silently use the backing value
+    // beneath a null. The store has no null bitmap.
+    for b in batches {
+        for (field, column) in schema.fields().iter().zip(b.columns()) {
+            if column.logical_null_count() != 0 {
+                return Err(fmt_err(format!(
+                    "column {}: null values unsupported",
+                    field.name()
+                )));
+            }
+        }
+    }
     let mut defs = Vec::new();
     let mut cols: Vec<InCol> = Vec::new();
     for (ci, field) in schema.fields().iter().enumerate() {
@@ -714,7 +735,7 @@ fn batches_to_table(store: &Store, id: u64, name: &str, batches: &[RecordBatch])
             cols.push(InCol::F64(vals));
         }
     }
-    land(store, id, name, InTable { defs, cols })
+    Ok(InTable { defs, cols })
 }
 
 // ---------------------------------------------------------------------------
@@ -737,7 +758,7 @@ pub fn import_arrow_ipc<R: Read + Seek>(store: &Store, id: u64, name: &str, r: R
     for b in reader {
         batches.push(b?);
     }
-    batches_to_table(store, id, name, &batches)
+    land(store, id, name, decode_batches(&batches)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -759,15 +780,35 @@ pub fn export_parquet<W: Write + Send>(t: &TableData, w: W) -> Result<()> {
 /// the payload is buffered in memory because parquet 57's
 /// `ChunkReader` is implemented only for `File` and `Bytes`.
 pub fn import_parquet<R: Read>(store: &Store, id: u64, name: &str, mut r: R) -> Result<u64> {
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     let mut buf = Vec::new();
     r.read_to_end(&mut buf)
         .map_err(|e| fmt_err(format!("parquet read: {e}")))?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(buf))?;
-    let reader = builder.build()?;
+    let table = decode_parquet(bytes::Bytes::from(buf), None)?;
+    land(store, id, name, table)
+}
+
+/// Import an immutable local Parquet file without first copying the encoded
+/// file into a Vec. Decoded batches are materialized and the populated
+/// table becomes visible in one commit, with no intermediate empty epoch.
+pub fn import_parquet_file(store: &Store, id: u64, name: &str, file: std::fs::File) -> Result<u64> {
+    let table = decode_parquet(file, Some(65536))?;
+    publish(store, id, name, table, true)
+}
+
+fn decode_parquet<T: parquet::file::reader::ChunkReader + 'static>(
+    input: T,
+    batch_size: Option<usize>,
+) -> Result<InTable> {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(input)?;
+    let reader = match batch_size {
+        Some(n) => builder.with_batch_size(n),
+        None => builder,
+    }
+    .build()?;
     let mut batches = Vec::new();
     for b in reader {
         batches.push(b?);
     }
-    batches_to_table(store, id, name, &batches)
+    decode_batches(&batches)
 }
