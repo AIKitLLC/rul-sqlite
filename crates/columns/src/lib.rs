@@ -620,3 +620,33 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+#[test]
+fn dictionary_corpus_boundaries() {
+    let mut dict = Dictionary::new();
+    let row = include_str!("../../rul-adapter/tests/corpus/dictionary.rl")
+        .lines()
+        .next()
+        .unwrap();
+    let want: Vec<u32> = row
+        .split_whitespace()
+        .nth(2)
+        .unwrap()
+        .split(',')
+        .map(|v| v.parse().unwrap())
+        .collect();
+    assert_eq!(
+        ["", "é", "e\u{301}", "é"]
+            .map(|s| dict.intern(s))
+            .as_slice(),
+        want
+    );
+    assert_eq!(dict.code("missing"), None);
+    for i in 3..=65536 {
+        let value = i.to_string();
+        assert_eq!(dict.intern(&value), i);
+        assert_eq!(dict.value(i), Some(value.as_str()));
+        assert_eq!(dict.value(i + 1), None);
+    }
+    assert_eq!(dict.value(u32::MAX), None);
+}
