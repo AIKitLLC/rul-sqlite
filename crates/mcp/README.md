@@ -204,3 +204,20 @@ tokenizers. The JSON envelope is separate. Whole lines only, so a tiny
 budget can yield an empty digest with `truncated=true`. The range is 0–65536.
 
 Run `./xtask check-dag` to validate workspace layers and the Rul adapter boundary.
+
+## Startup and first data access
+
+The demo snapshot is generated once on the first request for its columns.
+Tool discovery, describe and external pack lookups can run without paying
+for the demo index. Packs are still fully verified before serving anything.
+
+Build with `cargo build --locked --release --bin rulite-mcp`. From the repo
+root run `python3 scripts/bench_compare/cold.py target/release/rulite-mcp`.
+Use `--before PATH` for a paired run. Add `--duckdb PATH` with the native
+DuckDB 2.0.1 CLI and sqlite3 on PATH for the eight-row comparison.
+Each sample starts a new process and ends at the first output line.
+It includes loading and computing the result. This measures the one-shot
+CLI with warm OS caches, without an MCP handshake. The SQL clients read
+eight literal amounts. Rul generates the same eight amounts and builds the
+demo snapshot. The million-row metadata and sum probes are separate.
+Timing is diagnostic and every output is checked.

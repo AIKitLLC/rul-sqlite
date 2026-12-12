@@ -112,6 +112,7 @@ jobs:
           unpack=$(mktemp -d)
           tar -C "$unpack" -xzf rulite-mcp-linux-x86_64.tar.gz
           python3 scripts/smoke_mcp.py --binary "$unpack/rulite-mcp"
+          timeout 120s python3 scripts/bench_compare/cold.py "$unpack/rulite-mcp" --reps 20 > cold.json
           # Gate response equivalence only. Timing needs a paired baseline build.
           timeout 60s python3 scripts/bench_compare/mcp_pairs.py \
             target/release/rulite-mcp "$unpack/rulite-mcp" \
@@ -122,6 +123,7 @@ jobs:
           path: |
             rulite-mcp-linux-x86_64.tar.gz
             SHA256SUMS
+            cold.json
           if-no-files-found: error
 
   wasm:

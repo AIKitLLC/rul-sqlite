@@ -52,7 +52,7 @@ pub mod json;
 pub mod packs;
 pub mod sha256;
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 use rulite_engine::{assemble_rul, gen_dataset, run_assembled, run_scalar, Dataset, Engine};
 use rulite_frames::{layout, Frame, Query};
@@ -75,7 +75,7 @@ pub const TABLE_NAME: &str = "events";
 pub const MAX_FRAMES_PER_CALL: usize = 512;
 
 pub struct McpServer {
-    engine: Engine,
+    engine: OnceCell<Engine>,
     rows: usize,
     /// SQL-channel bridge over the snapshot, built lazily on the
     /// first `sql_query` operation (#108 P1).
@@ -103,7 +103,7 @@ impl McpServer {
     /// engine serves an empty `events` table.
     pub fn new_with_packs(rows: usize, packs: Vec<packs::LoadedPack>) -> McpServer {
         McpServer {
-            engine: Engine::new(gen_dataset(rows)),
+            engine: OnceCell::new(),
             rows,
             sqldb: RefCell::new(None),
             graphs: RefCell::new(GraphRegistry::default()),
@@ -111,8 +111,10 @@ impl McpServer {
         }
     }
 
+    /// Materialize the deterministic demo only on the first data access.
     pub fn engine(&self) -> &Engine {
-        &self.engine
+        self.engine
+            .get_or_init(|| Engine::new(gen_dataset(self.rows)))
     }
 
     /// The loaded external snapshots (issue #141).
@@ -154,12 +156,18 @@ impl McpServer {
     }
 
     fn epoch_fields(&self) -> Vec<(&'static str, Value)> {
+        // The immutable demo starts at generation zero. Metadata and pack
+        // requests must not allocate its rows or build a primary key index.
+        let engine = self.engine.get();
         vec![
-            ("epoch", json::num(self.engine.epoch() as f64)),
-            ("schema_epoch", json::num(self.engine.schema_epoch() as f64)),
+            ("epoch", json::num(engine.map_or(0, Engine::epoch) as f64)),
+            (
+                "schema_epoch",
+                json::num(engine.map_or(0, Engine::schema_epoch) as f64),
+            ),
             (
                 "dataset_version",
-                json::num(self.engine.dataset_version() as f64),
+                json::num(engine.map_or(0, Engine::dataset_version) as f64),
             ),
         ]
     }
@@ -233,7 +241,7 @@ impl McpServer {
             frames.push(Frame::from_bytes(chunk).ok_or("frame chunk did not parse")?);
         }
         let q = Query::decode(&frames).ok_or("frame stream does not decode to a known query")?;
-        let value = execute_query(&self.engine, &q)?;
+        let value = execute_query(self.engine(), &q)?;
         Ok(self.result_obj(vec![("value", value)]))
     }
 
@@ -241,7 +249,7 @@ impl McpServer {
     /// `columns` names the snapshot columns fed to the program's
     /// arenas, in arena order (one entry per arena).
     pub fn run_rul(&self, source: &str, columns: &[String]) -> Result<Value, String> {
-        let ds = self.engine.dataset();
+        let ds = self.engine().dataset();
         let mut inputs: Vec<&[f64]> = Vec::with_capacity(columns.len());
         for name in columns {
             inputs.push(
@@ -1084,4 +1092,17 @@ pub fn explain(code: &str) -> Option<Value> {
         ("valid", Value::Str(good.into())),
         ("verified_repair", repair),
     ]))
+}
+
+#[test]
+fn metadata_does_not_materialize_the_demo() {
+    let s = McpServer::new(8);
+    let description = s.describe();
+    let _ = s
+        .handle(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        .unwrap();
+    assert!(s.engine.get().is_none());
+    assert_eq!(s.engine().dataset().amount.iter().sum::<f64>(), 42668.);
+    assert!(std::ptr::eq(s.engine(), s.engine()));
+    assert_eq!(s.describe(), description);
 }
