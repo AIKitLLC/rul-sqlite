@@ -23,7 +23,7 @@ impl McpServer {
             // snapshot (fixed schema, finite integer-valued data);
             // if it ever did, surface it as an empty-db error at
             // execute time instead of panicking at first use.
-            *slot = Some(build_snapshot_sqldb(self.engine.dataset()));
+            *slot = Some(build_snapshot_sqldb(self.engine().dataset()));
         }
         RefMut::map(slot, |o| o.as_mut().expect("sqldb built above"))
     }
