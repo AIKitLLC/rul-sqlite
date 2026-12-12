@@ -73,7 +73,8 @@ pub fn build_pk_index(ds: &Dataset) -> PkIndex {
 // ---------------------------------------------------------------------------
 
 pub struct CodeIndex {
-    /// Codes in sorted order, one per row.
+    /// Codes in sorted order, one per row. The codes column is immutable
+    /// after build; lookups rely on that and never re-sort.
     pub codes: Vec<f64>,
     /// Row indices, permuted so `rows[i]` is a row whose code is
     /// `codes[i]`; within one code, rows are ascending.
