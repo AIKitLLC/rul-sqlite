@@ -833,6 +833,7 @@ dependencies = [
  "rulite-frames",
  "rulite-index",
  "rulite-kernels",
+ "zerocopy",
 ]
 
 [[package]]

@@ -175,3 +175,66 @@ fn vector_delete_rebuild_keeps_rows_aligned() {
     assert_eq!(t.columns[1].as_vector().unwrap().len(), 90);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn vector_file_matches_v1_bytes_and_rejects_bad_inputs() {
+    let dir = tmpdir("rulv1");
+    let store = Store::open_compressed(&dir).unwrap();
+    store
+        .create_table(
+            1,
+            "vectors",
+            vec![ColumnDef {
+                name: "v".into(),
+                kind: ColKind::Vector(3),
+            }],
+            vec![],
+        )
+        .unwrap();
+    let values = [
+        0f32,
+        -0.,
+        f32::from_bits(1),
+        -1.5,
+        f32::MAX,
+        f32::MIN_POSITIVE,
+    ];
+    store
+        .append(1, vec![ColumnBatch::Vector(values.to_vec())])
+        .unwrap();
+    let path = dir.join("t1_c0_e2.vec");
+    let mut legacy = b"RULV1".to_vec();
+    legacy.extend(2_u64.to_le_bytes());
+    legacy.extend(3_u32.to_le_bytes());
+    for v in values {
+        legacy.extend(v.to_le_bytes());
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), legacy);
+    let mut bad = vec![legacy[..16].to_vec(), legacy[..legacy.len() - 1].to_vec()];
+    let mut trailing = legacy.clone();
+    trailing.push(0);
+    bad.push(trailing);
+    for (offset, value) in [(0, 0), (5, 255), (13, 0), (17, 1)] {
+        let mut b = legacy.clone();
+        b[offset] = value;
+        bad.push(b);
+    }
+    let mut non_finite = legacy.clone();
+    non_finite[17..21].copy_from_slice(&f32::NAN.to_le_bytes());
+    bad.push(non_finite);
+    for b in bad {
+        std::fs::write(&path, b).unwrap();
+        assert!(matches!(
+            Store::open(&dir),
+            Err(rulite_store::StoreError::Corrupt(_))
+        ));
+    }
+    std::fs::write(&path, legacy).unwrap();
+    let t = Store::open(&dir).unwrap().reader().table(1).unwrap();
+    let actual = t.columns[0].as_vector().unwrap().as_slice();
+    assert!(actual
+        .iter()
+        .zip(values)
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
