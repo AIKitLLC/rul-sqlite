@@ -12,6 +12,10 @@
 //! single-threaded (no MultiCore schedule is ever requested — on
 //! wasm32-unknown-unknown there are no threads to spawn).
 
+#[path = "../../crates/rul-adapter/src/tree.rs"]
+mod tree;
+#[path = "../../crates/kernels/src/groups.rs"]
+mod groups;
 use std::collections::HashMap;
 use std::cell::RefCell;
 
@@ -120,6 +124,9 @@ fn builder(n: u32, ncols: usize) -> (SymbolicGraphBuilder, ScheduleHint) {
 
 fn run_scalar(prog: &RulProgram, inputs: &[&[f64]]) -> Result<f64, JsError> {
     verify_program(prog).map_err(|e| JsError::new(&format!("rul verify failed: {e:?}")))?;
+    if let Some(sum) = tree::sum(prog, inputs, None, 1) {
+        return sum.map_err(|e| JsError::new(&format!("rul execution failed: {e:?}")));
+    }
     let rep = execute_tier2_fused(prog, inputs)
         .map_err(|e| JsError::new(&format!("rul execution failed: {e:?}")))?;
     match rep.output {
@@ -401,10 +408,18 @@ impl Engine {
         let amount = t.col(value_col)?;
         let mut counts = vec![0f64; gi.keys.len()];
         let mut sums = vec![0f64; gi.keys.len()];
-        for (i, &a) in amount.iter().enumerate() {
-            let g = gi.row_group[i] as usize;
-            counts[g] += 1.0;
-            sums[g] += a;
+        if gi.keys.len() <= 16 {
+            let (c, s) = groups::reduce(&gi.row_group, amount, 1);
+            for i in 0..gi.keys.len() {
+                counts[i] = c[i] as f64;
+                sums[i] = s[i];
+            }
+        } else {
+            for (i, &a) in amount.iter().enumerate() {
+                let g = gi.row_group[i] as usize;
+                counts[g] += 1.0;
+                sums[g] += a;
+            }
         }
         let obj = Object::new();
         Reflect::set(&obj, &"keys".into(), &Float64Array::from(&gi.keys[..])).unwrap();

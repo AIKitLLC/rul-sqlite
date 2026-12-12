@@ -1,0 +1,102 @@
+//! One reduction topology for native and wasm. Each leaf is a single-worker
+//! Rul Tier 2 program. Splits are in whole blocks so zone maps stay aligned.
+//! The host only adds partials. No multiplication or fused multiply-add.
+use rul::bytecode::{ExecPolicy, Opcode, RulProgram};
+use rul::engine::{execute_tier2_with_zonemap, ArenaZoneMap, ExecError, RuntimeValue, L1_TILE_LEN};
+
+const BLOCK: usize = 128 * L1_TILE_LEN;
+
+pub fn sum(
+    p: &RulProgram,
+    inputs: &[&[f64]],
+    zones: Option<&ArenaZoneMap>,
+    workers: usize,
+) -> Option<Result<f64, ExecError>> {
+    use Opcode::*;
+    let n = inputs.first()?.len();
+    if p.nodes.get(p.output_node as usize)?.opcode != ReduceSum
+        || (n <= BLOCK
+            && !p
+                .nodes
+                .iter()
+                .any(|v| v.schedule.policy == ExecPolicy::MultiCore))
+    {
+        return None;
+    }
+    // Only flat, row-local frame expressions ending in a single reduction
+    // may be partitioned. Leave arbitrary assembled programs untouched.
+    if p.arenas.len() != inputs.len()
+        || inputs
+            .iter()
+            .zip(&p.arenas)
+            .any(|(x, a)| x.len() != n || a.element_count as usize != n)
+        || !p.nodes.iter().enumerate().all(|(i, v)| {
+            i == p.output_node as usize
+                || matches!(
+                    v.opcode,
+                    ArenaInput
+                        | ConstF64
+                        | CmpEq
+                        | CmpGt
+                        | CmpLt
+                        | SelectZero
+                        | MaskAnd
+                        | MaskOr
+                        | MaskNot
+                        | Add
+                )
+        })
+    {
+        return None;
+    }
+    let mut leaf = p.clone();
+    for node in &mut leaf.nodes {
+        node.schedule.policy = ExecPolicy::SimdStream;
+    }
+    let total = n.div_ceil(BLOCK).max(1);
+    let evaluate = |i: usize| {
+        let lo = i * BLOCK;
+        let hi = (lo + BLOCK).min(n);
+        let mut part = leaf.clone();
+        for arena in &mut part.arenas {
+            arena.element_count = (hi - lo) as u32;
+        }
+        let slices: Vec<_> = inputs.iter().map(|x| &x[lo..hi]).collect();
+        let local = zones.map(|z| ArenaZoneMap {
+            tile_bounds: z
+                .tile_bounds
+                .iter()
+                .skip(lo / L1_TILE_LEN)
+                .take(BLOCK / L1_TILE_LEN)
+                .copied()
+                .collect(),
+        });
+        match execute_tier2_with_zonemap(&part, &slices, local.as_ref())?.output {
+            RuntimeValue::Scalar(s) => Ok(s),
+            _ => Err(ExecError::InvalidOperandState(part.output_node)),
+        }
+    };
+    Some(merge(0, total, workers.clamp(1, total), &evaluate))
+}
+
+fn merge(
+    start: usize,
+    n: usize,
+    workers: usize,
+    leaf: &(impl Fn(usize) -> Result<f64, ExecError> + Sync),
+) -> Result<f64, ExecError> {
+    if n == 1 {
+        return leaf(start);
+    }
+    let mid = n / 2;
+    #[cfg(not(target_arch = "wasm32"))]
+    if workers > 1 {
+        return std::thread::scope(|scope| {
+            let left = scope.spawn(|| merge(start, mid, workers / 2, leaf));
+            let right = merge(start + mid, n - mid, workers - workers / 2, leaf)?;
+            Ok(left.join().unwrap()? + right)
+        });
+    }
+    let _ = workers;
+    Ok(merge(start, mid, 1, leaf)? + merge(start + mid, n - mid, 1, leaf)?)
+}
