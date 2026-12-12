@@ -94,7 +94,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use rulite_columns::codec::{try_decode_tile, CodecId, CompressedColumn, TILE};
 use rulite_columns::{Dictionary, TextColumn, VectorColumn};
@@ -604,6 +605,11 @@ pub struct Store {
     /// columns) as per-tile compressed `.ccol` sidecar files.
     compress: bool,
     state: RwLock<State>,
+    // Invalidation marker only. A refresh always pins the epoch and catalog
+    // together under the original state lock.
+    published_epoch: AtomicU64,
+    changed: Condvar,
+    wait_lock: Mutex<()>,
     table_locks: RwLock<HashMap<u64, Arc<Mutex<()>>>>,
     ddl_lock: Mutex<()>,
     commit_lock: Mutex<()>,
@@ -1026,6 +1032,9 @@ impl Store {
         Ok(Store {
             dir: dir.to_path_buf(),
             compress,
+            published_epoch: AtomicU64::new(epoch),
+            changed: Condvar::new(),
+            wait_lock: Mutex::new(()),
             state: RwLock::new(State {
                 epoch,
                 tables,
@@ -1052,6 +1061,15 @@ impl Store {
         Reader {
             epoch: st.epoch,
             tables: st.tables.clone(),
+        }
+    }
+
+    /// Create a reusable per-consumer cursor for polling published epochs.
+    /// Use reader() when a snapshot must outlive the next refresh.
+    pub fn cursor(&self) -> ReadCursor<'_> {
+        ReadCursor {
+            store: self,
+            pinned: self.reader(),
         }
     }
 
@@ -1434,6 +1452,14 @@ impl Store {
         st.metas = all_map;
         let snap = st.tables.clone();
         st.history.insert(new_epoch, snap);
+        // Serialize the predicate transition with entering a wait. A waiter
+        // always releases wait_lock before it tries to take the state lock.
+        {
+            let _guard = self.wait_lock.lock().unwrap();
+            self.published_epoch.store(new_epoch, Ordering::Release);
+        }
+        drop(st);
+        self.changed.notify_all();
         Ok(new_epoch)
     }
 }
@@ -1643,6 +1669,40 @@ fn build_filter(cur: &TableData, preds: &Predicates, keep_matches: bool) -> Resu
 // Reader (pinned epoch)
 // ---------------------------------------------------------------------------
 
+/// A consumer-local snapshot. No shared lock or reference-count update on
+/// an unchanged epoch. The borrowed reader stays pinned until the next poll.
+pub struct ReadCursor<'a> {
+    store: &'a Store,
+    pinned: Reader,
+}
+
+impl ReadCursor<'_> {
+    /// Wait for a newer publication without spinning. Returns false on
+    /// timeout. The next current() pins the latest complete epoch and can
+    /// coalesce multiple commits. This method never advances the pin.
+    pub fn wait_for_change(&self, timeout: std::time::Duration) -> bool {
+        let store = self.store;
+        let unchanged = || store.published_epoch.load(Ordering::Acquire) == self.pinned.epoch;
+        if !unchanged() {
+            return true;
+        }
+        let guard = store.wait_lock.lock().unwrap();
+        let (_guard, _) = store
+            .changed
+            .wait_timeout_while(guard, timeout, |_| unchanged())
+            .unwrap();
+        !unchanged()
+    }
+
+    /// Poll once. A concurrent commit may yield either complete epoch.
+    pub fn current(&mut self) -> &Reader {
+        if self.store.published_epoch.load(Ordering::Acquire) != self.pinned.epoch {
+            self.pinned = self.store.reader();
+        }
+        &self.pinned
+    }
+}
+
 #[derive(Clone)]
 pub struct Reader {
     epoch: u64,
@@ -1652,6 +1712,11 @@ impl Reader {
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
+    /// Borrow table data for the lifetime of this pin without cloning its Arc.
+    pub fn table_ref(&self, id: u64) -> Option<&TableData> {
+        self.tables.get(&id).map(Arc::as_ref)
+    }
+
     pub fn table(&self, id: u64) -> Option<Arc<TableData>> {
         self.tables.get(&id).cloned()
     }
