@@ -51,8 +51,10 @@ The same site that carries the table above also carries the v1 table
 where SQLite beat the scan path by ~29× (Q3) and ~107× (Q4) before
 the index layer existed, the admission that rul has no index,
 persistence, transactions or SQL of its own, and the open items
-(F8 ≤1 µs blocked upstream, ANN not built, `.db` compatibility not
-implied). A claim set that only shows wins is marketing; this
+(ANN not built, `.db` compatibility not implied; F8 ≤1 µs is met
+only for the built-in verified SumAll handle — 972 ns paired median,
+156 ns handle-only on the post-merge Linux run that closed #8 —
+with no general sub-microsecond SQL, storage or WASM guarantee). A claim set that only shows wins is marketing; this
 project's rule is that the caveats ship in the same table as the
 numbers.
 
