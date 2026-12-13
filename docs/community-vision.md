@@ -23,8 +23,9 @@ claims together instead of trusting marketing.
 - **Program:** selective parity with SQLite on analytical shapes —
   exact-equality evidence plus benchmarks, no frame-path regression
   over 3%.
-- **This cycle:** close the three open gaps — #8 (F8 latency ≤ 1 µs),
-  #9 (ANN), #13 (F-small) — and keep open issues around 50.
+- **This cycle:** close the three open gaps — #8 (F8 latency ≤ 1 µs)
+  is closed (verified-handle scope, PR #217); #9 (ANN) and #13
+  (F-small) remain open — and keep open issues around 50.
 
 ## How we work — the standing rules
 
