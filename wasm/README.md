@@ -30,7 +30,7 @@ node smoke.mjs    # exact-equality smoke test on the 1M-row dataset
 `build.sh` step 1 reproduces the patched rul dependency from a pristine
 checkout: it copies `../upstream-rul` (or clones
 `https://github.com/AIKitLLC/rul` at the pinned rev
-`ca578a4deca5d844305157a21fc932b7d67da54b`) into `vendor/rul-patched/`
+`1044517d6845f1a883b106a10eddc1c6a20af27e`) into `vendor/rul-patched/`
 (gitignored) and applies `../wasm-spike/rul-wasm.patch` — ~82 lines,
 `engine.rs` only: cfg fallbacks for the Tier-0 OS/FFI code that has no
 non-unix/windows definition, plus a clock shim because

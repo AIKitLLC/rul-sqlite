@@ -5,7 +5,7 @@
 #   pkg-web/      wasm-bindgen --target web      (browser example)
 #   pkg-bundler/  wasm-bindgen --target bundler  (Cloudflare Workers example)
 #
-# Step 1 vendors a patched rul: pristine AIKitLLC/rul @ ca578a4 does NOT
+# Step 1 vendors a patched rul: pristine AIKitLLC/rul @ 1044517 does NOT
 # compile for wasm32-unknown-unknown (15 errors, all Tier-0 OS code in
 # engine.rs — see ../docs/parallel_and_wasm_2026-12-09.md). The patch
 # (../wasm-spike/rul-wasm.patch, ~82 lines, engine.rs only) adds cfg
@@ -15,7 +15,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-RUL_REV="ca578a4deca5d844305157a21fc932b7d67da54b"
+RUL_REV="1044517d6845f1a883b106a10eddc1c6a20af27e"
 PATCH_FILE="../wasm-spike/rul-wasm.patch"
 
 # --- 1. vendor patched rul -------------------------------------------------
