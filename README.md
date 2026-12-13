@@ -60,9 +60,14 @@ filters (F5), CSV/JSONL/Arrow/Parquet interchange (F7), a pre-verified
 plan cache (F8, partial — see below), full-text search (F9), and exact
 vector search (F2 exact stage).
 
-The F8 target of a 1 µs median remains under evaluation (#8).
-Dense zero-based keys use arithmetic range bounds. Rul still verifies
-execution. IVF and HNSW are experimental (#9). The default vector
+The F8 target of a 1 µs median is met for the verified SumAll handle
+(#8, closed 2026-12-12): the post-merge Linux run on a77beb2 measured a
+972 ns median on the paired dense-bounds shape (1M resident events,
+every timed answer exact vs the direct sum). The handle accepts only
+the built-in identity SumAll and verifies at preparation; arbitrary
+programs still use the generic runtime. Dense zero-based keys use
+arithmetic range bounds. Rul still verifies execution on the generic
+path. IVF and HNSW are experimental (#9). The default vector
 search remains exact. Generated columns and snapshot TTL are tracked
 in #13. L4 uses its own format and cannot open SQLite database files.
 Full capability matrix vs SQLite:
