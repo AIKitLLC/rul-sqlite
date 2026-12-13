@@ -5,18 +5,18 @@
 #   pkg-web/      wasm-bindgen --target web      (browser example)
 #   pkg-bundler/  wasm-bindgen --target bundler  (Cloudflare Workers example)
 #
-# Step 1 vendors a patched rul: pristine AIKitLLC/rul @ ca578a4 does NOT
-# compile for wasm32-unknown-unknown (15 errors, all Tier-0 OS code in
-# engine.rs — see ../docs/parallel_and_wasm_2026-12-09.md). The patch
-# (../wasm-spike/rul-wasm.patch, ~82 lines, engine.rs only) adds cfg
-# fallbacks for non-unix/windows targets and a wasm clock shim for the
-# telemetry Instant::now() calls. vendor/ is generated, never committed.
+# Step 1 vendors rul: pristine AIKitLLC/rul @ 1044517 compiles for
+# wasm32-unknown-unknown as-is. Upstream rul-lang/rul #74 absorbed the
+# old spike patch (../wasm-spike/rul-wasm.patch, kept as a historical
+# artifact): engine.rs now ships its own monotonic_now() wasm clock
+# shim, portable cfg fallbacks for Tier-0 OS/FFI code, and FFI-bridge
+# stubs for non-unix/windows targets. No patch is applied any more.
+# vendor/ is generated, never committed.
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-RUL_REV="ca578a4deca5d844305157a21fc932b7d67da54b"
-PATCH_FILE="../wasm-spike/rul-wasm.patch"
+RUL_REV="1044517d6845f1a883b106a10eddc1c6a20af27e"
 
 # --- 1. vendor patched rul -------------------------------------------------
 if [ ! -f vendor/rul-patched/src/engine.rs ]; then
@@ -29,8 +29,7 @@ if [ ! -f vendor/rul-patched/src/engine.rs ]; then
     git -C vendor/rul-patched checkout --quiet "$RUL_REV"
   fi
   rm -rf vendor/rul-patched/.git
-  patch -d vendor/rul-patched -p1 < "$PATCH_FILE"
-  echo "vendored patched rul @ $RUL_REV"
+  echo "vendored rul @ $RUL_REV (unpatched; upstream #74)"
 fi
 
 # --- 2. compile (+simd128: the kernel has no intrinsics; LLVM

@@ -27,16 +27,16 @@ cd wasm/
 node smoke.mjs    # exact-equality smoke test on the 1M-row dataset
 ```
 
-`build.sh` step 1 reproduces the patched rul dependency from a pristine
+`build.sh` step 1 reproduces the rul dependency from a pristine
 checkout: it copies `../upstream-rul` (or clones
 `https://github.com/AIKitLLC/rul` at the pinned rev
-`ca578a4deca5d844305157a21fc932b7d67da54b`) into `vendor/rul-patched/`
-(gitignored) and applies `../wasm-spike/rul-wasm.patch` — ~82 lines,
-`engine.rs` only: cfg fallbacks for the Tier-0 OS/FFI code that has no
-non-unix/windows definition, plus a clock shim because
-`Instant::now()` panics on wasm32-unknown-unknown. The Tier-2 kernel,
-verifier and transpiler needed **zero** changes. The patch file is the
-committed artifact; `vendor/` is generated, never committed.
+`1044517d6845f1a883b106a10eddc1c6a20af27e`) into `vendor/rul-patched/`
+(gitignored; directory name kept from the patched era). No patch is
+applied: upstream rul-lang/rul #74 absorbed the old spike patch
+(`../wasm-spike/rul-wasm.patch`, kept as a historical artifact) —
+`engine.rs` now ships its own `monotonic_now()` wasm clock shim
+(`Instant::now()` panics on wasm32-unknown-unknown) plus the Tier-0
+OS/FFI cfg fallbacks. `vendor/` is generated, never committed.
 
 Build flags: `RUSTFLAGS="-C target-feature=+simd128"`. The rul kernel
 contains no SIMD intrinsics — it is scalar Rust with 8 accumulators
