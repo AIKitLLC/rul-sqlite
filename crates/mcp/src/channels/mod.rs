@@ -780,6 +780,65 @@ mod p4_tests {
             .and_then(|a| a.first())
             .and_then(|n| n.get("line"));
         assert!(file_line.is_none(), "file nodes omit line field");
+
+        // Tier 2 SCIP ingest through the MCP frontend selector.
+        let scip_file = ts_dir.join("index.scip");
+        let mut scip_bytes = Vec::new();
+        // Minimal valid SCIP Index with 1 Document ("src/a.ts") and 1 Function definition ("run" at line 0 -> 1-based 1).
+        let sym = b"scip-typescript npm app 1.0 src/`a.ts`/run().";
+        let mut occ = Vec::new();
+        occ.extend_from_slice(&[0x0a, 3, 0, 0, 3]); // field 1 packed range [0, 0, 3]
+        occ.push(0x12);
+        occ.push(sym.len() as u8);
+        occ.extend_from_slice(sym); // field 2 symbol
+        occ.extend_from_slice(&[0x18, 1]); // field 3 symbol_roles = Definition (1)
+        let mut doc = Vec::new();
+        doc.extend_from_slice(&[0x0a, 8]);
+        doc.extend_from_slice(b"src/a.ts"); // field 1 relative_path
+        doc.push(0x12);
+        doc.push(occ.len() as u8);
+        doc.extend_from_slice(&occ); // field 2 occurrence
+        scip_bytes.push(0x12);
+        scip_bytes.push(doc.len() as u8);
+        scip_bytes.extend_from_slice(&doc); // field 2 document
+        fs::write(&scip_file, &scip_bytes).unwrap();
+
+        let scip_res = call(
+            &srv,
+            "rulite.graph_ingest",
+            json::obj(vec![
+                ("path", Value::Str(scip_file.to_string_lossy().into_owned())),
+                ("lang", Value::Str("scip".into())),
+            ]),
+        );
+        let scip_handle = scip_res
+            .get("structuredContent")
+            .and_then(|s| s.get("handle"))
+            .and_then(Value::as_str)
+            .expect("scip ingest handle")
+            .to_string();
+        let scip_lookup = call(
+            &srv,
+            "rulite.graph_lookup",
+            json::obj(vec![
+                ("handle", Value::Str(scip_handle)),
+                ("name", Value::Str("run".into())),
+                ("exact", Value::Bool(true)),
+            ]),
+        );
+        let run_line = scip_lookup
+            .get("structuredContent")
+            .and_then(|s| s.get("nodes"))
+            .and_then(Value::as_arr)
+            .and_then(|a| a.first())
+            .and_then(|n| n.get("line"))
+            .and_then(Value::as_f64);
+        assert_eq!(
+            run_line,
+            Some(1.0),
+            "SCIP MCP lookup must return 1-based line"
+        );
+
         let _ = fs::remove_dir_all(&ts_dir);
         let _ = fs::remove_dir_all(&base_dir);
         let _ = fs::remove_dir_all(&head_dir);
