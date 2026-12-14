@@ -165,3 +165,16 @@ The FlyWire snapshot produced this way (60 tiles, 13,726,267 B, epoch 3)
 is seeded on the web player as `docs/magnet/seed-flywire/` — see
 `docs/magnet/README.md` for the link, reference values, and the
 CC BY-NC 4.0 data licence that applies to the FlyWire data (code: MIT).
+
+## Dual-Transport WebSeed & Provenance Extension (Phase 1A — #232)
+
+`rulite-magnet/1` optionally carries repeatable HTTP WebSeed URLs (`&ws=<url-encoded>`, validated to `http://`/`https://` only) and verifiable provenance metadata (`repo`, `commit_sha`, `layer`, `engine_version`, `program_sha256`):
+
+```bash
+magnet-rulite publish --store-dir ./store --work ./work \
+  --webseed https://github-atlas.com/tiles \
+  --repo AIKitLLC/lumilink-be --commit f6d8facf6 --layer arcade
+```
+
+- **Backward compatible:** Legacy `rulite-magnet/1` links (Iroh `ticket` only) parse identically.
+- **Browser WASM / Cloudflare Workers:** WebSeed-only links (`&ws=...` without `&ticket=`) are valid for stateless HTTP Range clients such as `github-atlas.com` (`AIKitLLC/change-atlas#47`).

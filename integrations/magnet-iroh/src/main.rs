@@ -55,6 +55,30 @@ pub struct FileRef {
     pub tiles: Vec<TileRef>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProvenanceMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_sha256: Option<String>,
+}
+
+impl ProvenanceMetadata {
+    pub fn is_empty(&self) -> bool {
+        self.repo.is_none()
+            && self.commit_sha.is_none()
+            && self.layer.is_none()
+            && self.engine_version.is_none()
+            && self.program_sha256.is_none()
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct MagnetManifest {
     pub format: String, // "rulite-magnet/1"
@@ -64,7 +88,26 @@ pub struct MagnetManifest {
     pub rows: u64,
     pub tile_bytes: u64,
     pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub webseeds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ProvenanceMetadata>,
     pub files: Vec<FileRef>,
+}
+
+pub fn validate_webseed_url(url: &str) -> Result<()> {
+    if url.is_empty() || url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        bail!("webseed url contains whitespace or control characters");
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| anyhow!("webseed url must use http:// or https://: {url}"))?;
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() {
+        bail!("webseed url missing host: {url}");
+    }
+    Ok(())
 }
 
 fn blake3_hex(bytes: &[u8]) -> String {
@@ -107,7 +150,12 @@ fn build_magnet_manifest(
     table_id: u64,
     table_name: &str,
     rows: u64,
+    webseeds: Vec<String>,
+    provenance: Option<ProvenanceMetadata>,
 ) -> Result<(MagnetManifest, Vec<u8>, BTreeMap<String, Vec<u8>>)> {
+    for ws in &webseeds {
+        validate_webseed_url(ws)?;
+    }
     let mut files = Vec::new();
     let mut tiles_by_hash: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut total: u64 = 0;
@@ -135,6 +183,8 @@ fn build_magnet_manifest(
         rows,
         tile_bytes: TILE_BYTES as u64,
         total_bytes: total,
+        webseeds,
+        provenance: provenance.filter(|p| !p.is_empty()),
         files,
     };
     let bytes = serde_json::to_vec_pretty(&m)?;
@@ -234,26 +284,50 @@ fn pct_decode(s: &str) -> Result<String> {
 pub struct Magnet {
     pub manifest_hash: String,
     pub ticket: String,
+    pub webseeds: Vec<String>,
     pub params: BTreeMap<String, String>,
 }
 
 fn make_magnet(manifest_hash: &str, m: &MagnetManifest, ticket: &str) -> String {
-    format!(
-        "magnet:?xt=urn:blake3:{}&dn=rulite-{}-e{}&epoch={}&rows={}&bytes={}&ticket={}",
+    let mut out = format!(
+        "magnet:?xt=urn:blake3:{}&dn=rulite-{}-e{}&epoch={}&rows={}&bytes={}",
         manifest_hash,
-        m.table_name,
+        pct_encode(&m.table_name),
         m.snapshot_epoch,
         m.snapshot_epoch,
         m.rows,
         m.total_bytes,
-        pct_encode(ticket),
-    )
+    );
+    if !ticket.is_empty() {
+        out.push_str("&ticket=");
+        out.push_str(&pct_encode(ticket));
+    }
+    for ws in &m.webseeds {
+        out.push_str("&ws=");
+        out.push_str(&pct_encode(ws));
+    }
+    if let Some(prov) = &m.provenance {
+        if let Some(repo) = &prov.repo {
+            out.push_str("&repo=");
+            out.push_str(&pct_encode(repo));
+        }
+        if let Some(commit) = &prov.commit_sha {
+            out.push_str("&commit=");
+            out.push_str(&pct_encode(commit));
+        }
+        if let Some(layer) = &prov.layer {
+            out.push_str("&layer=");
+            out.push_str(&pct_encode(layer));
+        }
+    }
+    out
 }
 
 fn parse_magnet(link: &str) -> Result<Magnet> {
     let q = link.strip_prefix("magnet:?").ok_or_else(|| anyhow!("not a magnet link"))?;
     let mut xt = None;
     let mut ticket = None;
+    let mut webseeds = Vec::new();
     let mut params = BTreeMap::new();
     for pair in q.split('&') {
         let (k, v) = pair.split_once('=').ok_or_else(|| anyhow!("bad magnet param {pair}"))?;
@@ -262,6 +336,10 @@ fn parse_magnet(link: &str) -> Result<Magnet> {
         match k {
             "xt" => xt = Some(v),
             "ticket" => ticket = Some(v),
+            "ws" => {
+                validate_webseed_url(&v)?;
+                webseeds.push(v);
+            }
             _ => {}
         }
     }
@@ -270,9 +348,14 @@ fn parse_magnet(link: &str) -> Result<Magnet> {
         .strip_prefix("urn:blake3:")
         .ok_or_else(|| anyhow!("xt is not urn:blake3: {xt}"))?
         .to_string();
+    let ticket = ticket.unwrap_or_default();
+    if ticket.is_empty() && webseeds.is_empty() {
+        bail!("magnet missing both ticket and ws (webseed) transport params");
+    }
     Ok(Magnet {
         manifest_hash: hash,
-        ticket: ticket.ok_or_else(|| anyhow!("magnet missing ticket param"))?,
+        ticket,
+        webseeds,
         params,
     })
 }
@@ -288,6 +371,28 @@ fn get_req<'a>(args: &'a [String], name: &str) -> Result<&'a str> {
     get(args, name).ok_or_else(|| anyhow!("missing arg {name}"))
 }
 
+fn get_all(args: &[String], name: &str) -> Vec<String> {
+    args.windows(2)
+        .filter(|w| w[0] == name)
+        .map(|w| w[1].clone())
+        .collect()
+}
+
+fn parse_publish_metadata(args: &[String]) -> Result<(Vec<String>, Option<ProvenanceMetadata>)> {
+    let webseeds = get_all(args, "--webseed");
+    for ws in &webseeds {
+        validate_webseed_url(ws)?;
+    }
+    let prov = ProvenanceMetadata {
+        repo: get(args, "--repo").map(str::to_string),
+        commit_sha: get(args, "--commit").map(str::to_string),
+        layer: get(args, "--layer").map(str::to_string),
+        engine_version: get(args, "--engine-version").map(str::to_string),
+        program_sha256: get(args, "--program-sha256").map(str::to_string),
+    };
+    Ok((webseeds, if prov.is_empty() { None } else { Some(prov) }))
+}
+
 /// publish: build (or reuse) the store, tile it, write magnet-manifest.json
 /// + tiles/ to the work dir, print stats. No network.
 fn cmd_publish(args: &[String]) -> Result<()> {
@@ -299,7 +404,8 @@ fn cmd_publish(args: &[String]) -> Result<()> {
     let store = Store::open(&store_dir)?;
     let reader = store.reader();
     let table = reader.table(1).ok_or_else(|| anyhow!("table 1 missing"))?;
-    let (m, mbytes, tiles) = build_magnet_manifest(&store_dir, epoch, 1, "events", table.rows() as u64)?;
+    let (webseeds, provenance) = parse_publish_metadata(args)?;
+    let (m, mbytes, tiles) = build_magnet_manifest(&store_dir, epoch, 1, "events", table.rows() as u64, webseeds, provenance)?;
     std::fs::write(work.join("magnet-manifest.json"), &mbytes)?;
     let tdir = work.join("tiles");
     std::fs::create_dir_all(&tdir)?;
@@ -346,7 +452,8 @@ fn cmd_publish_store(args: &[String]) -> Result<()> {
             t.checksum()
         );
     }
-    let (m, mbytes, tiles) = build_magnet_manifest(&store_dir, epoch, table_id, table_name, rows)?;
+    let (webseeds, provenance) = parse_publish_metadata(args)?;
+    let (m, mbytes, tiles) = build_magnet_manifest(&store_dir, epoch, table_id, table_name, rows, webseeds, provenance)?;
     std::fs::write(work.join("magnet-manifest.json"), &mbytes)?;
     let tdir = work.join("tiles");
     std::fs::create_dir_all(&tdir)?;
@@ -539,5 +646,89 @@ async fn main() -> Result<()> {
         Some("serve") => cmd_serve(&args).await,
         Some("fetch") => cmd_fetch(&args).await,
         _ => bail!("usage: magnet-rulite <publish|publish-store|serve|fetch> [args]"),
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_manifest(webseeds: Vec<String>, provenance: Option<ProvenanceMetadata>) -> MagnetManifest {
+        MagnetManifest {
+            format: "rulite-magnet/1".to_string(),
+            snapshot_epoch: 7,
+            table_id: 1,
+            table_name: "events".to_string(),
+            rows: 1000,
+            tile_bytes: TILE_BYTES as u64,
+            total_bytes: 32768,
+            webseeds,
+            provenance,
+            files: vec![],
+        }
+    }
+
+    #[test]
+    fn legacy_magnet_round_trip() {
+        let m = sample_manifest(vec![], None);
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let link = make_magnet(hash, &m, "blob-ticket-123");
+        assert!(!link.contains("&ws="));
+        assert!(!link.contains("&repo="));
+        let parsed = parse_magnet(&link).expect("parse legacy magnet");
+        assert_eq!(parsed.manifest_hash, hash);
+        assert_eq!(parsed.ticket, "blob-ticket-123");
+        assert!(parsed.webseeds.is_empty());
+    }
+
+    #[test]
+    fn dual_transport_with_multiple_webseeds_and_provenance() {
+        let ws1 = "https://cdn.github-atlas.com/tiles".to_string();
+        let ws2 = "https://r2-mirror.example.org/rulite".to_string();
+        let prov = ProvenanceMetadata {
+            repo: Some("AIKitLLC/lumilink-be".to_string()),
+            commit_sha: Some("f6d8facf6".to_string()),
+            layer: Some("arcade".to_string()),
+            engine_version: Some("atlas-hx-0.1".to_string()),
+            program_sha256: Some("deadbeef".to_string()),
+        };
+        let m = sample_manifest(vec![ws1.clone(), ws2.clone()], Some(prov.clone()));
+        let hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let link = make_magnet(hash, &m, "blob-ticket-456");
+        let parsed = parse_magnet(&link).expect("parse dual-transport magnet");
+        assert_eq!(parsed.manifest_hash, hash);
+        assert_eq!(parsed.ticket, "blob-ticket-456");
+        assert_eq!(parsed.webseeds, vec![ws1, ws2]);
+        assert_eq!(parsed.params.get("repo").map(String::as_str), Some("AIKitLLC/lumilink-be"));
+        assert_eq!(parsed.params.get("commit").map(String::as_str), Some("f6d8facf6"));
+        assert_eq!(parsed.params.get("layer").map(String::as_str), Some("arcade"));
+
+        let json = serde_json::to_string(&m).expect("serialize manifest");
+        let round: MagnetManifest = serde_json::from_str(&json).expect("deserialize manifest");
+        assert_eq!(round.provenance, Some(prov));
+        assert_eq!(round.webseeds.len(), 2);
+    }
+
+    #[test]
+    fn webseed_only_magnet_valid_for_browser_and_workers() {
+        let ws = "https://github-atlas.com/tiles".to_string();
+        let m = sample_manifest(vec![ws.clone()], None);
+        let hash = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let link = make_magnet(hash, &m, "");
+        assert!(!link.contains("&ticket="));
+        let parsed = parse_magnet(&link).expect("parse webseed-only magnet");
+        assert!(parsed.ticket.is_empty());
+        assert_eq!(parsed.webseeds, vec![ws]);
+    }
+
+    #[test]
+    fn rejects_invalid_webseed_schemes_and_missing_transports() {
+        assert!(validate_webseed_url("file:///etc/passwd").is_err());
+        assert!(validate_webseed_url("javascript:alert(1)").is_err());
+        assert!(validate_webseed_url("https://example.com/a b").is_err());
+        assert!(validate_webseed_url("https://").is_err());
+        assert!(parse_magnet("magnet:?xt=urn:blake3:abcd&ws=file%3A%2F%2F%2Fetc%2Fpasswd").is_err());
+        assert!(parse_magnet("magnet:?xt=urn:blake3:abcd&dn=no-transport").is_err());
     }
 }
