@@ -1,57 +1,80 @@
-//! TypeScript ingest — issue #108 P4a.
+//! TypeScript / JavaScript / TSX AST frontend for [`CodeGraph`] — Tier 1
+//! structural AST powered by [`oxc_parser`] (pure Rust, zero C FFI, compiles
+//! cleanly to `wasm32-unknown-unknown`).
 //!
-//! A second ingest FRONTEND for the code graph, mirroring the
-//! Rust frontend's schema and rules exactly, over `.ts` /
-//! `.tsx` sources:
+//! Replaces the earlier line-based brace scanner with a real error-recovering
+//! ECMAScript/TypeScript AST so multi-line Prettier arrow functions,
+//! multi-line imports/re-exports, class methods, TSX components, generics,
+//! and strings/templates/comments containing `{`/`}` or keywords are parsed
+//! with zero false positives and exact 1-based declaration line numbers.
 //!
-//! - per file, a file node;
-//! - `function name(…)` and `const name = (…) =>` /
-//!   `const name = function` → function nodes;
-//! - `class` / `interface` / `type` / `enum` declarations →
-//!   type nodes;
-//! - `import { a, b } from "…"` / `import name from "…"` →
-//!   imports edges from the file node to the node named by
-//!   each imported binding (when it resolves);
-//! - `class A extends B` / `class A implements B` → inherits
-//!   edges A→B (B resolved among type nodes);
-//! - call-shaped identifiers inside a function body → calls
-//!   edges, resolved exactly like the Rust path (same-file
-//!   candidate wins, else lowest node id).
-//!
-//! HONESTY LABEL (same as the Rust frontend): extraction is
-//! line/token based, NOT an AST; call and inheritance
-//! resolution is **name-based** — a call to `foo()` links to
-//! the node named `foo` by the rules above, with no type
-//! checking, no scope analysis, and no re-export chasing.
-//! Graph assembly (ids, dictionaries, edge resolution,
-//! adjacency) is the shared [`crate::assemble_graph`], so a
-//! TS graph is indistinguishable in shape from a Rust one and
-//! every downstream metric/report applies unchanged.
+//! Walks `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`
+//! files (skipping `node_modules/`, `dist/`, `build/`, `.next/`,
+//! `coverage/`, `target/`, hidden dirs, and `.d.ts` declaration stubs),
+//! extracts nodes, edges, and embedding tokens into the same
+//! `BTreeMap<NodeKey, RawNode>` + pending-edges representation the Rust
+//! frontend uses, and hands off to [`crate::assemble_graph`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{
+    BindingPattern, CallExpression, Class, Declaration, ExportDefaultDeclaration,
+    ExportDefaultDeclarationKind, ExportFromDeclaration, ExportNamedDeclaration, Expression,
+    Function, ImportDeclaration, ImportDeclarationSpecifier, JSXElementName, JSXOpeningElement,
+    MethodDefinition, NewExpression, PropertyDefinition, Statement, TSEnumDeclaration,
+    TSInterfaceDeclaration, TSTypeAliasDeclaration, TSTypeName, VariableDeclaration,
+    VariableDeclarator,
+};
+use oxc_ast_visit::{walk, Visit};
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType, Span};
 
 use crate::{assemble_graph, tokenize, CodeGraph, EdgeKind, NodeKey, NodeKind, RawNode};
 
-/// Collect `.ts` / `.tsx` files under `root`, recursively, in
-/// sorted order. `node_modules`, `target` and hidden
-/// directories are skipped.
+const MAX_NODE_SLICE_BYTES: usize = 8 * 1024;
+
+const TS_EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+const SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "dist",
+    "build",
+    "target",
+    ".next",
+    "coverage",
+    ".wrangler",
+];
+
 fn collect_ts_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
-            .map(|e| e.map(|e| e.path()))
-            .collect::<Result<_, _>>()?;
-        entries.sort();
-        for p in entries {
-            let name = p.file_name().unwrap_or_default().to_string_lossy();
-            if p.is_dir() {
-                if name != "node_modules" && name != "target" && !name.starts_with('.') {
-                    stack.push(p);
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.starts_with('.') {
+                continue;
+            }
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                if !SKIP_DIRS.contains(&name_s.as_ref()) {
+                    stack.push(path);
                 }
-            } else if p.extension().is_some_and(|e| e == "ts" || e == "tsx") {
-                files.push(p);
+            } else if ft.is_file() {
+                if name_s.ends_with(".d.ts")
+                    || name_s.ends_with(".d.mts")
+                    || name_s.ends_with(".d.cts")
+                {
+                    continue;
+                }
+                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    if TS_EXTS.contains(&ext) {
+                        files.push(path);
+                    }
+                }
             }
         }
     }
@@ -59,143 +82,501 @@ fn collect_ts_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Words that look call-shaped but are not calls in TS.
-const NOT_CALLS: &[&str] = &[
-    "if",
-    "while",
-    "for",
-    "switch",
-    "catch",
-    "return",
-    "function",
-    "typeof",
-    "instanceof",
-    "new",
-    "delete",
-    "void",
-    "in",
-    "of",
-    "await",
-    "yield",
-    "throw",
-    "case",
-    "super",
-    "this",
-    "console",
-    "require",
-    "parseInt",
-    "parseFloat",
-    "isNaN",
-    "isFinite",
-    "String",
-    "Number",
-    "Boolean",
-    "Array",
-    "Object",
-    "Promise",
-    "Error",
-    "Date",
-    "Math",
-    "JSON",
-    "Set",
-    "Map",
-];
-
-/// Identifiers used as calls on a line: `name(` or `.name(`,
-/// excluding TS keywords / control flow / common globals.
-fn ts_call_names(line: &str) -> Vec<String> {
-    let bytes = line.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'$' {
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-            {
-                i += 1;
-            }
-            let word = &line[start..i];
-            let mut j = i;
-            while j < bytes.len() && bytes[j] == b' ' {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'(' && !NOT_CALLS.contains(&word) {
-                out.push(word.to_string());
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
+/// Precomputed byte offsets of the start of each 1-based line in a source file.
+struct LineIndex {
+    starts: Vec<u32>,
 }
 
-/// The identifier following the first occurrence of `kw` as a
-/// whole word on the line.
-fn ident_after_kw(line: &str, kw: &str) -> Option<String> {
-    let words: Vec<&str> = line
-        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-        .filter(|w| !w.is_empty())
-        .collect();
-    for (i, w) in words.iter().enumerate() {
-        if *w == kw {
-            return words.get(i + 1).map(|s| s.to_string());
+impl LineIndex {
+    fn new(source: &str) -> Self {
+        let mut starts = Vec::with_capacity(source.len() / 32 + 1);
+        starts.push(0);
+        for (i, b) in source.bytes().enumerate() {
+            if b == b'\n' {
+                starts.push((i + 1) as u32);
+            }
         }
+        Self { starts }
+    }
+
+    /// 1-based line number containing byte offset `offset`.
+    fn line_at(&self, offset: u32) -> u32 {
+        match self.starts.binary_search(&offset) {
+            Ok(idx) => (idx + 1) as u32,
+            Err(idx) => idx.max(1) as u32,
+        }
+    }
+}
+
+fn unwrap_expr<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+    loop {
+        match expr {
+            Expression::ParenthesizedExpression(p) => expr = &p.expression,
+            Expression::TSAsExpression(t) => expr = &t.expression,
+            Expression::TSSatisfiesExpression(t) => expr = &t.expression,
+            Expression::TSTypeAssertion(t) => expr = &t.expression,
+            Expression::TSNonNullExpression(t) => expr = &t.expression,
+            Expression::TSInstantiationExpression(t) => expr = &t.expression,
+            _ => return expr,
+        }
+    }
+}
+
+fn callee_name(expr: &Expression<'_>) -> Option<String> {
+    match unwrap_expr(expr) {
+        Expression::Identifier(id) => Some(id.name.to_string()),
+        Expression::StaticMemberExpression(m) => Some(m.property.name.to_string()),
+        Expression::PrivateFieldExpression(m) => Some(m.field.name.to_string()),
+        Expression::ChainExpression(c) => match &c.expression {
+            oxc_ast::ast::ChainElement::CallExpression(call) => callee_name(&call.callee),
+            oxc_ast::ast::ChainElement::StaticMemberExpression(m) => {
+                Some(m.property.name.to_string())
+            }
+            oxc_ast::ast::ChainElement::PrivateFieldExpression(m) => Some(m.field.name.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn ts_type_name_leaf(name: &TSTypeName<'_>) -> Option<String> {
+    match name {
+        TSTypeName::IdentifierReference(id) => Some(id.name.to_string()),
+        TSTypeName::QualifiedName(q) => Some(q.right.name.to_string()),
+        TSTypeName::ThisExpression(_) => None,
+    }
+}
+
+fn bounded_slice(source: &str, span: Span) -> &str {
+    let start = (span.start as usize).min(source.len());
+    let mut end = (span.end as usize)
+        .min(source.len())
+        .min(start.saturating_add(MAX_NODE_SLICE_BYTES));
+    while end > start && !source.is_char_boundary(end) {
+        end -= 1;
+    }
+    if start >= end {
+        ""
+    } else {
+        &source[start..end]
+    }
+}
+
+fn ident_after_kw_fallback(line: &str, kw: &str) -> Option<String> {
+    let mut prev_ok = true;
+    let bytes = line.as_bytes();
+    let kbytes = kw.as_bytes();
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        let is_id = b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+        if prev_ok && bytes[i..].starts_with(kbytes) {
+            let after = i + kbytes.len();
+            if after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                let rest = line[after..].trim_start();
+                let ident: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+                    .collect();
+                if !ident.is_empty()
+                    && ident
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
+                {
+                    return Some(ident);
+                }
+            }
+        }
+        prev_ok = !is_id;
     }
     None
 }
 
-/// Parse an `import` line into imported binding names.
-/// Handles `import { a, b as c } from` (the graph name is the
-/// ORIGINAL `a` — the node in the exporting file) and
-/// `import name from`; namespace and side-effect imports yield
-/// no bindings.
-fn import_bindings(trimmed: &str) -> Vec<String> {
-    let rest = trimmed.strip_prefix("import ").unwrap_or("").trim();
-    if rest.starts_with('{') {
-        let inner = rest.trim_start_matches('{');
-        let inner = inner.split('}').next().unwrap_or("");
-        return inner
-            .split(',')
-            .map(|part| {
-                let p = part.trim();
-                p.split(" as ").next().unwrap_or(p).trim().to_string()
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-    }
-    if rest.starts_with('*') || rest.starts_with('"') || rest.starts_with('\'') {
-        return Vec::new();
-    }
-    let name: String = rest
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
-        .collect();
-    if name.is_empty() {
-        Vec::new()
-    } else {
-        vec![name]
+/// Lightweight fallback invoked ONLY when `oxc_parser` reports `panicked == true`
+/// on a file with unrecoverable syntax errors (e.g. a file currently being edited).
+fn recover_declarations_on_panicked_file(
+    rel: &str,
+    source: &str,
+    raw: &mut BTreeMap<NodeKey, RawNode>,
+) {
+    for (idx, line) in source.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+            continue;
+        }
+        let decl = ident_after_kw_fallback(trimmed, "function")
+            .map(|name| (NodeKind::Function, name))
+            .or_else(|| {
+                ident_after_kw_fallback(trimmed, "class")
+                    .or_else(|| ident_after_kw_fallback(trimmed, "interface"))
+                    .or_else(|| ident_after_kw_fallback(trimmed, "enum"))
+                    .map(|name| (NodeKind::Type, name))
+            });
+        if let Some((kind, name)) = decl {
+            let key = (rel.to_string(), kind, name.clone());
+            let entry = raw.entry(key).or_insert_with(|| RawNode {
+                tokens: Vec::new(),
+                line: 0,
+            });
+            if entry.line == 0 {
+                entry.line = (idx + 1) as u32;
+            }
+            entry.tokens.extend(tokenize(&name));
+        }
     }
 }
 
-/// Ingest a directory tree of TypeScript sources into a
-/// [`CodeGraph`]. See the module docs for the extraction
-/// contract and its honesty label.
+struct TsFileVisitor<'s, 'g> {
+    rel: &'s str,
+    source: &'s str,
+    lines: LineIndex,
+    file_key: NodeKey,
+    /// Map from `attached_to` token byte offset -> leading comment slices.
+    leading_comments: HashMap<u32, Vec<&'s str>>,
+    /// Byte offset of the enclosing `export ...` / `const ...` statement so
+    /// leading JSDoc comments attached to `export` still flow to the inner node.
+    outer_stmt_start: Option<u32>,
+    /// Active enclosing function stack (innermost last).
+    fn_stack: Vec<NodeKey>,
+    raw: &'g mut BTreeMap<NodeKey, RawNode>,
+    pending_calls: &'g mut Vec<(NodeKey, String)>,
+    pending_imports: &'g mut Vec<(NodeKey, String)>,
+    pending_extends: &'g mut Vec<(NodeKey, String)>,
+    pending_news: &'g mut Vec<(NodeKey, String)>,
+}
+
+impl<'s, 'g> TsFileVisitor<'s, 'g> {
+    fn register_node(&mut self, key: NodeKey, decl_offset: u32, body_span: Span) {
+        let line_no = self.lines.line_at(decl_offset);
+        let entry = self.raw.entry(key.clone()).or_insert_with(|| RawNode {
+            tokens: Vec::new(),
+            line: 0,
+        });
+        if entry.line == 0 {
+            entry.line = line_no;
+        }
+        entry.tokens.extend(tokenize(&key.2));
+
+        // Attach leading comments bound either to this declaration directly or
+        // to its enclosing `export` / `const` statement.
+        for off in [
+            Some(decl_offset),
+            Some(body_span.start),
+            self.outer_stmt_start,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(comments) = self.leading_comments.remove(&off) {
+                for c in comments {
+                    entry.tokens.extend(tokenize(c));
+                }
+            }
+        }
+
+        let snippet = bounded_slice(self.source, body_span);
+        if !snippet.is_empty() {
+            entry.tokens.extend(tokenize(snippet));
+        }
+    }
+
+    fn current_caller(&self) -> Option<NodeKey> {
+        self.fn_stack.last().cloned()
+    }
+}
+
+impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        let prev = self.outer_stmt_start;
+        self.outer_stmt_start = Some(it.span().start);
+        walk::walk_statement(self, it);
+        self.outer_stmt_start = prev;
+    }
+
+    fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
+        let prev = self.outer_stmt_start;
+        self.outer_stmt_start = Some(it.span.start);
+        walk::walk_export_named_declaration(self, it);
+        self.outer_stmt_start = prev;
+    }
+
+    fn visit_export_default_declaration(&mut self, it: &ExportDefaultDeclaration<'a>) {
+        let prev = self.outer_stmt_start;
+        self.outer_stmt_start = Some(it.span.start);
+        // Handle `export default function() {}` / `export default () => {}`
+        // only when it has an explicit identifier; named declarations are
+        // picked up by `visit_function` / `visit_class` below.
+        if let ExportDefaultDeclarationKind::FunctionDeclaration(f) = &it.declaration {
+            if f.id.is_none() {
+                let key = (
+                    self.rel.to_string(),
+                    NodeKind::Function,
+                    "default".to_string(),
+                );
+                self.register_node(key.clone(), f.span.start, f.span);
+                self.fn_stack.push(key);
+                walk::walk_function(self, f, oxc_syntax::scope::ScopeFlags::empty());
+                self.fn_stack.pop();
+                self.outer_stmt_start = prev;
+                return;
+            }
+        }
+        walk::walk_export_default_declaration(self, it);
+        self.outer_stmt_start = prev;
+    }
+
+    fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
+        if let Some(specifiers) = &it.specifiers {
+            for spec in specifiers {
+                let name = match spec {
+                    ImportDeclarationSpecifier::ImportSpecifier(s) => s.imported.name().to_string(),
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                        s.local.name.to_string()
+                    }
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                        s.local.name.to_string()
+                    }
+                };
+                if !name.is_empty() {
+                    self.pending_imports.push((self.file_key.clone(), name));
+                }
+            }
+        }
+    }
+
+    fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
+        for spec in &it.specifiers {
+            let name = spec.local.name().to_string();
+            if !name.is_empty() {
+                self.pending_imports.push((self.file_key.clone(), name));
+            }
+        }
+    }
+
+    fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+        let prev = self.outer_stmt_start;
+        if prev.is_none() {
+            self.outer_stmt_start = Some(it.span.start);
+        }
+        walk::walk_variable_declaration(self, it);
+        self.outer_stmt_start = prev;
+    }
+
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if let BindingPattern::BindingIdentifier(ident) = &it.id {
+            if let Some(init) = &it.init {
+                let unwrapped = unwrap_expr(init);
+                match unwrapped {
+                    Expression::ArrowFunctionExpression(_) => {
+                        let key = (
+                            self.rel.to_string(),
+                            NodeKind::Function,
+                            ident.name.to_string(),
+                        );
+                        self.register_node(key.clone(), ident.span.start, it.span);
+                        self.fn_stack.push(key);
+                        walk::walk_expression(self, init);
+                        self.fn_stack.pop();
+                        return;
+                    }
+                    Expression::FunctionExpression(f) => {
+                        let key = (
+                            self.rel.to_string(),
+                            NodeKind::Function,
+                            ident.name.to_string(),
+                        );
+                        self.register_node(key.clone(), ident.span.start, it.span);
+                        self.fn_stack.push(key);
+                        // Walk body directly so an anonymous `function()` doesn't
+                        // duplicate or shadow `ident`.
+                        if let Some(body) = &f.body {
+                            walk::walk_function_body(self, body);
+                        }
+                        self.fn_stack.pop();
+                        return;
+                    }
+                    Expression::ClassExpression(c) if c.id.is_none() => {
+                        let key = (self.rel.to_string(), NodeKind::Type, ident.name.to_string());
+                        self.register_node(key.clone(), ident.span.start, it.span);
+                        if let Some(heritage) = &c.heritage {
+                            if let Some(parent) = callee_name(&heritage.expression) {
+                                self.pending_extends.push((key.clone(), parent));
+                            }
+                        }
+                        for imp in &c.implements {
+                            if let Some(parent) = ts_type_name_leaf(&imp.expression) {
+                                self.pending_extends.push((key.clone(), parent));
+                            }
+                        }
+                        walk::walk_class_body(self, &c.body);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        walk::walk_variable_declarator(self, it);
+    }
+
+    fn visit_function(&mut self, it: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+        if let Some(ident) = &it.id {
+            let key = (
+                self.rel.to_string(),
+                NodeKind::Function,
+                ident.name.to_string(),
+            );
+            self.register_node(key.clone(), ident.span.start, it.span);
+            self.fn_stack.push(key);
+            walk::walk_function(self, it, flags);
+            self.fn_stack.pop();
+        } else {
+            walk::walk_function(self, it, flags);
+        }
+    }
+
+    fn visit_class(&mut self, it: &Class<'a>) {
+        if let Some(ident) = &it.id {
+            let key = (self.rel.to_string(), NodeKind::Type, ident.name.to_string());
+            self.register_node(key.clone(), ident.span.start, it.span);
+            if let Some(heritage) = &it.heritage {
+                if let Some(parent) = callee_name(&heritage.expression) {
+                    self.pending_extends.push((key.clone(), parent));
+                }
+            }
+            for imp in &it.implements {
+                if let Some(parent) = ts_type_name_leaf(&imp.expression) {
+                    self.pending_extends.push((key.clone(), parent));
+                }
+            }
+        }
+        walk::walk_class(self, it);
+    }
+
+    fn visit_method_definition(&mut self, it: &MethodDefinition<'a>) {
+        let name = it
+            .key
+            .static_name()
+            .and_then(|n| n.as_str().map(str::to_string));
+        if let Some(name) = name.filter(|n| !n.is_empty() && n != "constructor") {
+            let key = (self.rel.to_string(), NodeKind::Function, name);
+            self.register_node(key.clone(), it.key.span().start, it.span);
+            self.fn_stack.push(key);
+            if let Some(body) = &it.value.body {
+                walk::walk_function_body(self, body);
+            }
+            self.fn_stack.pop();
+            return;
+        }
+        walk::walk_method_definition(self, it);
+    }
+
+    fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
+        if let Some(val) = &it.value {
+            if matches!(
+                unwrap_expr(val),
+                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+            ) {
+                if let Some(name) = it
+                    .key
+                    .static_name()
+                    .and_then(|n| n.as_str().map(str::to_string))
+                {
+                    if !name.is_empty() {
+                        let key = (self.rel.to_string(), NodeKind::Function, name);
+                        self.register_node(key.clone(), it.key.span().start, it.span);
+                        self.fn_stack.push(key);
+                        walk::walk_expression(self, val);
+                        self.fn_stack.pop();
+                        return;
+                    }
+                }
+            }
+        }
+        walk::walk_property_definition(self, it);
+    }
+
+    fn visit_ts_interface_declaration(&mut self, it: &TSInterfaceDeclaration<'a>) {
+        let key = (self.rel.to_string(), NodeKind::Type, it.id.name.to_string());
+        self.register_node(key.clone(), it.id.span.start, it.span);
+        for ext in &it.extends {
+            if let Some(parent) = ts_type_name_leaf(&ext.type_name) {
+                self.pending_extends.push((key.clone(), parent));
+            }
+        }
+    }
+
+    fn visit_ts_type_alias_declaration(&mut self, it: &TSTypeAliasDeclaration<'a>) {
+        let key = (self.rel.to_string(), NodeKind::Type, it.id.name.to_string());
+        self.register_node(key, it.id.span.start, it.span);
+    }
+
+    fn visit_ts_enum_declaration(&mut self, it: &TSEnumDeclaration<'a>) {
+        let key = (self.rel.to_string(), NodeKind::Type, it.id.name.to_string());
+        self.register_node(key, it.id.span.start, it.span);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let Some(caller) = self.current_caller() {
+            if let Some(callee) = callee_name(&it.callee) {
+                self.pending_calls.push((caller, callee));
+            }
+        }
+        walk::walk_call_expression(self, it);
+    }
+
+    fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
+        if let Some(caller) = self.current_caller() {
+            if let Some(class_name) = callee_name(&it.callee) {
+                self.pending_news.push((caller, class_name));
+            }
+        }
+        walk::walk_new_expression(self, it);
+    }
+
+    fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
+        if let Some(caller) = self.current_caller() {
+            // Only component references (`<UserCard />`, `<Ui.Modal />`),
+            // never intrinsic HTML elements (`<div>`, `<span>`).
+            let comp = match &it.name {
+                JSXElementName::IdentifierReference(id) => Some(id.name.to_string()),
+                JSXElementName::MemberExpression(m) => Some(m.property.name.to_string()),
+                _ => None,
+            };
+            if let Some(name) = comp {
+                self.pending_calls.push((caller, name));
+            }
+        }
+        walk::walk_jsx_opening_element(self, it);
+    }
+
+    fn visit_declaration(&mut self, it: &Declaration<'a>) {
+        // Keep `outer_stmt_start` if already set by an enclosing `export`,
+        // otherwise bind to this declaration's start.
+        let prev = self.outer_stmt_start;
+        if prev.is_none() {
+            self.outer_stmt_start = Some(it.span().start);
+        }
+        walk::walk_declaration(self, it);
+        self.outer_stmt_start = prev;
+    }
+}
+
+/// Ingest a directory tree of TypeScript / JavaScript sources into a
+/// [`CodeGraph`] using the pure-Rust `oxc_parser` AST frontend.
+///
+/// The graph shares the exact same table layout, dictionary codes,
+/// embeddings, and report/BFS/vector pipeline as the Rust frontend —
+/// only the declaration/call/import extractor differs.
 pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
     let files = collect_ts_files(root)?;
     let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
     let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
     let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
-    // (src type key, parent NAME) — resolved to keys below,
-    // among type nodes, same-file first then lowest key order.
     let mut pending_extends: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_news: Vec<(NodeKey, String)> = Vec::new();
 
-    let ensure = |raw: &mut BTreeMap<NodeKey, RawNode>, key: NodeKey| {
-        raw.entry(key).or_insert_with(|| RawNode {
-            tokens: Vec::new(),
-            line: 0,
-        });
-    };
+    // Reuse a single bump allocator across all files in the directory.
+    let mut allocator = Allocator::default();
 
     for file in &files {
         let rel = file
@@ -203,167 +584,100 @@ pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
-        let text = std::fs::read_to_string(file)?;
+        let bytes = std::fs::read(file)?;
+        let Ok(source) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+
         let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
-        ensure(&mut raw, file_key.clone());
+        let file_entry = raw.entry(file_key.clone()).or_insert_with(|| RawNode {
+            tokens: Vec::new(),
+            line: 0,
+        });
+        file_entry.tokens.extend(tokenize(&rel));
 
-        let mut depth: i64 = 0;
-        let mut stack: Vec<(NodeKey, i64)> = Vec::new();
-        let mut pending_doc: Vec<String> = Vec::new();
-        let mut in_block_comment = false;
+        let source_type = SourceType::from_path(file).unwrap_or_else(|_| SourceType::ts());
+        let parsed = Parser::new(&allocator, source, source_type).parse();
 
-        for (line_idx, line) in text.lines().enumerate() {
-            let line_no = (line_idx + 1) as u32;
-            let trimmed = line.trim();
-            // --- comments: `//` lines and `/* ... */` blocks
-            // feed the NEXT declared node's tokens (the TS
-            // analogue of the Rust path's `///` handling).
-            if in_block_comment {
-                if let Some(end) = trimmed.find("*/") {
-                    pending_doc.extend(tokenize(&trimmed[..end]));
-                    in_block_comment = false;
-                } else {
-                    pending_doc.extend(tokenize(trimmed));
-                }
-                continue;
-            }
-            if let Some(rest) = trimmed.strip_prefix("/*") {
-                if let Some(end) = rest.find("*/") {
-                    pending_doc.extend(tokenize(&rest[..end]));
-                } else {
-                    pending_doc.extend(tokenize(rest));
-                    in_block_comment = true;
-                }
-                continue;
-            }
-            if let Some(doc) = trimmed.strip_prefix("//") {
-                pending_doc.extend(tokenize(doc));
-                continue;
-            }
+        if parsed.program.body.is_empty() && !parsed.diagnostics.is_empty() {
+            // Unrecoverable syntax error (e.g. a file mid-edit): keep top-level
+            // declarations alive via a lightweight line fallback so one broken
+            // line never erases valid symbols in the same file.
+            recover_declarations_on_panicked_file(&rel, source, &mut raw);
+            drop(parsed);
+            allocator.reset();
+            continue;
+        }
 
-            let opens = line.matches('{').count() as i64;
-            let closes = line.matches('}').count() as i64;
-
-            // --- imports
-            if trimmed.starts_with("import ") {
-                for name in import_bindings(trimmed) {
-                    pending_imports.push((file_key.clone(), name));
+        // Index leading comments by the token byte offset they attach to.
+        let mut leading_comments: HashMap<u32, Vec<&str>> = HashMap::new();
+        for c in &parsed.program.comments {
+            if c.is_leading() {
+                let text = bounded_slice(source, c.content_span());
+                if !text.is_empty() {
+                    leading_comments
+                        .entry(c.attached_to)
+                        .or_default()
+                        .push(text);
                 }
             }
+        }
 
-            // --- declarations
-            let mut declared: Option<NodeKey> = None;
-            if let Some(name) = ident_after_kw(trimmed, "function") {
-                declared = Some((rel.clone(), NodeKind::Function, name));
-            } else if let Some(name) = ident_after_kw(trimmed, "class") {
-                declared = Some((rel.clone(), NodeKind::Type, name));
-            } else if let Some(name) = ident_after_kw(trimmed, "interface") {
-                declared = Some((rel.clone(), NodeKind::Type, name));
-            } else if let Some(name) = ident_after_kw(trimmed, "enum") {
-                declared = Some((rel.clone(), NodeKind::Type, name));
-            } else if (trimmed.starts_with("type ") || trimmed.contains(" type "))
-                && trimmed.contains('=')
-            {
-                if let Some(name) = ident_after_kw(trimmed, "type") {
-                    declared = Some((rel.clone(), NodeKind::Type, name));
-                }
-            }
-            if declared.is_none()
-                && (trimmed.starts_with("const ")
-                    || trimmed.starts_with("export const ")
-                    || trimmed.starts_with("let ")
-                    || trimmed.starts_with("export let "))
-                && (trimmed.contains("=>") || trimmed.contains("= function"))
-            {
-                // const name = (...) => / const name = function
-                if let Some(eq) = trimmed.find('=') {
-                    let lhs = trimmed[..eq].trim();
-                    let name = lhs.rsplit(|c: char| c.is_whitespace()).next().unwrap_or("");
-                    let name = name.split(':').next().unwrap_or(name).trim();
-                    if !name.is_empty()
-                        && name
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_alphabetic() || c == '_')
-                    {
-                        declared = Some((rel.clone(), NodeKind::Function, name.to_string()));
-                    }
-                }
-            }
+        let mut visitor = TsFileVisitor {
+            rel: &rel,
+            source,
+            lines: LineIndex::new(source),
+            file_key,
+            leading_comments,
+            outer_stmt_start: None,
+            fn_stack: Vec::new(),
+            raw: &mut raw,
+            pending_calls: &mut pending_calls,
+            pending_imports: &mut pending_imports,
+            pending_extends: &mut pending_extends,
+            pending_news: &mut pending_news,
+        };
+        visitor.visit_program(&parsed.program);
 
-            // --- extends / implements on a type line
-            if declared.as_ref().is_some_and(|k| k.1 == NodeKind::Type) {
-                for kw in ["extends", "implements"] {
-                    if let Some(parent) = ident_after_kw(trimmed, kw) {
-                        if let Some(src) = declared.clone() {
-                            pending_extends.push((src, parent));
-                        }
-                    }
-                }
-            }
+        drop(parsed);
+        allocator.reset();
+    }
 
-            if let Some(key) = declared.clone() {
-                ensure(&mut raw, key.clone());
-                if let Some(node) = raw.get_mut(&key) {
-                    if node.line == 0 {
-                        node.line = line_no;
-                    }
-                    node.tokens.append(&mut pending_doc);
-                    node.tokens.extend(tokenize(&key.2));
-                }
-                if opens > closes {
-                    stack.push((key, depth + opens - closes));
-                }
-            } else {
-                pending_doc.clear();
-            }
+    // Index type nodes by name once (O(V)) for fast O(1) lookup of extends/implements/new.
+    let mut types_by_name: HashMap<String, Vec<NodeKey>> = HashMap::new();
+    for key in raw.keys() {
+        if key.1 == NodeKind::Type {
+            types_by_name
+                .entry(key.2.clone())
+                .or_default()
+                .push(key.clone());
+        }
+    }
 
-            // --- calls inside the innermost function context
-            let current_fn = stack
+    let mut extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)> = Vec::new();
+    for (src, parent) in &pending_extends {
+        if let Some(cands) = types_by_name.get(parent) {
+            let dst = cands
                 .iter()
-                .rev()
-                .find(|(k, _)| k.1 == NodeKind::Function)
-                .map(|(k, _)| k.clone());
-            if let Some(caller) = current_fn.clone() {
-                for callee in ts_call_names(trimmed) {
-                    pending_calls.push((caller.clone(), callee));
-                }
-                if let Some(node) = raw.get_mut(&caller) {
-                    node.tokens.extend(tokenize(trimmed));
-                }
-            } else if let Some((top, _)) = stack.last().cloned() {
-                if let Some(node) = raw.get_mut(&top) {
-                    node.tokens.extend(tokenize(trimmed));
-                }
-            }
-
-            depth += opens - closes;
-            while let Some((_, close_depth)) = stack.last() {
-                if depth < *close_depth {
-                    stack.pop();
-                } else {
-                    break;
+                .find(|k| k.0 == src.0)
+                .or_else(|| cands.first());
+            if let Some(dst) = dst {
+                if dst != src {
+                    extra_edges.push((src.clone(), EdgeKind::Inherits, dst.clone()));
                 }
             }
         }
     }
-
-    // Resolve extends/implements: parent among TYPE nodes,
-    // same-file candidate wins, else the lowest key in sorted
-    // order (raw is a BTreeMap — iteration is key order).
-    let mut extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)> = Vec::new();
-    for (src, parent) in &pending_extends {
-        let cands: Vec<&NodeKey> = raw
-            .keys()
-            .filter(|k| k.1 == NodeKind::Type && k.2 == *parent)
-            .collect();
-        let dst = cands
-            .iter()
-            .find(|k| k.0 == src.0)
-            .or_else(|| cands.first());
-        if let Some(dst) = dst {
-            if *dst != src {
-                extra_edges.push((src.clone(), EdgeKind::Inherits, (*dst).clone()));
+    for (caller, class_name) in &pending_news {
+        if let Some(cands) = types_by_name.get(class_name) {
+            let dst = cands
+                .iter()
+                .find(|k| k.0 == caller.0)
+                .or_else(|| cands.first());
+            if let Some(dst) = dst {
+                if dst != caller {
+                    extra_edges.push((caller.clone(), EdgeKind::Uses, dst.clone()));
+                }
             }
         }
     }
@@ -382,13 +696,19 @@ mod tests {
     use crate::{build_report, EdgeKind, NodeKind};
     use std::fs;
 
-    fn write_ts_fixture(tag: &str) -> std::path::PathBuf {
+    fn tmp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "rulite-codegraph-ts-fixture-{}-{tag}",
-            std::process::id()
+            "rulite-codegraph-ts-{}-{tag}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_ts_fixture(tag: &str) -> PathBuf {
+        let dir = tmp_dir(tag);
         fs::write(
             dir.join("a.ts"),
             r#"
@@ -439,6 +759,12 @@ export const runAll = (): string => {
         })
     }
 
+    fn find_node(g: &CodeGraph, kind: NodeKind, name: &str) -> u32 {
+        (0..g.node_count() as u32)
+            .find(|&i| g.kind_of(i) == kind && g.name_of(i) == name)
+            .unwrap_or_else(|| panic!("node ({kind:?}, {name:?}) not found"))
+    }
+
     #[test]
     fn ts_fixture_nodes_and_edges() {
         let dir = write_ts_fixture("basic");
@@ -453,17 +779,21 @@ export const runAll = (): string => {
             "BaseGreeter",
             "Speaker",
             "runAll",
+            "speak",
+            "baseHello",
         ] {
             assert!(names.contains(&want), "missing node {want}: {names:?}");
         }
-        let greeter = (0..g.node_count() as u32)
-            .find(|&i| g.name_of(i) == "Greeter")
-            .unwrap();
+        let greeter = find_node(&g, NodeKind::Type, "Greeter");
         assert_eq!(g.kind_of(greeter), NodeKind::Type);
 
         assert!(
             has_edge(&g, "greetWorld", EdgeKind::Calls, "formatGreeting"),
             "call edge"
+        );
+        assert!(
+            has_edge(&g, "speak", EdgeKind::Calls, "greetWorld"),
+            "class method call edge"
         );
         assert!(
             has_edge(&g, "Greeter", EdgeKind::Inherits, "BaseGreeter"),
@@ -482,12 +812,315 @@ export const runAll = (): string => {
             "arrow fn call edge"
         );
 
-        // The shared assembly gives the graph the full report
-        // machinery: a report builds and is deterministic.
         let r1 = build_report(&g).to_json();
-        let g2 = ingest_ts_dir(&dir).unwrap();
-        let r2 = build_report(&g2).to_json();
-        assert_eq!(r1, r2, "TS ingest must be deterministic");
+        let r2 = build_report(&ingest_ts_dir(&dir).unwrap()).to_json();
+        assert_eq!(r1, r2, "TS ingest report must be deterministic");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ts_multiline_prettier_arrows_wrappers_and_exact_lines() {
+        let dir = tmp_dir("prettier-arrows");
+        fs::write(
+            dir.join("factory.ts"),
+            concat!(
+                "/**\n",                                                                 // 1
+                " * Multi-line JSDoc for token issuer.\n",                               // 2
+                " */\n",                                                                 // 3
+                "export const createGithubInstallationTokenIssuer = (\n",                // 4
+                "  env: Env,\n",                                                         // 5
+                "  existingPrisma?: PrismaClient\n",                                     // 6
+                "): GithubInstallationTokenIssuer => {\n",                               // 7
+                "  return bindIssuer(env, existingPrisma);\n",                           // 8
+                "};\n",                                                                  // 9
+                "\n",                                                                    // 10
+                "export const asyncWorker = async (\n",                                  // 11
+                "  payload: { id: string }\n",                                           // 12
+                "): Promise<void> => {\n",                                               // 13
+                "  await bindIssuer(payload);\n",                                        // 14
+                "};\n",                                                                  // 15
+                "\n",                                                                    // 16
+                "export const exprArrow = (x: number) => bindIssuer(x);\n",              // 17
+                "export const wrappedFn = ((x: number) => bindIssuer(x)) as Handler;\n", // 18
+                "export const satFn = (() => bindIssuer(1)) satisfies Fn;\n",            // 19
+                "export const funcExpr = function (x: number) {\n",                      // 20
+                "  return bindIssuer(x);\n",                                             // 21
+                "};\n",                                                                  // 22
+                "function bindIssuer(..._args: unknown[]) {}\n",                         // 23
+            ),
+        )
+        .unwrap();
+
+        let g = ingest_ts_dir(&dir).unwrap();
+        assert_eq!(
+            g.line_of(find_node(
+                &g,
+                NodeKind::Function,
+                "createGithubInstallationTokenIssuer"
+            )),
+            4
+        );
+        assert_eq!(
+            g.line_of(find_node(&g, NodeKind::Function, "asyncWorker")),
+            11
+        );
+        assert_eq!(
+            g.line_of(find_node(&g, NodeKind::Function, "exprArrow")),
+            17
+        );
+        assert_eq!(
+            g.line_of(find_node(&g, NodeKind::Function, "wrappedFn")),
+            18
+        );
+        assert_eq!(g.line_of(find_node(&g, NodeKind::Function, "satFn")), 19);
+        assert_eq!(g.line_of(find_node(&g, NodeKind::Function, "funcExpr")), 20);
+        assert_eq!(
+            g.line_of(find_node(&g, NodeKind::Function, "bindIssuer")),
+            23
+        );
+
+        for caller in [
+            "createGithubInstallationTokenIssuer",
+            "asyncWorker",
+            "exprArrow",
+            "wrappedFn",
+            "satFn",
+            "funcExpr",
+        ] {
+            assert!(
+                has_edge(&g, caller, EdgeKind::Calls, "bindIssuer"),
+                "expected call edge {caller} -> bindIssuer"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ts_multiline_imports_aliases_reexports_and_types() {
+        let dir = tmp_dir("imports-reexports");
+        fs::write(
+            dir.join("defs.ts"),
+            "export function alpha() {}\nexport function beta() {}\nexport interface Model {}\nexport enum Status { Ok }\nexport type Alias = Model;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("consumer.ts"),
+            concat!(
+                "import {\n",
+                "  alpha,\n",
+                "  beta as renamedBeta,\n",
+                "} from './defs';\n",
+                "import type {\n",
+                "  Model,\n",
+                "  Alias as ModelAlias,\n",
+                "} from './defs';\n",
+                "export { Status } from './defs';\n",
+                "export function useAll() { alpha(); }\n",
+            ),
+        )
+        .unwrap();
+
+        let g = ingest_ts_dir(&dir).unwrap();
+        for imported in ["alpha", "beta", "Model", "Alias", "Status"] {
+            assert!(
+                has_edge(&g, "consumer.ts", EdgeKind::Imports, imported),
+                "expected consumer.ts --Imports--> {imported}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ts_classes_methods_properties_inheritance_and_new_uses() {
+        let dir = tmp_dir("classes-methods");
+        fs::write(
+            dir.join("svc.ts"),
+            concat!(
+                "export interface IBase { ping(): void }\n",
+                "export interface IRepo extends IBase { save(): void }\n",
+                "export interface IClosable { close(): void }\n",
+                "export class BaseRepo {}\n",
+                "export class UserRepo extends BaseRepo implements IRepo, IClosable {\n",
+                "  constructor() { super(); }\n",
+                "  async save() { helper(); }\n",
+                "  close() { helper(); }\n",
+                "  onReset = () => { helper(); };\n",
+                "}\n",
+                "export function factory() { return new UserRepo(); }\n",
+                "function helper() {}\n",
+            ),
+        )
+        .unwrap();
+
+        let g = ingest_ts_dir(&dir).unwrap();
+        assert!(has_edge(&g, "IRepo", EdgeKind::Inherits, "IBase"));
+        assert!(has_edge(&g, "UserRepo", EdgeKind::Inherits, "BaseRepo"));
+        assert!(has_edge(&g, "UserRepo", EdgeKind::Inherits, "IRepo"));
+        assert!(has_edge(&g, "UserRepo", EdgeKind::Inherits, "IClosable"));
+        assert!(has_edge(&g, "save", EdgeKind::Calls, "helper"));
+        assert!(has_edge(&g, "close", EdgeKind::Calls, "helper"));
+        assert!(has_edge(&g, "onReset", EdgeKind::Calls, "helper"));
+        assert!(has_edge(&g, "factory", EdgeKind::Uses, "UserRepo"));
+        assert!(
+            !(0..g.node_count() as u32).any(|i| g.name_of(i) == "constructor"),
+            "constructor should not pollute function namespace"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ts_strings_templates_regex_comments_produce_zero_false_positives() {
+        let dir = tmp_dir("no-false-positives");
+        fs::write(
+            dir.join("tricky.ts"),
+            concat!(
+                "/*\n",
+                " * export function ghostBlockComment() { realTarget(); }\n",
+                " * export class GhostClass {}\n",
+                " */\n",
+                "// export function ghostLineComment() {}\n",
+                "export function realCaller() {\n",
+                "  const s1 = \"export function ghostString() { fakeCall(); } {{{{\";\n",
+                "  const s2 = `export class GhostTemplate { ${realTarget()} }`;\n",
+                "  const re = /\\{function ghostRegex\\(/g;\n",
+                "  return s1 + s2 + re.source;\n",
+                "}\n",
+                "export function realTarget() { return 'ok'; }\n",
+                "export function fakeCall() { return 'nope'; }\n",
+            ),
+        )
+        .unwrap();
+
+        let g = ingest_ts_dir(&dir).unwrap();
+        let names: Vec<&str> = (0..g.node_count() as u32).map(|i| g.name_of(i)).collect();
+        for ghost in [
+            "ghostBlockComment",
+            "GhostClass",
+            "ghostLineComment",
+            "ghostString",
+            "GhostTemplate",
+            "ghostRegex",
+        ] {
+            assert!(
+                !names.contains(&ghost),
+                "false-positive ghost node: {ghost}"
+            );
+        }
+        assert!(
+            has_edge(&g, "realCaller", EdgeKind::Calls, "realTarget"),
+            "template interpolation call must be captured"
+        );
+        assert!(
+            !has_edge(&g, "realCaller", EdgeKind::Calls, "fakeCall"),
+            "string literal call must NOT produce a call edge"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ts_tsx_jsx_components_and_generic_ts_arrows() {
+        let dir = tmp_dir("tsx-generics");
+        fs::write(
+            dir.join("Card.tsx"),
+            concat!(
+                "export const Badge = () => <span>ok</span>;\n",
+                "export const UserCard = () => (\n",
+                "  <div onClick={() => handleSelect()}>\n",
+                "    <Badge />\n",
+                "  </div>\n",
+                ");\n",
+                "function handleSelect() {}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("generics.ts"),
+            concat!(
+                "export const identity = <T,>(\n",
+                "  value: T,\n",
+                "): T => {\n",
+                "  return trace(value);\n",
+                "};\n",
+                "function trace<T>(v: T): T { return v; }\n",
+            ),
+        )
+        .unwrap();
+
+        let g = ingest_ts_dir(&dir).unwrap();
+        assert!(
+            has_edge(&g, "UserCard", EdgeKind::Calls, "Badge"),
+            "JSX component reference must create call edge"
+        );
+        assert!(
+            has_edge(&g, "UserCard", EdgeKind::Calls, "handleSelect"),
+            "JSX callback handler must create call edge"
+        );
+        assert!(
+            has_edge(&g, "identity", EdgeKind::Calls, "trace"),
+            "generic arrow in .ts must parse cleanly without JSX ambiguity"
+        );
+        assert_eq!(g.line_of(find_node(&g, NodeKind::Function, "identity")), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ts_error_recovery_crlf_utf8_empty_and_rul_oracle() {
+        let dir = tmp_dir("resilience");
+        fs::write(dir.join("empty.ts"), "").unwrap();
+        fs::write(
+            dir.join("comments_only.ts"),
+            "// only comment\n/* block */\n",
+        )
+        .unwrap();
+        // CRLF + Vietnamese & emoji UTF-8 multi-byte characters before declaration on line 3.
+        fs::write(
+            dir.join("utf8_crlf.ts"),
+            "// Xin chào 🚀 kiểm thử tiếng Việt\r\nconst banner = '🔥🎉';\r\nexport function greetUtf8() { return banner; }\r\n",
+        )
+        .unwrap();
+        // Recoverable syntax error — valid declarations before & after survive.
+        fs::write(
+            dir.join("recoverable.ts"),
+            "export function beforeError() { return 1; }\nexport const broken = ;\nexport function afterError() { return 2; }\n",
+        )
+        .unwrap();
+        // Unrecoverable fatal syntax error — must not panic or abort directory ingest.
+        fs::write(
+            dir.join("fatal.ts"),
+            "export function brokenSyntax( { {{{ @@@\n",
+        )
+        .unwrap();
+        // Invalid UTF-8 bytes in a stray .js file — skipped cleanly.
+        fs::write(dir.join("binary.js"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+
+        let g = ingest_ts_dir(&dir).unwrap();
+        assert_eq!(g.line_of(find_node(&g, NodeKind::Function, "greetUtf8")), 3);
+        assert_eq!(
+            g.line_of(find_node(&g, NodeKind::Function, "beforeError")),
+            1
+        );
+        assert_eq!(
+            g.line_of(find_node(&g, NodeKind::Function, "afterError")),
+            3
+        );
+        assert_eq!(g.line_of(find_node(&g, NodeKind::File, "fatal.ts")), 0);
+
+        // Store roundtrip structural equality + Rul ARCADE exact-equality oracle.
+        let store_dir = tmp_dir("resilience-store");
+        let store = rulite_store::Store::open(&store_dir).unwrap();
+        crate::store_bridge::save_graph(&store, &g).unwrap();
+        let loaded = crate::store_bridge::load_graph(&store)
+            .unwrap()
+            .expect("saved TS graph");
+        assert_eq!(loaded, g);
+
+        let mut host = crate::rul_host::RulHost::new();
+        assert_eq!(
+            crate::rul_host::build_report_rul_fast(&mut host, &g).unwrap(),
+            build_report(&g)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store_dir);
     }
 }
