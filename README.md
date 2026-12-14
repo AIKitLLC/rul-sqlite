@@ -9,7 +9,7 @@
 
 A minimal, columnar, SQLite-*inspired* query engine built **on top of the real
 [rul](https://github.com/AIKitLLC/rul) binary language** (AI Kit LLC fork of
-`rul-lang/rul`, pinned at commit `1044517d6845f1a883b106a10eddc1c6a20af27e`),
+`rul-lang/rul`, pinned at commit `cc855792e525d476e7b9e1d70a782c21ff3a1f9d`),
 honestly benchmarked against **real SQLite** on the same dataset, same machine,
 same process.
 

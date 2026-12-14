@@ -28,7 +28,7 @@ and run frames against that snapshot.
 | PK sorted-array index, zone maps, bloom filters, FTS, exact NearestK | `crates/index` (`rulite-index`) | ours |
 | Glue kernels: group-by, hash join, filter aggregates, sketches | `crates/kernels` (`rulite-kernels`) | ours |
 | rul program build/verify/execute wrappers, plan cache | `crates/rul-adapter` (`rulite-rul`) — the only native crate that depends on rul | rul (via adapter) |
-| `.rl` program representation, verifier, Tier-2 fused kernels | the pinned rul fork (`AIKitLLC/rul @ 1044517`) | rul |
+| `.rl` program representation, verifier, Tier-2 fused kernels | the pinned rul fork (`AIKitLLC/rul @ cc85579`) | rul |
 | Engine facade tying the above together | `crates/engine` (`rulite-engine`) | ours |
 | Epoch store: manifest, atomic commits, maintained aggregates | `crates/store` (`rulite-store`) | ours |
 | SQL subset frontend (compiles down to frames) | `crates/sql` (`rulite-sql`) | ours |

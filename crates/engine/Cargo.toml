@@ -5,6 +5,10 @@ edition = "2021"
 description = "rul-sqlite thin facade: composes frames/columns/index/kernels/rul-adapter into the query API the harness and agents call."
 license = "MIT OR Apache-2.0"
 
+[features]
+default = []
+verify-once-prototype = ["rulite-rul/verify-once-prototype"]
+
 [dependencies]
 rulite-frames = { path = "../frames" }
 rulite-columns = { path = "../columns" }

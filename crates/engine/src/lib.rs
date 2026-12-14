@@ -41,6 +41,8 @@ pub use rulite_kernels::{
 };
 pub use rulite_kernels::{categories_u8, group_by_parallel, group_by_single_pass};
 pub use rulite_kernels::{cmp_eq, cmp_ge, cmp_gt, cmp_le, cmp_lt, select_indices, PredSpec};
+#[cfg(feature = "verify-once-prototype")]
+pub use rulite_rul::VerifiedHandle;
 pub use rulite_rul::{
     assemble_rul, build_program, build_zone_map, check_cap_none, frame_hash, mc_allowed,
     program_context, program_size_bytes, program_to_rls, run_assembled, run_scalar,

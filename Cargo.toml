@@ -7,7 +7,7 @@ members = ["crates/*"]
 exclude = ["wasm", "wasm-spike", "upstream-rul"]
 
 [workspace.dependencies]
-rul = { git = "https://github.com/AIKitLLC/rul", rev = "1044517d6845f1a883b106a10eddc1c6a20af27e" }
+rul = { git = "https://github.com/AIKitLLC/rul", rev = "cc855792e525d476e7b9e1d70a782c21ff3a1f9d" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 [profile.release]

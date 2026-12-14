@@ -5,6 +5,10 @@ edition = "2021"
 description = "rul-sqlite benchmark harness binaries (rul-sqlite, parallel_bench). The ONLY crate that depends on rusqlite/SQLite."
 license = "MIT OR Apache-2.0"
 
+[features]
+default = []
+verify-once-prototype = ["rulite-engine/verify-once-prototype"]
+
 [dependencies]
 rulite-columns = { path = "../columns" }
 rulite-engine = { path = "../engine" }
