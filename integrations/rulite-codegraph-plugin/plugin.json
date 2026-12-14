@@ -1,0 +1,17 @@
+{
+  "name": "rulite-codegraph",
+  "displayName": "Rulite Codegraph Sidecar",
+  "description": "Persistent rul-sqlite (rulite-mcp) sidecar for sub-second TypeScript/Rust/JVM codegraph ingestion, ARCADE architecture & PR delta reports, semantic+BFS blast radius, and 3-way hybrid doc search.",
+  "version": "0.1.0",
+  "author": {
+    "name": "AI Kit LLC",
+    "url": "https://github.com/AIKitLLC/rul-sqlite"
+  },
+  "homepage": "https://aikitllc.github.io/rul-sqlite/",
+  "repository": "https://github.com/AIKitLLC/rul-sqlite",
+  "suggestedPrompts": [
+    "Ingest src/ into rulite-codegraph and summarize ARCADE coupling, SCC cycles, and top high-fan hubs",
+    "Compute the 2-hop blast radius before editing a core service and list affected module HARD-RULES",
+    "Run a 3-way hybrid search across CLAUDE.md, .claude/rules, and module HARD-RULES.md"
+  ]
+}
