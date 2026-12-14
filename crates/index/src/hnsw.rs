@@ -185,11 +185,9 @@ fn l2_sq_f32_unrolled4(a: &[f32], b: &[f32]) -> f32 {
     let mut s1 = 0.0f32;
     let mut s2 = 0.0f32;
     let mut s3 = 0.0f32;
-    let chunks_a = a.chunks_exact(4);
-    let chunks_b = b.chunks_exact(4);
-    let rem_a = chunks_a.remainder();
-    let rem_b = chunks_b.remainder();
-    for (ca, cb) in chunks_a.zip(chunks_b) {
+    let (chunks_a, rem_a) = a.as_chunks::<4>();
+    let (chunks_b, rem_b) = b.as_chunks::<4>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
         let d0 = ca[0] - cb[0];
         let d1 = ca[1] - cb[1];
         let d2 = ca[2] - cb[2];
@@ -214,11 +212,9 @@ fn dot_f32_unrolled4(a: &[f32], b: &[f32]) -> f32 {
     let mut s1 = 0.0f32;
     let mut s2 = 0.0f32;
     let mut s3 = 0.0f32;
-    let chunks_a = a.chunks_exact(4);
-    let chunks_b = b.chunks_exact(4);
-    let rem_a = chunks_a.remainder();
-    let rem_b = chunks_b.remainder();
-    for (ca, cb) in chunks_a.zip(chunks_b) {
+    let (chunks_a, rem_a) = a.as_chunks::<4>();
+    let (chunks_b, rem_b) = b.as_chunks::<4>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
         s0 += ca[0] * cb[0];
         s1 += ca[1] * cb[1];
         s2 += ca[2] * cb[2];
@@ -402,6 +398,8 @@ impl HnswIndex {
 
     /// HNSW Algorithm 4 (`SELECT-NEIGHBORS-HEURISTIC`, `keepPrunedConnections = true`).
     /// `candidates` must be sorted ascending by `(dist, row)`.
+    // Scratch buffers are passed individually so callers can swap the output buffer.
+    #[allow(clippy::too_many_arguments)]
     fn select_neighbors_heuristic(
         &self,
         col: &VectorColumn,
@@ -453,6 +451,8 @@ impl HnswIndex {
     }
 
     /// Beam search during construction using reusable `BuildScratch` (`VisitedEpoch`).
+    // Query/entry/ef/layer are distinct scalars at a single call site; grouping adds no clarity.
+    #[allow(clippy::too_many_arguments)]
     fn search_layer_build(
         &self,
         col: &VectorColumn,
