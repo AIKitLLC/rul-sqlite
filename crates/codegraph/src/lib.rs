@@ -53,7 +53,7 @@
 //! kNN + BFS written from the definitions, sharing no code with
 //! the production path).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use rulite_columns::{Dictionary, VectorColumn, VectorError};
@@ -218,9 +218,10 @@ impl CodeGraph {
     }
 
     pub fn count_kind(&self, kind: NodeKind) -> usize {
-        (0..self.nodes.len() as u32)
-            .filter(|&n| self.kind_of(n) == kind)
-            .count()
+        let Some(target) = self.kind_dict.code(kind.as_str()) else {
+            return 0;
+        };
+        self.nodes.iter().filter(|n| n.kind == target).count()
     }
 
     // -----------------------------------------------------------------------
@@ -252,8 +253,24 @@ impl CodeGraph {
         metric: VectorMetric,
     ) -> Result<Vec<Neighbor>, VectorError> {
         let filter = kind_filter.map(|kinds| {
-            (0..self.nodes.len() as u32)
-                .filter(|&n| kinds.contains(&self.kind_of(n)))
+            let mut mask = 0u32;
+            for k in kinds {
+                if let Some(code) = self.kind_dict.code(k.as_str()) {
+                    if code < 32 {
+                        mask |= 1u32 << code;
+                    }
+                }
+            }
+            self.nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| {
+                    if n.kind < 32 && (mask & (1u32 << n.kind)) != 0 {
+                        Some(i as u32)
+                    } else {
+                        None
+                    }
+                })
                 .collect::<Vec<u32>>()
         });
         nearest_k(
@@ -282,30 +299,60 @@ impl CodeGraph {
     /// reached node ids INCLUDING the seeds, sorted ascending —
     /// a canonical order so results compare exactly.
     pub fn expand(&self, seeds: &[u32], hops: usize, edge_kinds: Option<&[EdgeKind]>) -> Vec<u32> {
-        let kind_ok = |kid: u32| match edge_kinds {
-            None => true,
-            Some(ks) => ks
-                .iter()
-                .any(|k| self.edge_kind_dict.value(kid) == Some(k.as_str())),
+        let kind_mask: u32 = match edge_kinds {
+            None => u32::MAX,
+            Some(ks) => {
+                let mut m = 0u32;
+                for k in ks {
+                    if let Some(code) = self.edge_kind_dict.code(k.as_str()) {
+                        if code < 32 {
+                            m |= 1u32 << code;
+                        }
+                    }
+                }
+                m
+            }
         };
-        let mut seen: HashSet<u32> = seeds.iter().copied().collect();
-        let mut frontier: VecDeque<(u32, usize)> = seeds.iter().map(|&s| (s, 0)).collect();
+        let n_nodes = self.nodes.len();
+        let mut seen = vec![0u64; n_nodes.div_ceil(64)];
+        let mut out: Vec<u32> = Vec::with_capacity(seeds.len().min(n_nodes));
+        let mut frontier: VecDeque<(u32, usize)> = VecDeque::with_capacity(seeds.len());
+        for &s in seeds {
+            let idx = (s as usize) >> 6;
+            let bit = 1u64 << (s & 63);
+            if idx < seen.len() && (seen[idx] & bit) == 0 {
+                seen[idx] |= bit;
+                out.push(s);
+                frontier.push_back((s, 0));
+            }
+        }
         while let Some((n, d)) = frontier.pop_front() {
             if d == hops {
                 continue;
             }
             for &(kid, dst) in &self.out_adj[n as usize] {
-                if kind_ok(kid) && seen.insert(dst) {
-                    frontier.push_back((dst, d + 1));
+                if kid < 32 && (kind_mask & (1u32 << kid)) != 0 {
+                    let idx = (dst as usize) >> 6;
+                    let bit = 1u64 << (dst & 63);
+                    if (seen[idx] & bit) == 0 {
+                        seen[idx] |= bit;
+                        out.push(dst);
+                        frontier.push_back((dst, d + 1));
+                    }
                 }
             }
             for &(kid, src) in &self.in_adj[n as usize] {
-                if kind_ok(kid) && seen.insert(src) {
-                    frontier.push_back((src, d + 1));
+                if kid < 32 && (kind_mask & (1u32 << kid)) != 0 {
+                    let idx = (src as usize) >> 6;
+                    let bit = 1u64 << (src & 63);
+                    if (seen[idx] & bit) == 0 {
+                        seen[idx] |= bit;
+                        out.push(src);
+                        frontier.push_back((src, d + 1));
+                    }
                 }
             }
         }
-        let mut out: Vec<u32> = seen.into_iter().collect();
         out.sort_unstable();
         out
     }
@@ -928,6 +975,7 @@ pub(crate) fn assemble_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use std::fs;
 
     fn write_fixture(tag: &str) -> PathBuf {

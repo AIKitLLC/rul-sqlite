@@ -33,7 +33,7 @@
 //! O(V * E) — quantified, not hidden, in the ADR's bottleneck
 //! analysis.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rulite_index::{Neighbor, VectorMetric};
 use rulite_rul::{assemble_rul, group_by_bucket_sum_i64, run_assembled, RulProgram};
@@ -212,7 +212,7 @@ fn columns_of(g: &CodeGraph) -> Columns {
 /// the gate tests assert the resulting report is EXACTLY equal
 /// to the oracle's [`crate::arcade::build_report`].
 pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, String> {
-    let oracle = crate::arcade::build_report(g);
+    let (sccs, self_loops) = crate::arcade::compute_sccs(g);
     let cols = columns_of(g);
     let v = g.node_count();
     let e = g.edge_count();
@@ -321,6 +321,12 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
         });
     }
 
+    let largest_scc_size = sccs.iter().map(|c| c.nodes.len()).max().unwrap_or(0);
+    let largest_scc_pct = if v == 0 {
+        0.0
+    } else {
+        largest_scc_size as f64 * 100.0 / v as f64
+    };
     Ok(Report {
         summary: Summary {
             nodes: v,
@@ -328,16 +334,16 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
             edges_by_kind,
             modules: m,
             // GAP-carried oracle fields (ADR, issue #104):
-            scc_count: oracle.summary.scc_count,
-            largest_scc_size: oracle.summary.largest_scc_size,
-            largest_scc_pct: oracle.summary.largest_scc_pct,
-            self_loop_count: oracle.summary.self_loop_count,
+            scc_count: sccs.len(),
+            largest_scc_size,
+            largest_scc_pct,
+            self_loop_count: self_loops.len(),
         },
         node_fans,
         modules,
         coupling,
-        sccs: oracle.sccs,
-        self_loops: oracle.self_loops,
+        sccs,
+        self_loops,
     })
 }
 
@@ -346,7 +352,7 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
 /// grouped Rul intrinsic over segmented dense keys. Each family
 /// processes each input once, regardless of the number of segments.
 pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Report, String> {
-    let oracle = crate::arcade::build_report(g);
+    let (sccs, self_loops) = crate::arcade::compute_sccs(g);
     let cols = columns_of(g);
     let v = g.node_count();
     let e = g.edge_count();
@@ -405,7 +411,7 @@ pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Rep
             name: g.name_of(id as u32).to_string(),
             kind: g.kind_of(id as u32).as_str().to_string(),
             path: g.path_of(id as u32).to_string(),
-            module: module_of_path(g.path_of(id as u32)),
+            module: cols.module_names[cols.node_module[id] as usize].clone(),
             fan_in: fan_in_t[id] as usize,
             fan_out: fan_out_t[id] as usize,
             fan_in_by_kind: by_in,
@@ -416,6 +422,8 @@ pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Rep
     // Compact observed pairs before counting. A graph with many modules
     // and few cross-module edges must not allocate an M x M matrix.
     let mut coupling = Vec::new();
+    let mut afferent: Vec<usize> = vec![0; m];
+    let mut efferent: Vec<usize> = vec![0; m];
     if e > 0 {
         let mut ids = HashMap::new();
         let mut pairs = Vec::new();
@@ -444,6 +452,8 @@ pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Rep
             if by_kind.iter().sum::<usize>() != total {
                 return Err(format!("inconsistent coupling {a}->{b}"));
             }
+            efferent[a] += total;
+            afferent[b] += total;
             coupling.push(CouplingEntry {
                 from: cols.module_names[a].clone(),
                 to: cols.module_names[b].clone(),
@@ -456,12 +466,6 @@ pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Rep
     // --- modules: node counts in one grouped pass over the
     // node-module column; afferent/efferent/instability assembly
     // identical to the per-group path.
-    let mut afferent: BTreeMap<String, usize> = BTreeMap::new();
-    let mut efferent: BTreeMap<String, usize> = BTreeMap::new();
-    for c in &coupling {
-        *efferent.entry(c.from.clone()).or_insert(0) += c.total;
-        *afferent.entry(c.to.clone()).or_insert(0) += c.total;
-    }
     let node_counts = if v > 0 {
         host.grouped_count(&keys_of(&cols.node_module), m)?
     } else {
@@ -469,8 +473,8 @@ pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Rep
     };
     let mut modules: Vec<ModuleStats> = Vec::with_capacity(m);
     for (i, name) in cols.module_names.iter().enumerate() {
-        let a = afferent.get(name).copied().unwrap_or(0);
-        let ef = efferent.get(name).copied().unwrap_or(0);
+        let a = afferent[i];
+        let ef = efferent[i];
         let instability = if a + ef == 0 {
             0.0
         } else {
@@ -485,22 +489,28 @@ pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Rep
         });
     }
 
+    let largest_scc_size = sccs.iter().map(|c| c.nodes.len()).max().unwrap_or(0);
+    let largest_scc_pct = if v == 0 {
+        0.0
+    } else {
+        largest_scc_size as f64 * 100.0 / v as f64
+    };
     Ok(Report {
         summary: Summary {
             nodes: v,
             edges: e,
             edges_by_kind,
             modules: m,
-            scc_count: oracle.summary.scc_count,
-            largest_scc_size: oracle.summary.largest_scc_size,
-            largest_scc_pct: oracle.summary.largest_scc_pct,
-            self_loop_count: oracle.summary.self_loop_count,
+            scc_count: sccs.len(),
+            largest_scc_size,
+            largest_scc_pct,
+            self_loop_count: self_loops.len(),
         },
         node_fans,
         modules,
         coupling,
-        sccs: oracle.sccs,
-        self_loops: oracle.self_loops,
+        sccs,
+        self_loops,
     })
 }
 
@@ -523,8 +533,10 @@ pub fn build_report_rul_fast(host: &mut RulHost, g: &CodeGraph) -> Result<Report
 /// numbers). The additive blocks are appended by the host as
 /// presentation glue; every value in `stats` is aggregated
 /// from Rul-computed report values.
-pub fn report_json_rul(host: &mut RulHost, g: &CodeGraph) -> Result<String, String> {
-    let report = build_report_rul_fast(host, g)?;
+/// Format a pre-built [`Report`] as the full Rul report JSON (with additive
+/// `stats`, `complexity`, and `provenance` blocks). Pure function so callers
+/// (e.g. `rulite-mcp`) can cache [`Report`] per immutable graph handle.
+pub fn report_json_from_report(report: &Report) -> Result<String, String> {
     let base = report.to_json();
     let head = base
         .strip_suffix("}\n")
@@ -532,13 +544,18 @@ pub fn report_json_rul(host: &mut RulHost, g: &CodeGraph) -> Result<String, Stri
     let mut out = String::with_capacity(base.len() + 1024);
     out.push_str(head);
     out.push_str(",\n\"stats\":");
-    out.push_str(&stats_json(&report));
+    out.push_str(&stats_json(report));
     out.push_str(",\n\"complexity\":");
     out.push_str(COMPLEXITY_JSON);
     out.push_str(",\n\"provenance\":");
     out.push_str(PROVENANCE_JSON);
     out.push_str("\n}\n");
     Ok(out)
+}
+
+pub fn report_json_rul(host: &mut RulHost, g: &CodeGraph) -> Result<String, String> {
+    let report = build_report_rul_fast(host, g)?;
+    report_json_from_report(&report)
 }
 
 /// Distribution statistics over the Rul-computed report:
@@ -595,9 +612,10 @@ fn stats_json(r: &Report) -> String {
 /// every number it does carry identical to the full report's.
 /// Deterministic: top-fans ordered by (total degree desc,
 /// node id asc), the report's own canonical orders elsewhere.
-pub fn report_summary_json_rul(host: &mut RulHost, g: &CodeGraph) -> Result<String, String> {
+/// Format a pre-built [`Report`] as summary-mode JSON (#108 P5) using
+/// O(V) `select_nth_unstable_by` for the top-50 fans.
+pub fn report_summary_json_from_report(report: &Report) -> String {
     use crate::arcade::{by_kind_json, esc};
-    let report = build_report_rul_fast(host, g)?;
     let sm = &report.summary;
     let mut out = String::with_capacity(16_384);
     out.push_str("{\n\"mode\":\"summary\",\n\"summary\":{");
@@ -635,14 +653,18 @@ pub fn report_summary_json_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Stri
         by_kind_json(&c.by_kind, &mut out);
         out.push_str(&format!(",\"total\":{}}}", c.total));
     }
-    // top-50 fans by total degree
+    // top-50 fans by total degree — O(V) partial selection + sort top 50
     let mut fans: Vec<&crate::arcade::NodeFan> = report.node_fans.iter().collect();
-    fans.sort_by(|a, b| {
+    let fan_ord = |a: &&crate::arcade::NodeFan, b: &&crate::arcade::NodeFan| {
         (b.fan_in + b.fan_out)
             .cmp(&(a.fan_in + a.fan_out))
             .then(a.node.cmp(&b.node))
-    });
-    fans.truncate(50);
+    };
+    if fans.len() > 50 {
+        fans.select_nth_unstable_by(50, fan_ord);
+        fans.truncate(50);
+    }
+    fans.sort_unstable_by(fan_ord);
     out.push_str("],\n\"top_fans\":[");
     for (i, f) in fans.iter().enumerate() {
         if i > 0 {
@@ -679,13 +701,18 @@ pub fn report_summary_json_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Stri
         out.push_str(&sz.to_string());
     }
     out.push_str("],\n\"stats\":");
-    out.push_str(&stats_json(&report));
+    out.push_str(&stats_json(report));
     out.push_str(",\n\"complexity\":");
     out.push_str(COMPLEXITY_JSON);
     out.push_str(",\n\"provenance\":");
     out.push_str(PROVENANCE_JSON);
     out.push_str("\n}\n");
-    Ok(out)
+    out
+}
+
+pub fn report_summary_json_rul(host: &mut RulHost, g: &CodeGraph) -> Result<String, String> {
+    let report = build_report_rul_fast(host, g)?;
+    Ok(report_summary_json_from_report(&report))
 }
 
 const COMPLEXITY_JSON: &str = "{\
@@ -861,13 +888,19 @@ pub fn expand_rul(
     edge_kinds: Option<&[EdgeKind]>,
 ) -> Result<Vec<u32>, String> {
     const BLOCK: usize = 256;
-    let mut seen = HashSet::new();
-    let mut frontier = Vec::new();
+    let n_nodes = g.node_count();
+    let mut seen = vec![0u64; n_nodes.div_ceil(64)];
+    let mut out = Vec::with_capacity(seeds.len().min(n_nodes));
+    let mut frontier = Vec::with_capacity(seeds.len());
     for &seed in seeds {
-        if seed as usize >= g.node_count() {
+        if seed as usize >= n_nodes {
             return Err(format!("invalid seed node {seed}"));
         }
-        if seen.insert(seed) {
+        let idx = (seed as usize) >> 6;
+        let bit = 1u64 << (seed & 63);
+        if (seen[idx] & bit) == 0 {
+            seen[idx] |= bit;
+            out.push(seed);
             frontier.push(seed);
         }
     }
@@ -909,7 +942,11 @@ pub fn expand_rul(
             for value in selected {
                 if value != 0. {
                     let node = (value - 1.) as u32;
-                    if seen.insert(node) {
+                    let idx = (node as usize) >> 6;
+                    let bit = 1u64 << (node & 63);
+                    if (seen[idx] & bit) == 0 {
+                        seen[idx] |= bit;
+                        out.push(node);
                         next.push(node);
                     }
                 }
@@ -917,7 +954,6 @@ pub fn expand_rul(
         }
         frontier = next;
     }
-    let mut out: Vec<u32> = seen.into_iter().collect();
     out.sort_unstable();
     Ok(out)
 }

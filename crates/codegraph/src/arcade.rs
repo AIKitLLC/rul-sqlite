@@ -123,45 +123,87 @@ pub struct Report {
     pub self_loops: Vec<u32>,
 }
 
-/// Kosaraju SCC over an explicit edge list. Returns
-/// (components of size > 1, self-loop nodes), canonically
-/// sorted. Pure function — unit-testable on synthetic graphs.
+/// Kosaraju SCC over an explicit edge list using flat CSR adjacency
+/// (eliminates 2*V per-node heap allocations). Returns
+/// (components of size > 1, self-loop nodes), canonically sorted.
+/// Pure function — unit-testable on synthetic graphs.
 fn scc_components(node_count: usize, edges: &[(u32, u32)]) -> (Vec<Vec<u32>>, Vec<u32>) {
-    let mut out_adj: Vec<Vec<u32>> = vec![Vec::new(); node_count];
-    let mut in_adj: Vec<Vec<u32>> = vec![Vec::new(); node_count];
+    let mut out_deg = vec![0u32; node_count];
+    let mut in_deg = vec![0u32; node_count];
     let mut self_loops: Vec<u32> = Vec::new();
+    let mut non_self = 0usize;
     for &(src, dst) in edges {
         if src == dst {
             self_loops.push(src);
         } else {
-            out_adj[src as usize].push(dst);
-            in_adj[dst as usize].push(src);
+            out_deg[src as usize] += 1;
+            in_deg[dst as usize] += 1;
+            non_self += 1;
         }
     }
     self_loops.sort_unstable();
     self_loops.dedup();
-    for adj in out_adj.iter_mut().chain(in_adj.iter_mut()) {
-        adj.sort_unstable();
-        adj.dedup();
+
+    // Build flat CSR offsets for out and in graphs.
+    let mut out_off = Vec::with_capacity(node_count + 1);
+    let mut in_off = Vec::with_capacity(node_count + 1);
+    let mut o_acc = 0u32;
+    let mut i_acc = 0u32;
+    out_off.push(0);
+    in_off.push(0);
+    for u in 0..node_count {
+        o_acc += out_deg[u];
+        i_acc += in_deg[u];
+        out_off.push(o_acc);
+        in_off.push(i_acc);
+    }
+
+    let mut out_csr = vec![0u32; non_self];
+    let mut in_csr = vec![0u32; non_self];
+    let mut out_cur = out_off[..node_count].to_vec();
+    let mut in_cur = in_off[..node_count].to_vec();
+    for &(src, dst) in edges {
+        if src != dst {
+            let s = src as usize;
+            let d = dst as usize;
+            out_csr[out_cur[s] as usize] = dst;
+            out_cur[s] += 1;
+            in_csr[in_cur[d] as usize] = src;
+            in_cur[d] += 1;
+        }
+    }
+    // Sort each node's slice so DFS traversal order is canonical.
+    for u in 0..node_count {
+        let os = out_off[u] as usize;
+        let oe = out_off[u + 1] as usize;
+        if oe - os > 1 {
+            out_csr[os..oe].sort_unstable();
+        }
+        let is = in_off[u] as usize;
+        let ie = in_off[u + 1] as usize;
+        if ie - is > 1 {
+            in_csr[is..ie].sort_unstable();
+        }
     }
 
     // Pass 1: iterative DFS finishing order on the out graph.
     let mut visited = vec![false; node_count];
     let mut finish: Vec<u32> = Vec::with_capacity(node_count);
+    let mut stack: Vec<(u32, usize)> = Vec::new();
     for start in 0..node_count as u32 {
         if visited[start as usize] {
             continue;
         }
-        // (node, next neighbour index)
-        let mut stack: Vec<(u32, usize)> = vec![(start, 0)];
+        stack.push((start, out_off[start as usize] as usize));
         visited[start as usize] = true;
-        while let Some(&(n, i)) = stack.last() {
-            if i < out_adj[n as usize].len() {
-                let dst = out_adj[n as usize][i];
-                stack.last_mut().expect("stack non-empty").1 += 1;
+        while let Some(&mut (n, ref mut pos)) = stack.last_mut() {
+            let end = out_off[n as usize + 1] as usize;
+            if *pos < end {
+                let dst = out_csr[*pos];
+                *pos += 1;
                 if !visited[dst as usize] {
                     visited[dst as usize] = true;
-                    stack.push((dst, 0));
+                    stack.push((dst, out_off[dst as usize] as usize));
                 }
             } else {
                 finish.push(n);
@@ -173,19 +215,22 @@ fn scc_components(node_count: usize, edges: &[(u32, u32)]) -> (Vec<Vec<u32>>, Ve
     // Pass 2: flood the reversed graph in reverse finishing order.
     let mut assigned = vec![false; node_count];
     let mut components: Vec<Vec<u32>> = Vec::new();
+    let mut flood_stack: Vec<u32> = Vec::new();
     for &start in finish.iter().rev() {
         if assigned[start as usize] {
             continue;
         }
         let mut comp: Vec<u32> = Vec::new();
-        let mut stack = vec![start];
+        flood_stack.push(start);
         assigned[start as usize] = true;
-        while let Some(n) = stack.pop() {
+        while let Some(n) = flood_stack.pop() {
             comp.push(n);
-            for &src in &in_adj[n as usize] {
+            let is = in_off[n as usize] as usize;
+            let ie = in_off[n as usize + 1] as usize;
+            for &src in &in_csr[is..ie] {
                 if !assigned[src as usize] {
                     assigned[src as usize] = true;
-                    stack.push(src);
+                    flood_stack.push(src);
                 }
             }
         }
@@ -198,29 +243,73 @@ fn scc_components(node_count: usize, edges: &[(u32, u32)]) -> (Vec<Vec<u32>>, Ve
     (components, self_loops)
 }
 
+/// Compute SCCs (size > 1) and self-loop nodes over the `calls` + `imports`
+/// dependency graph. Shared by [`build_report`] and `rul_host` so the Rul
+/// report path does not have to run the entire Rust oracle report just for SCCs.
+pub(crate) fn compute_sccs(g: &CodeGraph) -> (Vec<Scc>, Vec<u32>) {
+    let n = g.node_count();
+    let mut dep_edges: Vec<(u32, u32)> = Vec::with_capacity(g.edges.len());
+    for e in &g.edges {
+        if matches!(
+            KIND_ORDER[e.kind as usize],
+            EdgeKind::Calls | EdgeKind::Imports
+        ) {
+            dep_edges.push((e.src, e.dst));
+        }
+    }
+    let (components, self_loops) = scc_components(n, &dep_edges);
+    (
+        components.into_iter().map(|nodes| Scc { nodes }).collect(),
+        self_loops,
+    )
+}
+
 /// Build the ARCADE report for a graph.
 pub fn build_report(g: &CodeGraph) -> Report {
     let n = g.node_count();
 
-    // --- fan-in / fan-out, from the adjacency lists ---
+    // Map each unique path in `path_dict` to a dense sorted module id once
+    // (avoids O(V) `module_of_path` string allocations and O(E) String clones).
+    let path_count = g.path_dict.len();
+    let mut path_mod_names: Vec<String> = Vec::with_capacity(path_count);
+    let mut mod_set: BTreeMap<String, usize> = BTreeMap::new();
+    for pid in 0..path_count as u32 {
+        let m = module_of_path(g.path_dict.value(pid).unwrap_or(""));
+        mod_set.entry(m.clone()).or_insert(0);
+        path_mod_names.push(m);
+    }
+    let mut module_names: Vec<String> = Vec::with_capacity(mod_set.len());
+    for (idx, (name, slot)) in mod_set.iter_mut().enumerate() {
+        *slot = idx;
+        module_names.push(name.clone());
+    }
+    let path_to_mod: Vec<usize> = path_mod_names.iter().map(|m| mod_set[m]).collect();
+
+    // --- fan-in / fan-out + dense module ids ---
     let mut node_fans: Vec<NodeFan> = Vec::with_capacity(n);
+    let mut node_mod: Vec<usize> = Vec::with_capacity(n);
+    let mut module_nodes: Vec<usize> = vec![0; module_names.len()];
     for id in 0..n as u32 {
-        // The report is a pure function of the published node/edge
-        // tables (not of the private adjacency caches), so any
-        // graph with equal tables yields an equal report.
+        let mid = path_to_mod[g.nodes[id as usize].path as usize];
+        node_mod.push(mid);
+        module_nodes[mid] += 1;
         node_fans.push(NodeFan {
             node: id,
             name: g.name_of(id).to_string(),
             kind: g.kind_of(id).as_str().to_string(),
             path: g.path_of(id).to_string(),
-            module: module_of_path(g.path_of(id)),
+            module: module_names[mid].clone(),
             fan_in: 0,
             fan_out: 0,
             fan_in_by_kind: [0; 4],
             fan_out_by_kind: [0; 4],
         });
     }
+
     let mut edges_by_kind = [0usize; 4];
+    let mut pair_kinds: BTreeMap<(usize, usize), [usize; 4]> = BTreeMap::new();
+    let mut afferent: Vec<usize> = vec![0; module_names.len()];
+    let mut efferent: Vec<usize> = vec![0; module_names.len()];
     for e in &g.edges {
         let kind = e.kind as usize;
         edges_by_kind[kind] += 1;
@@ -230,42 +319,34 @@ pub fn build_report(g: &CodeGraph) -> Report {
         let dst = &mut node_fans[e.dst as usize];
         dst.fan_in += 1;
         dst.fan_in_by_kind[kind] += 1;
-    }
 
-    // --- module membership + coupling ---
-    let module_of: Vec<String> = node_fans.iter().map(|f| f.module.clone()).collect();
-    let mut module_nodes: BTreeMap<String, usize> = BTreeMap::new();
-    for m in &module_of {
-        *module_nodes.entry(m.clone()).or_insert(0) += 1;
-    }
-    let mut pair_kinds: BTreeMap<(String, String), [usize; 4]> = BTreeMap::new();
-    let mut afferent: BTreeMap<String, usize> = BTreeMap::new();
-    let mut efferent: BTreeMap<String, usize> = BTreeMap::new();
-    for e in &g.edges {
-        let from = &module_of[e.src as usize];
-        let to = &module_of[e.dst as usize];
+        let from = node_mod[e.src as usize];
+        let to = node_mod[e.dst as usize];
         if from != to {
-            pair_kinds
-                .entry((from.clone(), to.clone()))
-                .or_insert([0; 4])[e.kind as usize] += 1;
-            *efferent.entry(from.clone()).or_insert(0) += 1;
-            *afferent.entry(to.clone()).or_insert(0) += 1;
+            pair_kinds.entry((from, to)).or_insert([0; 4])[kind] += 1;
+            efferent[from] += 1;
+            afferent[to] += 1;
         }
     }
+
     let coupling: Vec<CouplingEntry> = pair_kinds
         .into_iter()
         .map(|((from, to), by_kind)| CouplingEntry {
-            from,
-            to,
+            from: module_names[from].clone(),
+            to: module_names[to].clone(),
             total: by_kind.iter().sum(),
             by_kind,
         })
         .collect();
-    let modules: Vec<ModuleStats> = module_nodes
+
+    // Only emit modules that have at least one node (matches previous BTreeMap behavior).
+    let modules: Vec<ModuleStats> = module_names
         .into_iter()
-        .map(|(module, nodes)| {
-            let a = afferent.get(&module).copied().unwrap_or(0);
-            let e = efferent.get(&module).copied().unwrap_or(0);
+        .enumerate()
+        .filter(|(mid, _)| module_nodes[*mid] > 0)
+        .map(|(mid, module)| {
+            let a = afferent[mid];
+            let e = efferent[mid];
             let instability = if a + e == 0 {
                 0.0
             } else {
@@ -273,7 +354,7 @@ pub fn build_report(g: &CodeGraph) -> Report {
             };
             ModuleStats {
                 module,
-                nodes,
+                nodes: module_nodes[mid],
                 afferent: a,
                 efferent: e,
                 instability,
@@ -282,19 +363,8 @@ pub fn build_report(g: &CodeGraph) -> Report {
         .collect();
 
     // --- cycles over calls + imports ---
-    let dep_edges: Vec<(u32, u32)> = g
-        .edges
-        .iter()
-        .filter(|e| {
-            matches!(
-                KIND_ORDER[e.kind as usize],
-                EdgeKind::Calls | EdgeKind::Imports
-            )
-        })
-        .map(|e| (e.src, e.dst))
-        .collect();
-    let (components, self_loops) = scc_components(n, &dep_edges);
-    let largest_scc_size = components.iter().map(|c| c.len()).max().unwrap_or(0);
+    let (sccs, self_loops) = compute_sccs(g);
+    let largest_scc_size = sccs.iter().map(|c| c.nodes.len()).max().unwrap_or(0);
     let largest_scc_pct = if n == 0 {
         0.0
     } else {
@@ -307,7 +377,7 @@ pub fn build_report(g: &CodeGraph) -> Report {
             edges: g.edge_count(),
             edges_by_kind,
             modules: modules.len(),
-            scc_count: components.len(),
+            scc_count: sccs.len(),
             largest_scc_size,
             largest_scc_pct,
             self_loop_count: self_loops.len(),
@@ -315,7 +385,7 @@ pub fn build_report(g: &CodeGraph) -> Report {
         node_fans,
         modules,
         coupling,
-        sccs: components.into_iter().map(|nodes| Scc { nodes }).collect(),
+        sccs,
         self_loops,
     }
 }

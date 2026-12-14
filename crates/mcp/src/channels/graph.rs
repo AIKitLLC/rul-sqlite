@@ -5,7 +5,10 @@
 
 use std::path::Path;
 
-use rulite_codegraph::rul_host::{expand_rul, report_json_rul, semantic_blast_radius_rul, RulHost};
+use rulite_codegraph::rul_host::{
+    expand_rul, report_json_from_report, report_summary_json_from_report,
+    semantic_blast_radius_rul, RulHost,
+};
 use rulite_codegraph::{ingest_dir, CodeGraph, EdgeKind, NodeKind};
 
 use super::{neighbor_json, node_json, MAX_K};
@@ -65,6 +68,10 @@ impl McpServer {
                 host: RulHost::new(),
                 root: path.to_string(),
                 epoch,
+                cached_report: None,
+                cached_report_json: None,
+                cached_summary_json: None,
+                name_index: None,
             },
         );
         Ok(json::obj(vec![
@@ -158,48 +165,53 @@ impl McpServer {
     }
 
     /// the `arcade_report` operation — the ARCADE metrics report via the
-    /// Rul port (`report_json_rul`), returned as the raw JSON
-    /// string so callers get the byte-canonical form.
+    /// Rul port (`build_report_rul_fast`), cached per immutable handle and
+    /// returned as the byte-canonical JSON string.
     pub fn arcade_report(&self, handle: &str) -> Result<String, String> {
-        self.with_graph(handle, |e| report_json_rul(&mut e.host, &e.graph))
+        self.with_graph(handle, |e| {
+            if let Some(ref s) = e.cached_report_json {
+                return Ok(s.clone());
+            }
+            let report = e.ensure_report()?;
+            let s = report_json_from_report(report)?;
+            e.cached_report_json = Some(s.clone());
+            Ok(s)
+        })
     }
 
     /// the `arcade_report` operation with `mode="summary"`
-    /// (#108 P5): headline blocks + top-50 fans only — the full
-    /// report's per-node table is tens of MB at 100k nodes, past
-    /// what an MCP text payload should carry.
+    /// (#108 P5): headline blocks + top-50 fans only — cached per
+    /// immutable handle after the first report build.
     pub fn arcade_report_summary(&self, handle: &str) -> Result<String, String> {
         self.with_graph(handle, |e| {
-            rulite_codegraph::rul_host::report_summary_json_rul(&mut e.host, &e.graph)
+            if let Some(ref s) = e.cached_summary_json {
+                return Ok(s.clone());
+            }
+            let report = e.ensure_report()?;
+            let s = report_summary_json_from_report(report);
+            e.cached_summary_json = Some(s.clone());
+            Ok(s)
         })
     }
 
     /// the `arcade_delta` operation — the ARCADE delta between
-    /// two ingested graphs (base/head handles): only the changed
-    /// metrics (summary counters, added/removed nodes, fan
-    /// movers, coupling and module changes, added/removed
-    /// SCCs). Reports are built through the same Rul path as
-    /// `arcade_report`; the delta itself is
-    /// `rulite_codegraph::delta` (identity by path::name, so
-    /// id shifts between ingests do not leak into the result).
+    /// two ingested graphs (base/head handles): reuses each handle's
+    /// cached ARCADE report so repeated deltas/reports pay zero
+    /// redundant Rul recomputation.
     pub fn arcade_delta(&self, base: &str, head: &str) -> Result<String, String> {
-        let base_report = self.with_graph(base, |e| {
-            rulite_codegraph::rul_host::build_report_rul_fast(&mut e.host, &e.graph)
-        })?;
-        let head_report = self.with_graph(head, |e| {
-            rulite_codegraph::rul_host::build_report_rul_fast(&mut e.host, &e.graph)
-        })?;
+        let base_report = self.with_graph(base, |e| Ok(e.ensure_report()?.clone()))?;
+        let head_report = self.with_graph(head, |e| Ok(e.ensure_report()?.clone()))?;
         Ok(rulite_codegraph::delta::delta_json(
             &base_report,
             &head_report,
         ))
     }
 
-    /// the `graph_lookup` operation — find nodes by id, by exact name, or
-    /// by partial name (case-insensitive substring), each with a
-    /// kind/path/fan summary. Name search is O(V) over the node
-    /// table; results are in ascending id order and capped at
-    /// MAX_K entries (the response says when it truncated).
+    /// the `graph_lookup` operation — find nodes by id, by exact name
+    /// (O(1) via dictionary + inverted name index), or by partial name
+    /// (case-insensitive substring over unique dictionary names, zero
+    /// per-node `String` allocations for ASCII queries). Results are in
+    /// ascending id order and capped at MAX_K entries.
     pub fn graph_lookup(
         &self,
         handle: &str,
@@ -208,33 +220,61 @@ impl McpServer {
         id: Option<u32>,
     ) -> Result<Value, String> {
         self.with_graph(handle, |e| {
-            let g = &e.graph;
             let mut ids: Vec<u32> = Vec::new();
             match (name, id) {
                 (Some(_), Some(_)) => return Err("give exactly one of name / id".to_string()),
                 (None, None) => return Err("missing argument: name or id".to_string()),
                 (None, Some(i)) => {
-                    if (i as usize) >= g.node_count() {
+                    if (i as usize) >= e.graph.node_count() {
                         return Err(format!(
                             "node id {i} out of range (graph has {} nodes)",
-                            g.node_count()
+                            e.graph.node_count()
                         ));
                     }
                     ids.push(i);
                 }
                 (Some(n), None) => {
+                    let _ = e.ensure_name_index();
+                    let idx = e.name_index.as_ref().expect("populated above");
                     if exact {
-                        ids = (0..g.node_count() as u32)
-                            .filter(|&i| g.name_of(i) == n)
-                            .collect();
+                        if let Some(code) = e.graph.name_dict.code(n) {
+                            if let Some(list) = idx.get(&code) {
+                                ids.extend_from_slice(list);
+                            }
+                        }
+                    } else if n.is_ascii() {
+                        let nb = n.as_bytes();
+                        for (code, sym) in e.graph.name_dict.values().iter().enumerate() {
+                            let matched = if nb.is_empty() {
+                                true
+                            } else if sym.len() < nb.len() {
+                                false
+                            } else {
+                                sym.as_bytes()
+                                    .windows(nb.len())
+                                    .any(|w| w.eq_ignore_ascii_case(nb))
+                            };
+                            if matched {
+                                if let Some(list) = idx.get(&(code as u32)) {
+                                    ids.extend_from_slice(list);
+                                }
+                            }
+                        }
+                        ids.sort_unstable();
                     } else {
                         let needle = n.to_lowercase();
-                        ids = (0..g.node_count() as u32)
-                            .filter(|&i| g.name_of(i).to_lowercase().contains(&needle))
-                            .collect();
+                        for (code, sym) in e.graph.name_dict.values().iter().enumerate() {
+                            if sym.to_lowercase().contains(&needle) {
+                                if let Some(list) = idx.get(&(code as u32)) {
+                                    ids.extend_from_slice(list);
+                                }
+                            }
+                        }
+                        ids.sort_unstable();
                     }
                 }
             }
+            let g = &e.graph;
             let total = ids.len();
             ids.truncate(MAX_K);
             Ok(json::obj(vec![

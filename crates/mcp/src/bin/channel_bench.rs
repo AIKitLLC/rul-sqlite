@@ -228,5 +228,85 @@ fn main() {
         median(a.clone()),
         median(a) / median(b)
     );
+
+    // ---- Graph channel: arcade_report (summary, cached per handle) ----
+    let (mut b, mut a) = (Vec::new(), Vec::new());
+    for i in 0..ROUNDS + 3 {
+        let t = Instant::now();
+        let want = rulite_codegraph::rul_host::report_summary_json_rul(&mut host, &g)
+            .expect("direct summary");
+        let dt = t.elapsed().as_secs_f64() * 1e3;
+        if i >= 3 {
+            b.push(dt);
+        }
+        let t = Instant::now();
+        let r = call(
+            &srv,
+            5.0,
+            "rulite.arcade_report",
+            json::obj(vec![
+                ("handle", json::Value::Str(handle.clone())),
+                ("mode", json::Value::Str("summary".to_string())),
+            ]),
+        );
+        let dt = t.elapsed().as_secs_f64() * 1e3;
+        let got_text = r
+            .get("content")
+            .and_then(json::Value::as_arr)
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.get("text"))
+            .and_then(json::Value::as_str)
+            .unwrap();
+        assert_eq!(got_text, want, "arcade_report summary equality");
+        if i >= 3 {
+            a.push(dt);
+        }
+    }
+    println!(
+        "arcade_summary  BEFORE {:8.3} ms  AFTER {:8.3} ms  ratio {:.2}x  (byte-identical)",
+        median(b.clone()),
+        median(a.clone()),
+        median(a) / median(b)
+    );
+
+    // ---- Graph channel: graph_lookup (exact + case-insensitive substr) ----
+    let (mut b, mut a) = (Vec::new(), Vec::new());
+    for i in 0..ROUNDS + 3 {
+        let t = Instant::now();
+        let want_count = (0..g.node_count() as u32)
+            .filter(|&id| g.name_of(id).to_lowercase().contains("report"))
+            .count();
+        let dt = t.elapsed().as_secs_f64() * 1e3;
+        if i >= 3 {
+            b.push(dt);
+        }
+        let t = Instant::now();
+        let r = call(
+            &srv,
+            6.0,
+            "rulite.graph_lookup",
+            json::obj(vec![
+                ("handle", json::Value::Str(handle.clone())),
+                ("name", json::Value::Str("report".to_string())),
+            ]),
+        );
+        let dt = t.elapsed().as_secs_f64() * 1e3;
+        let got_matches = r
+            .get("structuredContent")
+            .unwrap()
+            .get("matches")
+            .and_then(json::Value::as_f64)
+            .unwrap() as usize;
+        assert_eq!(got_matches, want_count, "graph_lookup matches equality");
+        if i >= 3 {
+            a.push(dt);
+        }
+    }
+    println!(
+        "graph_lookup    BEFORE {:8.3} ms  AFTER {:8.3} ms  ratio {:.2}x  (matches equal)",
+        median(b.clone()),
+        median(a.clone()),
+        median(a) / median(b)
+    );
     println!("note: in-process MCP round-trip (stdio excluded); absolute values carry shared-VM load variance — the ratio is the signal.");
 }
