@@ -39,6 +39,7 @@
 // clearly bounded): one submodule per channel; channels never
 // import each other; everything shared lives here or in the
 // core crates.
+pub mod docs;
 pub mod graph;
 pub mod sql;
 pub mod vector;
@@ -72,6 +73,8 @@ pub struct GraphRegistry {
     epoch: u64,
     entries: HashMap<String, GraphEntry>,
 }
+
+pub use docs::DocRegistry;
 
 /// Caps that keep one call from stalling the single-threaded
 /// server (same discipline as P0's frame cap).

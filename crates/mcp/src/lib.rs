@@ -58,7 +58,7 @@ use rulite_engine::{assemble_rul, gen_dataset, run_assembled, run_scalar, Datase
 use rulite_frames::{layout, Frame, Query};
 use rulite_sql::SqlDb;
 
-use channels::GraphRegistry;
+use channels::{DocRegistry, GraphRegistry};
 use json::Value;
 
 /// Column names of the snapshot table, in dataset column order.
@@ -84,6 +84,8 @@ pub struct McpServer {
     /// (#108 P1). Interior mutability because the JSON-RPC surface
     /// is `&self`; the stdio loop is single-threaded.
     graphs: RefCell<GraphRegistry>,
+    /// Doc-channel registry: handle -> F9 FTS + Rul BM25 + F2 vector index.
+    docs: RefCell<DocRegistry>,
     /// External snapshots loaded + verified via [`packs`]
     /// (issue #141). Empty in demo-only mode.
     packs: Vec<packs::LoadedPack>,
@@ -107,6 +109,7 @@ impl McpServer {
             rows,
             sqldb: RefCell::new(None),
             graphs: RefCell::new(GraphRegistry::default()),
+            docs: RefCell::new(DocRegistry::default()),
             packs,
         }
     }
@@ -574,7 +577,7 @@ fn tool_defs() -> Vec<Value> {
     vec![
         tool(
             "rulite.search",
-            "Search the rulite operation catalog (built-in channels: core, sql, vector, graph; plus one channel per loaded external snapshot pack, issue #141). Returns ranked operations with one-line descriptions and argument schemas; an empty query returns the full catalog. Run an operation with rulite.execute.",
+            "Search the rulite operation catalog (built-in channels: core, sql, vector, graph, doc; plus one channel per loaded external snapshot pack, issue #141). Returns ranked operations with one-line descriptions and argument schemas; an empty query returns the full catalog. Run an operation with rulite.execute.",
             vec![
                 ("query", str_prop("free-text query over operation names and descriptions; empty string = full catalog")),
                 ("channel", str_prop("restrict to one channel (see the catalog for the full list, including pack channels)")),

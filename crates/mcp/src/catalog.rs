@@ -28,7 +28,7 @@ use crate::json::Value;
 use crate::McpServer;
 
 /// The channels an operation can belong to.
-pub const CHANNELS: [&str; 4] = ["core", "sql", "vector", "graph"];
+pub const CHANNELS: [&str; 5] = ["core", "sql", "vector", "graph", "doc"];
 
 /// Upper bound on `rulite.search` results per call (the catalog
 /// is small; the cap keeps the meta-tool contract bounded as the
@@ -133,6 +133,17 @@ fn num_arr_prop(desc: &str) -> Value {
     ])
 }
 
+fn obj_arr_prop(desc: &str) -> Value {
+    json::obj(vec![
+        ("type", Value::Str("array".into())),
+        (
+            "items",
+            json::obj(vec![("type", Value::Str("object".into()))]),
+        ),
+        ("description", Value::Str(desc.to_string())),
+    ])
+}
+
 /// THE CATALOG. Every operation the server offers, grouped by
 /// channel. Adding an operation = adding one entry here plus its
 /// dispatch arm in [`execute`]; the meta-tools pick it up with no
@@ -204,10 +215,10 @@ pub fn catalog() -> Vec<OpDef> {
         OpDef {
             name: "graph_ingest",
             channel: "graph",
-            description: "Graph channel: ingest a repo directory into a code graph (rulite-codegraph). lang selects the frontend: rust (default, .rs) or ts (.ts/.tsx, name-based resolution). Returns a handle naming the immutable graph + its ingest epoch.",
+            description: "Graph channel: ingest a repo directory into a code graph (rulite-codegraph). lang selects the frontend: rust (default, .rs), ts (.ts/.tsx), or jvm/kotlin/java (.kt/.java). Returns a handle naming the immutable graph + its ingest epoch.",
             properties: vec![
                 ("path", str_prop("path to a repo directory")),
-                ("lang", str_prop("ingest frontend: rust | ts (default rust)")),
+                ("lang", str_prop("ingest frontend: rust | ts | jvm (default rust)")),
             ],
             required: &["path"],
         },
@@ -275,6 +286,33 @@ pub fn catalog() -> Vec<OpDef> {
                 ("head", str_prop("head graph handle from the graph_ingest operation")),
             ],
             required: &["base", "head"],
+        },
+        // ---- doc channel ----
+        OpDef {
+            name: "doc_ingest",
+            channel: "doc",
+            description: "Doc channel: ingest documents (id, kind, title, body, meta, optional 128-dim embedding) into F9 compressed FTS + Rul BM25 + F2 exact vector index. Returns an immutable doc handle.",
+            properties: vec![(
+                "docs",
+                obj_arr_prop("array of document objects ({id, title, kind?, body?, meta?, embedding?})"),
+            )],
+            required: &["docs"],
+        },
+        OpDef {
+            name: "doc_search",
+            channel: "doc",
+            description: "Doc channel: retrieve top-k matching documents by 3-way hybrid RRF (BM25 + F9 FTS All + F2 vector), bm25, fts_all, fts_any, fts_phrase, or exact vector search, with optional kind filter.",
+            properties: vec![
+                ("handle", str_prop("doc handle from doc_ingest")),
+                ("query", str_prop("free-text query")),
+                ("k", num_prop("max hits (default 5, cap 100)")),
+                (
+                    "mode",
+                    str_prop("hybrid (default) | bm25 | fts_all | fts_any | fts_phrase | vector"),
+                ),
+                ("kind", str_arr_prop("optional doc kind filter")),
+            ],
+            required: &["handle", "query"],
         },
     ]
 }
@@ -521,6 +559,7 @@ fn check_type(key: &str, schema: &Value, v: &Value) -> Result<(), String> {
                             "number" => {
                                 matches!(el, Value::Num(n) if n.is_finite())
                             }
+                            "object" => matches!(el, Value::Obj(_)),
                             _ => true,
                         };
                         if !ok {
@@ -675,6 +714,32 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
                 ]),
                 text: delta,
             }
+        }
+        "doc_ingest" => {
+            let docs = args.get("docs").expect("docs validated required");
+            payload(server.doc_ingest(docs)?)
+        }
+        "doc_search" => {
+            let handle = channels::arg_str(args, "handle")?;
+            let query = channels::arg_str(args, "query")?;
+            let k = channels::arg_usize(args, "k", 5, channels::MAX_K)?;
+            let mode = args.get("mode").and_then(Value::as_str).unwrap_or("hybrid");
+            let kinds: Option<Vec<String>> = match args.get("kind") {
+                None => None,
+                Some(Value::Arr(a)) => {
+                    let mut out = Vec::with_capacity(a.len());
+                    for (i, v) in a.iter().enumerate() {
+                        let s = v.as_str().expect("validated").trim();
+                        if s.is_empty() {
+                            return Err(format!("argument kind[{i}] must be a non-empty string"));
+                        }
+                        out.push(s.to_string());
+                    }
+                    Some(out)
+                }
+                Some(_) => unreachable!("validated kind array"),
+            };
+            payload(server.doc_search(handle, query, k, mode, kinds.as_deref())?)
         }
         other => unreachable!("catalog op {other} has no dispatch arm"),
     })
