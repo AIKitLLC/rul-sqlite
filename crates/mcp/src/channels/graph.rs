@@ -19,15 +19,18 @@ impl McpServer {
     // Graph channel: registry
     // -------------------------------------------------------------
 
-    /// the `graph_ingest` operation — ingest a Rust repo directory into a
+    /// the `graph_ingest` operation — ingest a repo directory into a
     /// code graph and register it under a fresh handle.
     pub fn graph_ingest(&self, path: &str, lang: &str) -> Result<Value, String> {
         let graph = match lang {
             "rust" => ingest_dir(Path::new(path)),
             "ts" => rulite_codegraph::ingest_ts::ingest_ts_dir(Path::new(path)),
+            "jvm" | "kotlin" | "java" => {
+                rulite_codegraph::ingest_jvm::ingest_jvm_dir(Path::new(path))
+            }
             other => {
                 return Err(format!(
-                    "graph_ingest: unknown lang {other:?} (expected \"rust\" or \"ts\")"
+                    "graph_ingest: unknown lang {other:?} (expected \"rust\", \"ts\", or \"jvm\")"
                 ))
             }
         }

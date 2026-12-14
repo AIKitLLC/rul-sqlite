@@ -58,7 +58,7 @@ use rulite_engine::{assemble_rul, gen_dataset, run_assembled, run_scalar, Datase
 use rulite_frames::{layout, Frame, Query};
 use rulite_sql::SqlDb;
 
-use channels::GraphRegistry;
+use channels::{DocRegistry, GraphRegistry};
 use json::Value;
 
 /// Column names of the snapshot table, in dataset column order.
@@ -84,6 +84,8 @@ pub struct McpServer {
     /// (#108 P1). Interior mutability because the JSON-RPC surface
     /// is `&self`; the stdio loop is single-threaded.
     graphs: RefCell<GraphRegistry>,
+    /// Doc-channel registry: handle -> F9 FTS + Rul BM25 + F2 vector index.
+    docs: RefCell<DocRegistry>,
     /// External snapshots loaded + verified via [`packs`]
     /// (issue #141). Empty in demo-only mode.
     packs: Vec<packs::LoadedPack>,
@@ -107,6 +109,7 @@ impl McpServer {
             rows,
             sqldb: RefCell::new(None),
             graphs: RefCell::new(GraphRegistry::default()),
+            docs: RefCell::new(DocRegistry::default()),
             packs,
         }
     }

@@ -191,7 +191,7 @@ fn full_mcp_flow_on_this_repo() {
         .iter()
         .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
         .collect();
-    assert_eq!(ops.len(), 12, "full catalog: {ops:?}");
+    assert_eq!(ops.len(), 14, "full catalog: {ops:?}");
     for op in [
         "context",
         "describe",
@@ -205,6 +205,8 @@ fn full_mcp_flow_on_this_repo() {
         "graph_blast_radius",
         "arcade_report",
         "arcade_delta",
+        "doc_ingest",
+        "doc_search",
     ] {
         assert!(ops.contains(&op), "catalog missing {op}: {ops:?}");
     }
@@ -356,4 +358,102 @@ fn full_mcp_flow_on_this_repo() {
         &root,
         &["worktree", "remove", "--force", wt_head.to_str().unwrap()],
     );
+}
+
+#[test]
+fn doc_and_jvm_graph_stdio_roundtrip() {
+    let mut c = Client::spawn();
+    let _ = c.call(
+        "initialize",
+        json::obj(vec![("protocolVersion", Value::Str("2024-11-05".into()))]),
+    );
+
+    let ing = c.tool(
+        "doc_ingest",
+        json::obj(vec![(
+            "docs",
+            Value::Arr(vec![
+                json::obj(vec![
+                    ("id", Value::Str("pr:42".into())),
+                    ("kind", Value::Str("fork_pr".into())),
+                    (
+                        "title",
+                        Value::Str("Preserve embeddingCost in snapshot store".into()),
+                    ),
+                    (
+                        "body",
+                        Value::Str("Fix JdbcAgentProcessSnapshotStore dropping token usage".into()),
+                    ),
+                ]),
+                json::obj(vec![
+                    ("id", Value::Str("issue:99".into())),
+                    ("kind", Value::Str("issue".into())),
+                    ("title", Value::Str("Unrelated docs typo in README".into())),
+                ]),
+            ]),
+        )]),
+    );
+    let doc_handle = structured(&ing)
+        .get("handle")
+        .and_then(Value::as_str)
+        .expect("doc handle")
+        .to_string();
+
+    let hit = c.tool(
+        "doc_search",
+        json::obj(vec![
+            ("handle", Value::Str(doc_handle)),
+            (
+                "query",
+                Value::Str("JdbcAgentProcessSnapshotStore drops embeddingCost".into()),
+            ),
+            ("mode", Value::Str("hybrid".into())),
+            ("kind", Value::Arr(vec![Value::Str("fork_pr".into())])),
+        ]),
+    );
+    let hits = structured(&hit)
+        .get("hits")
+        .and_then(Value::as_arr)
+        .expect("hits");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].get("id").and_then(Value::as_str), Some("pr:42"));
+
+    let tmp_jvm = std::env::temp_dir().join(format!("rulite-stdio-jvm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_jvm);
+    std::fs::create_dir_all(&tmp_jvm).unwrap();
+    std::fs::write(
+        tmp_jvm.join("Sample.kt"),
+        "class Sample { fun runCheck(): Int { return helperFn() }\n fun helperFn(): Int = 1 }",
+    )
+    .unwrap();
+
+    let ging = c.tool(
+        "graph_ingest",
+        json::obj(vec![
+            ("path", Value::Str(tmp_jvm.to_string_lossy().into_owned())),
+            ("lang", Value::Str("jvm".into())),
+        ]),
+    );
+    let ghandle = structured(&ging)
+        .get("handle")
+        .and_then(Value::as_str)
+        .expect("jvm graph handle")
+        .to_string();
+    let gbr = c.tool(
+        "graph_blast_radius",
+        json::obj(vec![
+            ("handle", Value::Str(ghandle)),
+            ("query_text", Value::Str("runCheck helperFn".into())),
+            ("k", json::num(2.0)),
+            ("hops", json::num(1.0)),
+        ]),
+    );
+    assert!(
+        structured(&gbr)
+            .get("node_count")
+            .and_then(Value::as_f64)
+            .unwrap()
+            >= 2.0
+    );
+    let _ = std::fs::remove_dir_all(&tmp_jvm);
 }
