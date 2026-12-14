@@ -63,6 +63,7 @@ pub mod arcade;
 pub mod bm25;
 pub mod delta;
 pub mod ingest_jvm;
+pub mod ingest_scip;
 pub mod ingest_ts;
 pub mod rul_host;
 pub mod store_bridge;

@@ -215,10 +215,10 @@ pub fn catalog() -> Vec<OpDef> {
         OpDef {
             name: "graph_ingest",
             channel: "graph",
-            description: "Graph channel: ingest a repo directory into a code graph (rulite-codegraph). lang selects the frontend: rust (default, .rs), ts (.ts/.tsx), or jvm/kotlin/java (.kt/.java). Returns a handle naming the immutable graph + its ingest epoch.",
+            description: "Graph channel: ingest a repo directory (or .scip compiler index) into a code graph (rulite-codegraph). lang selects the frontend: rust (default, .rs), ts (.ts/.tsx), jvm/kotlin/java (.kt/.java), or scip (.scip compiler-resolved index). Returns a handle naming the immutable graph + its ingest epoch.",
             properties: vec![
-                ("path", str_prop("path to a repo directory")),
-                ("lang", str_prop("ingest frontend: rust | ts | jvm (default rust)")),
+                ("path", str_prop("path to a repo directory or .scip file")),
+                ("lang", str_prop("ingest frontend: rust | ts | jvm | scip (default rust)")),
             ],
             required: &["path"],
         },

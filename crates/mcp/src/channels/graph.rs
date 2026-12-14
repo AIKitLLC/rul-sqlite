@@ -28,9 +28,10 @@ impl McpServer {
             "jvm" | "kotlin" | "java" => {
                 rulite_codegraph::ingest_jvm::ingest_jvm_dir(Path::new(path))
             }
+            "scip" => rulite_codegraph::ingest_scip::ingest_scip_path(Path::new(path)),
             other => {
                 return Err(format!(
-                    "graph_ingest: unknown lang {other:?} (expected \"rust\", \"ts\", or \"jvm\")"
+                    "graph_ingest: unknown lang {other:?} (expected \"rust\", \"ts\", \"jvm\", or \"scip\")"
                 ))
             }
         }
