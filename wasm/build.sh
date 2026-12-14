@@ -16,7 +16,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-RUL_REV="1044517d6845f1a883b106a10eddc1c6a20af27e"
+RUL_REV="cc855792e525d476e7b9e1d70a782c21ff3a1f9d"
 
 # --- 1. vendor patched rul -------------------------------------------------
 if [ ! -f vendor/rul-patched/src/engine.rs ]; then

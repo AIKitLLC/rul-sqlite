@@ -30,7 +30,7 @@ node smoke.mjs    # exact-equality smoke test on the 1M-row dataset
 `build.sh` step 1 reproduces the rul dependency from a pristine
 checkout: it copies `../upstream-rul` (or clones
 `https://github.com/AIKitLLC/rul` at the pinned rev
-`1044517d6845f1a883b106a10eddc1c6a20af27e`) into `vendor/rul-patched/`
+`cc855792e525d476e7b9e1d70a782c21ff3a1f9d`) into `vendor/rul-patched/`
 (gitignored; directory name kept from the patched era). No patch is
 applied: upstream rul-lang/rul #74 absorbed the old spike patch
 (`../wasm-spike/rul-wasm.patch`, kept as a historical artifact) —
