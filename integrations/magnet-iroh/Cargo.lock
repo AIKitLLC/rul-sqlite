@@ -1970,7 +1970,7 @@ checksum = "d3d25b0e0b648a86960ac23b7ad4abb9717601dec6f66c165f5b037f3f03065f"
 
 [[package]]
 name = "magnet-rulite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2927,7 +2927,7 @@ dependencies = [
 
 [[package]]
 name = "rulite-columns"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lz4_flex",
  "zerocopy",
@@ -2935,19 +2935,20 @@ dependencies = [
 
 [[package]]
 name = "rulite-frames"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rulite-kernels"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rulite-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rulite-columns",
  "rulite-frames",
  "rulite-kernels",
+ "zerocopy",
 ]
 
 [[package]]

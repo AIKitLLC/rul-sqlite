@@ -1,9 +1,12 @@
 [package]
 name = "rulite-interchange"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "rul-sqlite F7: data interchange — CSV/TSV/JSONL ingest, Arrow IPC (file format) import/export, Parquet import/export. All ingest lands via the rulite-store writer path (create_table + append, normal epoch commits)."
-license = "MIT OR Apache-2.0"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 rulite-columns = { path = "../columns" }

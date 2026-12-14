@@ -114,3 +114,29 @@ fn cli_version_and_server_info_expose_build_metadata() {
         Some(rulite_mcp::RUL_REV)
     );
 }
+
+#[test]
+fn plugin_manifest_version_matches_workspace() {
+    let expected = env!("CARGO_PKG_VERSION");
+    let manifest = include_str!("../../../integrations/rulite-codegraph-plugin/plugin.json");
+    let parsed = json::parse(manifest).expect("valid plugin.json");
+    assert_eq!(
+        parsed.get("version").and_then(Value::as_str),
+        Some(expected),
+        "integrations/rulite-codegraph-plugin/plugin.json version must match Cargo workspace version"
+    );
+
+    let expected_line = format!("version = \"{expected}\"");
+    for (path, body) in [
+        ("wasm/Cargo.toml", include_str!("../../../wasm/Cargo.toml")),
+        (
+            "integrations/magnet-iroh/Cargo.toml",
+            include_str!("../../../integrations/magnet-iroh/Cargo.toml"),
+        ),
+    ] {
+        assert!(
+            body.lines().any(|l| l.trim() == expected_line),
+            "{path} must pin `{expected_line}` to stay in lockstep with [workspace.package].version"
+        );
+    }
+}

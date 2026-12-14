@@ -1,9 +1,12 @@
 [package]
 name = "rulite-sql"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "rul-sqlite L3: SQL frontend (sqlparser-rs) compiling the roadmap subset down to existing frames/kernels; UNSUPPORTED errors outside the subset."
-license = "MIT OR Apache-2.0"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 rulite-columns = { path = "../columns" }

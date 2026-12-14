@@ -1,6 +1,9 @@
 [package]
 name = "rulite-frames"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "rul-sqlite frame types: query shapes and the 16-byte query-frame codec. Depends on nothing."
-license = "MIT OR Apache-2.0"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true

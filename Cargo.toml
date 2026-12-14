@@ -6,6 +6,14 @@ members = ["crates/*"]
 # artifact), and the upstream rul checkout (gitignored).
 exclude = ["wasm", "wasm-spike", "upstream-rul"]
 
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AIKitLLC/rul-sqlite"
+homepage = "https://aikitllc.github.io/rul-sqlite/"
+rust-version = "1.97.0"
+
 [workspace.dependencies]
 rul = { git = "https://github.com/AIKitLLC/rul", rev = "ecb786e225d2120b4c6a51ba1b54e08b0a3d2d96" }
 rusqlite = { version = "0.32", features = ["bundled"] }
