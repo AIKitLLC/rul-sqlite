@@ -43,6 +43,14 @@ fn topics() -> impl Iterator<Item = (&'static str, &'static str)> {
 fn main() {
     let argv: Vec<_> = std::env::args().skip(1).collect();
     match argv.first().map(String::as_str) {
+        Some("--version") | Some("-V") if argv.len() == 1 => {
+            println!(
+                "rulite-mcp {} (rul {})",
+                rulite_mcp::server_version(),
+                rulite_mcp::RUL_REV
+            );
+            return;
+        }
         Some("explain") if argv.len() == 3 && argv[2] == "--json" => {
             let entry = rulite_mcp::explain(&argv[1])
                 .unwrap_or_else(|| fail(format!("unknown diagnostic {}", argv[1])));
@@ -144,7 +152,7 @@ fn main() {
             }
             other => {
                 fail(format!(
-                    "unknown argument {other:?} (usage: rulite-mcp [--rows N] [--pack <pack.json> …])"
+                    "unknown argument {other:?} (usage: rulite-mcp [--version] [--rows N] [--pack <pack.json> …])"
                 ));
             }
         }

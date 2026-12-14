@@ -52,6 +52,20 @@ pub mod json;
 pub mod packs;
 pub mod sha256;
 
+/// Short Git SHA embedded at build time (or `"unknown"` outside a git checkout).
+pub const GIT_SHA: &str = env!("RULITE_GIT_SHA");
+/// Short `rul` dependency revision parsed from the workspace `Cargo.toml`.
+pub const RUL_REV: &str = env!("RULITE_RUL_REV");
+
+/// SemVer version string with `+git_sha` build metadata when available.
+pub fn server_version() -> String {
+    if GIT_SHA.is_empty() || GIT_SHA == "unknown" {
+        env!("CARGO_PKG_VERSION").to_string()
+    } else {
+        format!("{}+{}", env!("CARGO_PKG_VERSION"), GIT_SHA)
+    }
+}
+
 use std::cell::{OnceCell, RefCell};
 
 use rulite_engine::{assemble_rul, gen_dataset, run_assembled, run_scalar, Dataset, Engine};
@@ -198,6 +212,14 @@ impl McpServer {
             ("table", Value::Str(TABLE_NAME.to_string())),
             ("columns", Value::Arr(cols)),
             ("rows", json::num(self.rows as f64)),
+            (
+                "build",
+                json::obj(vec![
+                    ("version", Value::Str(server_version())),
+                    ("git_sha", Value::Str(GIT_SHA.to_string())),
+                    ("rul_rev", Value::Str(RUL_REV.to_string())),
+                ]),
+            ),
         ];
         if !self.packs.is_empty() {
             // External snapshots loaded via the #141 loader:
@@ -325,7 +347,7 @@ impl McpServer {
         let info = || {
             json::obj(vec![
                 ("name", Value::Str("rulite-mcp".into())),
-                ("version", Value::Str(env!("CARGO_PKG_VERSION").into())),
+                ("version", Value::Str(server_version())),
             ])
         };
         let capabilities = || json::obj(vec![("tools", json::obj(vec![]))]);

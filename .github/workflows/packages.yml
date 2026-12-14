@@ -3,7 +3,10 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - 'crates/mcp/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'integrations/rulite-codegraph-plugin/**'
       - '.github/workflows/packages.yml'
       - 'scripts/bundle.py'
       - 'scripts/bench_compare/pack_start.py'
@@ -12,7 +15,10 @@ on:
   push:
     branches: [main]
     paths:
-      - 'crates/mcp/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'integrations/rulite-codegraph-plugin/**'
       - '.github/workflows/packages.yml'
       - 'scripts/bundle.py'
       - 'scripts/bench_compare/pack_start.py'
