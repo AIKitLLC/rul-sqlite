@@ -14,3 +14,11 @@ rulite-store = { path = "../store" }
 # gate + verify + Tier-2 execute). No direct rul dependency
 # here, by the workspace's own layering rule.
 rulite-rul = { path = "../rul-adapter" }
+# Pure-Rust, WASM-safe TypeScript/JS/TSX AST parser (Tier 1 structural AST;
+# zero C FFI, compiles cleanly to wasm32-unknown-unknown, MSRV 1.97.0).
+oxc_allocator = "0.158"
+oxc_ast = "0.158"
+oxc_ast_visit = "0.158"
+oxc_parser = { version = "0.158", default-features = false }
+oxc_span = "0.158"
+oxc_syntax = "0.158"
