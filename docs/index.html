@@ -188,6 +188,18 @@ Setup, loading and index construction are excluded. The interfaces and physical 
 <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/checks/frame/reduction.md">Paired frame results</a>
 <a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/docs">Historical reports</a></div>
 
+<h3 id="resources">Resource usage · Avg RAM, Peak RAM, Avg CPU &amp; Disk (1M rows)</h3>
+<p>Measured from the same isolated per-engine processes that produced the Q1–Q5 timings above
+(setup, 3 warmups and 15 verified calls per query). Hover over a cell for sample counts and raw bytes.</p>
+<div class="scroll" id="resource-table"></div>
+<p class="cap"><b>Avg RAM</b> is the arithmetic mean of periodic 20 ms process RSS polls (<code>/proc/&lt;pid&gt;/status</code> on Linux, <code>ps</code> on macOS);
+<b>Peak RAM</b> is per-process <code>VmHWM</code> on Linux (or kernel <code>ru_maxrss</code> on macOS). <b>Avg CPU</b> is <code>(user + sys CPU) / wall × 100%</code> across the isolated run
+(100% = one full core; <code>t4</code> multi-threaded runs can exceed 100%) and <b>CPU time</b> is total user + system CPU work.
+<b>Disk (1M rows)</b> is the persisted on-disk footprint of the identical 1,000,000-row table in each engine's native storage format
+(<code>L4 F1 compressed store</code> for rul-sqlite, <code>.db</code> for SQLite, <code>.duckdb</code> for DuckDB memory,
+<code>events.parquet</code> for Parquet engines, and the three <code>Float64Array</code> column buffers stored in IndexedDB for WASM).
+Lower values are better for RAM, CPU time and Disk (ratios above 1× favor rul-sqlite; below 1× favor the named competitor).</p>
+
 <p class="cap">Separate tests include startup, index construction, durable writes and data preparation.
 Each report gives its own workload, machine and raw samples.</p>
 <div class="links">
