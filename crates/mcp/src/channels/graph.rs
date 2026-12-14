@@ -31,10 +31,13 @@ impl McpServer {
             "jvm" | "kotlin" | "java" => {
                 rulite_codegraph::ingest_jvm::ingest_jvm_dir(Path::new(path))
             }
+            "c" => rulite_codegraph::ingest_c_cpp::ingest_c_dir(Path::new(path)),
+            "cpp" | "c++" => rulite_codegraph::ingest_c_cpp::ingest_cpp_dir(Path::new(path)),
+            "php" => rulite_codegraph::ingest_php::ingest_php_dir(Path::new(path)),
             "scip" => rulite_codegraph::ingest_scip::ingest_scip_path(Path::new(path)),
             other => {
                 return Err(format!(
-                    "graph_ingest: unknown lang {other:?} (expected \"rust\", \"ts\", \"jvm\", or \"scip\")"
+                    "graph_ingest: unknown lang {other:?} (expected \"rust\", \"ts\", \"jvm\", \"c\", \"cpp\", \"php\", or \"scip\")"
                 ))
             }
         }
