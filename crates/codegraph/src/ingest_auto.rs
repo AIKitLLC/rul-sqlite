@@ -1,0 +1,240 @@
+//! Polyglot auto-detect ingest frontend (`lang = "auto"`, issue #237).
+//!
+//! Walks `root` once to detect present language families (Rust, TypeScript/JS,
+//! JVM [Kotlin/Java], Python, Go, C/C++, PHP). If a single language is present it
+//! delegates directly with zero merge overhead; if multiple languages coexist
+//! it runs each relevant frontend and merges them deterministically into one
+//! single-epoch [`CodeGraph`] in canonical `(path, kind, name)` order.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use rulite_columns::{Dictionary, VectorColumn};
+
+use crate::{CodeGraph, Edge, Node, NodeKey, EMBED_DIM};
+
+const SKIP_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "vendor",
+    "build",
+    "dist",
+    ".gradle",
+];
+
+#[derive(Default)]
+struct LangFlags {
+    rust: bool,
+    ts: bool,
+    jvm: bool,
+    py: bool,
+    go: bool,
+    cpp: bool,
+    php: bool,
+}
+
+fn detect_languages(root: &Path) -> std::io::Result<LangFlags> {
+    let mut flags = LangFlags::default();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let p = entry?.path();
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            if p.is_dir() {
+                if !SKIP_DIRS.contains(&name.as_ref())
+                    && !name.starts_with('.')
+                    && !name.starts_with("cmake-build-")
+                {
+                    stack.push(p);
+                }
+            } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                match ext {
+                    "rs" => flags.rust = true,
+                    "ts" | "tsx" | "js" | "jsx" => flags.ts = true,
+                    "kt" | "java" => flags.jvm = true,
+                    "py" => flags.py = true,
+                    "go" => flags.go = true,
+                    "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "cu" => flags.cpp = true,
+                    "php" => flags.php = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(flags)
+}
+
+/// Deterministically merge multiple [`CodeGraph`]s into a single canonical graph.
+pub fn merge_graphs(graphs: Vec<CodeGraph>) -> CodeGraph {
+    if graphs.len() == 1 {
+        return graphs.into_iter().next().expect("len == 1");
+    }
+
+    // Collect unique nodes by canonical NodeKey = (path, kind, name).
+    let mut node_meta: BTreeMap<NodeKey, (u32, Vec<f32>)> = BTreeMap::new();
+    for g in &graphs {
+        for id in 0..g.node_count() as u32 {
+            let key: NodeKey = (
+                g.path_of(id).to_string(),
+                g.kind_of(id),
+                g.name_of(id).to_string(),
+            );
+            node_meta
+                .entry(key)
+                .or_insert_with(|| (g.line_of(id), g.embedding_of(id).to_vec()));
+        }
+    }
+
+    let keys: Vec<NodeKey> = node_meta.keys().cloned().collect();
+    let mut key_to_id: BTreeMap<NodeKey, u32> = BTreeMap::new();
+    let mut name_dict = Dictionary::new();
+    let mut path_dict = Dictionary::new();
+    let mut kind_dict = Dictionary::new();
+    for k in ["file", "module", "function", "type", "trait"] {
+        kind_dict.intern(k);
+    }
+    let mut edge_kind_dict = Dictionary::new();
+    for k in ["calls", "imports", "uses", "inherits"] {
+        edge_kind_dict.intern(k);
+    }
+
+    let mut nodes = Vec::with_capacity(keys.len());
+    let mut embeddings = VectorColumn::new(EMBED_DIM).expect("EMBED_DIM >= 1");
+    for (idx, key) in keys.iter().enumerate() {
+        key_to_id.insert(key.clone(), idx as u32);
+        let (line, emb) = &node_meta[key];
+        let name = name_dict.intern(&key.2);
+        let path = path_dict.intern(&key.0);
+        nodes.push(Node {
+            kind: key.1 as u32,
+            name,
+            path,
+            line: *line,
+        });
+        embeddings
+            .push_row(emb)
+            .expect("merged embedding rows are finite and dim-aligned");
+    }
+
+    let mut edge_set: BTreeSet<Edge> = BTreeSet::new();
+    for g in &graphs {
+        let mut remap = Vec::with_capacity(g.node_count());
+        for id in 0..g.node_count() as u32 {
+            let key: NodeKey = (
+                g.path_of(id).to_string(),
+                g.kind_of(id),
+                g.name_of(id).to_string(),
+            );
+            remap.push(key_to_id[&key]);
+        }
+        for e in &g.edges {
+            let src = remap[e.src as usize];
+            let dst = remap[e.dst as usize];
+            edge_set.insert(Edge {
+                src,
+                kind: e.kind,
+                dst,
+            });
+        }
+    }
+
+    let edges: Vec<Edge> = edge_set.into_iter().collect();
+    let mut out_adj = vec![Vec::new(); nodes.len()];
+    let mut in_adj = vec![Vec::new(); nodes.len()];
+    for e in &edges {
+        out_adj[e.src as usize].push((e.kind, e.dst));
+        in_adj[e.dst as usize].push((e.kind, e.src));
+    }
+
+    CodeGraph {
+        kind_dict,
+        name_dict,
+        path_dict,
+        edge_kind_dict,
+        nodes,
+        edges,
+        embeddings,
+        out_adj,
+        in_adj,
+    }
+}
+
+/// Auto-detect and ingest all supported languages under `root` into one [`CodeGraph`].
+pub fn ingest_auto_dir(root: &Path) -> std::io::Result<CodeGraph> {
+    let flags = detect_languages(root)?;
+    let mut graphs = Vec::new();
+    if flags.rust {
+        graphs.push(crate::ingest_dir(root)?);
+    }
+    if flags.ts {
+        graphs.push(crate::ingest_ts::ingest_ts_dir(root)?);
+    }
+    if flags.jvm {
+        graphs.push(crate::ingest_jvm::ingest_jvm_dir(root)?);
+    }
+    if flags.py {
+        graphs.push(crate::ingest_py::ingest_py_dir(root)?);
+    }
+    if flags.go {
+        graphs.push(crate::ingest_go::ingest_go_dir(root)?);
+    }
+    if flags.cpp {
+        graphs.push(crate::ingest_c_cpp::ingest_cpp_dir(root)?);
+    }
+    if flags.php {
+        graphs.push(crate::ingest_php::ingest_php_dir(root)?);
+    }
+    if graphs.is_empty() {
+        return Ok(crate::assemble_graph(
+            BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+    Ok(merge_graphs(graphs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NodeKind;
+    use std::fs;
+
+    #[test]
+    fn auto_polyglot_ingests_rust_py_go_cpp_php_deterministically() {
+        let dir = std::env::temp_dir().join(format!("rulite-auto-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/a.rs"), "pub fn rust_fn() {\n}\n").unwrap();
+        fs::write(dir.join("src/b.py"), "def py_fn():\n    return 1\n").unwrap();
+        fs::write(dir.join("src/c.go"), "package c\nfunc go_fn() {\n}\n").unwrap();
+        fs::write(
+            dir.join("src/d.cpp"),
+            "int cpp_fn(int x) {\n    return x;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/e.php"),
+            "<?php\nfunction php_fn() {\n    return 1;\n}\n",
+        )
+        .unwrap();
+
+        let g1 = ingest_auto_dir(&dir).unwrap();
+        let g2 = ingest_auto_dir(&dir).unwrap();
+        assert_eq!(g1, g2);
+
+        let fn_names: Vec<&str> = (0..g1.node_count() as u32)
+            .filter(|&id| g1.kind_of(id) == NodeKind::Function)
+            .map(|id| g1.name_of(id))
+            .collect();
+        for want in ["rust_fn", "py_fn", "go_fn", "cpp_fn", "php_fn"] {
+            assert!(fn_names.contains(&want), "missing {want} in {fn_names:?}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

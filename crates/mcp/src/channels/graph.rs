@@ -32,12 +32,15 @@ impl McpServer {
                 rulite_codegraph::ingest_jvm::ingest_jvm_dir(Path::new(path))
             }
             "c" => rulite_codegraph::ingest_c_cpp::ingest_c_dir(Path::new(path)),
-            "cpp" | "c++" => rulite_codegraph::ingest_c_cpp::ingest_cpp_dir(Path::new(path)),
+            "cpp" | "c++" | "cxx" => rulite_codegraph::ingest_c_cpp::ingest_cpp_dir(Path::new(path)),
             "php" => rulite_codegraph::ingest_php::ingest_php_dir(Path::new(path)),
+            "python" | "py" => rulite_codegraph::ingest_py::ingest_py_dir(Path::new(path)),
+            "go" => rulite_codegraph::ingest_go::ingest_go_dir(Path::new(path)),
             "scip" => rulite_codegraph::ingest_scip::ingest_scip_path(Path::new(path)),
+            "auto" => rulite_codegraph::ingest_auto::ingest_auto_dir(Path::new(path)),
             other => {
                 return Err(format!(
-                    "graph_ingest: unknown lang {other:?} (expected \"rust\", \"ts\", \"jvm\", \"c\", \"cpp\", \"php\", or \"scip\")"
+                    "graph_ingest: unknown lang {other:?} (expected \"rust\", \"ts\", \"jvm\", \"python\", \"go\", \"c\", \"cpp\", \"php\", \"scip\", or \"auto\")"
                 ))
             }
         }
@@ -303,5 +306,169 @@ impl McpServer {
                 ),
             ]))
         })
+    }
+
+    /// `arcade_analyze` — full ARCADE Agent analysis (architecture recovery
+    /// PKG/WCA/ACDC/ARC/LIMBO + smells + RCI/TurboMQ/BasicMQ/BalancedArchitectureScore).
+    pub fn arcade_analyze(
+        &self,
+        handle: &str,
+        algorithm: &str,
+        target_k: Option<usize>,
+    ) -> Result<String, String> {
+        let alg = rulite_codegraph::recover::RecoveryAlgorithm::parse(algorithm)?;
+        self.with_graph(handle, |e| {
+            let analysis = rulite_codegraph::metrics::analyze_architecture(&e.graph, alg, target_k);
+            Ok(analysis.to_json())
+        })
+    }
+
+    /// `arcade_guard` — spec conformance & pre-edit guardrails (`init_spec`,
+    /// `check`, `preview_impact`, `propose_placement`, `remediate`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn arcade_guard(
+        &self,
+        handle: &str,
+        action: &str,
+        style: &str,
+        algorithm: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        deps: &[String],
+    ) -> Result<String, String> {
+        let alg = rulite_codegraph::recover::RecoveryAlgorithm::parse(algorithm)?;
+        let st = rulite_codegraph::conformance::ArchStyle::parse(style)?;
+        self.with_graph(handle, |e| {
+            let arch = rulite_codegraph::recover::recover(&e.graph, alg, None);
+            let spec = rulite_codegraph::conformance::init_spec(&arch, &e.graph, st);
+            match action {
+                "init_spec" => Ok(spec.to_json()),
+                "check" => {
+                    Ok(rulite_codegraph::conformance::check_architecture(&spec, &arch, &e.graph)
+                        .to_json())
+                }
+                "preview_impact" => {
+                    let f = from.ok_or("preview_impact requires 'from' component")?;
+                    let t = to.ok_or("preview_impact requires 'to' component")?;
+                    Ok(
+                        rulite_codegraph::conformance::preview_impact(&spec, &arch, &e.graph, f, t)
+                            .to_json(),
+                    )
+                }
+                "propose_placement" => Ok(rulite_codegraph::conformance::propose_placement(
+                    &spec, &arch, &e.graph, deps,
+                )
+                .to_json()),
+                "remediate" => {
+                    let items = rulite_codegraph::conformance::remediate(&spec, &arch, &e.graph);
+                    Ok(rulite_codegraph::conformance::remediations_to_json(&items))
+                }
+                other => Err(format!(
+                    "arcade_guard: unknown action {other:?} (expected init_spec|check|preview_impact|propose_placement|remediate)"
+                )),
+            }
+        })
+    }
+
+    /// `arcade_context` — task-shaped context & exporters (`dependency_cone`,
+    /// `diff_impact`, `context_for_task`, `api_surface`, `explain_component`, `export`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn arcade_context(
+        &self,
+        handle: &str,
+        action: &str,
+        algorithm: &str,
+        seeds: &[u32],
+        direction: &str,
+        hops: usize,
+        paths: &[String],
+        query_text: Option<&str>,
+        max_files: usize,
+        component: Option<&str>,
+        format: &str,
+    ) -> Result<String, String> {
+        let alg = rulite_codegraph::recover::RecoveryAlgorithm::parse(algorithm)?;
+        self.with_graph(handle, |e| {
+            let arch = rulite_codegraph::recover::recover(&e.graph, alg, None);
+            match action {
+                "dependency_cone" => {
+                    let dir = rulite_codegraph::context::ConeDirection::parse(direction)?;
+                    let cone =
+                        rulite_codegraph::context::dependency_cone(&e.graph, seeds, dir, hops);
+                    let nodes: Vec<Value> = cone
+                        .iter()
+                        .take(MAX_K)
+                        .map(|cn| {
+                            let mut obj = match node_json(&e.graph, cn.id) {
+                                Value::Obj(m) => m,
+                                _ => unreachable!(),
+                            };
+                            obj.push(("depth".to_string(), json::num(cn.depth as f64)));
+                            Value::Obj(obj)
+                        })
+                        .collect();
+                    let val = json::obj(vec![
+                        ("handle", Value::Str(handle.to_string())),
+                        ("direction", Value::Str(direction.to_string())),
+                        ("total_reached", json::num(cone.len() as f64)),
+                        ("truncated", Value::Bool(cone.len() > MAX_K)),
+                        ("nodes", Value::Arr(nodes)),
+                    ]);
+                    Ok(json::stringify(&val))
+                }
+                "diff_impact" => Ok(rulite_codegraph::context::diff_impact_json(
+                    &arch, &e.graph, paths,
+                )),
+                "context_for_task" => {
+                    let q = query_text.ok_or("context_for_task requires 'query_text'")?;
+                    Ok(rulite_codegraph::context::context_for_task_json(
+                        &e.graph, q, max_files,
+                    ))
+                }
+                "api_surface" => Ok(rulite_codegraph::context::api_surface_json(
+                    &arch, &e.graph, component,
+                )),
+                "explain_component" => {
+                    let comp = component.ok_or("explain_component requires 'component'")?;
+                    rulite_codegraph::context::explain_component_json(&arch, &e.graph, comp)
+                }
+                "export" => match format {
+                    "dot" => Ok(rulite_codegraph::context::export_dot(&arch, &e.graph)),
+                    "mermaid" => Ok(rulite_codegraph::context::export_mermaid(&arch, &e.graph)),
+                    "rsf" => Ok(rulite_codegraph::context::export_rsf(&arch, &e.graph)),
+                    other => Err(format!(
+                        "arcade_context export: unknown format {other:?} (expected dot|mermaid|rsf)"
+                    )),
+                },
+                other => Err(format!(
+                    "arcade_context: unknown action {other:?} (expected dependency_cone|diff_impact|context_for_task|api_surface|explain_component|export)"
+                )),
+            }
+        })
+    }
+
+    /// `arcade_changelog` — architectural evolution changelog between two handles.
+    pub fn arcade_changelog(
+        &self,
+        base: &str,
+        head: &str,
+        algorithm: &str,
+    ) -> Result<String, String> {
+        let alg = rulite_codegraph::recover::RecoveryAlgorithm::parse(algorithm)?;
+        let (base_arch, base_g) = self.with_graph(base, |e| {
+            Ok((
+                rulite_codegraph::recover::recover(&e.graph, alg, None),
+                e.graph.clone(),
+            ))
+        })?;
+        let (head_arch, head_g) = self.with_graph(head, |e| {
+            Ok((
+                rulite_codegraph::recover::recover(&e.graph, alg, None),
+                e.graph.clone(),
+            ))
+        })?;
+        Ok(rulite_codegraph::context::changelog_architecture_json(
+            &base_arch, &base_g, &head_arch, &head_g,
+        ))
     }
 }

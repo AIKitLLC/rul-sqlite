@@ -21,7 +21,7 @@ one MCP tool shape across AI Kit):
   missing / mistyped arguments are explicit errors).
 
 Built-in operations cover the core frame engine (`describe`,
-`run_frame`, `run_rul`) and the SQL / vector / graph (`rust` / `ts` / `jvm`) / doc
+`run_frame`, `run_rul`) and the SQL / vector / graph (`rust` / `ts` / `jvm` / `python` / `go` / `c` / `cpp` / `php` / `scip` / `auto`) / doc
 (`doc_ingest`, `doc_search`) channels over in-process snapshots and ingested handles. Issue #141 adds the **external
 snapshot loader**: verified rulite-store snapshots the server did
 not create — the Offline WASM data packs — served read-only
@@ -188,7 +188,7 @@ keep the graph in memory between ingestion and lookup. Use the same
 | rulite.search | search | All catalogs, channels, limits and pack discovery |
 | rulite.execute | execute | describe, context, run_frame, run_rul |
 | rulite.execute | execute | sql_query, vector_search |
-| rulite.execute | execute | graph_ingest, graph_lookup, graph_expand, graph_blast_radius, arcade_report, arcade_delta |
+| rulite.execute | execute | graph_ingest, graph_lookup, graph_expand, graph_blast_radius, arcade_report, arcade_delta, arcade_analyze, arcade_guard, arcade_context, arcade_changelog |
 | rulite.execute | execute | doc_ingest, doc_search |
 | rulite.execute | execute | Dynamic pack operations with their discovered names and arguments |
 

@@ -61,13 +61,21 @@ use rulite_index::{nearest_k, NearestK, Neighbor, VectorMetric};
 
 pub mod arcade;
 pub mod bm25;
+pub mod conformance;
+pub mod context;
 pub mod delta;
+pub mod ingest_auto;
 pub mod ingest_c_cpp;
+pub mod ingest_go;
 pub mod ingest_jvm;
 pub mod ingest_php;
+pub mod ingest_py;
 pub mod ingest_scip;
 pub mod ingest_ts;
+pub mod metrics;
+pub mod recover;
 pub mod rul_host;
+pub mod smells;
 pub mod store_bridge;
 pub use arcade::{build_report, module_of_path, Report};
 

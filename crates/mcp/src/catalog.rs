@@ -215,10 +215,15 @@ pub fn catalog() -> Vec<OpDef> {
         OpDef {
             name: "graph_ingest",
             channel: "graph",
-            description: "Graph channel: ingest a repo directory (or .scip compiler index) into a code graph (rulite-codegraph). lang selects the frontend: rust (default, .rs), ts (.ts/.tsx), jvm/kotlin/java (.kt/.java), c (.c/.h), cpp/c++ (.c/.h/.cpp/.hpp/.cc/.cxx/.cu), php (.php), or scip (.scip compiler-resolved index). Returns a handle naming the immutable graph + its ingest epoch.",
+            description: "Graph channel: ingest a repo directory (or .scip compiler index) into a code graph (rulite-codegraph). lang selects the frontend: rust (default, .rs), ts (.ts/.tsx/.js/.jsx via oxc AST), jvm/kotlin/java (.kt/.java), python/py (.py), go (.go), c (.c/.h), cpp/c++/cxx (.c/.h/.cpp/.hpp/.cc/.cxx/.cu), php (.php), scip (.scip compiler-resolved index), or auto (polyglot). Returns a handle naming the immutable graph + its ingest epoch.",
             properties: vec![
                 ("path", str_prop("path to a repo directory or .scip file")),
-                ("lang", str_prop("ingest frontend: rust | ts | jvm | c | cpp | php | scip (default rust)")),
+                (
+                    "lang",
+                    str_prop(
+                        "ingest frontend: rust | ts | jvm | python | go | c | cpp | php | scip | auto (default rust)",
+                    ),
+                ),
             ],
             required: &["path"],
         },
@@ -284,6 +289,98 @@ pub fn catalog() -> Vec<OpDef> {
             properties: vec![
                 ("base", str_prop("base graph handle from the graph_ingest operation")),
                 ("head", str_prop("head graph handle from the graph_ingest operation")),
+            ],
+            required: &["base", "head"],
+        },
+        OpDef {
+            name: "arcade_analyze",
+            channel: "graph",
+            description: "ARCADE Agent full analysis: architecture recovery (pkg|wca|acdc|arc|limbo), architectural smells (cycles, concern overload, scattered functionality, link overload, unused interface), RCI/TurboMQ/BasicMQ/connectivity, and BalancedArchitectureScore with score_drivers.",
+            properties: vec![
+                ("handle", str_prop("handle from graph_ingest")),
+                (
+                    "algorithm",
+                    str_prop("recovery algorithm: pkg (default) | wca | acdc | arc | limbo"),
+                ),
+                ("k", num_prop("optional target component count (1..=256)")),
+            ],
+            required: &["handle"],
+        },
+        OpDef {
+            name: "arcade_guard",
+            channel: "graph",
+            description: "ARCADE Agent spec conformance and pre-edit guardrails: init_spec (layered|hexagonal|clean|mvc), check (PASS/WARN/FAIL + violations), preview_impact (cycle + spec check before adding an import), propose_placement, and remediate.",
+            properties: vec![
+                ("handle", str_prop("handle from graph_ingest")),
+                (
+                    "action",
+                    str_prop("init_spec | check | preview_impact | propose_placement | remediate"),
+                ),
+                (
+                    "style",
+                    str_prop("layered (default) | hexagonal | clean | mvc"),
+                ),
+                (
+                    "algorithm",
+                    str_prop("recovery algorithm: pkg (default) | wca | acdc | arc | limbo"),
+                ),
+                ("from", str_prop("source component (for preview_impact)")),
+                ("to", str_prop("target component (for preview_impact)")),
+                (
+                    "deps",
+                    str_arr_prop("target component or symbol names (for propose_placement)"),
+                ),
+            ],
+            required: &["handle", "action"],
+        },
+        OpDef {
+            name: "arcade_context",
+            channel: "graph",
+            description: "ARCADE Agent task-shaped context and exporters: dependency_cone (upstream|downstream|both), diff_impact, context_for_task, api_surface, explain_component, and export (dot|mermaid|rsf).",
+            properties: vec![
+                ("handle", str_prop("handle from graph_ingest")),
+                (
+                    "action",
+                    str_prop("dependency_cone | diff_impact | context_for_task | api_surface | explain_component | export"),
+                ),
+                (
+                    "algorithm",
+                    str_prop("recovery algorithm: pkg (default) | wca | acdc | arc | limbo"),
+                ),
+                ("seeds", num_arr_prop("seed node ids (for dependency_cone)")),
+                (
+                    "direction",
+                    str_prop("upstream | downstream | both (default both)"),
+                ),
+                ("hops", num_prop("max depth (default 2, cap 16)")),
+                (
+                    "paths",
+                    str_arr_prop("changed file paths (for diff_impact)"),
+                ),
+                (
+                    "query_text",
+                    str_prop("natural-language task query (for context_for_task)"),
+                ),
+                ("max_files", num_prop("max ranked files (default 10, cap 100)")),
+                (
+                    "component",
+                    str_prop("component name (for api_surface or explain_component)"),
+                ),
+                ("format", str_prop("dot | mermaid (default) | rsf (for export)")),
+            ],
+            required: &["handle", "action"],
+        },
+        OpDef {
+            name: "arcade_changelog",
+            channel: "graph",
+            description: "ARCADE Agent architectural changelog between base and head handles: added/removed/renamed components (Jaccard matching) plus RCI, TurboMQ, BasicMQ, BalancedArchitectureScore, and smell count deltas.",
+            properties: vec![
+                ("base", str_prop("base handle from graph_ingest")),
+                ("head", str_prop("head handle from graph_ingest")),
+                (
+                    "algorithm",
+                    str_prop("recovery algorithm: pkg (default) | wca | acdc | arc | limbo"),
+                ),
             ],
             required: &["base", "head"],
         },
@@ -715,6 +812,121 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
                 text: delta,
             }
         }
+        "arcade_analyze" => {
+            let handle = channels::arg_str(args, "handle")?;
+            let alg = args
+                .get("algorithm")
+                .and_then(Value::as_str)
+                .unwrap_or("pkg");
+            let k = match args.get("k") {
+                None => None,
+                Some(Value::Num(v)) if *v >= 1.0 && v.fract() == 0.0 && *v <= 256.0 => {
+                    Some(*v as usize)
+                }
+                Some(_) => return Err("argument k must be an integer in 1..=256".to_string()),
+            };
+            let out = server.arcade_analyze(handle, alg, k)?;
+            Dispatch::Verbatim {
+                structured: json::obj(vec![
+                    ("handle", Value::Str(handle.to_string())),
+                    ("algorithm", Value::Str(alg.to_string())),
+                    ("analysis_json", Value::Str(out.clone())),
+                ]),
+                text: out,
+            }
+        }
+        "arcade_guard" => {
+            let handle = channels::arg_str(args, "handle")?;
+            let action = channels::arg_str(args, "action")?;
+            let style = args
+                .get("style")
+                .and_then(Value::as_str)
+                .unwrap_or("layered");
+            let alg = args
+                .get("algorithm")
+                .and_then(Value::as_str)
+                .unwrap_or("pkg");
+            let from = args.get("from").and_then(Value::as_str);
+            let to = args.get("to").and_then(Value::as_str);
+            let deps: Vec<String> = match args.get("deps") {
+                None => Vec::new(),
+                Some(Value::Arr(a)) => a
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect(),
+                Some(_) => return Err("argument deps must be an array of strings".to_string()),
+            };
+            let out = server.arcade_guard(handle, action, style, alg, from, to, &deps)?;
+            Dispatch::Verbatim {
+                structured: json::obj(vec![
+                    ("handle", Value::Str(handle.to_string())),
+                    ("action", Value::Str(action.to_string())),
+                    ("result_json", Value::Str(out.clone())),
+                ]),
+                text: out,
+            }
+        }
+        "arcade_context" => {
+            let handle = channels::arg_str(args, "handle")?;
+            let action = channels::arg_str(args, "action")?;
+            let alg = args
+                .get("algorithm")
+                .and_then(Value::as_str)
+                .unwrap_or("pkg");
+            let seeds = match args.get("seeds") {
+                None => Vec::new(),
+                Some(_) => channels::arg_seed_ids(args, "seeds")?,
+            };
+            let direction = args
+                .get("direction")
+                .and_then(Value::as_str)
+                .unwrap_or("both");
+            let hops = channels::arg_usize(args, "hops", 2, channels::MAX_HOPS)?;
+            let paths: Vec<String> = match args.get("paths") {
+                None => Vec::new(),
+                Some(Value::Arr(a)) => a
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect(),
+                Some(_) => return Err("argument paths must be an array of strings".to_string()),
+            };
+            let query_text = args.get("query_text").and_then(Value::as_str);
+            let max_files = channels::arg_usize(args, "max_files", 10, channels::MAX_K)?;
+            let component = args.get("component").and_then(Value::as_str);
+            let format = args
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("mermaid");
+            let out = server.arcade_context(
+                handle, action, alg, &seeds, direction, hops, &paths, query_text, max_files,
+                component, format,
+            )?;
+            Dispatch::Verbatim {
+                structured: json::obj(vec![
+                    ("handle", Value::Str(handle.to_string())),
+                    ("action", Value::Str(action.to_string())),
+                    ("result", Value::Str(out.clone())),
+                ]),
+                text: out,
+            }
+        }
+        "arcade_changelog" => {
+            let base = channels::arg_str(args, "base")?;
+            let head = channels::arg_str(args, "head")?;
+            let alg = args
+                .get("algorithm")
+                .and_then(Value::as_str)
+                .unwrap_or("pkg");
+            let out = server.arcade_changelog(base, head, alg)?;
+            Dispatch::Verbatim {
+                structured: json::obj(vec![
+                    ("base", Value::Str(base.to_string())),
+                    ("head", Value::Str(head.to_string())),
+                    ("changelog_json", Value::Str(out.clone())),
+                ]),
+                text: out,
+            }
+        }
         "doc_ingest" => {
             let docs = args.get("docs").expect("docs validated required");
             payload(server.doc_ingest(docs)?)
@@ -817,7 +1029,7 @@ mod tests {
         assert!(r
             .iter()
             .all(|e| { e.get("channel").and_then(Value::as_str) == Some("graph") }));
-        assert_eq!(r.len(), 6);
+        assert_eq!(r.len(), 10);
         let r = search("", Some("core"), MAX_SEARCH_RESULTS).unwrap();
         assert_eq!(r.len(), 4);
         // unknown channel is a clean error
