@@ -66,3 +66,51 @@ fn each_line_negotiates_independently() {
         .get("resultType")
         .is_none());
 }
+
+#[test]
+fn cli_version_and_server_info_expose_build_metadata() {
+    let expected = rulite_mcp::server_version();
+    assert!(expected.starts_with(env!("CARGO_PKG_VERSION")));
+
+    for flag in ["--version", "-V"] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rulite-mcp"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flag} must exit 0");
+        let stdout = std::str::from_utf8(&out.stdout).unwrap().trim();
+        assert!(
+            stdout.starts_with(&format!("rulite-mcp {expected} (rul ")),
+            "unexpected {flag} output: {stdout}"
+        );
+    }
+
+    let s = McpServer::new(8);
+    let init_raw = s
+        .handle(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        .unwrap();
+    let init = json::parse(&init_raw).unwrap();
+    let version = init
+        .get("result")
+        .unwrap()
+        .get("serverInfo")
+        .unwrap()
+        .get("version")
+        .and_then(Value::as_str);
+    assert_eq!(version, Some(expected.as_str()));
+
+    let desc = s.describe();
+    let build = desc.get("build").expect("describe includes build metadata");
+    assert_eq!(
+        build.get("version").and_then(Value::as_str),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        build.get("git_sha").and_then(Value::as_str),
+        Some(rulite_mcp::GIT_SHA)
+    );
+    assert_eq!(
+        build.get("rul_rev").and_then(Value::as_str),
+        Some(rulite_mcp::RUL_REV)
+    );
+}
