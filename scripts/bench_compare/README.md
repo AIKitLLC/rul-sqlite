@@ -39,9 +39,20 @@ the interactive demo and IndexedDB untouched.
   use the same Parquet file. Q4 builds the Polars predicate for each key.
   The WASM run includes JS binding costs. Setup and correctness checks are outside
   the timers. Short Q3/Q4 timings include dispatch and materialization overhead.
-- CI reruns the workloads and compares deterministic fields, engine versions
-  and the WASM digest. Latency and machine load vary. The page displays medians
-  and makes no cross-machine speed claims.
+- Each engine runs in its own isolated child process (`compare_native --only`,
+  `snapshot.py --duckdb`, `snapshot.py --polars`, and `node wasm.mjs`) so memory
+  and CPU never leak across engines. While each child runs, `snapshot.py` samples
+  process RSS every 20 ms (`/proc/<pid>/status` on Linux, `ps` on macOS) for
+  `avgRSSBytes`, records per-process `VmHWM` on Linux (`ru_maxrss` on macOS) for
+  `peakRSSBytes`, and computes `avgCPUPct = (ru_utime + ru_stime) / wall * 100`
+  plus total `cpuMS` from `os.wait4`.
+  Persistent on-disk storage (`diskBytes`) is measured separately for the identical
+  1,000,000-row table in each engine's native format (`L4 F1 compressed store`,
+  `.sqlite`, `.duckdb`, `events.parquet`, and IndexedDB 3×f64 column buffers).
+- CI reruns the workloads and compares deterministic fields, engine versions,
+  the WASM digest, and resource schema invariants. Latency, memory, and CPU vary
+  across machines and load. The page displays medians and resource summaries and
+  makes no cross-machine speed claims.
 
 The [Q2 comparison](../../docs/q2.md) measures preparation separately
 and tests both plans on the same column against four DuckDB configurations.
