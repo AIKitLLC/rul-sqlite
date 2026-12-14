@@ -55,13 +55,39 @@ use crate::json;
 use crate::json::Value;
 
 /// One registered graph: the graph, its Rul host (program cache
-/// lives with the graph it serves), where it came from, and the
-/// registry epoch at ingest.
+/// lives with the graph it serves), where it came from, the
+/// registry epoch at ingest, and lazy caches for this immutable
+/// snapshot (ARCADE report/JSON and inverted symbol-name index).
 pub struct GraphEntry {
     pub graph: CodeGraph,
     pub host: RulHost,
     pub root: String,
     pub epoch: u64,
+    pub(crate) cached_report: Option<rulite_codegraph::Report>,
+    pub(crate) cached_report_json: Option<String>,
+    pub(crate) cached_summary_json: Option<String>,
+    pub(crate) name_index: Option<HashMap<u32, Vec<u32>>>,
+}
+
+impl GraphEntry {
+    pub(crate) fn ensure_report(&mut self) -> Result<&rulite_codegraph::Report, String> {
+        if self.cached_report.is_none() {
+            let r = rulite_codegraph::rul_host::build_report_rul_fast(&mut self.host, &self.graph)?;
+            self.cached_report = Some(r);
+        }
+        Ok(self.cached_report.as_ref().expect("populated above"))
+    }
+
+    pub(crate) fn ensure_name_index(&mut self) -> &HashMap<u32, Vec<u32>> {
+        self.name_index.get_or_insert_with(|| {
+            let mut idx: HashMap<u32, Vec<u32>> =
+                HashMap::with_capacity(self.graph.name_dict.len());
+            for (node_id, node) in self.graph.nodes.iter().enumerate() {
+                idx.entry(node.name).or_default().push(node_id as u32);
+            }
+            idx
+        })
+    }
 }
 
 /// Handle → graph registry. Handles are `g<counter>`; the counter
