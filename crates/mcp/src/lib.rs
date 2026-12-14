@@ -577,7 +577,7 @@ fn tool_defs() -> Vec<Value> {
     vec![
         tool(
             "rulite.search",
-            "Search the rulite operation catalog (built-in channels: core, sql, vector, graph; plus one channel per loaded external snapshot pack, issue #141). Returns ranked operations with one-line descriptions and argument schemas; an empty query returns the full catalog. Run an operation with rulite.execute.",
+            "Search the rulite operation catalog (built-in channels: core, sql, vector, graph, doc; plus one channel per loaded external snapshot pack, issue #141). Returns ranked operations with one-line descriptions and argument schemas; an empty query returns the full catalog. Run an operation with rulite.execute.",
             vec![
                 ("query", str_prop("free-text query over operation names and descriptions; empty string = full catalog")),
                 ("channel", str_prop("restrict to one channel (see the catalog for the full list, including pack channels)")),

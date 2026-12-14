@@ -301,7 +301,7 @@ pub fn catalog() -> Vec<OpDef> {
         OpDef {
             name: "doc_search",
             channel: "doc",
-            description: "Doc channel: retrieve top-k matching documents by hybrid RRF (BM25 + F2 vector), bm25, fts_all, fts_any, fts_phrase, or exact vector search, with optional kind filter.",
+            description: "Doc channel: retrieve top-k matching documents by 3-way hybrid RRF (BM25 + F9 FTS All + F2 vector), bm25, fts_all, fts_any, fts_phrase, or exact vector search, with optional kind filter.",
             properties: vec![
                 ("handle", str_prop("doc handle from doc_ingest")),
                 ("query", str_prop("free-text query")),
@@ -726,11 +726,17 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
             let mode = args.get("mode").and_then(Value::as_str).unwrap_or("hybrid");
             let kinds: Option<Vec<String>> = match args.get("kind") {
                 None => None,
-                Some(Value::Arr(a)) => Some(
-                    a.iter()
-                        .map(|v| v.as_str().expect("validated").to_string())
-                        .collect(),
-                ),
+                Some(Value::Arr(a)) => {
+                    let mut out = Vec::with_capacity(a.len());
+                    for (i, v) in a.iter().enumerate() {
+                        let s = v.as_str().expect("validated").trim();
+                        if s.is_empty() {
+                            return Err(format!("argument kind[{i}] must be a non-empty string"));
+                        }
+                        out.push(s.to_string());
+                    }
+                    Some(out)
+                }
                 Some(_) => unreachable!("validated kind array"),
             };
             payload(server.doc_search(handle, query, k, mode, kinds.as_deref())?)

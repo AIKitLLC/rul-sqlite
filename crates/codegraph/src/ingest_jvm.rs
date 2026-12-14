@@ -239,7 +239,7 @@ fn java_method_name(trimmed: &str) -> Option<String> {
     if !trimmed.ends_with('{') && !trimmed.ends_with(';') {
         return None;
     }
-    if trimmed.contains(" = ")
+    if trimmed.contains('=')
         || trimmed.starts_with("if")
         || trimmed.starts_with("for")
         || trimmed.starts_with("while")
@@ -247,13 +247,20 @@ fn java_method_name(trimmed: &str) -> Option<String> {
         || trimmed.starts_with("catch")
         || trimmed.starts_with("return ")
         || trimmed.starts_with("throw ")
+        || trimmed.starts_with("new ")
+        || trimmed.starts_with("else ")
+        || trimmed.starts_with("try ")
+        || trimmed.starts_with("try(")
+        || trimmed.starts_with("case ")
+        || trimmed.starts_with("assert ")
+        || trimmed.starts_with("yield ")
         || trimmed.starts_with('@')
     {
         return None;
     }
     let open_paren = trimmed.find('(')?;
     let prefix = trimmed[..open_paren].trim();
-    if prefix.contains('.') {
+    if prefix.contains('.') || prefix.contains('=') {
         return None;
     }
     let parts: Vec<&str> = prefix.split_whitespace().collect();
@@ -261,7 +268,25 @@ fn java_method_name(trimmed: &str) -> Option<String> {
         return None;
     }
     let name = *parts.last()?;
-    if is_valid_ident(name) && !NOT_CALLS.contains(&name) {
+    const JAVA_NON_METHOD_NAMES: &[&str] = &[
+        "if",
+        "for",
+        "while",
+        "switch",
+        "catch",
+        "return",
+        "throw",
+        "new",
+        "else",
+        "try",
+        "case",
+        "assert",
+        "yield",
+        "super",
+        "this",
+        "synchronized",
+    ];
+    if is_valid_ident(name) && !JAVA_NON_METHOD_NAMES.contains(&name) {
         Some(name.to_string())
     } else {
         None
@@ -307,8 +332,8 @@ fn extract_super_names(trimmed: &str, is_kotlin: bool) -> Vec<String> {
             '<' => angle_depth += 1,
             '>' => angle_depth = (angle_depth - 1).max(0),
             ':' if paren_depth == 0 && angle_depth == 0 => {
-                // Skip `::`
-                if !before_brace[i..].starts_with("::") {
+                let prev_colon = i > 0 && before_brace.as_bytes()[i - 1] == b':';
+                if !prev_colon && !before_brace[i..].starts_with("::") {
                     colon_idx = Some(i);
                     break;
                 }
@@ -365,6 +390,37 @@ fn leading_type_ident(part: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn kotlin_named_object(trimmed: &str) -> Option<String> {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i + 6 <= bytes.len() {
+        if &bytes[i..i + 6] == b"object" {
+            let left_ok = i == 0 || !is_ident_char(bytes[i - 1]);
+            let right_ok = i + 6 == bytes.len() || !is_ident_char(bytes[i + 6]);
+            if left_ok && right_ok {
+                // Reject `val x = object : ...` and anonymous `object :` / `object {`
+                if trimmed[..i].trim_end().ends_with('=') {
+                    return None;
+                }
+                let after = trimmed[i + 6..].trim_start();
+                if after.starts_with(':') || after.starts_with('{') || after.is_empty() {
+                    return None;
+                }
+                let name: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if is_valid_ident(&name) {
+                    return Some(name);
+                }
+                return None;
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Ingest a directory tree of Kotlin (`.kt`) and Java (`.java`) sources into a [`CodeGraph`].
@@ -451,15 +507,8 @@ pub fn ingest_jvm_dir(root: &Path) -> std::io::Result<CodeGraph> {
                     if let Some(name) = ident_after_kw(trimmed, "class") {
                         declared = Some((rel.clone(), NodeKind::Type, name));
                     }
-                } else if (trimmed.starts_with("object ") || trimmed.contains(" object "))
-                    && !trimmed.contains("companion object {")
-                    && !trimmed.ends_with("companion object")
-                {
-                    if let Some(name) = ident_after_kw(trimmed, "object") {
-                        if name != "object" {
-                            declared = Some((rel.clone(), NodeKind::Type, name));
-                        }
-                    }
+                } else if let Some(name) = kotlin_named_object(trimmed) {
+                    declared = Some((rel.clone(), NodeKind::Type, name));
                 }
             } else if trimmed.starts_with("class ") || trimmed.contains(" class ") {
                 if let Some(name) = ident_after_kw(trimmed, "class") {
@@ -474,8 +523,8 @@ pub fn ingest_jvm_dir(root: &Path) -> std::io::Result<CodeGraph> {
                     declared = Some((rel.clone(), NodeKind::Type, name));
                 }
             } else if stack
-                .iter()
-                .any(|(k, _)| k.1 == NodeKind::Type || k.1 == NodeKind::Trait)
+                .last()
+                .is_some_and(|(k, _)| k.1 == NodeKind::Type || k.1 == NodeKind::Trait)
             {
                 if let Some(name) = java_method_name(trimmed) {
                     declared = Some((rel.clone(), NodeKind::Function, name));
@@ -683,6 +732,69 @@ public class Retriever implements SearchPort {
         let g2 = ingest_jvm_dir(&dir).unwrap();
         let r2 = build_report(&g2).to_json();
         assert_eq!(r1, r2, "JVM ingest must be byte-deterministic");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jvm_ignores_anonymous_objects_nested_java_calls_and_non_utf8() {
+        let dir =
+            std::env::temp_dir().join(format!("rulite-codegraph-jvm-edge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("Edge.kt"),
+            r#"
+interface Factory
+interface Listener
+class Host {
+    companion object : Factory {
+        fun build() {
+            val l = object : Listener {
+                fun onEvent() {}
+            }
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("JavaEdge.java"),
+            r#"
+public class JavaEdge {
+    public void run() {
+        Thread t = new Thread(new Runnable() {
+            public void innerRun() {}
+        });
+        else if (check(1)) { return; }
+        Runnable r = Host::health;
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(dir.join("Bad.kt"), [0xFF, 0xFE, 0x00, 0x41]).unwrap();
+
+        let g = ingest_jvm_dir(&dir).unwrap();
+        let types: Vec<&str> = (0..g.node_count() as u32)
+            .filter(|&i| g.kind_of(i) == NodeKind::Type)
+            .map(|i| g.name_of(i))
+            .collect();
+        assert!(types.contains(&"Host"));
+        assert!(types.contains(&"JavaEdge"));
+        // Anonymous `object : Listener` / `companion object : Factory` must not declare phantom types.
+        assert!(!types.contains(&"Listener"));
+        assert!(!types.contains(&"Factory"));
+
+        let fns: Vec<&str> = (0..g.node_count() as u32)
+            .filter(|&i| g.kind_of(i) == NodeKind::Function)
+            .map(|i| g.name_of(i))
+            .collect();
+        assert!(fns.contains(&"build"));
+        assert!(fns.contains(&"run"));
+        assert!(!fns.contains(&"check"));
+        assert!(!fns.contains(&"Runnable"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

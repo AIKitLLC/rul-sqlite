@@ -79,12 +79,13 @@ fn cosine_distance(a: &[f32], b: &[f32]) -> f64 {
 }
 
 fn clamp_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        s.chars().take(max_chars).collect()
+    match s.char_indices().nth(max_chars) {
+        Some((i, _)) => s[..i].to_string(),
+        None => s.to_string(),
     }
 }
+
+const MAX_META_IDENT_CHARS: usize = 256;
 
 impl McpServer {
     /// Ingest an immutable snapshot of documents (issues, fork PRs,
@@ -106,6 +107,7 @@ impl McpServer {
         let mut bm25 = Bm25Index::new()?;
         let mut flat_vecs = Vec::with_capacity(arr.len() * EMBED_DIM);
         let mut kind_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut seen_ids: HashSet<String> = HashSet::with_capacity(arr.len());
 
         for (idx, item) in arr.iter().enumerate() {
             let obj = match item {
@@ -127,6 +129,14 @@ impl McpServer {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| format!("docs[{idx}].id must be a non-empty string"))?
                 .to_string();
+            if id.chars().count() > MAX_META_IDENT_CHARS {
+                return Err(format!(
+                    "docs[{idx}].id exceeds {MAX_META_IDENT_CHARS} chars"
+                ));
+            }
+            if !seen_ids.insert(id.clone()) {
+                return Err(format!("duplicate doc id {id:?} at docs[{idx}]"));
+            }
             let kind = match item.get("kind") {
                 None => "doc".to_string(),
                 Some(v) => v
@@ -136,6 +146,11 @@ impl McpServer {
                     .ok_or_else(|| format!("docs[{idx}].kind must be a non-empty string"))?
                     .to_string(),
             };
+            if kind.chars().count() > MAX_META_IDENT_CHARS {
+                return Err(format!(
+                    "docs[{idx}].kind exceeds {MAX_META_IDENT_CHARS} chars"
+                ));
+            }
             let title = item
                 .get("title")
                 .and_then(Value::as_str)
@@ -245,6 +260,7 @@ impl McpServer {
         let n = entry.docs.len();
         let epoch = entry.epoch;
 
+        let k = k.min(MAX_K);
         let trimmed = query.trim();
         if k == 0 || trimmed.is_empty() {
             return Ok(json::obj(vec![
@@ -256,11 +272,26 @@ impl McpServer {
             ]));
         }
 
-        let allowed_mask: Vec<bool> = match kinds {
+        let normalized_kinds: Option<Vec<String>> = match kinds {
+            None => None,
+            Some(ks) => {
+                let mut out = Vec::with_capacity(ks.len());
+                for (i, raw_k) in ks.iter().enumerate() {
+                    let trimmed_k = raw_k.trim();
+                    if trimmed_k.is_empty() {
+                        return Err(format!("argument kind[{i}] must be a non-empty string"));
+                    }
+                    out.push(trimmed_k.to_string());
+                }
+                Some(out)
+            }
+        };
+
+        let allowed_mask: Vec<bool> = match &normalized_kinds {
             None => vec![true; n],
             Some(ks) => entry.docs.iter().map(|d| ks.contains(&d.kind)).collect(),
         };
-        let filter_ids: Option<Vec<u32>> = kinds.map(|_| {
+        let filter_ids: Option<Vec<u32>> = normalized_kinds.map(|_| {
             (0..n as u32)
                 .filter(|&i| allowed_mask[i as usize])
                 .collect::<Vec<u32>>()
@@ -333,7 +364,7 @@ impl McpServer {
                 }
             }
             "hybrid" => {
-                let vec_k = (k * 16).clamp(100, MAX_K * 10);
+                let vec_k = k.saturating_mul(16).clamp(100, MAX_K * 10);
                 let neighbors = nearest_k(
                     &entry.embeddings,
                     &NearestK {
@@ -571,5 +602,62 @@ mod tests {
         assert!(srv.doc_search(&handle, "test", 5, "bogus", None).is_err());
         assert!(srv.doc_search("d999", "test", 5, "hybrid", None).is_err());
         assert!(srv.doc_ingest(&Value::Arr(vec![])).is_err());
+        let empty_kind = vec!["   ".to_string()];
+        assert!(srv
+            .doc_search(&handle, "restore", 5, "hybrid", Some(&empty_kind))
+            .is_err());
+        // Empty kind list matches nothing cleanly
+        assert_eq!(
+            srv.doc_search(&handle, "restore", 5, "hybrid", Some(&[]))
+                .unwrap()
+                .get("hits")
+                .and_then(Value::as_arr)
+                .unwrap()
+                .len(),
+            0
+        );
+        // Reject duplicate doc IDs, unknown fields, and bad embeddings
+        let dup_docs = Value::Arr(vec![
+            json::obj(vec![
+                ("id", Value::Str("a".into())),
+                ("title", Value::Str("one".into())),
+            ]),
+            json::obj(vec![
+                ("id", Value::Str("a".into())),
+                ("title", Value::Str("two".into())),
+            ]),
+        ]);
+        assert!(srv.doc_ingest(&dup_docs).unwrap_err().contains("duplicate"));
+        let bad_field = Value::Arr(vec![json::obj(vec![
+            ("id", Value::Str("x".into())),
+            ("title", Value::Str("one".into())),
+            ("extra", Value::Str("nope".into())),
+        ])]);
+        assert!(srv
+            .doc_ingest(&bad_field)
+            .unwrap_err()
+            .contains("unknown field"));
+        let bad_emb = Value::Arr(vec![json::obj(vec![
+            ("id", Value::Str("x".into())),
+            ("title", Value::Str("one".into())),
+            ("embedding", Value::Arr(vec![json::num(0.0); 4])),
+        ])]);
+        assert!(srv.doc_ingest(&bad_emb).is_err());
+
+        // Reject overflow k without panicking and validate 3-way RRF boosts exact all-term match
+        let exact_rare = srv
+            .doc_search(
+                &handle,
+                "AgentProcessPersistenceException restore",
+                usize::MAX,
+                "hybrid",
+                None,
+            )
+            .unwrap();
+        let exact_hits = exact_rare.get("hits").and_then(Value::as_arr).unwrap();
+        assert_eq!(
+            exact_hits[0].get("id").and_then(Value::as_str),
+            Some("issue:101")
+        );
     }
 }
