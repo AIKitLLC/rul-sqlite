@@ -92,6 +92,10 @@ fn main() {
         hnsw_main();
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("hnsw-clustered") {
+        hnsw_clustered_main();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("ivf") {
         ivf_main();
         return;
@@ -353,6 +357,162 @@ fn hnsw_main() {
     }
 
     // Filtered recall at ef 200.
+    let sel: Vec<u32> = (0..n as u32).filter(|r| r % 16 == 7).collect();
+    let mut hits = 0usize;
+    for i in 0..8 {
+        let qf = NearestK {
+            vector_col: 0,
+            query: queries.row(i).to_vec(),
+            k: 10,
+            metric: VectorMetric::L2Squared,
+            filter: Some(sel.clone()),
+        };
+        let want = nearest_k(&col, &qf).unwrap();
+        let ann = idx.search(&col, &qf, 200).unwrap();
+        let wset: std::collections::HashSet<u32> = want.iter().map(|nb| nb.row).collect();
+        hits += ann.iter().filter(|nb| wset.contains(&nb.row)).count();
+    }
+    println!(
+        "filtered (id%16==7) ef 200: recall@10 {:.3}",
+        hits as f64 / 80.0
+    );
+}
+
+// ================= HNSW clustered mode (issues #9 & #35) =================
+// `vector_bench hnsw-clustered`: 100k x 128 clustered Gaussian mixture
+// (64 clusters, sigma=0.25) — realistic embedding distribution with
+// intrinsic cluster structure, reported alongside uniform `hnsw` mode.
+
+fn gen_clustered_embeddings(
+    n: usize,
+    dim: usize,
+    clusters: usize,
+    sigma: f32,
+    seed: u64,
+) -> VectorColumn {
+    let centers = gen_embeddings(clusters, dim, seed ^ 0xC105_7E20);
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || -> u64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let mut next_open01 = || -> f64 {
+        let v = (next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+        (1.0 - v).max(1e-12)
+    };
+
+    let mut data = Vec::with_capacity(n * dim);
+    let mut buf = vec![0.0f32; dim];
+    for i in 0..n {
+        let c = i % clusters;
+        let center = centers.row(c);
+        let mut j = 0;
+        while j < dim {
+            let u1 = next_open01();
+            let u2 = next_open01();
+            let r = (-2.0 * u1.ln()).sqrt();
+            let theta = 2.0 * std::f64::consts::PI * u2;
+            let z0 = (r * theta.cos()) as f32 * sigma;
+            let z1 = (r * theta.sin()) as f32 * sigma;
+            buf[j] = center[j] + z0;
+            if j + 1 < dim {
+                buf[j + 1] = center[j + 1] + z1;
+            }
+            j += 2;
+        }
+        data.extend_from_slice(&buf);
+    }
+    VectorColumn::from_flat(dim, data).expect("finite clustered embeddings")
+}
+
+fn hnsw_clustered_main() {
+    use rulite_engine::{HnswIndex, HnswParams};
+
+    let n = 100_000usize;
+    let clusters = 64usize;
+    let sigma = 0.25f32;
+    let col = gen_clustered_embeddings(n, 128, clusters, sigma, EMBED_SEED);
+    let queries = gen_clustered_embeddings(32, 128, clusters, sigma, EMBED_SEED ^ 0x51EED);
+    let query0: Vec<f32> = queries.row(0).to_vec();
+
+    let t = Instant::now();
+    let idx = HnswIndex::build(
+        &col,
+        HnswParams {
+            m: 16,
+            ef_construction: 200,
+            seed: 0x4E57_5EED,
+            metric: VectorMetric::L2Squared,
+        },
+    )
+    .unwrap();
+    let build_s = t.elapsed().as_secs_f64();
+    println!(
+        "\n## HNSW clustered ({clusters} clusters, sigma={sigma}) @ {n} rows, M=16, efC=200 (build {build_s:.1} s; 1M build extrapolates to ~{:.0} min at this rate)",
+        build_s * 10.0 / 60.0
+    );
+
+    let exact: Vec<Vec<Neighbor>> = (0..32)
+        .map(|i| {
+            nearest_k(
+                &col,
+                &NearestK {
+                    vector_col: 0,
+                    query: queries.row(i).to_vec(),
+                    k: 10,
+                    metric: VectorMetric::L2Squared,
+                    filter: None,
+                },
+            )
+            .unwrap()
+        })
+        .collect();
+    let qps_exact = median_qps(&col, &query0, VectorMetric::L2Squared, 10, 21);
+    println!(
+        "exact L2 q/s (median 21, query 0): {qps_exact:.2} -> same-session 5x bar: {:.1} q/s",
+        qps_exact * 5.0
+    );
+
+    for ef in [50usize, 200, 800] {
+        let mut hits = 0usize;
+        for (i, exact_q) in exact.iter().enumerate().take(32) {
+            let q = NearestK {
+                vector_col: 0,
+                query: queries.row(i).to_vec(),
+                k: 10,
+                metric: VectorMetric::L2Squared,
+                filter: None,
+            };
+            let ann = idx.search(&col, &q, ef).unwrap();
+            let want: std::collections::HashSet<u32> = exact_q.iter().map(|nb| nb.row).collect();
+            hits += ann.iter().filter(|nb| want.contains(&nb.row)).count();
+        }
+        let recall = hits as f64 / 320.0;
+        let q0 = NearestK {
+            vector_col: 0,
+            query: query0.clone(),
+            k: 10,
+            metric: VectorMetric::L2Squared,
+            filter: None,
+        };
+        let mut times = Vec::new();
+        for _ in 0..21 {
+            let t = Instant::now();
+            let r = idx.search(&col, &q0, ef).unwrap();
+            std::hint::black_box(&r);
+            times.push(t.elapsed().as_secs_f64());
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let qps = 1.0 / times[times.len() / 2];
+        println!(
+            "ef {ef:>4}: recall@10 {recall:.3} | {qps:.1} q/s ({:.1}x exact)",
+            qps / qps_exact
+        );
+    }
+
     let sel: Vec<u32> = (0..n as u32).filter(|r| r % 16 == 7).collect();
     let mut hits = 0usize;
     for i in 0..8 {
