@@ -70,6 +70,7 @@ pub fn save_graph(store: &Store, g: &CodeGraph) -> Result<u64, StoreError> {
                     name: "embedding".to_string(),
                     kind: ColKind::Vector(EMBED_DIM as u32),
                 },
+                f64_col("line"),
             ],
             vec![],
         )?;
@@ -102,6 +103,7 @@ pub fn save_graph(store: &Store, g: &CodeGraph) -> Result<u64, StoreError> {
                 ColumnBatch::F64(codes(&g.nodes, |n| n.name)),
                 ColumnBatch::F64(codes(&g.nodes, |n| n.path)),
                 ColumnBatch::Vector(flat),
+                ColumnBatch::F64(codes(&g.nodes, |n| n.line)),
             ],
         ),
         (
@@ -164,11 +166,18 @@ pub fn load_graph(store: &Store) -> Result<Option<CodeGraph>, StoreError> {
     let kinds = f64s(&nodes_t, 0);
     let names = f64s(&nodes_t, 1);
     let paths = f64s(&nodes_t, 2);
+    // Backward-compatible with v1 4-column cg_nodes stores that predate declaration line spans.
+    let lines = if nodes_t.columns.len() >= 5 {
+        Some(f64s(&nodes_t, 4))
+    } else {
+        None
+    };
     let nodes: Vec<Node> = (0..nodes_t.rows())
         .map(|i| Node {
             kind: kinds[i] as u32,
             name: names[i] as u32,
             path: paths[i] as u32,
+            line: lines.as_ref().map_or(0, |l| l[i] as u32),
         })
         .collect();
     let embeddings: VectorColumn = match &nodes_t.columns[3] {
@@ -261,6 +270,10 @@ mod tests {
         let store = Store::open(&dir).unwrap();
         let loaded = load_graph(&store).unwrap().expect("graph present");
         assert_eq!(loaded, g, "reloaded graph must be structurally equal");
+        assert!(
+            loaded.nodes.iter().any(|n| n.line > 0),
+            "reloaded graph must preserve non-zero declaration line numbers"
+        );
         // Reports byte-identical after reload, both paths.
         assert_eq!(
             crate::build_report(&loaded).to_json(),

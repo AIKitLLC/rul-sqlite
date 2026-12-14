@@ -432,8 +432,10 @@ pub fn ingest_jvm_dir(root: &Path) -> std::io::Result<CodeGraph> {
     let mut pending_inherits: Vec<(NodeKey, String)> = Vec::new();
 
     let ensure = |raw: &mut BTreeMap<NodeKey, RawNode>, key: NodeKey| {
-        raw.entry(key)
-            .or_insert_with(|| RawNode { tokens: Vec::new() });
+        raw.entry(key).or_insert_with(|| RawNode {
+            tokens: Vec::new(),
+            line: 0,
+        });
     };
 
     for file in &files {
@@ -456,7 +458,8 @@ pub fn ingest_jvm_dir(root: &Path) -> std::io::Result<CodeGraph> {
         let mut pending_doc: Vec<String> = Vec::new();
         let mut in_block_comment = false;
 
-        for line in text.lines() {
+        for (line_idx, line) in text.lines().enumerate() {
+            let line_no = (line_idx + 1) as u32;
             let trimmed = line.trim();
             if in_block_comment {
                 if let Some(end) = trimmed.find("*/") {
@@ -539,6 +542,9 @@ pub fn ingest_jvm_dir(root: &Path) -> std::io::Result<CodeGraph> {
                 }
                 ensure(&mut raw, src.clone());
                 if let Some(node) = raw.get_mut(&src) {
+                    if node.line == 0 {
+                        node.line = line_no;
+                    }
                     node.tokens.append(&mut pending_doc);
                     node.tokens.extend(tokenize(&src.2));
                 }
