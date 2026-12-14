@@ -125,11 +125,14 @@ impl EdgeKind {
 // ---------------------------------------------------------------------------
 
 /// One node row (ids are dictionary ids; resolve via the graph).
+/// `line` is the 1-based declaration line in `path` (`0` for file nodes or
+/// nodes without a source declaration line).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Node {
     pub kind: u32,
     pub name: u32,
     pub path: u32,
+    pub line: u32,
 }
 
 /// One edge row.
@@ -192,6 +195,11 @@ impl CodeGraph {
         self.path_dict
             .value(self.nodes[node as usize].path)
             .expect("node path id in dictionary")
+    }
+
+    /// 1-based declaration line of `node` in its file, or `0` for file/synthetic nodes.
+    pub fn line_of(&self, node: u32) -> u32 {
+        self.nodes[node as usize].line
     }
 
     pub fn embedding_of(&self, node: u32) -> &[f32] {
@@ -420,6 +428,7 @@ pub(crate) type NodeKey = (String, NodeKind, String);
 
 pub(crate) struct RawNode {
     pub(crate) tokens: Vec<String>,
+    pub(crate) line: u32,
 }
 
 /// Collect `.rs` files under `root`, recursively, in sorted
@@ -579,8 +588,10 @@ pub fn ingest_dir_with_policy(root: &Path, policy: DecodePolicy) -> std::io::Res
     let mut pending_inherits: Vec<(NodeKey, NodeKey)> = Vec::new(); // (type, trait)
 
     let ensure = |raw: &mut BTreeMap<NodeKey, RawNode>, key: NodeKey| {
-        raw.entry(key)
-            .or_insert_with(|| RawNode { tokens: Vec::new() });
+        raw.entry(key).or_insert_with(|| RawNode {
+            tokens: Vec::new(),
+            line: 0,
+        });
     };
 
     for file in &files {
@@ -614,7 +625,8 @@ pub fn ingest_dir_with_policy(root: &Path, policy: DecodePolicy) -> std::io::Res
         let mut stack: Vec<(NodeKey, i64)> = Vec::new();
         let mut pending_doc: Vec<String> = Vec::new();
 
-        for line in text.lines() {
+        for (line_idx, line) in text.lines().enumerate() {
+            let line_no = (line_idx + 1) as u32;
             let trimmed = line.trim();
             // doc comments feed the NEXT declared node (and the file)
             if let Some(doc) = trimmed.strip_prefix("///") {
@@ -711,6 +723,9 @@ pub fn ingest_dir_with_policy(root: &Path, policy: DecodePolicy) -> std::io::Res
             if let Some(key) = declared.clone() {
                 ensure(&mut raw, key.clone());
                 if let Some(node) = raw.get_mut(&key) {
+                    if node.line == 0 {
+                        node.line = line_no;
+                    }
                     node.tokens.append(&mut pending_doc);
                     node.tokens.extend(tokenize(&key.2));
                 }
@@ -812,6 +827,7 @@ pub(crate) fn assemble_graph(
             kind: kind_id(key.1),
             name,
             path,
+            line: raw[key].line,
         });
         embeddings
             .push_row(&embed_tokens(&raw[key].tokens))
@@ -1110,6 +1126,55 @@ impl Speak for Robot {}
         assert_eq!(a.nodes, b.nodes);
         assert_eq!(a.edges, b.edges);
         assert_eq!(a.embeddings.as_slice(), b.embeddings.as_slice());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn declaration_lines_recorded_across_rust_ts_and_jvm() {
+        let dir = std::env::temp_dir().join(format!(
+            "rulite-cg-lines-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("sample.rs"),
+            "// header\npub trait Greeter {}\n\npub struct Person;\n\npub fn say_hi() {}\n",
+        )
+        .unwrap();
+        let rs_g = ingest_dir(&dir).unwrap();
+        assert_eq!(rs_g.line_of(find(&rs_g, NodeKind::File, "sample.rs")), 0);
+        assert_eq!(rs_g.line_of(find(&rs_g, NodeKind::Trait, "Greeter")), 2);
+        assert_eq!(rs_g.line_of(find(&rs_g, NodeKind::Type, "Person")), 4);
+        assert_eq!(rs_g.line_of(find(&rs_g, NodeKind::Function, "say_hi")), 6);
+
+        fs::write(
+            dir.join("sample.ts"),
+            "// ts\nexport interface User {}\n\nexport const createUser = () => {};\nfunction helper() {}\n",
+        )
+        .unwrap();
+        let ts_g = crate::ingest_ts::ingest_ts_dir(&dir).unwrap();
+        assert_eq!(ts_g.line_of(find(&ts_g, NodeKind::File, "sample.ts")), 0);
+        assert_eq!(ts_g.line_of(find(&ts_g, NodeKind::Type, "User")), 2);
+        assert_eq!(
+            ts_g.line_of(find(&ts_g, NodeKind::Function, "createUser")),
+            4
+        );
+        assert_eq!(ts_g.line_of(find(&ts_g, NodeKind::Function, "helper")), 5);
+
+        fs::write(
+            dir.join("Sample.kt"),
+            "// kt\ninterface Runner\n\nclass Engine : Runner {\n    fun start() {}\n}\n",
+        )
+        .unwrap();
+        let jvm_g = crate::ingest_jvm::ingest_jvm_dir(&dir).unwrap();
+        assert_eq!(jvm_g.line_of(find(&jvm_g, NodeKind::File, "Sample.kt")), 0);
+        assert_eq!(jvm_g.line_of(find(&jvm_g, NodeKind::Trait, "Runner")), 2);
+        assert_eq!(jvm_g.line_of(find(&jvm_g, NodeKind::Type, "Engine")), 4);
+        assert_eq!(jvm_g.line_of(find(&jvm_g, NodeKind::Function, "start")), 5);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

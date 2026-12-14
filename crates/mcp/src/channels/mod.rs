@@ -81,14 +81,19 @@ pub use docs::DocRegistry;
 pub const MAX_K: usize = 100;
 pub const MAX_HOPS: usize = 16;
 
-/// One graph node as JSON: id + resolved dictionary fields.
+/// One graph node as JSON: id + resolved dictionary fields (+ 1-based `line` when present).
 pub fn node_json(g: &CodeGraph, id: u32) -> Value {
-    json::obj(vec![
+    let mut fields = vec![
         ("id", json::num(id as f64)),
         ("name", Value::Str(g.name_of(id).to_string())),
         ("kind", Value::Str(g.kind_of(id).as_str().to_string())),
         ("path", Value::Str(g.path_of(id).to_string())),
-    ])
+    ];
+    let line = g.line_of(id);
+    if line > 0 {
+        fields.push(("line", json::num(line as f64)));
+    }
+    json::obj(fields)
 }
 
 fn neighbor_json(g: &CodeGraph, row: u32, distance: f64) -> Value {
@@ -722,12 +727,59 @@ mod p4_tests {
             ]),
         );
         let direct = ingest_ts_dir(&ts_dir).unwrap();
+        let handle = res
+            .get("structuredContent")
+            .and_then(|s| s.get("handle"))
+            .and_then(Value::as_str)
+            .expect("handle in ingest result")
+            .to_string();
         let nodes = res
             .get("structuredContent")
             .and_then(|s| s.get("nodes"))
             .and_then(|n| n.as_f64())
             .expect("nodes in ingest result");
         assert_eq!(nodes as usize, direct.node_count(), "TS ingest node count");
+
+        // Lookup exposes exact 1-based declaration `line` on symbol nodes (g is on line 4).
+        let lookup_g = call(
+            &srv,
+            "rulite.graph_lookup",
+            json::obj(vec![
+                ("handle", Value::Str(handle.clone())),
+                ("name", Value::Str("g".into())),
+                ("exact", Value::Bool(true)),
+            ]),
+        );
+        let g_line = lookup_g
+            .get("structuredContent")
+            .and_then(|s| s.get("nodes"))
+            .and_then(Value::as_arr)
+            .and_then(|a| a.first())
+            .and_then(|n| n.get("line"))
+            .and_then(Value::as_f64);
+        assert_eq!(
+            g_line,
+            Some(4.0),
+            "MCP graph_lookup must return 1-based line"
+        );
+
+        // File nodes omit `line`.
+        let lookup_file = call(
+            &srv,
+            "rulite.graph_lookup",
+            json::obj(vec![
+                ("handle", Value::Str(handle)),
+                ("name", Value::Str("m.ts".into())),
+                ("exact", Value::Bool(true)),
+            ]),
+        );
+        let file_line = lookup_file
+            .get("structuredContent")
+            .and_then(|s| s.get("nodes"))
+            .and_then(Value::as_arr)
+            .and_then(|a| a.first())
+            .and_then(|n| n.get("line"));
+        assert!(file_line.is_none(), "file nodes omit line field");
         let _ = fs::remove_dir_all(&ts_dir);
         let _ = fs::remove_dir_all(&base_dir);
         let _ = fs::remove_dir_all(&head_dir);

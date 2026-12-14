@@ -191,8 +191,10 @@ pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
     let mut pending_extends: Vec<(NodeKey, String)> = Vec::new();
 
     let ensure = |raw: &mut BTreeMap<NodeKey, RawNode>, key: NodeKey| {
-        raw.entry(key)
-            .or_insert_with(|| RawNode { tokens: Vec::new() });
+        raw.entry(key).or_insert_with(|| RawNode {
+            tokens: Vec::new(),
+            line: 0,
+        });
     };
 
     for file in &files {
@@ -210,7 +212,8 @@ pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
         let mut pending_doc: Vec<String> = Vec::new();
         let mut in_block_comment = false;
 
-        for line in text.lines() {
+        for (line_idx, line) in text.lines().enumerate() {
+            let line_no = (line_idx + 1) as u32;
             let trimmed = line.trim();
             // --- comments: `//` lines and `/* ... */` blocks
             // feed the NEXT declared node's tokens (the TS
@@ -302,6 +305,9 @@ pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
             if let Some(key) = declared.clone() {
                 ensure(&mut raw, key.clone());
                 if let Some(node) = raw.get_mut(&key) {
+                    if node.line == 0 {
+                        node.line = line_no;
+                    }
                     node.tokens.append(&mut pending_doc);
                     node.tokens.extend(tokenize(&key.2));
                 }
