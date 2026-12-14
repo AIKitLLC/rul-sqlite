@@ -32,6 +32,20 @@ Python 3 installed. It builds the pinned server and checks both tools on a
 128-row demo. See [installation and quality checks](docs/quality.md)
 for the standalone binary and the scope of the release checks.
 
+### Sidecar Plugin (Antigravity / AI Kit Studio / Claude Code / Cursor)
+
+Use [`integrations/rulite-codegraph-plugin/`](integrations/rulite-codegraph-plugin/README.md) to run `rulite-mcp` as a **persistent sidecar** (ingest once -> reuse handle in RAM for **1–26 ms** ARCADE reports, PR deltas, semantic+BFS blast radius, and 3-way hybrid doc search):
+
+```bash
+# Install Antigravity / AI Kit Studio plugin (auto-discovered, live toggle)
+./integrations/rulite-codegraph-plugin/install.sh
+
+# Export portable .mcp.json snippet for Claude Code / Cursor / aikit-bridge
+./integrations/rulite-codegraph-plugin/install.sh --print-mcp-json
+```
+
+Controlled A/B benchmarking on `AIKitLLC/lumilink-be` (387-file `organization` module) measured **-17.2% total LLM tokens (~126k tokens saved)** vs manual search/grep alone while surfacing function-level fan-in hubs, layer coupling matrices, and SCC counts.
+
 ## Reproducible benchmarks
 
 [Compare native engines](https://aikitllc.github.io/rul-sqlite/#benchmarks) ·
