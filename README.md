@@ -15,7 +15,7 @@ same process.
 
 **Live site — benchmarks, module/ARCADE visibility, and a working in-browser WASM demo with IndexedDB persistence:** https://aikitllc.github.io/rul-sqlite/ (source: [`docs/index.html`](docs/index.html) in this repo, served by GitHub Pages from `/docs`)
 
-> **Contribute (Humans & AI Agents):** Start with [`CONTRIBUTING.md`](CONTRIBUTING.md) (invariants, rubric & crate routing table) and the open [`llm-friendly` rolling issues](https://github.com/AIKitLLC/rul-sqlite/issues?q=is%3Aissue+is%3Aopen+label%3Allm-friendly) (master tracker: [#33](https://github.com/AIKitLLC/rul-sqlite/issues/33)). Run `python3 scripts/check --guards-only` for <1s local CI parity.
+> **Start here (Humans & AI Agents):** Read the pinned [**Roadmap, Expectations & Hard Challenges (#143)**](https://github.com/AIKitLLC/rul-sqlite/issues/143), [`CONTRIBUTING.md`](CONTRIBUTING.md) (invariants, rubric & crate routing table), and the open [`llm-friendly` rolling issues](https://github.com/AIKitLLC/rul-sqlite/issues?q=is%3Aissue+is%3Aopen+label%3Allm-friendly) (master tracker: [#33](https://github.com/AIKitLLC/rul-sqlite/issues/33)). Run `python3 scripts/check --guards-only` for <1s local CI parity.
 
 This is an independent check of rul's self-reported performance claims — not
 marketing. Where SQLite wins, this README says so, with numbers.
@@ -72,6 +72,14 @@ search remains exact. Generated columns and snapshot TTL are tracked
 in #13. L4 uses its own format and cannot open SQLite database files.
 Full capability matrix vs SQLite:
 [`docs/feature_matrix_sqlite_2026-12-09.md`](docs/feature_matrix_sqlite_2026-12-09.md).
+
+**Update roadmap, expectations & hard challenges:** tracked in pinned issue
+[#143](https://github.com/AIKitLLC/rul-sqlite/issues/143) (Phase R1–R3
+milestones, exact-equality/≤3% regression/ANN `#9`/ClickBench `#38` gates,
+and open technical gaps vs SQLite, DuckDB/Polars, and vector engines —
+native `i64`/`NULL`, L3 SQL breadth, disk-delegated store `#111`,
+production ANN `#9`, persistent FTS `#174`, upstream `rul` verify-once
+`#50` & graph traversal `G2`, and `crates.io`/language bindings).
 
 ## History — the v1 → v3 run records (kept on purpose)
 

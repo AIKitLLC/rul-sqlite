@@ -57,7 +57,8 @@ not just into chat.
 
 ## Join in
 
-Start with `CONTRIBUTING.md` and the pinned master issue #33. Good
-first contributions are docs, honest benchmarks, examples and
-small, well-gated features — one issue, one PR, BEFORE/AFTER on
-the PR itself.
+Start with [`CONTRIBUTING.md`](../CONTRIBUTING.md), the pinned roadmap,
+expectations & hard challenges tracker (#143), and the pinned rolling
+issue batches tracker (#33). Good first contributions are docs, honest
+benchmarks, examples and small, well-gated features — one issue, one PR,
+BEFORE/AFTER on the PR itself.
