@@ -116,4 +116,80 @@ fn main() {
         )),
         fmt_ms(std::time::Duration::from_nanos((exec_only * 1000.0) as u64))
     );
+
+    #[cfg(feature = "verify-once-prototype")]
+    {
+        use rulite_engine::{run_scalar_report, Pred, VerifiedHandle};
+
+        // 1) SumAll 1,000 rows: BEFORE execute_tier2_fused vs AFTER VerifiedHandle
+        let (p_sum, _) = Engine::prepare_sized(slice.len(), &q_slice, false);
+        let p_sum = p_sum.unwrap();
+        let (base_sum_v, base_sum_rep) = run_scalar_report(&p_sum, &[slice.as_slice()]);
+        let h_sum = VerifiedHandle::prepare(p_sum.clone()).expect("prepare SumAll");
+        let (after_sum_v, after_sum_rep) = h_sum
+            .execute_report(&[slice.as_slice()])
+            .expect("execute SumAll");
+        assert_eq!(
+            base_sum_v.to_bits(),
+            after_sum_v.to_bits(),
+            "verify-once gate FAILED on SumAll 1,000 rows"
+        );
+        assert_eq!(after_sum_rep.telemetry.verify_ns, 0);
+
+        let sum_before_us = bench_us(500, || {
+            std::hint::black_box(run_scalar_report(&p_sum, &[slice.as_slice()]).0);
+        });
+        let sum_after_us = bench_us(500, || {
+            std::hint::black_box(h_sum.execute_scalar(&[slice.as_slice()]).unwrap());
+        });
+
+        // 2) Arbitrary FilterAgg 1,000 rows: BEFORE execute_tier2_fused vs AFTER VerifiedHandle
+        let q_filter = Query::FilterAgg {
+            filter_col: 2,
+            pred: Pred::Gt,
+            thr: 5_000.0,
+            count: false,
+        };
+        let (p_filt, _) = Engine::prepare_sized(slice.len(), &q_filter, false);
+        let p_filt = p_filt.unwrap();
+        let (base_filt_v, base_filt_rep) = run_scalar_report(&p_filt, &[slice.as_slice()]);
+        let h_filt = VerifiedHandle::prepare(p_filt.clone()).expect("prepare FilterAgg");
+        let (after_filt_v, after_filt_rep) = h_filt
+            .execute_report(&[slice.as_slice()])
+            .expect("execute FilterAgg");
+        assert_eq!(
+            base_filt_v.to_bits(),
+            after_filt_v.to_bits(),
+            "verify-once gate FAILED on FilterAgg 1,000 rows"
+        );
+        assert_eq!(after_filt_rep.telemetry.verify_ns, 0);
+
+        let filt_before_us = bench_us(500, || {
+            std::hint::black_box(run_scalar_report(&p_filt, &[slice.as_slice()]).0);
+        });
+        let filt_after_us = bench_us(500, || {
+            std::hint::black_box(h_filt.execute_scalar(&[slice.as_slice()]).unwrap());
+        });
+
+        println!("\n# Verify-once prototype (issue #50, --features verify-once-prototype, medians of 500)");
+        println!(
+            "EXACT-EQUALITY GATE: PASS (SumAll bits={:#x}, FilterAgg bits={:#x}, verify_ns=0)",
+            after_sum_v.to_bits(),
+            after_filt_v.to_bits()
+        );
+        println!(
+            "SumAll 1,000 rows    : BEFORE execute_tier2_fused {:.3} µs (verify_ns={}) | AFTER VerifiedHandle {:.3} µs (verify_ns=0) | speedup {:.2}x",
+            sum_before_us,
+            base_sum_rep.telemetry.verify_ns,
+            sum_after_us,
+            sum_before_us / sum_after_us
+        );
+        println!(
+            "FilterAgg 1,000 rows : BEFORE execute_tier2_fused {:.3} µs (verify_ns={}) | AFTER VerifiedHandle {:.3} µs (verify_ns=0) | speedup {:.2}x",
+            filt_before_us,
+            base_filt_rep.telemetry.verify_ns,
+            filt_after_us,
+            filt_before_us / filt_after_us
+        );
+    }
 }

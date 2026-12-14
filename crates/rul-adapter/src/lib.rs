@@ -1105,3 +1105,127 @@ pub fn program_context(source: &str, budget: usize) -> Result<(String, bool), St
     }
     Ok((digest, false))
 }
+
+/// Opt-in verify-once execution handle (issue #50, feature `verify-once-prototype`).
+///
+/// Wraps `rul::engine::VerifiedTier2Plan` behind a `check_cap_none` gate at
+/// `prepare()` time so externally supplied or frame-built programs are verified
+/// and L1-tile-planned once, while every execution still validates input slice
+/// bounds. Default path (`run_scalar` / `execute_tier2_fused`) is untouched.
+#[cfg(feature = "verify-once-prototype")]
+#[derive(Debug, Clone)]
+pub struct VerifiedHandle {
+    inner: rul::engine::VerifiedTier2Plan,
+}
+
+#[cfg(feature = "verify-once-prototype")]
+impl VerifiedHandle {
+    /// Enforce `CAP_NONE` and prepare an immutable, unforgeable Tier 2 plan.
+    pub fn prepare(prog: RulProgram) -> Result<Self, String> {
+        check_cap_none(&prog)?;
+        let inner = rul::engine::VerifiedTier2Plan::prepare(prog)
+            .map_err(|e| format!("VerifiedTier2Plan::prepare failed: {e:?}"))?;
+        Ok(Self { inner })
+    }
+
+    /// Verification time recorded during `prepare()`, in nanoseconds.
+    pub fn prepare_verify_ns(&self) -> u64 {
+        self.inner.prepare_verify_ns()
+    }
+
+    /// Execute against `inputs` and return the scalar result.
+    pub fn execute_scalar(&self, inputs: &[&[f64]]) -> Result<f64, String> {
+        let rep = self
+            .inner
+            .execute(inputs)
+            .map_err(|e| format!("VerifiedHandle::execute failed: {e:?}"))?;
+        match rep.output {
+            rul::engine::RuntimeValue::Scalar(v) => Ok(v),
+            other => Err(format!("expected scalar output, got {other:?}")),
+        }
+    }
+
+    /// Execute against `inputs` and return `(scalar, ExecutionReport)` for telemetry checks.
+    pub fn execute_report(
+        &self,
+        inputs: &[&[f64]],
+    ) -> Result<(f64, rul::engine::ExecutionReport), String> {
+        let rep = self
+            .inner
+            .execute(inputs)
+            .map_err(|e| format!("VerifiedHandle::execute failed: {e:?}"))?;
+        match rep.output {
+            rul::engine::RuntimeValue::Scalar(v) => Ok((v, rep)),
+            other => Err(format!("expected scalar output, got {other:?}")),
+        }
+    }
+
+    /// Execute with an optional `ArenaZoneMap` on Arena 0.
+    pub fn execute_scalar_zm(&self, inputs: &[&[f64]], zm: &ArenaZoneMap) -> Result<f64, String> {
+        let rep = self
+            .inner
+            .execute_with_zonemap(inputs, Some(zm))
+            .map_err(|e| format!("VerifiedHandle::execute_with_zonemap failed: {e:?}"))?;
+        match rep.output {
+            rul::engine::RuntimeValue::Scalar(v) => Ok(v),
+            other => Err(format!("expected scalar output, got {other:?}")),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "verify-once-prototype"))]
+mod verify_once_tests {
+    use super::*;
+    use rulite_frames::COL_AMOUNT;
+
+    #[test]
+    fn verified_handle_rejects_non_cap_none_at_prepare() {
+        let mut prog = build_program(
+            16,
+            &Query::SumAll {
+                value_col: COL_AMOUNT,
+            },
+            false,
+        )
+        .0
+        .expect("sum program");
+        prog.capability_mask = 1; // non-CAP_NONE
+        let err = VerifiedHandle::prepare(prog).expect_err("must reject non-CAP_NONE");
+        assert!(err.contains("RUL-H001"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn verified_handle_matches_execute_tier2_fused_bit_exact_and_zero_verify_ns() {
+        let n = 1_000usize;
+        let data: Vec<f64> = (0..n).map(|i| ((i * 37) % 10_000) as f64).collect();
+
+        for q in [
+            Query::SumAll {
+                value_col: COL_AMOUNT,
+            },
+            Query::FilterAgg {
+                filter_col: COL_AMOUNT,
+                pred: Pred::Gt,
+                thr: 5_000.0,
+                count: false,
+            },
+        ] {
+            let prog = build_program(n, &q, false).0.expect("build program");
+            let (base_val, _base_rep) = run_scalar_report(&prog, &[data.as_slice()]);
+            let handle = VerifiedHandle::prepare(prog).expect("prepare");
+            let (prep_val, prep_rep) = handle
+                .execute_report(&[data.as_slice()])
+                .expect("execute_report");
+
+            assert_eq!(
+                base_val.to_bits(),
+                prep_val.to_bits(),
+                "bit-exact parity failed for {q:?}"
+            );
+            assert_eq!(prep_rep.telemetry.verify_ns, 0);
+
+            // Runtime bounds check must still reject short slice.
+            assert!(handle.execute_scalar(&[&data[..500]]).is_err());
+        }
+    }
+}
