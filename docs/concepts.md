@@ -28,7 +28,7 @@ and run frames against that snapshot.
 | PK sorted-array index, zone maps, bloom filters, FTS, exact NearestK | `crates/index` (`rulite-index`) | ours |
 | Glue kernels: group-by, hash join, filter aggregates, sketches | `crates/kernels` (`rulite-kernels`) | ours |
 | rul program build/verify/execute wrappers, plan cache | `crates/rul-adapter` (`rulite-rul`) — the only native crate that depends on rul | rul (via adapter) |
-| `.rl` program representation, verifier, Tier-2 fused kernels | the pinned rul fork (`AIKitLLC/rul @ ecb786e2`, 1.3.0 GA) | rul |
+| `.rl` / `.rul` program representation, verifier, `VerifiedProgram`, Tier-2 fused kernels | the pinned rul fork (`AIKitLLC/rul @ 1ea5e162`, 1.3.1 GA) | rul |
 | Engine facade tying the above together | `crates/engine` (`rulite-engine`) | ours |
 | Epoch store: manifest, atomic commits, maintained aggregates | `crates/store` (`rulite-store`) | ours |
 | SQL subset frontend (compiles down to frames) | `crates/sql` (`rulite-sql`) | ours |
@@ -47,8 +47,11 @@ and run frames against that snapshot.
    one scalar. The plan cache (F8) reuses verified programs for
    repeated shapes.
 3. **Verification.** rul's verifier checks each program against its
-   arena descriptors and capability mask. rul re-verifies inside every
-   execute; that cost is part of every published timing.
+   arena descriptors and capability mask. Cached paths (`PlanCache`,
+   `Engine`, `AmountGt`, `RulHost`, `Bm25Index`/`FrozenBm25`, `rulite-vec`,
+   and WASM) verify once into `VerifiedHandle` (`rul::engine::VerifiedProgram`
+   in Rul v1.3.1) so repeated executions run with `telemetry.verify_ns == 0`
+   while still checking runtime input slice bounds on every call.
 4. **Execution.** The Tier-2 fused engine streams the `amount` column
    (an SoA `&[f64]` from `rulite-columns`) through the DAG and returns
    the scalar. No rows are materialised.

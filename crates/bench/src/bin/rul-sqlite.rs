@@ -2246,7 +2246,7 @@ fn main() {
     );
     {
         let (h, m, v, len) = engine.plan_cache_stats();
-        println!("\nF8 plan cache after harness run: {len} entries, {h} hits, {m} misses, {v} verifications at our layer (rul still re-verifies internally per execute — no public skip-verify entry point at this rul rev)");
+        println!("\nF8 plan cache after harness run: {len} entries, {h} hits, {m} misses, {v} static verifications (Rul v1.3.1 VerifiedHandle hits run with verify_ns == 0)");
     }
 
     // Q4 diagnostic (audit DO NOW #4): mixed-key point lookups. The Q4

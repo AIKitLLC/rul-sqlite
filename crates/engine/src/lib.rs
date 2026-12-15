@@ -13,6 +13,8 @@
 //! kernels depend on nothing. SQLite (rusqlite) is NOT here — it lives
 //! only in the bench crate and test code.
 
+use std::sync::Arc;
+
 use rulite_frames::layout;
 
 pub use rulite_columns::{
@@ -41,12 +43,11 @@ pub use rulite_kernels::{
 };
 pub use rulite_kernels::{categories_u8, group_by_parallel, group_by_single_pass};
 pub use rulite_kernels::{cmp_eq, cmp_ge, cmp_gt, cmp_le, cmp_lt, select_indices, PredSpec};
-pub use rulite_rul::VerifiedHandle;
 pub use rulite_rul::{
     assemble_rul, build_program, build_zone_map, check_cap_none, frame_hash, mc_allowed,
     program_context, program_size_bytes, program_to_rls, program_to_rul, run_assembled, run_scalar,
-    run_scalar_report, run_scalar_zm, verify_program, AmountGt, ArenaZoneMap, PlanCache, PlanKey,
-    RulProgram, TileSum, ERROR_CATALOG,
+    run_scalar_report, run_scalar_zm, run_verified_scalar, run_verified_scalar_zm, verify_program,
+    AmountGt, ArenaZoneMap, PlanCache, PlanKey, RulProgram, TileSum, VerifiedHandle, ERROR_CATALOG,
 };
 pub use rulite_store::{
     ColKind, Column, ColumnBatch, ColumnDef, ForeignKey, Reader as StoreReader, Store, TableData,
@@ -213,9 +214,41 @@ impl Engine {
         build_program(n, q, mc)
     }
 
-    /// F8 cached prepare: build + verify once per (frame hash, n, mc,
-    /// schema epoch, dataset version), then serve clones from the
-    /// plan cache without rebuilding or re-verifying at our layer.
+    /// F8 cached verified prepare: build + verify once per (frame hash, n, mc,
+    /// schema epoch, dataset version), then serve `Arc<VerifiedHandle>` clones
+    /// from the plan cache so repeated executions run with `telemetry.verify_ns == 0`.
+    pub fn prepare_verified(
+        &self,
+        q: &Query,
+        mc: bool,
+    ) -> (Option<Arc<VerifiedHandle>>, Option<Arc<VerifiedHandle>>) {
+        self.prepare_sized_verified(self.ds.n, q, mc)
+    }
+
+    /// [`Engine::prepare_verified`] for an explicit arena length (the
+    /// Q3-v2 slice path: the slice length is part of the key).
+    pub fn prepare_sized_verified(
+        &self,
+        n: usize,
+        q: &Query,
+        mc: bool,
+    ) -> (Option<Arc<VerifiedHandle>>, Option<Arc<VerifiedHandle>>) {
+        let key = PlanKey {
+            frame_hash: frame_hash(q),
+            n: n as u32,
+            mc,
+            schema_epoch: self.schema_epoch,
+            dataset_version: self.dataset_version,
+        };
+        self.cache
+            .borrow_mut()
+            .get_or_build_verified(key, || build_program(n, q, mc))
+    }
+
+    /// F8 cached prepare (backwards-compatible [`RulProgram`] wrapper over
+    /// [`Engine::prepare_verified`]): build + verify once per key, then serve
+    /// clones from the plan cache. Prefer [`Engine::prepare_verified`] +
+    /// [`run_verified_scalar`] on hot paths (`telemetry.verify_ns == 0`).
     pub fn prepare_cached(&self, q: &Query, mc: bool) -> (Option<RulProgram>, Option<RulProgram>) {
         self.prepare_sized_cached(self.ds.n, q, mc)
     }
@@ -243,43 +276,43 @@ impl Engine {
     // -- Phase 1 executions (SQLite semantics: empty selection → None
     //    for SUM/MIN/MAX/AVG, Some(0) for COUNT) ----------------------
 
-    /// MIN or MAX over a whole column via a rul ReduceMin/ReduceMax
-    /// program (cached). `None` iff the dataset is empty.
+    /// MIN or MAX over a whole column via a cached [`VerifiedHandle`]
+    /// ReduceMin/ReduceMax program (`verify_ns == 0`). `None` iff the dataset is empty.
     pub fn minmax_all(&self, value_col: usize, max: bool) -> Option<f64> {
         if self.ds.n == 0 {
             return None;
         }
         let q = Query::MinMaxAll { value_col, max };
-        let (p, _) = self.prepare_cached(&q, false);
+        let (p, _) = self.prepare_verified(&q, false);
         let inp = self.inputs(&q, None);
-        Some(run_scalar(&p.unwrap(), &inp))
+        Some(run_verified_scalar(&p.unwrap(), &inp))
     }
 
-    /// AVG over a whole column as one composed call: cached SUM
-    /// program + the arena length as COUNT, divided here. `None` iff
+    /// AVG over a whole column as one composed call: cached [`VerifiedHandle`]
+    /// SUM program + the arena length as COUNT, divided here. `None` iff
     /// the dataset is empty (SQLite AVG of no rows is NULL).
     pub fn avg_all(&self, value_col: usize) -> Option<f64> {
         if self.ds.n == 0 {
             return None;
         }
         let q = Query::AvgAll { value_col };
-        let (p, _) = self.prepare_cached(&q, false);
+        let (p, _) = self.prepare_verified(&q, false);
         let inp = self.inputs(&q, None);
-        Some(run_scalar(&p.unwrap(), &inp) / self.ds.n as f64)
+        Some(run_verified_scalar(&p.unwrap(), &inp) / self.ds.n as f64)
     }
 
     /// Execute a FilterReduce or MultiFilterAgg query end-to-end
-    /// through the plan cache, returning the aggregate with SQLite
-    /// NULL semantics. COUNT returns Some(0) on an empty selection.
+    /// through the verified plan cache (`verify_ns == 0`), returning the
+    /// aggregate with SQLite NULL semantics. COUNT returns Some(0) on an empty selection.
     pub fn filter_reduce(&self, q: &Query) -> Option<f64> {
         let agg = match q {
             Query::FilterReduce { agg, .. } => *agg,
             Query::MultiFilterAgg { agg, .. } => *agg,
             _ => panic!("filter_reduce only for reduce shapes, got {q:?}"),
         };
-        let (sum_p, cnt_p) = self.prepare_cached(q, false);
+        let (sum_p, cnt_p) = self.prepare_verified(q, false);
         let inp = self.inputs(q, None);
-        let cnt = run_scalar(
+        let cnt = run_verified_scalar(
             &cnt_p.expect("reduce shapes always build a count program"),
             &inp,
         );
@@ -289,7 +322,7 @@ impl Engine {
         if cnt == 0.0 {
             return None;
         }
-        let primary = run_scalar(
+        let primary = run_verified_scalar(
             &sum_p.expect("non-count reduce shapes build a primary program"),
             &inp,
         );
@@ -533,7 +566,10 @@ impl TextEngine {
         layout(q).iter().map(|&ci| cols[ci]).collect()
     }
 
-    fn prepare_cached(&self, q: &Query) -> (Option<RulProgram>, Option<RulProgram>) {
+    fn prepare_verified(
+        &self,
+        q: &Query,
+    ) -> (Option<Arc<VerifiedHandle>>, Option<Arc<VerifiedHandle>>) {
         let key = PlanKey {
             frame_hash: frame_hash(q),
             n: self.tds.base.n as u32,
@@ -543,12 +579,12 @@ impl TextEngine {
         };
         self.cache
             .borrow_mut()
-            .get_or_build(key, || build_program(self.tds.base.n, q, false))
+            .get_or_build_verified(key, || build_program(self.tds.base.n, q, false))
     }
 
     /// `text_col = value` feeding one aggregate over amount, through
-    /// the rul masked-reduce programs (plan-cached). SQLite NULL
-    /// semantics: a value absent from the dictionary (or an empty
+    /// the cached [`VerifiedHandle`] masked-reduce programs (`verify_ns == 0`).
+    /// SQLite NULL semantics: a value absent from the dictionary (or an empty
     /// selection) gives COUNT = Some(0), everything else None.
     pub fn text_eq_agg(&self, text_col: usize, value: &str, agg: Agg) -> Option<f64> {
         let col = self.text_column(text_col);
@@ -560,9 +596,9 @@ impl TextEngine {
             code: code as f64,
             agg,
         };
-        let (sum_p, cnt_p) = self.prepare_cached(&q);
+        let (sum_p, cnt_p) = self.prepare_verified(&q);
         let inp = self.inputs(&q);
-        let cnt = run_scalar(
+        let cnt = run_verified_scalar(
             &cnt_p.expect("text-eq shapes always build a count program"),
             &inp,
         );
@@ -572,7 +608,7 @@ impl TextEngine {
         if cnt == 0.0 {
             return None;
         }
-        let primary = run_scalar(
+        let primary = run_verified_scalar(
             &sum_p.expect("non-count text-eq shapes build a primary program"),
             &inp,
         );
@@ -1005,18 +1041,27 @@ mod tests {
         let rows = engine.group_by_multi(&[1]);
         assert_eq!(rows.len(), 16);
         assert_eq!(rows.iter().map(|r| r.1).sum::<i64>(), 5_000);
-        // plan cache: repeated prepares verify once; epoch bump invalidates
+        // plan cache: repeated prepares verify once; verified handles execute with verify_ns == 0;
+        // epoch bump invalidates
         let (_, _, v_before, _) = engine.plan_cache_stats();
         let (h_before, _, _, _) = engine.plan_cache_stats();
-        let _ = engine.prepare_cached(&Query::SumAll { value_col: 2 }, false);
-        let _ = engine.prepare_cached(&Query::SumAll { value_col: 2 }, false);
+        let sum_q = Query::SumAll { value_col: 2 };
+        let (h1, _) = engine.prepare_verified(&sum_q, false);
+        let (h2, _) = engine.prepare_verified(&sum_q, false);
+        let h1 = h1.expect("verified SumAll");
+        let h2 = h2.expect("cached verified SumAll");
+        assert!(Arc::ptr_eq(&h1, &h2));
+        let inp = engine.inputs(&sum_q, None);
+        let (v, rep) = h2.execute_report(&inp).expect("execute verified handle");
+        assert_eq!(rep.telemetry.verify_ns, 0);
+        assert_eq!(v.to_bits(), run_scalar(h2.program(), &inp).to_bits());
         let (hits, _, verifs, _) = engine.plan_cache_stats();
         assert_eq!(verifs, v_before + 1);
         assert!(hits > h_before);
         engine.bump_schema_epoch();
         assert_eq!(engine.plan_cache_stats().3, 0);
         // dataset swap invalidates too
-        let _ = engine.prepare_cached(&Query::SumAll { value_col: 2 }, false);
+        let _ = engine.prepare_cached(&sum_q, false);
         assert!(engine.plan_cache_stats().3 > 0);
         engine.set_dataset(gen_dataset(100));
         assert_eq!(engine.plan_cache_stats().3, 0);

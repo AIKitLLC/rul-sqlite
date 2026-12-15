@@ -1,4 +1,4 @@
-RUL-E014|LineParse|Invalid .rls syntax or token|cap xyz|cap 0x0
+RUL-E014|LineParse|Invalid .rul syntax or token|cap xyz|cap 0x0
 RUL-E015|EmptyProgram|No instruction nodes|empty file|program with an output node
 RUL-E016|UnknownSymbol|No earlier node defines this symbol|output $missing|output $sum after defining $sum
 RUL-E017|DuplicateSymbol|A name was bound twice|$a then $a|$a then $b

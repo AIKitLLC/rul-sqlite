@@ -472,7 +472,9 @@ mod tests {
             for query in [vec![0.; 16], col.row(3).to_vec()] {
                 let mut cells: Vec<_> = index
                     .centroids
-                    .chunks_exact(16)
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
                     .enumerate()
                     .map(|(i, c)| (distance(metric, c, &query), i))
                     .collect();

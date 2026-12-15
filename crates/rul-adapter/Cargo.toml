@@ -10,6 +10,7 @@ rust-version.workspace = true
 
 [features]
 default = []
+# Retained as a no-op compatibility flag; VerifiedHandle is unconditional on Rul v1.3.1+.
 verify-once-prototype = []
 
 [dependencies]

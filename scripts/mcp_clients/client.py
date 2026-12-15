@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from mcp import ClientSession, StdioServerParameters, stdio_client
 
-source = Path("crates/mcp/SKILL.md").read_text().split("```rls\n")[1].split("```")[0]
+source = Path("crates/mcp/SKILL.md").read_text().split("```rul\n")[1].split("```")[0]
 
 
 async def test(binary, modern):

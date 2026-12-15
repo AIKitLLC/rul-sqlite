@@ -22,9 +22,10 @@
 //!
 //! - **Filter evaluation is a Rul program.** A metadata filter is
 //!   compiled by `rulite_rul::build_filter_mask_program`, decompiled
-//!   to `.rls`, re-assembled through the external-program gate
-//!   (`assemble_rul`: CAP_NONE check + `verify_program`), and run
-//!   via `run_assembled_mask`. The program's AND-of-predicates mask
+//!   to `.rul`, re-assembled through the external-program gate
+//!   (`VerifiedHandle::assemble`: CAP_NONE check + `VerifiedProgram::verify`),
+//!   and run via `VerifiedHandle::execute_mask` (`verify_ns == 0` on
+//!   cached executions). The program's AND-of-predicates mask
 //!   IS the selection logic; the host only materialises the mask
 //!   into row ids (a gather — no decisions).
 //! - **Distance + top-k is a kernel primitive.**
@@ -358,10 +359,10 @@ struct Inner {
     staged_flat: Vec<f32>,
     staged_meta: Vec<Vec<f64>>,
     ids: HashSet<u64>,
-    /// Assembled (gate-passed) filter programs, keyed by
+    /// Assembled, pre-verified (gate-passed) filter programs, keyed by
     /// (row count, resolved predicates). Programs are rebuilt when
     /// N changes because rul arenas carry the row count.
-    programs: HashMap<String, rulite_rul::RulProgram>,
+    programs: HashMap<String, Arc<rulite_rul::VerifiedHandle>>,
 }
 
 /// One collection: a fixed dimension + metric, a set of named f64
@@ -639,8 +640,9 @@ impl Collection {
 
     /// The filter half of a filtered search: compile the
     /// predicates to a Rul mask program (cached per (N, preds)),
-    /// gate it through `assemble_rul`, run it, and materialise the
-    /// mask as row ids. O(N·P) program work + O(N) gather.
+    /// gate it through `VerifiedHandle::assemble`, run it with
+    /// `verify_ns == 0`, and materialise the mask as row ids.
+    /// O(N·P) program work + O(N) gather.
     fn run_filter(
         &self,
         td: &rulite_store::TableData,
@@ -672,12 +674,14 @@ impl Collection {
         let prog = {
             let mut inner = self.inner.lock().unwrap();
             match inner.programs.get(&key) {
-                Some(p) => p.clone(),
+                Some(p) => Arc::clone(p),
                 None => {
                     let built = rulite_rul::build_filter_mask_program(n, &layout_cols, &resolved);
-                    let src = rulite_rul::program_to_rls(&built);
-                    let assembled = rulite_rul::assemble_rul(&src).map_err(VecError::Rul)?;
-                    inner.programs.insert(key.clone(), assembled.clone());
+                    let src = rulite_rul::program_to_rul(&built);
+                    let assembled = Arc::new(
+                        rulite_rul::VerifiedHandle::assemble(&src).map_err(VecError::Rul)?,
+                    );
+                    inner.programs.insert(key.clone(), Arc::clone(&assembled));
                     assembled
                 }
             }
@@ -686,7 +690,7 @@ impl Collection {
             .iter()
             .map(|&ci| td.columns[ci].as_f64())
             .collect();
-        let mask = rulite_rul::run_assembled_mask(&prog, &inputs).map_err(VecError::Rul)?;
+        let mask = prog.execute_mask(&inputs).map_err(VecError::Rul)?;
         if mask.len() != n {
             return Err(VecError::Rul(format!(
                 "mask length {} != row count {n}",

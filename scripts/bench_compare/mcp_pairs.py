@@ -21,7 +21,7 @@ WARMUP = 40
 
 
 def cases():
-    source = SKILL.read_text(encoding="utf8").split("```rls\n")[1].split("```")[0]
+    source = SKILL.read_text(encoding="utf8").split("```rul\n")[1].split("```")[0]
 
     def run(text, column="amount"):
         return {"source": text, "columns": [column]}

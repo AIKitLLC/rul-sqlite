@@ -13,7 +13,7 @@ ArenaInput and an explicit read token. Define nodes before use. Use f64x8
 for column arithmetic and maskx8 for comparisons. Reduce to a scalar and
 name the output explicitly. This program sums an eight-row amount column.
 
-```rls
+```rul
 cap 0x0
 arena 0 len=8 lane=f64x8
 node $x = ArenaInput f64x8 fg=1 pol=simd tok=read(0,1) a=0 b=0

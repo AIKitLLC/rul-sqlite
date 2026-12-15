@@ -16,6 +16,8 @@ mod tree;
 pub use count_sum::AmountGt;
 pub use tile_sum::TileSum;
 
+use std::sync::Arc;
+
 use rul::bytecode::{ExecPolicy, Opcode, ScheduleHint, TypeLane, CAP_NONE};
 use rul::engine::execute_tier2_fused;
 use rulite_frames::{arena_of, layout, Agg, Pred, Query};
@@ -397,10 +399,32 @@ pub fn build_program(n: usize, q: &Query, mc: bool) -> (Option<RulProgram>, Opti
 }
 
 /// Execute a program on the Tier-2 fused engine and return its scalar
-/// output. (rul re-verifies inside every execute — measured in the
-/// perf audit at 1.4–1.9 µs for 1M-row scans.)
+/// output. For repeated executions of the same program, prefer
+/// [`VerifiedHandle`] + [`run_verified_scalar`] so static verification
+/// runs once (`telemetry.verify_ns == 0`).
 pub fn run_scalar(prog: &RulProgram, inputs: &[&[f64]]) -> f64 {
     run_scalar_workers(prog, inputs, frame_workers(prog))
+}
+
+/// Execute a pre-verified [`VerifiedHandle`] with the same fixed-tree
+/// reduction topology as [`run_scalar`], skipping per-call static
+/// re-verification (`telemetry.verify_ns == 0`).
+pub fn run_verified_scalar(handle: &VerifiedHandle, inputs: &[&[f64]]) -> f64 {
+    run_verified_scalar_workers(handle, inputs, frame_workers(handle.program()))
+}
+
+/// Fixed-leaf worker form of [`run_verified_scalar`].
+pub fn run_verified_scalar_workers(
+    handle: &VerifiedHandle,
+    inputs: &[&[f64]],
+    workers: usize,
+) -> f64 {
+    if let Some(sum) = tree::sum_verified(&handle.inner, inputs, None, workers) {
+        return sum.expect("fixed Rul reduction");
+    }
+    handle
+        .execute_scalar(inputs)
+        .expect("verified rul tier2 execution")
 }
 
 fn frame_workers(prog: &RulProgram) -> usize {
@@ -660,6 +684,26 @@ pub fn run_scalar_zm(prog: &RulProgram, inputs: &[&[f64]], zm: &ArenaZoneMap) ->
     run_exact_zm(prog, inputs, zm)
 }
 
+/// Execute a pre-verified [`VerifiedHandle`] with a zone map over Arena 0
+/// (`telemetry.verify_ns == 0`), matching [`run_scalar_zm`] bit-for-bit.
+pub fn run_verified_scalar_zm(
+    handle: &VerifiedHandle,
+    inputs: &[&[f64]],
+    zm: &ArenaZoneMap,
+) -> f64 {
+    if let Some(sum) = tree::sum_verified(
+        &handle.inner,
+        inputs,
+        Some(zm),
+        frame_workers(handle.program()),
+    ) {
+        return sum.expect("fixed zoned reduction");
+    }
+    handle
+        .execute_scalar_zm(inputs, zm)
+        .expect("verified rul tier2+zonemap")
+}
+
 fn run_exact_zm(prog: &RulProgram, inputs: &[&[f64]], zm: &ArenaZoneMap) -> f64 {
     let rep =
         rul::engine::execute_tier2_with_zonemap(prog, inputs, Some(zm)).expect("rul tier2+zonemap");
@@ -670,16 +714,13 @@ fn run_exact_zm(prog: &RulProgram, inputs: &[&[f64]], zm: &ArenaZoneMap) -> f64 
 }
 
 // ---------------------------------------------------------------------------
-// F8 — pre-verified plan cache.
+// F8 — pre-verified plan cache backed by Rul v1.3.1 VerifiedProgram.
 //
-// rul re-verifies inside every execute (measured: ~0.65 µs of a
-// ~1.95 µs Q3-v2 slice execute on this VM) and there is NO public
-// execute-without-verify or pre-planned-handle entry point at this
-// rul rev, so the cache cannot remove rul's internal verify — it
-// removes OUR build + explicit verify, which the naive repeated-query
-// path pays on every call (~1.0 µs of the ~2.95 µs naive slice path).
-// Verify once at insert; on a hit the stored program is returned
-// without rebuilding or re-verifying at our layer.
+// Each entry is built and verified ONCE via `VerifiedHandle::prepare`
+// (which enforces `CAP_NONE`, runs static verification, and precomputes
+// live nodes + the L1 tile plan). Cache hits return `Arc<VerifiedHandle>`
+// so repeated executions run with `telemetry.verify_ns == 0` while still
+// enforcing runtime arena count and slice bounds checks on every call.
 // ---------------------------------------------------------------------------
 
 /// FNV-1a hash of a query's encoded frame bytes. The frame encoding
@@ -715,15 +756,17 @@ pub struct PlanKey {
     pub dataset_version: u64,
 }
 
-/// A cache of built + verified program pairs, keyed by [`PlanKey`].
+/// Cached pair of pre-verified `(primary/sum, count)` handles.
+pub type VerifiedPlanPair = (Option<Arc<VerifiedHandle>>, Option<Arc<VerifiedHandle>>);
+
+/// A cache of built + verified [`VerifiedHandle`] pairs, keyed by [`PlanKey`].
 #[derive(Default)]
 pub struct PlanCache {
-    entries: std::collections::HashMap<PlanKey, (Option<RulProgram>, Option<RulProgram>)>,
+    entries: std::collections::HashMap<PlanKey, VerifiedPlanPair>,
     pub hits: u64,
     pub misses: u64,
-    /// Explicit verifications performed at insert time (our layer).
-    /// rul's internal per-execute verify is separate and cannot be
-    /// skipped via the public API — see the section comment above.
+    /// `VerifiedProgram::verify` calls performed at insert time.
+    /// Cache hits execute via [`VerifiedHandle`] with `telemetry.verify_ns == 0`.
     pub verifications: u64,
 }
 
@@ -740,27 +783,48 @@ impl PlanCache {
         self.entries.is_empty()
     }
 
-    /// Return the cached pair for `key`, or build it, verify each
-    /// program once, store it, and return it. Panics if a freshly
-    /// built program fails verification (a builder bug — fail loud,
-    /// never cache or serve an unverified program).
+    /// Return the cached [`VerifiedHandle`] pair for `key`, or build it,
+    /// verify each program once via [`VerifiedHandle::prepare`], store it,
+    /// and return `Arc`-cloned handles (`telemetry.verify_ns == 0` on execute).
+    /// Panics if a freshly built program fails verification (a builder bug —
+    /// fail loud, never cache or serve an unverified program).
+    pub fn get_or_build_verified(
+        &mut self,
+        key: PlanKey,
+        build: impl FnOnce() -> (Option<RulProgram>, Option<RulProgram>),
+    ) -> VerifiedPlanPair {
+        if let Some((a, b)) = self.entries.get(&key) {
+            self.hits += 1;
+            return (a.clone(), b.clone());
+        }
+        self.misses += 1;
+        let (p0, p1) = build();
+        let mut prepare_slot = |slot: Option<RulProgram>| -> Option<Arc<VerifiedHandle>> {
+            slot.map(|p| {
+                let handle =
+                    VerifiedHandle::prepare(p).expect("plan cache: built program must verify");
+                self.verifications += 1;
+                Arc::new(handle)
+            })
+        };
+        let pair = (prepare_slot(p0), prepare_slot(p1));
+        self.entries.insert(key, (pair.0.clone(), pair.1.clone()));
+        pair
+    }
+
+    /// Backwards-compatible wrapper over [`Self::get_or_build_verified`] returning
+    /// cloned [`RulProgram`] values for legacy callers. Prefer
+    /// [`Self::get_or_build_verified`] on hot paths to avoid re-verification.
     pub fn get_or_build(
         &mut self,
         key: PlanKey,
         build: impl FnOnce() -> (Option<RulProgram>, Option<RulProgram>),
     ) -> (Option<RulProgram>, Option<RulProgram>) {
-        if let Some(e) = self.entries.get(&key) {
-            self.hits += 1;
-            return e.clone();
-        }
-        self.misses += 1;
-        let pair = build();
-        for p in pair.0.iter().chain(pair.1.iter()) {
-            verify_program(p).expect("plan cache: built program must verify");
-            self.verifications += 1;
-        }
-        self.entries.insert(key, pair.clone());
-        pair
+        let (a, b) = self.get_or_build_verified(key, build);
+        (
+            a.map(|h| h.program().clone()),
+            b.map(|h| h.program().clone()),
+        )
     }
 
     /// Drop every entry (schema/dataset invalidation).
@@ -977,14 +1041,15 @@ mod tests {
 
     #[test]
     fn assemble_rul_roundtrip_runs_exactly() {
-        // A frame-built program decompiled to .rls and re-assembled
+        // A frame-built program decompiled to .rul and re-assembled
         // through the external-program gate runs bit-exactly.
         let col: Vec<f64> = (1..=1_000).map(|i| i as f64).collect();
         let q = Query::SumAll { value_col: 2 };
         let (built, _) = build_program(col.len(), &q, false);
         let built = built.unwrap();
-        let src = program_to_rls(&built);
-        let prog = assemble_rul(&src).expect("round-tripped .rls must assemble + verify");
+        let src = program_to_rul(&built);
+        assert_eq!(program_to_rls(&built), src);
+        let prog = assemble_rul(&src).expect("round-tripped .rul must assemble + verify");
         assert_eq!(prog, built);
         assert_eq!(run_assembled(&prog, &[&col]), Ok(500_500.0));
     }
@@ -992,14 +1057,14 @@ mod tests {
     #[test]
     fn assemble_rul_rejects_garbage_and_capabilities() {
         // malformed source: clean Err, no panic
-        assert!(assemble_rul("this is not rls at all $$$").is_err());
+        assert!(assemble_rul("this is not rul at all $$$").is_err());
         assert!(assemble_rul("").is_err());
-        // a real program that asks for a capability: the .rls `cap`
+        // a real program that asks for a capability: the .rul `cap`
         // directive carries the mask — flip it to CAP_FS_READ (0x10).
         let col: Vec<f64> = (1..=100).map(|i| i as f64).collect();
         let q = Query::SumAll { value_col: 2 };
         let (built, _) = build_program(col.len(), &q, false);
-        let src = program_to_rls(&built.unwrap());
+        let src = program_to_rul(&built.unwrap());
         assert!(
             src.contains("cap 0x0"),
             "built programs are CAP_NONE: {src}"
@@ -1034,7 +1099,7 @@ mod tests {
         // program. Two predicate columns (ids 3 and 5, deliberately
         // not the frame demo layout), AND of Gt + Le, checked
         // against a naive per-row evaluation; the program must also
-        // survive the external-program gate: decompile to .rls,
+        // survive the external-program gate: decompile to .rul,
         // re-assemble via assemble_rul, run via run_assembled_mask.
         let n = 5_000usize;
         let col_a: Vec<f64> = (0..n).map(|i| (i % 97) as f64).collect();
@@ -1043,8 +1108,8 @@ mod tests {
         let preds = vec![(3usize, Pred::Gt, 50.0), (5usize, Pred::Le, 20.0)];
         let built = build_filter_mask_program(n, &layout, &preds);
         verify_program(&built).expect("mask program must verify");
-        let src = program_to_rls(&built);
-        let prog = assemble_rul(&src).expect("round-tripped mask .rls must assemble + verify");
+        let src = program_to_rul(&built);
+        let prog = assemble_rul(&src).expect("round-tripped mask .rul must assemble + verify");
         assert_eq!(prog, built);
         let mask = run_assembled_mask(&prog, &[&col_a, &col_b]).expect("mask run");
         assert_eq!(mask.len(), n);
@@ -1133,6 +1198,18 @@ impl VerifiedHandle {
         Ok(Self { inner })
     }
 
+    /// Assemble `.rul` source, enforce `CAP_NONE`, and verify once into a [`VerifiedHandle`].
+    /// Preserves the exact diagnostic error codes of [`assemble_rul`].
+    pub fn assemble(source: &str) -> Result<Self, String> {
+        let prog = rul::transpiler::assemble_rul(source).map_err(|e| {
+            format!(
+                "[{}] assemble failed: {e}",
+                rul::diagnostics::diagnose_rul_error(&e).code
+            )
+        })?;
+        Self::prepare(prog)
+    }
+
     /// Read-only access to the verified program.
     pub fn program(&self) -> &RulProgram {
         self.inner.program()
@@ -1179,6 +1256,77 @@ impl VerifiedHandle {
         match rep.output {
             rul::engine::RuntimeValue::Scalar(v) => Ok(v),
             other => Err(format!("expected scalar output, got {other:?}")),
+        }
+    }
+
+    /// Execute against `inputs` with host-boundary arena checks (`[RUL-H004]` /
+    /// `[RUL-H005]`) and panic catching (`[RUL-H006]`), returning the full
+    /// [`rul::engine::ExecutionReport`] (`telemetry.verify_ns == 0`).
+    pub fn execute_value_report(
+        &self,
+        inputs: &[&[f64]],
+    ) -> Result<rul::engine::ExecutionReport, String> {
+        let prog = self.inner.program();
+        if inputs.len() != prog.arenas.len() {
+            return Err(format!(
+                "[RUL-H004] input count {} does not match program arena count {}",
+                inputs.len(),
+                prog.arenas.len()
+            ));
+        }
+        for (i, (arena, col)) in prog.arenas.iter().zip(inputs.iter()).enumerate() {
+            if arena.element_count as usize != col.len() {
+                return Err(format!(
+                    "[RUL-H005] arena {i} expects {} rows, input column has {}",
+                    arena.element_count,
+                    col.len()
+                ));
+            }
+        }
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.inner.execute_tier2(inputs)
+        }));
+        match out {
+            Ok(Ok(rep)) => Ok(rep),
+            Ok(Err(e)) => Err(format!(
+                "[{}] rul execution failed: {e}",
+                diagnostics::runtime_code(&e)
+            )),
+            Err(_) => {
+                Err("[RUL-H006] rul execution panicked (caught at the host boundary)".to_string())
+            }
+        }
+    }
+
+    /// Execute against `inputs` with host-boundary checks and return the runtime value
+    /// (`telemetry.verify_ns == 0`).
+    pub fn execute_value(&self, inputs: &[&[f64]]) -> Result<rul::engine::RuntimeValue, String> {
+        Ok(self.execute_value_report(inputs)?.output)
+    }
+
+    /// Host-boundary scalar twin of [`run_assembled`] (`telemetry.verify_ns == 0`).
+    pub fn execute_assembled_scalar(&self, inputs: &[&[f64]]) -> Result<f64, String> {
+        match self.execute_value(inputs)? {
+            rul::engine::RuntimeValue::Scalar(v) => Ok(v),
+            other => Err(format!("[RUL-H008] expected scalar output, got {other:?}")),
+        }
+    }
+
+    /// Host-boundary vector twin of [`run_assembled_column`] (`telemetry.verify_ns == 0`).
+    pub fn execute_column(&self, inputs: &[&[f64]]) -> Result<Vec<f64>, String> {
+        match self.execute_value(inputs)? {
+            rul::engine::RuntimeValue::ColumnF64(values) => Ok(values),
+            _ => Err("[RUL-H007] expected f64 column output".into()),
+        }
+    }
+
+    /// Host-boundary mask twin of [`run_assembled_mask`] (`telemetry.verify_ns == 0`).
+    pub fn execute_mask(&self, inputs: &[&[f64]]) -> Result<Vec<bool>, String> {
+        match self.execute_value(inputs)? {
+            rul::engine::RuntimeValue::ColumnMask(m) => Ok(m),
+            other => Err(format!(
+                "[RUL-H012] expected column-mask output, got {other:?}"
+            )),
         }
     }
 }
@@ -1237,5 +1385,100 @@ mod verify_once_tests {
             // Runtime bounds check must still reject short slice.
             assert!(handle.execute_scalar(&[&data[..500]]).is_err());
         }
+    }
+
+    #[test]
+    fn plan_cache_verified_handle_zero_verify_ns_and_tree_parity() {
+        let n = 1_000usize;
+        let data: Vec<f64> = (0..n).map(|i| ((i * 29) % 5_000) as f64).collect();
+        let q = Query::FilterAgg {
+            filter_col: COL_AMOUNT,
+            pred: Pred::Gt,
+            thr: 2_000.0,
+            count: false,
+        };
+        let key = PlanKey {
+            frame_hash: frame_hash(&q),
+            n: n as u32,
+            mc: false,
+            schema_epoch: 0,
+            dataset_version: 0,
+        };
+        let mut cache = PlanCache::new();
+        let (h1, _) = cache.get_or_build_verified(key, || build_program(n, &q, false));
+        let (h2, _) = cache.get_or_build_verified(key, || build_program(n, &q, false));
+        let h1 = h1.expect("filter program");
+        let h2 = h2.expect("cached filter program");
+        assert!(
+            Arc::ptr_eq(&h1, &h2),
+            "cache hit must reuse Arc<VerifiedHandle>"
+        );
+        assert_eq!((cache.misses, cache.hits, cache.verifications), (1, 1, 1));
+
+        let (v, rep) = h2.execute_report(&[&data]).expect("execute cached handle");
+        assert_eq!(rep.telemetry.verify_ns, 0);
+        let expected = run_scalar(h2.program(), &[&data]);
+        assert_eq!(v.to_bits(), expected.to_bits());
+        assert_eq!(
+            run_verified_scalar(&h2, &[&data]).to_bits(),
+            expected.to_bits()
+        );
+
+        // Large (> BLOCK = 262_144) reduction must keep bit-exact parity with run_scalar.
+        let big_n = 256 * 1024 + 9;
+        let big: Vec<f64> = (0..big_n).map(|i| ((i * 13) % 1_000) as f64).collect();
+        let big_q = Query::FilterAgg {
+            filter_col: COL_AMOUNT,
+            pred: Pred::Gt,
+            thr: 500.0,
+            count: false,
+        };
+        let big_prog = build_program(big_n, &big_q, false).0.expect("big filter");
+        let big_expected = run_scalar(&big_prog, &[&big]);
+        let big_handle = VerifiedHandle::prepare(big_prog).expect("prepare big");
+        assert_eq!(
+            run_verified_scalar(&big_handle, &[&big]).to_bits(),
+            big_expected.to_bits()
+        );
+    }
+
+    #[test]
+    fn verified_handle_assemble_mask_and_bounds_preserve_codes() {
+        let n = 64usize;
+        let col_a: Vec<f64> = (0..n).map(|i| (i % 10) as f64).collect();
+        let col_b: Vec<f64> = (0..n).map(|i| ((i * 3) % 10) as f64).collect();
+        let built =
+            build_filter_mask_program(n, &[3, 5], &[(3, Pred::Gt, 4.0), (5, Pred::Le, 7.0)]);
+        let src = program_to_rul(&built);
+        let handle = VerifiedHandle::assemble(&src).expect("assemble mask");
+        let rep = handle
+            .execute_value_report(&[&col_a, &col_b])
+            .expect("execute_value_report");
+        assert_eq!(rep.telemetry.verify_ns, 0);
+        let mask = handle
+            .execute_mask(&[&col_a, &col_b])
+            .expect("execute_mask");
+        assert_eq!(mask, run_assembled_mask(&built, &[&col_a, &col_b]).unwrap());
+
+        assert!(handle
+            .execute_mask(&[&col_a])
+            .unwrap_err()
+            .starts_with("[RUL-H004]"));
+        assert!(handle
+            .execute_mask(&[&col_a, &col_b[..32]])
+            .unwrap_err()
+            .starts_with("[RUL-H005]"));
+        assert!(handle
+            .execute_assembled_scalar(&[&col_a, &col_b])
+            .unwrap_err()
+            .starts_with("[RUL-H008]"));
+        assert!(handle
+            .execute_column(&[&col_a, &col_b])
+            .unwrap_err()
+            .starts_with("[RUL-H007]"));
+        let cap_src = src.replacen("cap 0x0", "cap 0x10", 1);
+        assert!(VerifiedHandle::assemble(&cap_src)
+            .unwrap_err()
+            .starts_with("[RUL-H001]"));
     }
 }

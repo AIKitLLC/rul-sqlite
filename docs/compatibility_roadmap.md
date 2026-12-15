@@ -400,8 +400,12 @@ epoch bump / dataset swap (crates rul-adapter `PlanCache`, engine
 62 µs → 4.9 µs per 32-program round. The generic executor missed the ≤1 µs target in this test: the execute-only floor
 is ~1.9 µs because rul re-verifies inside every public execute entry
 point (0.65 µs by rul's own telemetry) and rebuilds its L1 tile plan
-per execute (~1.06 µs exec telemetry) — there is no public
-skip-verify or pre-planned-handle API. The later single-tile path addresses this case separately.
+per execute (~1.06 µs exec telemetry) — at the time of that measurement there
+was no public skip-verify or pre-planned-handle API. The later single-tile path
+addressed the SumAll case separately, and Rul v1.3.1 GA (`VerifiedProgram` /
+`VerifiedHandle`) subsequently landed official verify-once + pre-planned Tier-2
+execution (`telemetry.verify_ns == 0`) across `PlanCache` and general cached
+paths.
 
 **F2 — Vector columns + ANN similarity search** (LanceDB / Turso)
 — I5 E4 F5, score 6. A fixed-dimension f32 vector column type beside

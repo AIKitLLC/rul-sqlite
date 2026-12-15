@@ -9,7 +9,7 @@ use std::process::Command;
 fn budget_preserves_complete_bfs_prefixes() {
     let server = McpServer::new(8);
     let source = include_str!("../SKILL.md")
-        .split_once("```rls\n")
+        .split_once("```rul\n")
         .unwrap()
         .1
         .split_once("```")

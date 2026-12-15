@@ -6,11 +6,11 @@ only. The Rust implementation in `../src/` (PR #95) is the
 exact-equality **oracle** for these programs, not the
 destination.
 
-Every program below is hand-written `.rls` source in this
-directory. The host (`../src/rul_host.rs` or `../src/bm25.rs`) assembles each one
-through `rulite_rul::assemble_rul` (assemble → CAP_NONE gate →
-`verify_program`) and executes it on the Tier-2 fused columnar
-engine (`execute_tier2_fused`). The aggregate programs yield one scalar per group. BM25 yields an f64 column of updated scores.
+Every program below is hand-written `.rul` source in this
+directory. The host (`../src/rul_host.rs` or `../src/bm25.rs`) assembles and
+verifies each one once via `rulite_rul::VerifiedHandle::assemble` (assemble →
+CAP_NONE gate → `VerifiedProgram::verify`) and executes it on the Tier-2 fused
+columnar engine with `telemetry.verify_ns == 0`. The aggregate programs yield one scalar per group. BM25 yields an f64 column of updated scores.
 
 **Placeholders.** Count programs contain `__N__` (arena
 length = row count) and `__A__` / `__B__` / `__C__` (the group
