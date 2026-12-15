@@ -198,6 +198,71 @@ pub fn ingest_auto_dir(root: &Path) -> std::io::Result<CodeGraph> {
     Ok(merge_graphs(graphs))
 }
 
+/// Pure in-memory, WASM-safe polyglot auto-detect ingest over
+/// `(relative_path, source_text)` pairs (zero filesystem calls).
+pub fn ingest_auto_files(files: &[(String, String)]) -> CodeGraph {
+    let mut rust_files = Vec::new();
+    let mut ts_files = Vec::new();
+    let mut jvm_files = Vec::new();
+    let mut py_files = Vec::new();
+    let mut go_files = Vec::new();
+    let mut cpp_files = Vec::new();
+    let mut php_files = Vec::new();
+
+    for (raw_path, content) in files {
+        let norm = raw_path.replace('\\', "/");
+        if norm.ends_with(".d.ts") {
+            continue;
+        }
+        let ext = Path::new(&norm)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("rs") => rust_files.push((norm, content.clone())),
+            Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs") => {
+                ts_files.push((norm, content.clone()));
+            }
+            Some("kt" | "java") => jvm_files.push((norm, content.clone())),
+            Some("py") => py_files.push((norm, content.clone())),
+            Some("go") => go_files.push((norm, content.clone())),
+            Some(
+                "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "cu"
+                | "cuh",
+            ) => cpp_files.push((norm, content.clone())),
+            Some("php") => php_files.push((norm, content.clone())),
+            _ => {}
+        }
+    }
+
+    let mut graphs = Vec::new();
+    if !rust_files.is_empty() {
+        graphs.push(crate::ingest_rust_files(&rust_files));
+    }
+    if !ts_files.is_empty() {
+        graphs.push(crate::ingest_ts::ingest_ts_files(&ts_files));
+    }
+    if !jvm_files.is_empty() {
+        graphs.push(crate::ingest_jvm::ingest_jvm_files(&jvm_files));
+    }
+    if !py_files.is_empty() {
+        graphs.push(crate::ingest_py::ingest_py_files(&py_files));
+    }
+    if !go_files.is_empty() {
+        graphs.push(crate::ingest_go::ingest_go_files(&go_files));
+    }
+    if !cpp_files.is_empty() {
+        graphs.push(crate::ingest_c_cpp::ingest_c_cpp_files(&cpp_files));
+    }
+    if !php_files.is_empty() {
+        graphs.push(crate::ingest_php::ingest_php_files(&php_files));
+    }
+    if graphs.is_empty() {
+        return crate::assemble_graph(BTreeMap::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+    merge_graphs(graphs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

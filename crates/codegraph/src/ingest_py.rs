@@ -301,11 +301,7 @@ fn parse_py_def(trimmed: &str) -> Option<String> {
 /// Ingest all `.py` files under `root` into a deterministic [`CodeGraph`].
 pub fn ingest_py_dir(root: &Path) -> std::io::Result<CodeGraph> {
     let files = collect_py_files(root)?;
-    let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
-    let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
-    let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
-    let mut pending_inherits: Vec<(NodeKey, String)> = Vec::new();
-
+    let mut loaded: Vec<(String, String)> = Vec::with_capacity(files.len());
     for file in &files {
         let Ok(src) = std::fs::read_to_string(file) else {
             continue;
@@ -315,14 +311,34 @@ pub fn ingest_py_dir(root: &Path) -> std::io::Result<CodeGraph> {
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
+        loaded.push((rel, src));
+    }
+    Ok(ingest_py_files(&loaded))
+}
+
+/// Pure in-memory, WASM-safe Python ingest over `(relative_path, source_text)` pairs.
+pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
+    let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
+    let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_inherits: Vec<(NodeKey, String)> = Vec::new();
+
+    let mut ordered: Vec<(String, &str)> = files
+        .iter()
+        .map(|(p, text)| (p.replace('\\', "/"), text.as_str()))
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (rel, src) in ordered {
         let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
         raw.entry(file_key.clone()).or_insert_with(|| RawNode {
             tokens: tokenize(&rel),
             line: 1,
         });
 
-        if file.file_name().is_some_and(|n| n == "__init__.py") {
-            if let Some(pkg) = file
+        let rel_path = Path::new(&rel);
+        if rel_path.file_name().is_some_and(|n| n == "__init__.py") {
+            if let Some(pkg) = rel_path
                 .parent()
                 .and_then(|p| p.file_name())
                 .map(|s| s.to_string_lossy().to_string())
@@ -457,12 +473,7 @@ pub fn ingest_py_dir(root: &Path) -> std::io::Result<CodeGraph> {
         }
     }
 
-    Ok(assemble_graph(
-        raw,
-        pending_calls,
-        pending_imports,
-        extra_edges,
-    ))
+    assemble_graph(raw, pending_calls, pending_imports, extra_edges)
 }
 
 #[cfg(test)]

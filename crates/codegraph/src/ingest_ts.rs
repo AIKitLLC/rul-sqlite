@@ -569,15 +569,7 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
 /// only the declaration/call/import extractor differs.
 pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
     let files = collect_ts_files(root)?;
-    let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
-    let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
-    let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
-    let mut pending_extends: Vec<(NodeKey, String)> = Vec::new();
-    let mut pending_news: Vec<(NodeKey, String)> = Vec::new();
-
-    // Reuse a single bump allocator across all files in the directory.
-    let mut allocator = Allocator::default();
-
+    let mut loaded: Vec<(String, String)> = Vec::with_capacity(files.len());
     for file in &files {
         let rel = file
             .strip_prefix(root)
@@ -585,10 +577,33 @@ pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
             .to_string_lossy()
             .replace('\\', "/");
         let bytes = std::fs::read(file)?;
-        let Ok(source) = std::str::from_utf8(&bytes) else {
+        let Ok(source) = String::from_utf8(bytes) else {
             continue;
         };
+        loaded.push((rel, source));
+    }
+    Ok(ingest_ts_files(&loaded))
+}
 
+/// Pure in-memory, WASM-safe TypeScript/JavaScript/TSX ingest over
+/// `(relative_path, source_text)` pairs.
+pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
+    let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
+    let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_extends: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_news: Vec<(NodeKey, String)> = Vec::new();
+
+    // Reuse a single bump allocator across all files in the batch.
+    let mut allocator = Allocator::default();
+
+    let mut ordered: Vec<(String, &str)> = files
+        .iter()
+        .map(|(p, text)| (p.replace('\\', "/"), text.as_str()))
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (rel, source) in ordered {
         let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
         let file_entry = raw.entry(file_key.clone()).or_insert_with(|| RawNode {
             tokens: Vec::new(),
@@ -596,7 +611,8 @@ pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
         });
         file_entry.tokens.extend(tokenize(&rel));
 
-        let source_type = SourceType::from_path(file).unwrap_or_else(|_| SourceType::ts());
+        let source_type =
+            SourceType::from_path(Path::new(&rel)).unwrap_or_else(|_| SourceType::ts());
         let parsed = Parser::new(&allocator, source, source_type).parse();
 
         if parsed.program.body.is_empty() && !parsed.diagnostics.is_empty() {
@@ -682,12 +698,7 @@ pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
         }
     }
 
-    Ok(assemble_graph(
-        raw,
-        pending_calls,
-        pending_imports,
-        extra_edges,
-    ))
+    assemble_graph(raw, pending_calls, pending_imports, extra_edges)
 }
 
 #[cfg(test)]

@@ -62,6 +62,45 @@ pub fn ingest_dir_for_lang(root: &Path, lang: &str) -> io::Result<CodeGraph> {
     }
 }
 
+/// Pure in-memory, `wasm32-unknown-unknown`-safe multi-language ingest over
+/// `(relative_path, source_text)` pairs — zero filesystem (`std::fs`) calls.
+///
+/// Supported language selectors (case-insensitive):
+/// `"rust"` (`"rs"`), `"ts"` (`"typescript"`, `"js"`, `"javascript"`),
+/// `"jvm"` (`"kotlin"`, `"java"`), `"python"` (`"py"`), `"go"` (`"golang"`),
+/// `"c"`, `"cpp"` (`"c++"`, `"cxx"`), `"php"`, and `"auto"` (default fallback).
+pub fn ingest_memory_files(files: &[(String, String)], lang: &str) -> CodeGraph {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "rust" | "rs" => crate::ingest_rust_files(files),
+        "ts" | "typescript" | "js" | "javascript" => crate::ingest_ts::ingest_ts_files(files),
+        "jvm" | "kotlin" | "java" => crate::ingest_jvm::ingest_jvm_files(files),
+        "python" | "py" => crate::ingest_py::ingest_py_files(files),
+        "go" | "golang" => crate::ingest_go::ingest_go_files(files),
+        "c" | "cpp" | "c++" | "cxx" => crate::ingest_c_cpp::ingest_c_cpp_files(files),
+        "php" => crate::ingest_php::ingest_php_files(files),
+        _ => crate::ingest_auto::ingest_auto_files(files),
+    }
+}
+
+/// Pure in-memory one-call WASM entrypoint: ingests `(path, content)` pairs
+/// using [`ingest_memory_files`], runs [`export_atlas_bundle`] (defaulting to
+/// [`ALL_RECOVERY_ALGORITHMS`] when `algorithms` is empty), and returns the
+/// deterministic JSON bundle (`summary`, `symbols`, `symbol_edges`,
+/// `file_edges`, `arcade`).
+pub fn analyze_memory_files_json(
+    files: &[(String, String)],
+    lang: &str,
+    algorithms: &[RecoveryAlgorithm],
+) -> String {
+    let g = ingest_memory_files(files, lang);
+    let algs = if algorithms.is_empty() {
+        &ALL_RECOVERY_ALGORITHMS[..]
+    } else {
+        algorithms
+    };
+    export_atlas_bundle(&g, algs).to_json()
+}
+
 /// Extract an explicit enclosing owner candidate from qualified method names
 /// such as `Class::method`, `ns::Class::method`, or `Class.method`.
 fn explicit_owner_prefix(name: &str) -> Option<&str> {
@@ -976,6 +1015,143 @@ mod tests {
         assert!(json.contains("\"Scattered Parasitic Functionality\""));
         assert!(json.contains("\"Link/Upstream Overload\""));
         assert!(json.contains("\"Unused Interface\""));
+    }
+
+    #[test]
+    fn ingest_memory_files_and_analyze_json_cover_all_languages_without_fs() {
+        let polyglot: Vec<(String, String)> = vec![
+            (
+                "crates/mod_a/src/lib.rs".to_string(),
+                "pub trait SharedApi {\n    fn ping(&self);\n}\n\
+                 pub trait DeadA {\n    fn d1(&self);\n}\n\
+                 pub trait DeadB {\n    fn d2(&self);\n}\n\
+                 pub trait DeadC {\n    fn d3(&self);\n}\n\
+                 pub struct SvcA;\n\
+                 impl SharedApi for SvcA {\n\
+                     fn ping(&self) {\n\
+                         call_b();\n\
+                     }\n\
+                 }\n\
+                 pub fn call_a() {\n\
+                     call_b();\n\
+                 }\n"
+                .to_string(),
+            ),
+            (
+                "crates/mod_b/src/lib.rs".to_string(),
+                "pub fn call_b() {\n    call_a();\n}\n".to_string(),
+            ),
+            (
+                "web/util.ts".to_string(),
+                "export function fmt(x: string) { return x; }\n".to_string(),
+            ),
+            (
+                "web/app.ts".to_string(),
+                "import { fmt } from './util';\n\
+                 export class App {\n\
+                   render() { return fmt('hi'); }\n\
+                 }\n"
+                .to_string(),
+            ),
+            (
+                "py/base.py".to_string(),
+                "class BaseRunner:\n    def boot(self):\n        pass\n".to_string(),
+            ),
+            (
+                "py/worker.py".to_string(),
+                "from base import BaseRunner\n\
+                 class Worker(BaseRunner):\n    def work(self):\n        self.boot()\n"
+                .to_string(),
+            ),
+            (
+                "go/api.go".to_string(),
+                "package api\ntype Runner interface {\n    Run()\n}\nfunc coreRun() {}\n"
+                    .to_string(),
+            ),
+            (
+                "go/impl.go".to_string(),
+                "package api\ntype Svc struct{}\nfunc (s *Svc) Run() {\n    coreRun()\n}\n"
+                    .to_string(),
+            ),
+            (
+                "jvm/Engine.kt".to_string(),
+                "interface Bootable {\n    fun bootJvm()\n}\n\
+                 class Engine : Bootable {\n\
+                     override fun bootJvm() {\n\
+                         helperJvm()\n\
+                     }\n\
+                 }\n\
+                 fun helperJvm() {}\n"
+                .to_string(),
+            ),
+            (
+                "cpp/core.cpp".to_string(),
+                "class BaseCpp {\n};\nclass ImplCpp : public BaseCpp {\n};\nint run_cpp() {\n    return 1;\n}\n"
+                    .to_string(),
+            ),
+            (
+                "php/Service.php".to_string(),
+                "<?php\ninterface ContractPhp {}\nclass ServicePhp implements ContractPhp {\n    public function serve() { return 1; }\n}\n"
+                    .to_string(),
+            ),
+        ];
+
+        // Individual language selectors
+        let g_rs = ingest_memory_files(&polyglot[..2], "rust");
+        assert!(g_rs.count_kind(NodeKind::Trait) >= 4);
+        assert!(g_rs.count_kind(NodeKind::Function) >= 3);
+
+        let g_ts = ingest_memory_files(&polyglot[2..4], "ts");
+        assert!(g_ts.count_kind(NodeKind::Type) >= 1);
+        assert!(g_ts.count_kind(NodeKind::Function) >= 2);
+
+        let g_py = ingest_memory_files(&polyglot[4..6], "python");
+        assert!(g_py.count_kind(NodeKind::Type) >= 2);
+        assert!(g_py.count_kind(NodeKind::Function) >= 2);
+
+        let g_go = ingest_memory_files(&polyglot[6..8], "go");
+        assert!(g_go.count_kind(NodeKind::Trait) >= 1);
+        assert!(g_go.count_kind(NodeKind::Function) >= 2);
+
+        let g_jvm = ingest_memory_files(&polyglot[8..9], "kotlin");
+        assert!(g_jvm.count_kind(NodeKind::Trait) >= 1);
+        assert!(g_jvm.count_kind(NodeKind::Type) >= 1);
+
+        let g_cpp = ingest_memory_files(&polyglot[9..10], "cpp");
+        assert!(g_cpp.count_kind(NodeKind::Type) >= 2);
+
+        let g_php = ingest_memory_files(&polyglot[10..11], "php");
+        assert!(g_php.count_kind(NodeKind::Trait) >= 1);
+        assert!(g_php.count_kind(NodeKind::Type) >= 1);
+
+        // Polyglot auto + full 5-algorithm JSON (empty algorithms slice defaults to ALL)
+        let json_default = analyze_memory_files_json(&polyglot, "auto", &[]);
+        let json_explicit = analyze_memory_files_json(&polyglot, "auto", &ALL_RECOVERY_ALGORITHMS);
+        assert_eq!(
+            json_default, json_explicit,
+            "empty algorithms slice must default to ALL_RECOVERY_ALGORITHMS deterministically"
+        );
+        // Order-independence of input Vec
+        let mut reversed = polyglot.clone();
+        reversed.reverse();
+        assert_eq!(
+            json_default,
+            analyze_memory_files_json(&reversed, "auto", &ALL_RECOVERY_ALGORITHMS),
+            "in-memory ingest must be independent of caller file ordering"
+        );
+        assert!(json_default.contains("\"Dependency Cycle\""));
+        assert!(json_default.contains("\"Unused Interface\""));
+        for alg in [
+            "\"pkg\":{",
+            "\"wca\":{",
+            "\"acdc\":{",
+            "\"arc\":{",
+            "\"limbo\":{",
+        ] {
+            assert!(json_default.contains(alg), "missing {alg} in memory JSON");
+        }
+        assert!(json_default.contains("\"inherits\""));
+        assert!(json_default.contains("\"calls\""));
     }
 
     #[test]

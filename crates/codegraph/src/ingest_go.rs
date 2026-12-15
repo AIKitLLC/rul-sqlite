@@ -231,11 +231,7 @@ fn extract_quoted_import(s: &str) -> Option<String> {
 /// Ingest all `.go` files under `root` into a deterministic [`CodeGraph`].
 pub fn ingest_go_dir(root: &Path) -> std::io::Result<CodeGraph> {
     let files = collect_go_files(root)?;
-    let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
-    let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
-    let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
-    let mut pending_inherits: Vec<(NodeKey, String)> = Vec::new();
-
+    let mut loaded: Vec<(String, String)> = Vec::with_capacity(files.len());
     for file in &files {
         let Ok(src) = std::fs::read_to_string(file) else {
             continue;
@@ -245,6 +241,25 @@ pub fn ingest_go_dir(root: &Path) -> std::io::Result<CodeGraph> {
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
+        loaded.push((rel, src));
+    }
+    Ok(ingest_go_files(&loaded))
+}
+
+/// Pure in-memory, WASM-safe Go ingest over `(relative_path, source_text)` pairs.
+pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
+    let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
+    let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_inherits: Vec<(NodeKey, String)> = Vec::new();
+
+    let mut ordered: Vec<(String, &str)> = files
+        .iter()
+        .map(|(p, text)| (p.replace('\\', "/"), text.as_str()))
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (rel, src) in ordered {
         let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
         raw.entry(file_key.clone()).or_insert_with(|| RawNode {
             tokens: tokenize(&rel),
@@ -391,12 +406,7 @@ pub fn ingest_go_dir(root: &Path) -> std::io::Result<CodeGraph> {
         }
     }
 
-    Ok(assemble_graph(
-        raw,
-        pending_calls,
-        pending_imports,
-        extra_edges,
-    ))
+    assemble_graph(raw, pending_calls, pending_imports, extra_edges)
 }
 
 #[cfg(test)]

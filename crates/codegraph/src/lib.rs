@@ -640,6 +640,43 @@ impl IngestReport {
 pub fn ingest_dir_with_policy(root: &Path, policy: DecodePolicy) -> std::io::Result<IngestReport> {
     let files = collect_rs_files(root)?;
     let mut skipped = Vec::new();
+    let mut loaded: Vec<(String, String)> = Vec::with_capacity(files.len());
+
+    for file in &files {
+        let rel = file
+            .strip_prefix(root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let bytes = std::fs::read(file)?;
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(e) if policy == DecodePolicy::SkipInvalidUtf8 => {
+                skipped.push(InvalidUtf8 {
+                    path: file.strip_prefix(root).unwrap_or(file).to_owned(),
+                    valid_up_to: e.utf8_error().valid_up_to(),
+                });
+                continue;
+            }
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{rel}: {}", e.utf8_error()),
+                ))
+            }
+        };
+        loaded.push((rel, text));
+    }
+
+    Ok(IngestReport {
+        files_seen: files.len(),
+        skipped,
+        graph: ingest_rust_files(&loaded),
+    })
+}
+
+/// Pure in-memory, WASM-safe Rust ingest over `(relative_path, source_text)` pairs.
+pub fn ingest_rust_files(files: &[(String, String)]) -> CodeGraph {
     let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
     // pending edges in key space: (src key, kind, dst name-or-key)
     let mut pending_calls: Vec<(NodeKey, String)> = Vec::new(); // (caller, callee name)
@@ -653,29 +690,13 @@ pub fn ingest_dir_with_policy(root: &Path, policy: DecodePolicy) -> std::io::Res
         });
     };
 
-    for file in &files {
-        let rel = file
-            .strip_prefix(root)
-            .unwrap_or(file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let bytes = std::fs::read(file)?;
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(text) => text,
-            Err(e) if policy == DecodePolicy::SkipInvalidUtf8 => {
-                skipped.push(InvalidUtf8 {
-                    path: file.strip_prefix(root).unwrap_or(file).to_owned(),
-                    valid_up_to: e.valid_up_to(),
-                });
-                continue;
-            }
-            Err(e) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{rel}: {e}"),
-                ))
-            }
-        };
+    let mut ordered: Vec<(String, &str)> = files
+        .iter()
+        .map(|(p, text)| (p.replace('\\', "/"), text.as_str()))
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (rel, text) in ordered {
         let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
         ensure(&mut raw, file_key.clone());
 
@@ -832,11 +853,7 @@ pub fn ingest_dir_with_policy(root: &Path, policy: DecodePolicy) -> std::io::Res
         .filter(|(ty, tr)| raw.contains_key(ty) && raw.contains_key(tr))
         .map(|(ty, tr)| (ty, EdgeKind::Inherits, tr))
         .collect();
-    Ok(IngestReport {
-        files_seen: files.len(),
-        skipped,
-        graph: assemble_graph(raw, pending_calls, pending_imports, extra_edges),
-    })
+    assemble_graph(raw, pending_calls, pending_imports, extra_edges)
 }
 
 /// Shared graph assembly for all ingest frontends (Rust in this
