@@ -21,9 +21,8 @@ use std::cell::RefCell;
 
 use js_sys::{Float64Array, Object, Reflect};
 use rul::bytecode::{Opcode, RulProgram, ScheduleHint, TypeLane, CAP_NONE};
-use rul::engine::{execute_tier2_fused, RuntimeValue};
+use rul::engine::{RuntimeValue, VerifiedProgram};
 use rul::transpiler::SymbolicGraphBuilder;
-use rul::verifier::verify_program;
 use wasm_bindgen::prelude::*;
 
 /// Module start hook. Required by the current wasm-bindgen bundler/web
@@ -128,7 +127,7 @@ enum Plan {
 
 #[derive(Default)]
 struct Plans {
-    slots: Vec<(Plan, RulProgram)>,
+    slots: Vec<(Plan, VerifiedProgram)>,
     builds: u32,
 }
 
@@ -156,12 +155,13 @@ impl Table {
                 prog_range(self.n, f64::from_bits(lo), f64::from_bits(hi), same, count),
             Plan::Point(id, same) => prog_point_scan(self.n, f64::from_bits(id), same),
         };
-        verify_program(&program).map_err(|e| JsError::new(&format!("rul verify failed: {e:?}")))?;
-        let result = execute_verified(&program, inputs)?;
+        let verified = VerifiedProgram::verify(program)
+            .map_err(|e| JsError::new(&format!("rul verify failed: {e:?}")))?;
+        let result = execute_verified(&verified, inputs)?;
         if plans.slots.len() == LIMIT {
             plans.slots.remove(0);
         }
-        plans.slots.push((key, program));
+        plans.slots.push((key, verified));
         plans.builds = plans.builds.saturating_add(1);
         Ok(result)
     }
@@ -188,22 +188,17 @@ fn builder(n: u32, ncols: usize) -> (SymbolicGraphBuilder, ScheduleHint) {
     (b, ScheduleHint::fused_simd(1))
 }
 
-fn execute_verified(prog: &RulProgram, inputs: &[&[f64]]) -> Result<f64, JsError> {
-    if let Some(sum) = tree::sum(prog, inputs, None, 1) {
+fn execute_verified(prog: &VerifiedProgram, inputs: &[&[f64]]) -> Result<f64, JsError> {
+    if let Some(sum) = tree::sum(prog.program(), inputs, None, 1) {
         return sum.map_err(|e| JsError::new(&format!("rul execution failed: {e:?}")));
     }
-    let rep = execute_tier2_fused(prog, inputs)
+    let rep = prog
+        .execute_tier2(inputs)
         .map_err(|e| JsError::new(&format!("rul execution failed: {e:?}")))?;
     match rep.output {
         RuntimeValue::Scalar(v) => Ok(v),
         other => Err(JsError::new(&format!("expected scalar output, got {other:?}"))),
     }
-}
-
-#[cfg(feature = "corpus")]
-fn run_scalar(prog: &RulProgram, inputs: &[&[f64]]) -> Result<f64, JsError> {
-    verify_program(prog).map_err(|e| JsError::new(&format!("rul verify failed: {e:?}")))?;
-    execute_verified(prog, inputs)
 }
 
 fn prog_sum_all(n: usize) -> RulProgram {
@@ -499,15 +494,15 @@ impl Engine {
 #[cfg(feature = "corpus")]
 #[wasm_bindgen]
 pub fn corpus_eval(source: &str, x: &[f64]) -> Result<f64, JsError> {
-    let p = rul::transpiler::assemble_rls(source)
-        .map_err(|e| JsError::new(rul::diagnostics::diagnose_rls_error(&e).code))?;
+    let p = rul::transpiler::assemble_rul(source)
+        .map_err(|e| JsError::new(rul::diagnostics::diagnose_rul_error(&e).code))?;
     if p.capability_mask != CAP_NONE || !p.ffi_meta.is_empty() || !p.export_meta.is_empty() {
         return Err(JsError::new("RUL-H001"));
     }
-    verify_program(&p)
-        .map_err(|e| JsError::new(rul::diagnostics::diagnose_verify_error_detached(&e).code))?;
     if p.arenas.len() != 1 || p.arenas[0].element_count as usize != x.len() {
         return Err(JsError::new("RUL-H005"));
     }
-    run_scalar(&p, &[x])
+    let vp = VerifiedProgram::verify(p)
+        .map_err(|e| JsError::new(rul::diagnostics::diagnose_verify_error_detached(&e).code))?;
+    execute_verified(&vp, &[x])
 }
