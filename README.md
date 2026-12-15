@@ -9,7 +9,7 @@
 
 A minimal, columnar, SQLite-*inspired* query engine built **on top of the real
 [rul](https://github.com/AIKitLLC/rul) binary language** (AI Kit LLC fork of
-`rul-lang/rul`, pinned at commit `ecb786e225d2120b4c6a51ba1b54e08b0a3d2d96`),
+`rul-lang/rul`, pinned at v1.3.1 commit `1ea5e16257e304383fa7b3463037b6bde48da723`),
 honestly benchmarked against **real SQLite** on the same dataset, same machine,
 same process.
 
@@ -77,11 +77,12 @@ vector search (F2 exact stage).
 The F8 target of a 1 µs median is met for the verified SumAll handle
 (#8, closed 2026-12-12): the post-merge Linux run on a77beb2 measured a
 972 ns median on the paired dense-bounds shape (1M resident events,
-every timed answer exact vs the direct sum). The handle accepts only
-the built-in identity SumAll and verifies at preparation; arbitrary
-programs still use the generic runtime. Dense zero-based keys use
-arithmetic range bounds. Rul still verifies execution on the generic
-path. IVF and HNSW are experimental (#9). The default vector
+every timed answer exact vs the direct sum). Dense zero-based keys use
+arithmetic range bounds. On Rul v1.3.1 GA, general cached programs also
+verify once into `VerifiedHandle` (`rul::engine::VerifiedProgram`) and
+execute with `telemetry.verify_ns == 0` across `PlanCache`, `Engine`,
+`AmountGt`, `RulHost`, `Bm25Index`/`FrozenBm25`, `rulite-vec`, and WASM.
+IVF and HNSW are experimental (#9). The default vector
 search remains exact. Generated columns and snapshot TTL are tracked
 in #13. L4 uses its own format and cannot open SQLite database files.
 Full capability matrix vs SQLite:
@@ -243,7 +244,7 @@ correctness check can demand exact equality instead of a fuzzy tolerance.
 ## Where rul fell short (the honest part)
 
 Building this required reading rul's source (`src/engine.rs`,
-`src/bytecode.rs`, `src/cas.rs`, `stdlib/sqlite.rls` in the pinned fork).
+`src/bytecode.rs`, `src/cas.rs`, `stdlib/sqlite.rul` in the pinned fork).
 Findings, all verified in code or by experiment:
 
 1. **f64 columns only.** The columnar engines (Tier 0/1/2) take
@@ -277,7 +278,7 @@ Findings, all verified in code or by experiment:
    no skipping — confirmed empirically (Q2 count+sum improves only
    886 µs → 615 µs with the zone map, while the SUM-only diagnostic improves
    204 µs → 4 µs).
-5. **Upstream "sqlite in rul" is not a rewrite.** `stdlib/sqlite.rls` in rul
+5. **Upstream "sqlite in rul" is not a rewrite.** `stdlib/sqlite.rul` in rul
    is an FFI wrapper (`cap FFI`) around `libsqlite3` — it *calls* SQLite.
    This project deliberately does **not** use it; all rul-side compute runs
    in rul's columnar engine.

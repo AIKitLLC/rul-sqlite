@@ -2,12 +2,32 @@
 //! Rul Tier 2 program. Splits are in whole blocks so zone maps stay aligned.
 //! The host only adds partials. No multiplication or fused multiply-add.
 use rul::bytecode::{ExecPolicy, Opcode, RulProgram};
-use rul::engine::{execute_tier2_with_zonemap, ArenaZoneMap, ExecError, RuntimeValue, L1_TILE_LEN};
+use rul::engine::{ArenaZoneMap, ExecError, RuntimeValue, VerifiedProgram, L1_TILE_LEN};
 
 const BLOCK: usize = 256 * L1_TILE_LEN;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn sum(
     p: &RulProgram,
+    inputs: &[&[f64]],
+    zones: Option<&ArenaZoneMap>,
+    workers: usize,
+) -> Option<Result<f64, ExecError>> {
+    sum_impl(p, false, inputs, zones, workers)
+}
+
+pub fn sum_verified(
+    vp: &VerifiedProgram,
+    inputs: &[&[f64]],
+    zones: Option<&ArenaZoneMap>,
+    workers: usize,
+) -> Option<Result<f64, ExecError>> {
+    sum_impl(vp.program(), true, inputs, zones, workers)
+}
+
+fn sum_impl(
+    p: &RulProgram,
+    already_verified: bool,
     inputs: &[&[f64]],
     zones: Option<&ArenaZoneMap>,
     workers: usize,
@@ -49,26 +69,72 @@ pub fn sum(
     {
         return None;
     }
+    let total = n.div_ceil(BLOCK).max(1);
+    let full_len = n.min(BLOCK);
+    // Tier 2 normally copies each ArenaInput into an f64 register tile.
+    // For a verified identity sum, call that exact Rul stencil on the
+    // input slice. No scratch registers or per-block program clones.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let ([input, sum], [values]) = (p.nodes.as_slice(), inputs) {
+        use rul::bytecode::{TypeLane, CAP_NONE};
+        if p.capability_mask == CAP_NONE
+            && p.ffi_meta.is_empty()
+            && p.export_meta.is_empty()
+            && p.output_node == 1
+            && input.opcode == ArenaInput
+            && input.in_a == 0
+            && input.type_lane == TypeLane::F64X8
+            && sum.in_a == 0
+            && sum.type_lane == TypeLane::F64_SCALAR
+        {
+            if !already_verified {
+                if let Err(e) = rul::verifier::verify_program(p) {
+                    return Some(Err(ExecError::VerificationFailed(e)));
+                }
+            }
+            return Some(merge(0, total, workers.clamp(1, total), &|i| {
+                let lo = i * BLOCK;
+                let hi = (lo + BLOCK).min(n);
+                Ok(values[lo..hi]
+                    .chunks(L1_TILE_LEN)
+                    .map(rul::engine::stencil_reduce_sum_f64x8)
+                    .fold(0., |a, b| a + b))
+            }));
+        }
+    }
+    let _ = already_verified;
     let mut leaf = p.clone();
     for node in &mut leaf.nodes {
         node.schedule.policy = ExecPolicy::SimdStream;
     }
-    let total = n.div_ceil(BLOCK).max(1);
     for arena in &mut leaf.arenas {
-        arena.element_count = n.min(BLOCK) as u32;
+        arena.element_count = full_len as u32;
     }
+    let verified_tail = if n % BLOCK != 0 && total > 1 {
+        let mut tail = leaf.clone();
+        for arena in &mut tail.arenas {
+            arena.element_count = (n % BLOCK) as u32;
+        }
+        match VerifiedProgram::verify(tail) {
+            Ok(vp) => Some(vp),
+            Err(e) => return Some(Err(ExecError::VerificationFailed(e))),
+        }
+    } else {
+        None
+    };
+    let verified_leaf = match VerifiedProgram::verify(leaf) {
+        Ok(vp) => vp,
+        Err(e) => return Some(Err(ExecError::VerificationFailed(e))),
+    };
     let evaluate = |i: usize| {
         let lo = i * BLOCK;
         let hi = (lo + BLOCK).min(n);
-        let mut tail;
-        let part = if hi - lo == n.min(BLOCK) {
-            &leaf
+        let part = if hi - lo == full_len {
+            &verified_leaf
         } else {
-            tail = leaf.clone();
-            for arena in &mut tail.arenas {
-                arena.element_count = (hi - lo) as u32;
-            }
-            &tail
+            verified_tail
+                .as_ref()
+                .expect("tail block prepared when n % BLOCK != 0")
         };
         let single;
         let many;
@@ -88,40 +154,14 @@ pub fn sum(
                 .copied()
                 .collect(),
         });
-        match execute_tier2_with_zonemap(part, slices, local.as_ref())?.output {
+        match part
+            .execute_tier2_with_zonemap(slices, local.as_ref())?
+            .output
+        {
             RuntimeValue::Scalar(s) => Ok(s),
-            _ => Err(ExecError::InvalidOperandState(part.output_node)),
+            _ => Err(ExecError::InvalidOperandState(part.program().output_node)),
         }
     };
-    // Tier 2 normally copies each ArenaInput into an f64 register tile.
-    // For a verified identity sum, call that exact Rul stencil on the
-    // input slice. No scratch registers or per-block program clones.
-    #[cfg(not(target_arch = "wasm32"))]
-    if let ([input, sum], [values]) = (p.nodes.as_slice(), inputs) {
-        use rul::bytecode::{TypeLane, CAP_NONE};
-        if p.capability_mask == CAP_NONE
-            && p.ffi_meta.is_empty()
-            && p.export_meta.is_empty()
-            && p.output_node == 1
-            && input.opcode == ArenaInput
-            && input.in_a == 0
-            && input.type_lane == TypeLane::F64X8
-            && sum.in_a == 0
-            && sum.type_lane == TypeLane::F64_SCALAR
-        {
-            if let Err(e) = rul::verifier::verify_program(p) {
-                return Some(Err(ExecError::VerificationFailed(e)));
-            }
-            return Some(merge(0, total, workers.clamp(1, total), &|i| {
-                let lo = i * BLOCK;
-                let hi = (lo + BLOCK).min(n);
-                Ok(values[lo..hi]
-                    .chunks(L1_TILE_LEN)
-                    .map(rul::engine::stencil_reduce_sum_f64x8)
-                    .fold(0., |a, b| a + b))
-            }));
-        }
-    }
     Some(merge(0, total, workers.clamp(1, total), &evaluate))
 }
 

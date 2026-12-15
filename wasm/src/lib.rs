@@ -189,7 +189,7 @@ fn builder(n: u32, ncols: usize) -> (SymbolicGraphBuilder, ScheduleHint) {
 }
 
 fn execute_verified(prog: &VerifiedProgram, inputs: &[&[f64]]) -> Result<f64, JsError> {
-    if let Some(sum) = tree::sum(prog.program(), inputs, None, 1) {
+    if let Some(sum) = tree::sum_verified(prog, inputs, None, 1) {
         return sum.map_err(|e| JsError::new(&format!("rul execution failed: {e:?}")));
     }
     let rep = prog

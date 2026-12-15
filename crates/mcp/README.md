@@ -194,7 +194,7 @@ keep the graph in memory between ingestion and lookup. Use the same
 
 ```sh
 rulite-mcp search '{"query":"context"}' execute '{"op":"context","arguments":{"budget":32}}'
-rulite-mcp context --budget 128 --source query.rls
+rulite-mcp context --budget 128 --source query.rul
 ```
 
 Omit the source to walk the demo table and its columns. For verified Rul

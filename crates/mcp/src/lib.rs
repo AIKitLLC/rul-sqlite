@@ -15,7 +15,7 @@
 //! the core frame engine (`describe`, `run_frame` — base64 of the
 //! 16-byte frame stream, decoded to a typed `Query`, executed
 //! through the existing engine/rul-adapter path — and `run_rul`,
-//! user `.rls` source assembled and verified in `rulite-rul`
+//! user `.rul` source assembled and verified in `rulite-rul`
 //! under the CAP_NONE-only gate) plus the three channels (SQL
 //! `sql_query`, vector `vector_search`, graph `graph_ingest` /
 //! `graph_lookup` / `graph_expand` / `graph_blast_radius` /
@@ -68,7 +68,7 @@ pub fn server_version() -> String {
 
 use std::cell::{OnceCell, RefCell};
 
-use rulite_engine::{assemble_rul, gen_dataset, run_assembled, run_scalar, Dataset, Engine};
+use rulite_engine::{gen_dataset, run_verified_scalar, Dataset, Engine, VerifiedHandle};
 use rulite_frames::{layout, Frame, Query};
 use rulite_sql::SqlDb;
 
@@ -270,7 +270,7 @@ impl McpServer {
         Ok(self.result_obj(vec![("value", value)]))
     }
 
-    /// the `run_rul` operation — assemble + verify + run user `.rls` source.
+    /// the `run_rul` operation — assemble + verify once + run user `.rul` source.
     /// `columns` names the snapshot columns fed to the program's
     /// arenas, in arena order (one entry per arena).
     pub fn run_rul(&self, source: &str, columns: &[String]) -> Result<Value, String> {
@@ -282,8 +282,8 @@ impl McpServer {
                     .ok_or_else(|| format!("[RUL-H009] unknown snapshot column {name:?}"))?,
             );
         }
-        let prog = assemble_rul(source)?;
-        let v = run_assembled(&prog, &inputs)?;
+        let handle = VerifiedHandle::assemble(source)?;
+        let v = handle.execute_assembled_scalar(&inputs)?;
         if !v.is_finite() {
             return Err("[RUL-H011] non-finite scalar output".into());
         }
@@ -694,14 +694,14 @@ pub fn execute_query(engine: &Engine, q: &Query) -> Result<Value, String> {
         }
         _ => {
             // Single-program shapes: SumAll, FilterAgg, RangeAgg,
-            // GroupAgg, PointLookup. prepare_cached returns the
-            // program in exactly one of the two slots.
-            let (sum_p, cnt_p) = engine.prepare_cached(q, false);
+            // GroupAgg, PointLookup. prepare_verified returns the
+            // verified handle in exactly one of the two slots (`verify_ns == 0`).
+            let (sum_p, cnt_p) = engine.prepare_verified(q, false);
             let prog = sum_p
                 .or(cnt_p)
                 .ok_or_else(|| format!("query shape {q:?} builds no rul program"))?;
             let inp = engine.inputs(q, None);
-            Ok(json::num(run_scalar(&prog, &inp)))
+            Ok(json::num(run_verified_scalar(&prog, &inp)))
         }
     }
 }
@@ -709,7 +709,7 @@ pub fn execute_query(engine: &Engine, q: &Query) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rulite_engine::{build_program, program_to_rls, Pred};
+    use rulite_engine::{build_program, program_to_rul, run_scalar, Pred};
     use rulite_frames::Agg;
 
     const N: usize = 100_000;
@@ -828,12 +828,12 @@ mod tests {
     fn exact_gate_run_rul_q1_q2_q5() {
         let srv = server();
         let ds = srv.engine().dataset();
-        // .rls source for a query = decompile of its frame-built
+        // .rul source for a query = decompile of its frame-built
         // program; arena columns in layout order.
         let run = |q: &Query, cols: &[&str], want: f64, label: &str| {
             let (s, c) = build_program(ds.n, q, false);
             let prog = s.or(c).expect("program");
-            let src = program_to_rls(&prog);
+            let src = program_to_rul(&prog);
             let colnames: Vec<String> = cols.iter().map(|c| c.to_string()).collect();
             let out = srv.run_rul(&src, &colnames).expect("run_rul");
             assert_eq!(
@@ -897,12 +897,12 @@ mod tests {
         assert!(err.contains("approximate"), "{err}");
         // invalid rul source
         assert!(srv
-            .run_rul("this is not rls $$$", &["amount".into()])
+            .run_rul("this is not rul $$$", &["amount".into()])
             .is_err());
         // non-CAP_NONE rul source (cap directive flipped to CAP_FS_READ)
         let ds = srv.engine().dataset();
         let (p, _) = build_program(ds.n, &Query::SumAll { value_col: 2 }, false);
-        let src = program_to_rls(&p.unwrap());
+        let src = program_to_rul(&p.unwrap());
         let cap_src = src.replacen("cap 0x0", "cap 0x10", 1);
         let err = srv
             .run_rul(&cap_src, &["amount".into()])
@@ -1161,7 +1161,7 @@ pub fn explain(code: &str) -> Option<Value> {
     let &[name, cause, bad, good] = catalog_entry(code)?;
     let repair = if code == "RUL-H001" {
         let source = include_str!("../SKILL.md")
-            .split_once("```rls\n")?
+            .split_once("```rul\n")?
             .1
             .split_once("```")?
             .0;

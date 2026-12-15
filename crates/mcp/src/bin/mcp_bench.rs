@@ -17,7 +17,7 @@
 //!
 //! Re-measurement extension (2026-12-11, PR #105 debt): a third
 //! path, `run_rul` over the same stdio transport — the client
-//! sends the `.rls` source (decompiled from the same frame-built
+//! sends the `.rul` source (decompiled from the same frame-built
 //! program, authored ONCE before timing, like a hand-written
 //! query a real client would resend) plus its arena column names;
 //! the server pays assemble + verify + run per call. Dataset size
@@ -33,7 +33,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
-use rulite_engine::{build_program, gen_dataset, program_to_rls, run_scalar, Engine, Pred, Query};
+use rulite_engine::{
+    build_program, gen_dataset, program_to_rul, run_verified_scalar, Engine, Pred, Query,
+    VerifiedHandle,
+};
 use rulite_mcp::{base64, json};
 
 const ROUNDS: usize = 15;
@@ -54,7 +57,7 @@ fn rows_arg() -> usize {
     rows
 }
 
-/// Arena column names for a query's `.rls` form, in arena order —
+/// Arena column names for a query's `.rul` form, in arena order —
 /// the same mapping the lib.rs exact-gate tests use.
 fn rul_columns(q: &Query) -> Vec<String> {
     match q {
@@ -260,13 +263,13 @@ fn main() {
         ("Q2 amount>9900 COUNT+SUM", q2()),
         ("Q5 GROUP BY category (32 programs)", q5()),
     ];
-    // Pre-prepare every program once (the plan cache path), then time
-    // pure execution rounds — the same convention as the harness.
-    let mut prepared: Vec<Vec<(rulite_engine::RulProgram, Vec<usize>)>> = Vec::new();
+    // Pre-prepare every verified handle once (the plan cache path), then time
+    // pure execution rounds (`verify_ns == 0`) — the same convention as the harness.
+    let mut prepared: Vec<Vec<(std::sync::Arc<VerifiedHandle>, Vec<usize>)>> = Vec::new();
     for (_, qs) in &sets {
         let mut ps = Vec::new();
         for q in qs {
-            let (s, c) = engine.prepare_cached(q, false);
+            let (s, c) = engine.prepare_verified(q, false);
             let prog = s.or(c).expect("program");
             ps.push((prog, rulite_frames::layout(q)));
         }
@@ -277,7 +280,7 @@ fn main() {
         for (qi, q) in sets[set].1.iter().enumerate() {
             let (prog, _) = &prepared[set][qi];
             let inp = engine.inputs(q, None);
-            out.push(run_scalar(prog, &inp));
+            out.push(run_verified_scalar(prog, &inp));
         }
         out
     };
@@ -296,7 +299,7 @@ fn main() {
                 .map(|q| {
                     let (s, c) = build_program(n, q, false);
                     let prog = s.or(c).expect("program");
-                    (program_to_rls(&prog), rul_columns(q))
+                    (program_to_rul(&prog), rul_columns(q))
                 })
                 .collect()
         })
@@ -357,5 +360,5 @@ fn main() {
     println!(
         "\nexact-equality gate (run_frame == direct == run_rul, every program, bit-exact): PASS"
     );
-    println!("note: MCP paths pay JSON + pipe round-trip per call on top of the same engine execution (run_frame adds base64 + frame decode; run_rul adds server-side assemble + verify of the resent .rls source); BEFORE is the unchanged frame path (prepare_cached + run_scalar).");
+    println!("note: MCP paths pay JSON + pipe round-trip per call on top of the same engine execution (run_frame adds base64 + frame decode; run_rul adds server-side assemble + verify of the resent .rul source); BEFORE is the direct frame path (prepare_verified + run_verified_scalar).");
 }

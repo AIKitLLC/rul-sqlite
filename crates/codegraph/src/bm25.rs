@@ -1,6 +1,6 @@
 //! In-memory lexical retrieval over code documents. The host builds postings,
 //! gathers/scatters lanes and selects top-k. All score arithmetic lives in Rul.
-use rulite_rul::{assemble_rul, run_assembled_column, RulProgram};
+use rulite_rul::VerifiedHandle;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
 const BLOCK: usize = 1024;
@@ -11,7 +11,7 @@ pub struct Bm25Index {
     postings: HashMap<String, Vec<(u32, u32)>>,
     lengths: Vec<u32>,
     total: u64,
-    program: RulProgram,
+    program: VerifiedHandle,
 }
 
 fn words(s: &str) -> impl Iterator<Item = &str> + Clone {
@@ -26,7 +26,7 @@ impl Bm25Index {
             postings: HashMap::new(),
             lengths: Vec::new(),
             total: 0,
-            program: assemble_rul(&PROGRAM.replace("__N__", &BLOCK.to_string()))?,
+            program: VerifiedHandle::assemble(&PROGRAM.replace("__N__", &BLOCK.to_string()))?,
         })
     }
     /// Index one file, including its path, with the CodeGraph benchmark tokenizer.
@@ -76,8 +76,9 @@ impl Bm25Index {
                     dl[j] = self.lengths[row as usize].into();
                     prev[j] = scores[row as usize];
                 }
-                let out =
-                    run_assembled_column(&self.program, &[&tf, &dl, &prev, &df, &docs, &total])?;
+                let out = self
+                    .program
+                    .execute_column(&[&tf, &dl, &prev, &df, &docs, &total])?;
                 if out.len() != BLOCK {
                     return Err("unexpected BM25 column length".into());
                 }
@@ -111,8 +112,8 @@ const ADD: &str = include_str!("../rul/bm25_add.rl");
 pub struct FrozenBm25 {
     terms: HashMap<String, Impacts>,
     groups: usize,
-    add: RulProgram,
-    add4: RulProgram,
+    add: VerifiedHandle,
+    add4: VerifiedHandle,
 }
 
 struct Impacts {
@@ -257,8 +258,9 @@ impl Bm25Index {
                     dl[j] = self.lengths[row as usize].into();
                     df[j] = docs_with_term as f64;
                 }
-                let out =
-                    run_assembled_column(&self.program, &[&tf, &dl, &zero, &df, &docs, &total])?;
+                let out = self
+                    .program
+                    .execute_column(&[&tf, &dl, &zero, &df, &docs, &total])?;
                 if out.len() != BLOCK {
                     return Err("unexpected BM25 column length".into());
                 }
@@ -277,10 +279,10 @@ impl Bm25Index {
         Ok(FrozenBm25 {
             terms,
             groups: self.lengths.len().div_ceil(GROUP),
-            add4: assemble_rul(
+            add4: VerifiedHandle::assemble(
                 &include_str!("../rul/bm25_add4.rl").replace("__N__", &BLOCK.to_string()),
             )?,
-            add: assemble_rul(&ADD.replace("__N__", &BLOCK.to_string()))?,
+            add: VerifiedHandle::assemble(&ADD.replace("__N__", &BLOCK.to_string()))?,
         })
     }
 }
@@ -324,7 +326,9 @@ impl FrozenBm25 {
                 if batch.len() == 3 {
                     #[cfg(test)]
                     ADD_CALLS.set(ADD_CALLS.get() + 1);
-                    let out = run_assembled_column(&self.add4, &[col, lane(0), lane(1), lane(2)])?;
+                    let out = self
+                        .add4
+                        .execute_column(&[col, lane(0), lane(1), lane(2)])?;
                     if out.len() != BLOCK {
                         return Err("unexpected BM25 sum length".into());
                     }
@@ -333,7 +337,7 @@ impl FrozenBm25 {
                     for j in 0..batch.len() {
                         #[cfg(test)]
                         ADD_CALLS.set(ADD_CALLS.get() + 1);
-                        let out = run_assembled_column(&self.add, &[col, lane(j)])?;
+                        let out = self.add.execute_column(&[col, lane(j)])?;
                         if out.len() != BLOCK {
                             return Err("unexpected BM25 sum length".into());
                         }

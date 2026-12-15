@@ -34,9 +34,10 @@
 //! analysis.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use rulite_index::{Neighbor, VectorMetric};
-use rulite_rul::{assemble_rul, group_by_bucket_sum_i64, run_assembled, RulProgram};
+use rulite_rul::{group_by_bucket_sum_i64, VerifiedHandle};
 
 use crate::arcade::{CouplingEntry, ModuleStats, NodeFan, Report, Summary};
 use crate::{module_of_path, BlastRadius, CodeGraph, EdgeKind, NodeKind, EMBED_DIM};
@@ -50,13 +51,13 @@ fn id_lit(v: usize) -> String {
     format!("{v}.0")
 }
 
-/// The host: a cache of assembled programs keyed by their
-/// instantiated source (distance programs are reused by block size, count programs are unique per group
-/// and assemble per run — assembly is data-constant
-/// instantiation, not logic).
+/// The host: a cache of pre-verified [`VerifiedHandle`]s keyed by their
+/// instantiated source (`telemetry.verify_ns == 0` on repeated executions;
+/// distance and expand programs are reused by block size, count programs are
+/// unique per group — assembly is data-constant instantiation, not logic).
 #[derive(Default)]
 pub struct RulHost {
-    cache: HashMap<String, RulProgram>,
+    cache: HashMap<String, Arc<VerifiedHandle>>,
     /// Program runs executed (diagnostics / bottleneck data).
     pub runs: u64,
     /// Row-visits across all runs: sum of arena lengths fed to
@@ -70,12 +71,12 @@ impl RulHost {
         RulHost::default()
     }
 
-    fn program(&mut self, source: String) -> Result<RulProgram, String> {
+    fn program(&mut self, source: String) -> Result<Arc<VerifiedHandle>, String> {
         if let Some(p) = self.cache.get(&source) {
-            return Ok(p.clone());
+            return Ok(Arc::clone(p));
         }
-        let p = assemble_rul(&source)?;
-        self.cache.insert(source, p.clone());
+        let p = Arc::new(VerifiedHandle::assemble(&source)?);
+        self.cache.insert(source, Arc::clone(&p));
         Ok(p)
     }
 
@@ -83,7 +84,7 @@ impl RulHost {
         let prog = self.program(source)?;
         self.runs += 1;
         self.row_visits += inputs.first().map(|c| c.len() as u64).unwrap_or(0);
-        run_assembled(&prog, inputs)
+        prog.execute_assembled_scalar(inputs)
     }
 
     /// One `count_eq1` run: rows of `col` equal to `a`.
@@ -750,7 +751,7 @@ fn check_dim(g: &CodeGraph) -> Result<(), String> {
 /// groups alias the same data. No query-specific program enters the cache.
 fn accumulate8(
     host: &mut RulHost,
-    program: &RulProgram,
+    program: &VerifiedHandle,
     acc: &mut Vec<f64>,
     left: &[f64],
     right: &[f64],
@@ -762,7 +763,7 @@ fn accumulate8(
         inputs[1 + i] = &left[i * n..(i + 1) * n];
         inputs[9 + i] = &right[i * n..(i + 1) * n];
     }
-    *acc = rulite_rul::run_assembled_column(program, &inputs)?;
+    *acc = program.execute_column(&inputs)?;
     host.runs += 1;
     host.row_visits += n as u64;
     if acc.len() != n {
@@ -933,7 +934,7 @@ pub fn expand_rul(
                 kinds[i] = f64::from(kind);
                 endpoints[i] = f64::from(node) + 1.;
             }
-            let selected = rulite_rul::run_assembled_column(&program, &[&kinds, &endpoints])?;
+            let selected = program.execute_column(&[&kinds, &endpoints])?;
             host.runs += 1;
             host.row_visits += BLOCK as u64;
             if selected.len() != BLOCK {

@@ -19,7 +19,7 @@ SKILL = Path(__file__).resolve().parents[2] / "crates/mcp/SKILL.md"
 
 
 def query(rows):
-    source = SKILL.read_text().split("```rls\n")[1].split("```")[0]
+    source = SKILL.read_text().split("```rul\n")[1].split("```")[0]
     return json.dumps({"op": "run_rul", "arguments": {
         "source": source.replace("len=8", f"len={rows}"), "columns": ["amount"]}})
 

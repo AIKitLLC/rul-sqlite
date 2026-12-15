@@ -3,23 +3,24 @@
 //! BEFORE: the naive repeated-query path — every call rebuilds its
 //! rul program(s) and explicitly verifies them before executing
 //! (what a caller that re-prepares per query pays).
-//! AFTER: the same queries through `Engine::prepare_cached` — build +
-//! verify once, cache hits afterwards.
+//! AFTER: the same queries through `Engine::prepare_verified` — build +
+//! verify once into `Arc<VerifiedHandle>` (Rul v1.3.1 `VerifiedProgram`),
+//! then execute cache hits with `telemetry.verify_ns == 0`.
 //!
 //! Two shapes: the Q3-v2 slice query (PK range bounds + rul ReduceSum
 //! over the 1,000-row slice; the F8 acceptance shape) and a repeated
-//! Q5-style group-by prepare (32 programs per round). Execution itself
-//! is identical in both paths; rul re-verifies INSIDE every execute
-//! (~0.65 µs of the slice cost at this rev, per its own telemetry)
-//! and offers no public skip-verify or pre-planned-handle entry
-//! point, so the cache removes the build + our-verify share only.
-//! Numbers are medians on this shared VM — read them as within-run
-//! comparisons, not absolutes.
+//! Q5-style group-by prepare (32 programs per round), followed by direct
+//! `execute_tier2_fused` vs `VerifiedHandle` comparisons on SumAll and
+//! FilterAgg. Numbers are medians on this machine — read them as
+//! within-run comparisons, not absolutes.
 
 use std::time::Instant;
 
 use rulite_bench::fmt_ms;
-use rulite_engine::{gen_dataset, run_scalar, verify_program, Engine, Query};
+use rulite_engine::{
+    gen_dataset, run_scalar, run_scalar_report, run_verified_scalar, verify_program, Engine, Pred,
+    Query, VerifiedHandle,
+};
 
 fn median_us(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -53,19 +54,22 @@ fn main() {
         verify_program(&p).expect("verify");
         std::hint::black_box(run_scalar(&p, &[slice.as_slice()]));
     });
-    // AFTER — plan cache (primed outside the timed loop, as a repeated
-    // query would be) + execute per call.
-    let (primed, _) = engine.prepare_sized_cached(slice.len(), &q_slice, false);
-    assert_eq!(run_scalar(&primed.unwrap(), &[slice.as_slice()]), slice_sum);
+    // AFTER — verified plan cache (primed outside the timed loop, as a repeated
+    // query would be) + verify-once execution (`verify_ns == 0`) per call.
+    let (primed, _) = engine.prepare_sized_verified(slice.len(), &q_slice, false);
+    assert_eq!(
+        run_verified_scalar(&primed.unwrap(), &[slice.as_slice()]),
+        slice_sum
+    );
     let after_slice = bench_us(200, || {
-        let (p, _) = engine.prepare_sized_cached(slice.len(), &q_slice, false);
-        std::hint::black_box(run_scalar(&p.unwrap(), &[slice.as_slice()]));
+        let (p, _) = engine.prepare_sized_verified(slice.len(), &q_slice, false);
+        std::hint::black_box(run_verified_scalar(&p.unwrap(), &[slice.as_slice()]));
     });
-    // Reference floor: execute-only on a prebuilt program.
-    let (p_ref, _) = Engine::prepare_sized(slice.len(), &q_slice, false);
+    // Reference floor: execute-only on a pre-verified handle (`verify_ns == 0`).
+    let (p_ref, _) = engine.prepare_sized_verified(slice.len(), &q_slice, false);
     let p_ref = p_ref.unwrap();
     let exec_only = bench_us(200, || {
-        std::hint::black_box(run_scalar(&p_ref, &[slice.as_slice()]));
+        std::hint::black_box(run_verified_scalar(&p_ref, &[slice.as_slice()]));
     });
 
     // Q5-style group-by prepare: 32 programs (16 groups × sum+count).
@@ -94,18 +98,18 @@ fn main() {
     });
     let after_gb = bench_us(50, || {
         for q in &group_queries {
-            std::hint::black_box(engine.prepare_cached(q, false));
+            std::hint::black_box(engine.prepare_verified(q, false));
         }
     });
 
     let (hits, misses, verifs, entries) = engine.plan_cache_stats();
     println!("# F8 plan cache — before/after (same session, medians)");
-    println!("Q3-v2 slice query (1,000 rows): BEFORE build+verify+exec {:.3} µs | AFTER cached+exec {:.3} µs | exec-only floor {:.3} µs", before_slice, after_slice, exec_only);
+    println!("Q3-v2 slice query (1,000 rows): BEFORE build+verify+exec {:.3} µs | AFTER verified-cache+exec {:.3} µs | verified-exec floor {:.3} µs", before_slice, after_slice, exec_only);
     println!(
         "Q5 group-by prepare (32 programs): BEFORE {:.1} µs/round | AFTER (cached) {:.1} µs/round",
         before_gb, after_gb
     );
-    println!("plan cache: {entries} entries, {hits} hits, {misses} misses, {verifs} verifications at our layer");
+    println!("plan cache: {entries} entries, {hits} hits, {misses} misses, {verifs} static verifications (cache hits run with verify_ns == 0)");
     println!(
         "(durations: slice BEFORE {} / AFTER {} / floor {})",
         fmt_ms(std::time::Duration::from_nanos(
@@ -117,10 +121,7 @@ fn main() {
         fmt_ms(std::time::Duration::from_nanos((exec_only * 1000.0) as u64))
     );
 
-    #[cfg(feature = "verify-once-prototype")]
     {
-        use rulite_engine::{run_scalar_report, Pred, VerifiedHandle};
-
         // 1) SumAll 1,000 rows: BEFORE execute_tier2_fused vs AFTER VerifiedHandle
         let (p_sum, _) = Engine::prepare_sized(slice.len(), &q_slice, false);
         let p_sum = p_sum.unwrap();
@@ -171,7 +172,7 @@ fn main() {
             std::hint::black_box(h_filt.execute_scalar(&[slice.as_slice()]).unwrap());
         });
 
-        println!("\n# Verify-once prototype (issue #50, --features verify-once-prototype, medians of 500)");
+        println!("\n# Rul v1.3.1 VerifiedHandle verify-once (medians of 500)");
         println!(
             "EXACT-EQUALITY GATE: PASS (SumAll bits={:#x}, FilterAgg bits={:#x}, verify_ns=0)",
             after_sum_v.to_bits(),

@@ -1,5 +1,5 @@
 //! One scalar Rul output can encode two bounded integer aggregates exactly.
-use super::{assemble_rul, build_program, run_scalar_zm, ArenaZoneMap, Pred, Query, RulProgram};
+use super::{build_program, run_verified_scalar_zm, ArenaZoneMap, Pred, Query, VerifiedHandle};
 
 const LIMIT: u64 = 1 << 53;
 
@@ -51,8 +51,8 @@ fn encoding(n: u64, max: u64, threshold: f64) -> Option<Encoding> {
 }
 
 enum Plan {
-    Packed(RulProgram, Encoding),
-    Pair(RulProgram, RulProgram),
+    Packed(Box<VerifiedHandle>, Encoding),
+    Pair(Box<VerifiedHandle>, Box<VerifiedHandle>),
     Empty,
 }
 
@@ -81,7 +81,7 @@ impl<'a> AmountGt<'a> {
                     "__OFFSET__",
                     &(enc.radix as i64 - enc.lower as i64).to_string(),
                 );
-            Plan::Packed(assemble_rul(&source)?, enc)
+            Plan::Packed(Box::new(VerifiedHandle::assemble(&source)?), enc)
         } else {
             let q = |count| Query::FilterAgg {
                 filter_col: 2,
@@ -89,8 +89,12 @@ impl<'a> AmountGt<'a> {
                 thr: threshold,
                 count,
             };
-            let count = build_program(values.len(), &q(true), false).1.unwrap();
-            let sum = build_program(values.len(), &q(false), false).0.unwrap();
+            let count = Box::new(VerifiedHandle::prepare(
+                build_program(values.len(), &q(true), false).1.unwrap(),
+            )?);
+            let sum = Box::new(VerifiedHandle::prepare(
+                build_program(values.len(), &q(false), false).0.unwrap(),
+            )?);
             Plan::Pair(count, sum)
         };
         Ok(Self {
@@ -106,11 +110,14 @@ impl<'a> AmountGt<'a> {
 
     /// Like the frame API, return a zero sum for an empty match.
     pub fn execute(&self) -> (u64, f64) {
-        let run = |program| run_scalar_zm(program, &[self.values], &self.zones);
+        let run = |handle| run_verified_scalar_zm(handle, &[self.values], &self.zones);
         match &self.plan {
-            Plan::Packed(program, enc) => {
+            Plan::Packed(handle, enc) => {
                 // The packing proof bounds every partial by 2^53 in all orders.
-                let packed = super::run_exact_zm(program, &[self.values], &self.zones) as u64;
+                let packed = handle
+                    .execute_scalar_zm(&[self.values], &self.zones)
+                    .expect("verified packed count+sum execution")
+                    as u64;
                 let count = packed / enc.radix;
                 (count, (packed % enc.radix + count * enc.lower) as f64)
             }

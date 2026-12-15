@@ -35,7 +35,7 @@ fn skill_matches_source_toolchain_and_runtime() {
         assert!(!slice.is_empty() && prompt.contains(&slice));
     }
     let source = prompt
-        .split_once("```rls\n")
+        .split_once("```rul\n")
         .unwrap()
         .1
         .split_once("```")

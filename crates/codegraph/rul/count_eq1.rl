@@ -1,7 +1,7 @@
 # count_eq1.rl — count rows of ONE column equal to a constant.
 #
-# Hand-written Rul program (issue #104). Authored in .rls source,
-# assembled by rul::transpiler::assemble_rls, gated CAP_NONE,
+# Hand-written Rul program (issue #104). Authored in .rul source,
+# assembled by rul::transpiler::assemble_rul, gated CAP_NONE,
 # verified, executed on the Tier-2 fused columnar engine.
 #
 # Metrics served (see MANIFEST.md):

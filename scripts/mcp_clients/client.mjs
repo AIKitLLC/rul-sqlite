@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
-const source = readFileSync('crates/mcp/SKILL.md', 'utf8').split('```rls\n')[1].split('```')[0];
+const source = readFileSync('crates/mcp/SKILL.md', 'utf8').split('```rul\n')[1].split('```')[0];
 const client = new Client({ name: 'rulite-smoke', version: '1.0.0' });
 const transport = new StdioClientTransport({ command: resolve(process.argv[2]), args: ['--rows', '8'] });
 let negotiated;

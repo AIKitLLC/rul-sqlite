@@ -40,7 +40,7 @@ fn lookup_offline_and_verify_every_repair() {
 fn rejection_codes_survive_mcp() {
     let server = McpServer::new(8);
     let sample = include_str!("../SKILL.md")
-        .split_once("```rls\n")
+        .split_once("```rul\n")
         .unwrap()
         .1
         .split_once("```")
