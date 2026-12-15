@@ -51,6 +51,70 @@ struct GroupIndex {
     row_group: Vec<u32>,  // per-row index into `keys`
 }
 
+fn build_group_index(gcol: &[f64]) -> Result<GroupIndex, JsError> {
+    const DENSE_MAX: usize = 4096;
+    const EMPTY: u32 = u32::MAX;
+
+    let mut dense = [EMPTY; DENSE_MAX];
+    let mut keys: Vec<f64> = Vec::new();
+    let mut row_group: Vec<u32> = Vec::with_capacity(gcol.len());
+    let mut dense_ok = true;
+
+    for &v in gcol {
+        if v.is_nan() {
+            return Err(JsError::new("NaN group key"));
+        }
+        if v >= 0.0 && v < DENSE_MAX as f64 && (v as usize) as f64 == v {
+            let idx = v as usize;
+            let mut slot = dense[idx];
+            if slot == EMPTY {
+                slot = keys.len() as u32;
+                dense[idx] = slot;
+                keys.push(if v == 0.0 { 0.0 } else { v });
+            }
+            row_group.push(slot);
+        } else {
+            dense_ok = false;
+            break;
+        }
+    }
+
+    if !dense_ok {
+        keys.clear();
+        row_group.clear();
+        let mut pos: HashMap<u64, u32> = HashMap::new();
+        for &v in gcol {
+            if v.is_nan() {
+                return Err(JsError::new("NaN group key"));
+            }
+            let b = if v == 0.0 { 0u64 } else { v.to_bits() };
+            let slot = *pos.entry(b).or_insert_with(|| {
+                let next = keys.len() as u32;
+                keys.push(if v == 0.0 { 0.0 } else { v });
+                next
+            });
+            row_group.push(slot);
+        }
+    }
+
+    let k = keys.len();
+    let mut order: Vec<usize> = (0..k).collect();
+    order.sort_by(|&a, &b| keys[a].partial_cmp(&keys[b]).unwrap());
+    if !order.iter().enumerate().all(|(i, &o)| i == o) {
+        let sorted_keys: Vec<f64> = order.iter().map(|&i| keys[i]).collect();
+        let mut remap = vec![0u32; k];
+        for (new_idx, &old_idx) in order.iter().enumerate() {
+            remap[old_idx] = new_idx as u32;
+        }
+        for rg in &mut row_group {
+            *rg = remap[*rg as usize];
+        }
+        keys = sorted_keys;
+    }
+
+    Ok(GroupIndex { keys, row_group })
+}
+
 // Programs only capture arena length, layout and literal operands. The
 // table owns the cache and supplies fresh slices on every execution.
 // Separate COUNT and SUM plans. Compare floating-point literals by bits.
@@ -81,7 +145,8 @@ impl Table {
         const LIMIT: usize = 16;
         let mut plans = self.plans.borrow_mut();
         if let Some((_, p)) = plans.slots.iter().find(|(id, _)| id == &key) {
-            return run_scalar(p, inputs);
+            // Plan was already verified before insertion into the cache.
+            return execute_verified(p, inputs);
         }
         let program = match key {
             Plan::Sum(n) => prog_sum_all(n),
@@ -91,7 +156,8 @@ impl Table {
                 prog_range(self.n, f64::from_bits(lo), f64::from_bits(hi), same, count),
             Plan::Point(id, same) => prog_point_scan(self.n, f64::from_bits(id), same),
         };
-        let result = run_scalar(&program, inputs)?;
+        verify_program(&program).map_err(|e| JsError::new(&format!("rul verify failed: {e:?}")))?;
+        let result = execute_verified(&program, inputs)?;
         if plans.slots.len() == LIMIT {
             plans.slots.remove(0);
         }
@@ -122,8 +188,7 @@ fn builder(n: u32, ncols: usize) -> (SymbolicGraphBuilder, ScheduleHint) {
     (b, ScheduleHint::fused_simd(1))
 }
 
-fn run_scalar(prog: &RulProgram, inputs: &[&[f64]]) -> Result<f64, JsError> {
-    verify_program(prog).map_err(|e| JsError::new(&format!("rul verify failed: {e:?}")))?;
+fn execute_verified(prog: &RulProgram, inputs: &[&[f64]]) -> Result<f64, JsError> {
     if let Some(sum) = tree::sum(prog, inputs, None, 1) {
         return sum.map_err(|e| JsError::new(&format!("rul execution failed: {e:?}")));
     }
@@ -133,6 +198,12 @@ fn run_scalar(prog: &RulProgram, inputs: &[&[f64]]) -> Result<f64, JsError> {
         RuntimeValue::Scalar(v) => Ok(v),
         other => Err(JsError::new(&format!("expected scalar output, got {other:?}"))),
     }
+}
+
+#[cfg(feature = "corpus")]
+fn run_scalar(prog: &RulProgram, inputs: &[&[f64]]) -> Result<f64, JsError> {
+    verify_program(prog).map_err(|e| JsError::new(&format!("rul verify failed: {e:?}")))?;
+    execute_verified(prog, inputs)
 }
 
 fn prog_sum_all(n: usize) -> RulProgram {
@@ -274,14 +345,19 @@ impl Engine {
     /// slice programs instead of scans.
     pub fn build_pk_index(&mut self, table: &str, key_col: usize) -> Result<(), JsError> {
         let t = self.table_mut(table)?;
-        let keys = t.col(key_col)?.to_vec();
+        let keys = t.col(key_col)?;
         if keys.iter().any(|x| x.is_nan()) {
             return Err(JsError::new("NaN primary key"));
         }
-        let mut order: Vec<usize> = (0..t.n).collect();
-        order.sort_by(|&a, &b| keys[a].partial_cmp(&keys[b]).unwrap());
-        let sorted_cols: Vec<Vec<f64>> =
-            t.cols.iter().map(|c| order.iter().map(|&i| c[i]).collect()).collect();
+        let already_sorted = keys.windows(2).all(|w| w[0] <= w[1]);
+        let sorted_cols: Vec<Vec<f64>> = if already_sorted {
+            t.cols.clone()
+        } else {
+            let keys_owned = keys.to_vec();
+            let mut order: Vec<usize> = (0..t.n).collect();
+            order.sort_by(|&a, &b| keys_owned[a].partial_cmp(&keys_owned[b]).unwrap());
+            t.cols.iter().map(|c| order.iter().map(|&i| c[i]).collect()).collect()
+        };
         t.pk = Some(PkIndex { key_col, sorted_cols });
         Ok(())
     }
@@ -390,18 +466,8 @@ impl Engine {
         if !self.table(table)?.groups.contains_key(&group_col) {
             let t = self.table(table)?;
             let gcol = t.col(group_col)?;
-            if gcol.iter().any(|x| x.is_nan()) {
-                return Err(JsError::new("NaN group key"));
-            }
-            let mut keys: Vec<f64> = gcol.to_vec();
-            keys.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            keys.dedup();
-            // Keep fractional and large keys distinct. Both zeros group together.
-            let bits = |x: f64| if x == 0. { 0 } else { x.to_bits() };
-            let pos: HashMap<u64, u32> =
-                keys.iter().enumerate().map(|(i, &k)| (bits(k), i as u32)).collect();
-            let row_group: Vec<u32> = gcol.iter().map(|&v| pos[&bits(v)]).collect();
-            self.table_mut(table)?.groups.insert(group_col, GroupIndex { keys, row_group });
+            let gi = build_group_index(gcol)?;
+            self.table_mut(table)?.groups.insert(group_col, gi);
         }
         let t = self.table(table)?;
         let gi = &t.groups[&group_col];
