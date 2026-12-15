@@ -191,7 +191,7 @@ fn full_mcp_flow_on_this_repo() {
         .iter()
         .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
         .collect();
-    assert_eq!(ops.len(), 14, "full catalog: {ops:?}");
+    assert_eq!(ops.len(), 18, "full catalog: {ops:?}");
     for op in [
         "context",
         "describe",
@@ -205,6 +205,10 @@ fn full_mcp_flow_on_this_repo() {
         "graph_blast_radius",
         "arcade_report",
         "arcade_delta",
+        "arcade_analyze",
+        "arcade_guard",
+        "arcade_context",
+        "arcade_changelog",
         "doc_ingest",
         "doc_search",
     ] {
@@ -456,4 +460,127 @@ fn doc_and_jvm_graph_stdio_roundtrip() {
             >= 2.0
     );
     let _ = std::fs::remove_dir_all(&tmp_jvm);
+}
+
+#[test]
+fn polyglot_languages_and_full_arcade_suite_stdio_roundtrip() {
+    let mut c = Client::spawn();
+    let _ = c.call(
+        "initialize",
+        json::obj(vec![
+            ("protocolVersion", Value::Str("2025-03-26".into())),
+            ("capabilities", json::obj(vec![])),
+            (
+                "clientInfo",
+                json::obj(vec![
+                    ("name", Value::Str("dogfood-polyglot".into())),
+                    ("version", Value::Str("1".into())),
+                ]),
+            ),
+        ]),
+    );
+
+    let tmp = std::env::temp_dir().join(format!("rulite-stdio-polyglot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("py_svc")).unwrap();
+    std::fs::create_dir_all(tmp.join("go_svc")).unwrap();
+    std::fs::create_dir_all(tmp.join("cpp_core")).unwrap();
+    std::fs::write(
+        tmp.join("py_svc/app.py"),
+        "class Api:\n    def handle(self):\n        return run_job()\ndef run_job():\n    return 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("go_svc/worker.go"),
+        "package worker\nfunc Start() {\n    tick()\n}\nfunc tick() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("cpp_core/calc.cpp"),
+        "int add(int a, int b) {\n    return a + b;\n}\nint main_calc() {\n    return add(1, 2);\n}\n",
+    )
+    .unwrap();
+
+    // Test python, go, cpp, and auto polyglot frontends over real stdio JSON-RPC.
+    let mut auto_handle = String::new();
+    for lang in ["python", "go", "cpp", "auto"] {
+        let res = c.tool(
+            "graph_ingest",
+            json::obj(vec![
+                ("path", Value::Str(tmp.to_string_lossy().into_owned())),
+                ("lang", Value::Str(lang.into())),
+            ]),
+        );
+        let sc = structured(&res);
+        let nodes = sc.get("nodes").and_then(Value::as_f64).unwrap_or(0.0);
+        assert!(nodes >= 3.0, "lang={lang} expected >= 3 nodes, got {nodes}");
+        if lang == "auto" {
+            auto_handle = sc
+                .get("handle")
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_string();
+        }
+    }
+
+    // Full ARCADE Agent analysis across recovery algorithms.
+    for alg in ["pkg", "wca", "acdc", "arc", "limbo"] {
+        let res = c.tool(
+            "arcade_analyze",
+            json::obj(vec![
+                ("handle", Value::Str(auto_handle.clone())),
+                ("algorithm", Value::Str(alg.into())),
+            ]),
+        );
+        let txt = text_content(&res);
+        assert!(
+            txt.contains("\"BalancedArchitectureScore\""),
+            "arcade_analyze({alg}) missing BalancedArchitectureScore: {txt}"
+        );
+    }
+
+    // Pre-edit guardrails (init_spec + check + preview_impact + propose_placement + remediate).
+    let guard_check = c.tool(
+        "arcade_guard",
+        json::obj(vec![
+            ("handle", Value::Str(auto_handle.clone())),
+            ("action", Value::Str("check".into())),
+            ("style", Value::Str("layered".into())),
+        ]),
+    );
+    assert!(text_content(&guard_check).contains("\"status\""));
+
+    // Task-shaped context + Mermaid export.
+    let export_res = c.tool(
+        "arcade_context",
+        json::obj(vec![
+            ("handle", Value::Str(auto_handle.clone())),
+            ("action", Value::Str("export".into())),
+            ("format", Value::Str("mermaid".into())),
+        ]),
+    );
+    assert!(text_content(&export_res).starts_with("flowchart LR"));
+
+    let task_res = c.tool(
+        "arcade_context",
+        json::obj(vec![
+            ("handle", Value::Str(auto_handle.clone())),
+            ("action", Value::Str("context_for_task".into())),
+            ("query_text", Value::Str("worker tick handle".into())),
+            ("max_files", json::num(5.0)),
+        ]),
+    );
+    assert!(text_content(&task_res).contains("\"files\""));
+
+    // Architectural changelog.
+    let cl_res = c.tool(
+        "arcade_changelog",
+        json::obj(vec![
+            ("base", Value::Str(auto_handle.clone())),
+            ("head", Value::Str(auto_handle)),
+        ]),
+    );
+    assert!(text_content(&cl_res).contains("\"metrics_delta\""));
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

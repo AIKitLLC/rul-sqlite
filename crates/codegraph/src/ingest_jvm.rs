@@ -426,6 +426,24 @@ fn kotlin_named_object(trimmed: &str) -> Option<String> {
 /// Ingest a directory tree of Kotlin (`.kt`) and Java (`.java`) sources into a [`CodeGraph`].
 pub fn ingest_jvm_dir(root: &Path) -> std::io::Result<CodeGraph> {
     let files = collect_jvm_files(root)?;
+    let mut loaded: Vec<(String, String)> = Vec::with_capacity(files.len());
+    for file in &files {
+        let rel = file
+            .strip_prefix(root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let bytes = std::fs::read(file)?;
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        loaded.push((rel, text));
+    }
+    Ok(ingest_jvm_files(&loaded))
+}
+
+/// Pure in-memory, WASM-safe Kotlin/Java ingest over `(relative_path, source_text)` pairs.
+pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
     let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
     let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
     let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
@@ -438,18 +456,14 @@ pub fn ingest_jvm_dir(root: &Path) -> std::io::Result<CodeGraph> {
         });
     };
 
-    for file in &files {
-        let rel = file
-            .strip_prefix(root)
-            .unwrap_or(file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let is_kotlin = file.extension().is_some_and(|e| e == "kt");
-        let bytes = std::fs::read(file)?;
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
+    let mut ordered: Vec<(String, &str)> = files
+        .iter()
+        .map(|(p, text)| (p.replace('\\', "/"), text.as_str()))
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (rel, text) in ordered {
+        let is_kotlin = Path::new(&rel).extension().is_some_and(|e| e == "kt");
         let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
         ensure(&mut raw, file_key.clone());
 
@@ -603,12 +617,7 @@ pub fn ingest_jvm_dir(root: &Path) -> std::io::Result<CodeGraph> {
         }
     }
 
-    Ok(assemble_graph(
-        raw,
-        pending_calls,
-        pending_imports,
-        extra_edges,
-    ))
+    assemble_graph(raw, pending_calls, pending_imports, extra_edges)
 }
 
 #[cfg(test)]

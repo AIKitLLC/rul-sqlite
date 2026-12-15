@@ -127,7 +127,7 @@ pub struct Report {
 /// (eliminates 2*V per-node heap allocations). Returns
 /// (components of size > 1, self-loop nodes), canonically sorted.
 /// Pure function — unit-testable on synthetic graphs.
-fn scc_components(node_count: usize, edges: &[(u32, u32)]) -> (Vec<Vec<u32>>, Vec<u32>) {
+pub(crate) fn scc_components(node_count: usize, edges: &[(u32, u32)]) -> (Vec<Vec<u32>>, Vec<u32>) {
     let mut out_deg = vec![0u32; node_count];
     let mut in_deg = vec![0u32; node_count];
     let mut self_loops: Vec<u32> = Vec::new();

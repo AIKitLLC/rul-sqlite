@@ -1,0 +1,478 @@
+//! Go ingest frontend for `rulite-codegraph` (issue #237).
+//!
+//! Pure-Rust, zero-unsafe, WASM-safe, deterministic frontend over `.go` sources:
+//! - per file: `NodeKind::File` (line 1);
+//! - `package <name>` -> `NodeKind::Module`;
+//! - `func Name(...)` / `func (r *Recv) Name(...)` -> `NodeKind::Function` (exact 1-based line);
+//! - `type Name struct` / `type Name ...` -> `NodeKind::Type`;
+//! - `type Name interface` -> `NodeKind::Trait`;
+//! - single & grouped `import` -> `EdgeKind::Imports`;
+//! - embedded struct/interface types -> `EdgeKind::Inherits`;
+//! - call-shaped identifiers inside function bodies -> `EdgeKind::Calls`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::{assemble_graph, tokenize, CodeGraph, EdgeKind, NodeKey, NodeKind, RawNode};
+
+const SKIP_DIRS: &[&str] = &["vendor", "node_modules", "target", "dist", "build"];
+
+const NOT_CALLS: &[&str] = &[
+    "if",
+    "for",
+    "switch",
+    "select",
+    "case",
+    "return",
+    "func",
+    "go",
+    "defer",
+    "range",
+    "type",
+    "struct",
+    "interface",
+    "map",
+    "chan",
+    "make",
+    "new",
+    "len",
+    "cap",
+    "append",
+    "copy",
+    "delete",
+    "close",
+    "panic",
+    "recover",
+    "print",
+    "println",
+    "min",
+    "max",
+    "clear",
+    "string",
+    "int",
+    "int64",
+    "uint",
+    "uint64",
+    "float64",
+    "bool",
+    "byte",
+    "rune",
+    "error",
+    "any",
+];
+
+fn collect_go_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<Result<_, _>>()?;
+        entries.sort();
+        for p in entries {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            if p.is_dir() {
+                if !SKIP_DIRS.contains(&name.as_ref()) && !name.starts_with('.') {
+                    stack.push(p);
+                }
+            } else if p.extension().is_some_and(|e| e == "go") {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn is_valid_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    }
+}
+
+fn strip_go_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_dq = false;
+    let mut in_bt = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && in_dq {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_bt {
+            in_dq = !in_dq;
+        } else if b == b'`' && !in_dq {
+            in_bt = !in_bt;
+        } else if !in_dq && !in_bt && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn brace_delta(line: &str) -> (i32, i32) {
+    let bytes = line.as_bytes();
+    let mut opens = 0i32;
+    let mut closes = 0i32;
+    let mut in_dq = false;
+    let mut in_bt = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' && in_dq {
+            escaped = true;
+            continue;
+        }
+        if b == b'"' && !in_bt {
+            in_dq = !in_dq;
+        } else if b == b'`' && !in_dq {
+            in_bt = !in_bt;
+        } else if !in_dq && !in_bt {
+            if b == b'{' {
+                opens += 1;
+            } else if b == b'}' {
+                closes += 1;
+            }
+        }
+    }
+    (opens, closes)
+}
+
+fn go_call_names(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' && !NOT_CALLS.contains(&word) {
+                out.push(word.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_go_func(trimmed: &str) -> Option<String> {
+    let mut rest = trimmed.strip_prefix("func ")?.trim();
+    // Skip optional receiver `(r *Receiver)`
+    if let Some(after_lparen) = rest.strip_prefix('(') {
+        let close = after_lparen.find(')')?;
+        rest = after_lparen[close + 1..].trim();
+    }
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    if is_valid_ident(name) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_go_type(trimmed: &str) -> Option<(String, NodeKind)> {
+    let rest = trimmed.strip_prefix("type ")?.trim();
+    let mut parts = rest.split_whitespace();
+    let name_raw = parts.next()?;
+    let name = name_raw.split('[').next().unwrap_or(name_raw);
+    if !is_valid_ident(name) {
+        return None;
+    }
+    let kind_tok = parts.next().unwrap_or("");
+    let kind = if kind_tok == "interface" || kind_tok.starts_with("interface{") {
+        NodeKind::Trait
+    } else {
+        NodeKind::Type
+    };
+    Some((name.to_string(), kind))
+}
+
+fn extract_quoted_import(s: &str) -> Option<String> {
+    let q1 = s.find('"')?;
+    let rest = &s[q1 + 1..];
+    let q2 = rest.find('"')?;
+    let path = &rest[..q2];
+    let leaf = path.rsplit('/').next().unwrap_or("");
+    if is_valid_ident(leaf) {
+        Some(leaf.to_string())
+    } else {
+        None
+    }
+}
+
+/// Ingest all `.go` files under `root` into a deterministic [`CodeGraph`].
+pub fn ingest_go_dir(root: &Path) -> std::io::Result<CodeGraph> {
+    let files = collect_go_files(root)?;
+    let mut loaded: Vec<(String, String)> = Vec::with_capacity(files.len());
+    for file in &files {
+        let Ok(src) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let rel = file
+            .strip_prefix(root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        loaded.push((rel, src));
+    }
+    Ok(ingest_go_files(&loaded))
+}
+
+/// Pure in-memory, WASM-safe Go ingest over `(relative_path, source_text)` pairs.
+pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
+    let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
+    let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_inherits: Vec<(NodeKey, String)> = Vec::new();
+
+    let mut ordered: Vec<(String, &str)> = files
+        .iter()
+        .map(|(p, text)| (p.replace('\\', "/"), text.as_str()))
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (rel, src) in ordered {
+        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
+        raw.entry(file_key.clone()).or_insert_with(|| RawNode {
+            tokens: tokenize(&rel),
+            line: 1,
+        });
+
+        let mut in_import_block = false;
+        let mut depth = 0i32;
+        let mut stack: Vec<(NodeKey, i32)> = Vec::new();
+
+        for (line_idx, raw_line) in src.lines().enumerate() {
+            let line_no = (line_idx + 1) as u32;
+            let code = strip_go_line_comment(raw_line);
+            let trimmed = code.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            if in_import_block {
+                if trimmed.starts_with(')') {
+                    in_import_block = false;
+                } else if let Some(pkg) = extract_quoted_import(trimmed) {
+                    pending_imports.push((file_key.clone(), pkg));
+                }
+                continue;
+            }
+
+            if trimmed.starts_with("import (") || trimmed == "import(" {
+                in_import_block = true;
+                continue;
+            }
+            if trimmed.starts_with("import ") {
+                if let Some(pkg) = extract_quoted_import(trimmed) {
+                    pending_imports.push((file_key.clone(), pkg));
+                }
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("package ") {
+                let pkg = rest.split_whitespace().next().unwrap_or("");
+                if is_valid_ident(pkg) {
+                    let mod_key: NodeKey = (rel.clone(), NodeKind::Module, pkg.to_string());
+                    raw.entry(mod_key).or_insert_with(|| RawNode {
+                        tokens: tokenize(pkg),
+                        line: line_no,
+                    });
+                }
+                continue;
+            }
+
+            let (opens, closes) = brace_delta(trimmed);
+
+            if depth == 0 {
+                if let Some(fn_name) = parse_go_func(trimmed) {
+                    let key: NodeKey = (rel.clone(), NodeKind::Function, fn_name.clone());
+                    raw.entry(key.clone()).or_insert_with(|| RawNode {
+                        tokens: tokenize(&fn_name),
+                        line: line_no,
+                    });
+                    if opens > closes {
+                        stack.push((key, depth + 1));
+                    }
+                    depth += opens - closes;
+                    continue;
+                }
+                if let Some((ty_name, kind)) = parse_go_type(trimmed) {
+                    let key: NodeKey = (rel.clone(), kind, ty_name.clone());
+                    raw.entry(key.clone()).or_insert_with(|| RawNode {
+                        tokens: tokenize(&ty_name),
+                        line: line_no,
+                    });
+                    if opens > closes {
+                        stack.push((key, depth + 1));
+                    }
+                    depth += opens - closes;
+                    continue;
+                }
+            }
+
+            // Inside struct/interface body: embedded single-token type name -> Inherits
+            if let Some((top, _)) = stack.last() {
+                if (top.1 == NodeKind::Type || top.1 == NodeKind::Trait)
+                    && !trimmed.contains('(')
+                    && !trimmed.contains('{')
+                    && !trimmed.contains('}')
+                {
+                    let embed = trimmed.trim_start_matches('*');
+                    let leaf = embed.rsplit('.').next().unwrap_or("");
+                    if embed.split_whitespace().count() == 1 && is_valid_ident(leaf) {
+                        pending_inherits.push((top.clone(), leaf.to_string()));
+                    }
+                }
+            }
+
+            let current_fn = stack
+                .iter()
+                .rev()
+                .find(|(k, _)| k.1 == NodeKind::Function)
+                .map(|(k, _)| k.clone());
+            if let Some(caller) = current_fn {
+                for callee in go_call_names(trimmed) {
+                    pending_calls.push((caller.clone(), callee));
+                }
+                if let Some(node) = raw.get_mut(&caller) {
+                    node.tokens.extend(tokenize(trimmed));
+                }
+            } else if let Some((top, _)) = stack.last().cloned() {
+                if let Some(node) = raw.get_mut(&top) {
+                    node.tokens.extend(tokenize(trimmed));
+                }
+            }
+
+            depth = (depth + opens - closes).max(0);
+            while let Some(&(_, close_depth)) = stack.last() {
+                if depth < close_depth {
+                    stack.pop();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut type_by_name: BTreeMap<String, Vec<NodeKey>> = BTreeMap::new();
+    for key in raw.keys() {
+        if key.1 == NodeKind::Type || key.1 == NodeKind::Trait {
+            type_by_name
+                .entry(key.2.clone())
+                .or_default()
+                .push(key.clone());
+        }
+    }
+    let mut extra_edges = Vec::new();
+    for (sub_key, base_name) in pending_inherits {
+        if let Some(cands) = type_by_name.get(&base_name) {
+            if let Some(target) = cands
+                .iter()
+                .find(|k| k.0 == sub_key.0)
+                .or_else(|| cands.first())
+            {
+                if target != &sub_key {
+                    extra_edges.push((sub_key, EdgeKind::Inherits, target.clone()));
+                }
+            }
+        }
+    }
+
+    assemble_graph(raw, pending_calls, pending_imports, extra_edges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn go_fixture_nodes_edges_lines_and_determinism() {
+        let dir = std::env::temp_dir().join(format!("rulite-go-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("svc")).unwrap();
+        fs::write(
+            dir.join("svc/server.go"),
+            r#"package svc
+
+import (
+    "fmt"
+)
+
+type Runner interface {
+    Start()
+}
+
+type Server struct {
+    Runner
+}
+
+func helper() int {
+    return 42
+}
+
+func (s *Server) Start() {
+    _ = helper()
+}
+"#,
+        )
+        .unwrap();
+
+        let g1 = ingest_go_dir(&dir).unwrap();
+        let g2 = ingest_go_dir(&dir).unwrap();
+        assert_eq!(g1, g2, "Go ingest must be deterministic");
+
+        let find = |kind: NodeKind, name: &str| -> u32 {
+            (0..g1.node_count() as u32)
+                .find(|&id| g1.kind_of(id) == kind && g1.name_of(id) == name)
+                .unwrap_or_else(|| panic!("missing {kind:?} {name}"))
+        };
+        let runner_id = find(NodeKind::Trait, "Runner");
+        let server_id = find(NodeKind::Type, "Server");
+        let helper_id = find(NodeKind::Function, "helper");
+        let start_id = find(NodeKind::Function, "Start");
+
+        assert_eq!(g1.line_of(runner_id), 7);
+        assert_eq!(g1.line_of(server_id), 11);
+        assert_eq!(g1.line_of(helper_id), 15);
+        assert_eq!(g1.line_of(start_id), 19);
+
+        let has_edge = |src: u32, kind: EdgeKind, dst: u32| {
+            g1.edges
+                .iter()
+                .any(|e| e.src == src && e.kind == kind as u32 && e.dst == dst)
+        };
+        assert!(has_edge(server_id, EdgeKind::Inherits, runner_id));
+        assert!(has_edge(start_id, EdgeKind::Calls, helper_id));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
