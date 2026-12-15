@@ -60,6 +60,7 @@ use rulite_columns::{Dictionary, VectorColumn, VectorError};
 use rulite_index::{nearest_k, NearestK, Neighbor, VectorMetric};
 
 pub mod arcade;
+pub mod atlas_export;
 pub mod bm25;
 pub mod conformance;
 pub mod context;
