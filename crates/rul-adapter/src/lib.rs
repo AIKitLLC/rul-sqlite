@@ -441,13 +441,16 @@ pub fn run_scalar_report(
     }
 }
 
-/// Decompile a program to its canonical `.rls` text (lossless:
-/// `assemble_rls(program_to_rls(p)) == p` upstream). Exposed so
-/// hand-written `.rl` program files can be checked against the
-/// canonical form of builder-made programs, and so tests can
-/// obtain the `.rls` form of a frame-built program.
+/// Decompile a program to its canonical `.rul` text (lossless:
+/// `assemble_rul(program_to_rul(p)) == p` upstream).
+pub fn program_to_rul(prog: &RulProgram) -> String {
+    rul::transpiler::program_to_rul(prog)
+}
+
+/// Compatibility alias for [`program_to_rul`].
+#[doc(alias = "program_to_rul")]
 pub fn program_to_rls(prog: &RulProgram) -> String {
-    rul::transpiler::program_to_rls(prog)
+    program_to_rul(prog)
 }
 
 /// The CAP_NONE gate for externally supplied (hand-written)
@@ -476,19 +479,19 @@ pub fn check_cap_none(prog: &RulProgram) -> Result<(), String> {
     Ok(())
 }
 
-/// Assemble hand-written `.rls` source into a program that is
+/// Assemble hand-written `.rul` source into a program that is
 /// allowed to run on a snapshot: assemble → CAP_NONE gate →
 /// [`verify_program`]. Every failure is a clean `Err` (never a
 /// panic): malformed source, a non-CAP_NONE request, or a program
 /// the verifier refuses. This is the entry point for the
 /// owner-directive Rul ports (issue #104): logic authored as
-/// `.rl` source files, executed by the rul engine, with Rust as
+/// `.rul` / `.rl` source files, executed by the rul engine, with Rust as
 /// a thin host only.
 pub fn assemble_rul(source: &str) -> Result<RulProgram, String> {
-    let prog = rul::transpiler::assemble_rls(source).map_err(|e| {
+    let prog = rul::transpiler::assemble_rul(source).map_err(|e| {
         format!(
             "[{}] assemble failed: {e}",
-            rul::diagnostics::diagnose_rls_error(&e).code
+            rul::diagnostics::diagnose_rul_error(&e).code
         )
     })?;
     check_cap_none(&prog)?;
@@ -1106,39 +1109,46 @@ pub fn program_context(source: &str, budget: usize) -> Result<(String, bool), St
     Ok((digest, false))
 }
 
-/// Opt-in verify-once execution handle (issue #50, feature `verify-once-prototype`).
+/// Immutable verify-once execution handle backed by upstream
+/// `rul::engine::VerifiedProgram` (Rul v1.3.1 #93/#97).
 ///
-/// Wraps `rul::engine::VerifiedTier2Plan` behind a `check_cap_none` gate at
-/// `prepare()` time so externally supplied or frame-built programs are verified
-/// and L1-tile-planned once, while every execution still validates input slice
-/// bounds. Default path (`run_scalar` / `execute_tier2_fused`) is untouched.
-#[cfg(feature = "verify-once-prototype")]
+/// Enforces `check_cap_none` at `prepare()` time so externally supplied or
+/// frame-built programs are verified and L1-tile-planned once, while every
+/// execution validates input slice bounds with `telemetry.verify_ns == 0`.
 #[derive(Debug, Clone)]
 pub struct VerifiedHandle {
-    inner: rul::engine::VerifiedTier2Plan,
+    inner: rul::engine::VerifiedProgram,
 }
 
-#[cfg(feature = "verify-once-prototype")]
 impl VerifiedHandle {
-    /// Enforce `CAP_NONE` and prepare an immutable, unforgeable Tier 2 plan.
+    /// Enforce `CAP_NONE` and prepare an immutable, unforgeable verified program handle.
     pub fn prepare(prog: RulProgram) -> Result<Self, String> {
         check_cap_none(&prog)?;
-        let inner = rul::engine::VerifiedTier2Plan::prepare(prog)
-            .map_err(|e| format!("VerifiedTier2Plan::prepare failed: {e:?}"))?;
+        let inner = rul::engine::VerifiedProgram::verify(prog).map_err(|e| {
+            format!(
+                "[{}] VerifiedProgram::verify failed: {e:?}",
+                rul::diagnostics::diagnose_verify_error_detached(&e).code
+            )
+        })?;
         Ok(Self { inner })
     }
 
-    /// Verification time recorded during `prepare()`, in nanoseconds.
-    pub fn prepare_verify_ns(&self) -> u64 {
-        self.inner.prepare_verify_ns()
+    /// Read-only access to the verified program.
+    pub fn program(&self) -> &RulProgram {
+        self.inner.program()
     }
 
-    /// Execute against `inputs` and return the scalar result.
+    /// Verification time recorded once during `prepare()`, in nanoseconds.
+    pub fn prepare_verify_ns(&self) -> u64 {
+        self.inner.verify_ns()
+    }
+
+    /// Execute against `inputs` on Tier 2 and return the scalar result (`verify_ns == 0`).
     pub fn execute_scalar(&self, inputs: &[&[f64]]) -> Result<f64, String> {
         let rep = self
             .inner
-            .execute(inputs)
-            .map_err(|e| format!("VerifiedHandle::execute failed: {e:?}"))?;
+            .execute_tier2(inputs)
+            .map_err(|e| format!("VerifiedHandle::execute_tier2 failed: {e:?}"))?;
         match rep.output {
             rul::engine::RuntimeValue::Scalar(v) => Ok(v),
             other => Err(format!("expected scalar output, got {other:?}")),
@@ -1152,20 +1162,20 @@ impl VerifiedHandle {
     ) -> Result<(f64, rul::engine::ExecutionReport), String> {
         let rep = self
             .inner
-            .execute(inputs)
-            .map_err(|e| format!("VerifiedHandle::execute failed: {e:?}"))?;
+            .execute_tier2(inputs)
+            .map_err(|e| format!("VerifiedHandle::execute_tier2 failed: {e:?}"))?;
         match rep.output {
             rul::engine::RuntimeValue::Scalar(v) => Ok((v, rep)),
             other => Err(format!("expected scalar output, got {other:?}")),
         }
     }
 
-    /// Execute with an optional `ArenaZoneMap` on Arena 0.
+    /// Execute with an optional `ArenaZoneMap` on Arena 0 (`verify_ns == 0`).
     pub fn execute_scalar_zm(&self, inputs: &[&[f64]], zm: &ArenaZoneMap) -> Result<f64, String> {
         let rep = self
             .inner
-            .execute_with_zonemap(inputs, Some(zm))
-            .map_err(|e| format!("VerifiedHandle::execute_with_zonemap failed: {e:?}"))?;
+            .execute_tier2_with_zonemap(inputs, Some(zm))
+            .map_err(|e| format!("VerifiedHandle::execute_tier2_with_zonemap failed: {e:?}"))?;
         match rep.output {
             rul::engine::RuntimeValue::Scalar(v) => Ok(v),
             other => Err(format!("expected scalar output, got {other:?}")),
@@ -1173,7 +1183,7 @@ impl VerifiedHandle {
     }
 }
 
-#[cfg(all(test, feature = "verify-once-prototype"))]
+#[cfg(test)]
 mod verify_once_tests {
     use super::*;
     use rulite_frames::COL_AMOUNT;

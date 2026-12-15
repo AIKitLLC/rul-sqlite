@@ -155,7 +155,7 @@ pub fn catalog() -> Vec<OpDef> {
             name: "context",
             channel:"core",
             description:"Bounded BFS digest of the demo dataset or a verified column program. One UTF-8 byte per token as a conservative bound.",
-            properties:vec![("budget",num_prop("integer token limit, 0..65536")),("source",str_prop("optional .rls source"))],
+            properties:vec![("budget",num_prop("integer token limit, 0..65536")),("source",str_prop("optional .rul source"))],
             required:&["budget"],
         },
         OpDef {
@@ -178,9 +178,9 @@ pub fn catalog() -> Vec<OpDef> {
         OpDef {
             name: "run_rul",
             channel: "core",
-            description: "Assemble, verify (CAP_NONE only) and run a rul .rls program on the snapshot. columns names the snapshot columns fed to the program arenas, in arena order.",
+            description: "Assemble, verify (CAP_NONE only) and run a rul .rul program on the snapshot. columns names the snapshot columns fed to the program arenas, in arena order.",
             properties: vec![
-                ("source", str_prop("rul .rls source text")),
+                ("source", str_prop("rul .rul source text")),
                 ("columns", str_arr_prop("snapshot column names, one per program arena")),
             ],
             required: &["source", "columns"],
