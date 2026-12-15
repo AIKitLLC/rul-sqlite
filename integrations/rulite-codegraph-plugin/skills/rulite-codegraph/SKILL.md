@@ -1,6 +1,6 @@
 ---
 name: rulite-codegraph
-description: Use the persistent rulite-codegraph-mcp sidecar (AIKitLLC/rul-sqlite) for sub-second TypeScript/Rust/JVM codegraph ingestion, ARCADE coupling & SCC cycle reports, base..head PR deltas, semantic+BFS blast radius, and 3-way hybrid doc search. Use before refactoring modules, reviewing architecture, or auditing performance hotspots.
+description: Use the persistent rulite-codegraph-mcp sidecar (AIKitLLC/rul-sqlite v0.2.0+) for sub-second Rust/TypeScript/JVM/C/C++/PHP/SCIP codegraph ingestion, ARCADE coupling & SCC cycle reports, base..head PR deltas, semantic+BFS blast radius, and 3-way hybrid doc search. Use before refactoring modules, reviewing architecture, or auditing performance hotspots.
 ---
 
 # Rulite Codegraph Sidecar (`rulite-codegraph-mcp`)
@@ -12,10 +12,11 @@ This skill drives the persistent `rulite-codegraph-mcp` sidecar server (backed b
 1. **Discover available operations (if needed):**
    - Call `rulite.search` with `{"query": ""}` to list all 14 operations across `core`, `sql`, `vector`, `graph`, and `doc` channels.
 2. **Ingest once, query many times (`graph` channel):**
-   - Call `rulite.execute` with `op: "graph_ingest"` and `arguments: {"path": "<abs-path-to-src>", "lang": "ts" | "rust" | "jvm"}`.
+   - Call `rulite.execute` with `op: "graph_ingest"` and `arguments: {"path": "<abs-path-to-src>", "lang": "rust" | "ts" | "jvm" | "c" | "cpp" | "php" | "scip"}`.
+   - `ts` uses pure-Rust WASM-safe `oxc_parser` AST; `scip` ingests compiler-exact `.scip` indexes; all frontends emit 1-based declaration `line` numbers in `node_json`.
    - Save the returned `handle` (e.g. `"g1"`). Reuse it across all subsequent calls in the same session.
 3. **Architecture & Coupling Audit:**
-   - `op: "arcade_report"`, `arguments: {"handle": "g1", "mode": "summary"}` — returns `summary` (`nodes`, `edges`, `scc_count`, `largest_scc_size`), `modules` (afferent/efferent/instability), `coupling`, and `top_fans` in ~1–30 ms.
+   - `op: "arcade_report"`, `arguments: {"handle": "g1", "mode": "summary"}` — **always pass `"mode": "summary"`** for routine audits (12–21 ms on 20k+ nodes; omitting it streams full multi-megabyte node JSON over stdio). Returns `summary` (`nodes`, `edges`, `scc_count`, `largest_scc_size`), `modules` (afferent/efferent/instability), `coupling`, and `top_fans`.
 4. **Impact / Blast Radius Before Editing:**
    - `op: "graph_blast_radius"`, `arguments: {"handle": "g1", "query_text": "<symbol or concept>", "k": 5, "hops": 2}` — returns semantic `seeds` and BFS-reached `nodes`.
    - Resolve node IDs via `op: "graph_lookup"`, `arguments: {"handle": "g1", "id": <number>}` (read `nodes[0]`).
@@ -29,3 +30,9 @@ This skill drives the persistent `rulite-codegraph-mcp` sidecar server (backed b
 - **Use `rulite-codegraph-mcp`** for structural architecture, coupling, SCC cycles, function/type fan-in hubs, semantic+BFS blast radius, and hybrid doc search (saves ~17% total tokens vs manual search scripts).
 - **Pair with `rg` / `grep`** for exact literal string matches and exact line numbers when preparing targeted file edits.
 - **Avoid cold CLI respawns** when the persistent MCP sidecar is active — reuse the in-memory `handle`!
+
+## Version & Upgrade Hygiene
+
+- Check the active binary version via `~/.local/bin/rulite-mcp --version` (e.g. `rulite-mcp 0.2.0+<sha> (rul ecb786e2)`).
+- Self-update cleanly from `AIKitLLC/rul-sqlite/main` via `~/.local/bin/rulite-upgrade` (supports `--check` and `--force`).
+- When contributing to `AIKitLLC/rul-sqlite` locally on macOS, work in a clean cache clone (`~/.cache/rul-sqlite-src`) rather than dirty user branches, and run `~/.local/bin/python3.12 scripts/check --guards-only` (system `python3` may lack Python 3.12 syntax).
