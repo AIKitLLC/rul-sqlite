@@ -77,7 +77,13 @@ def check(browser, base, root):
     assert "Pause comparison" in motion.inner_text("#play")
     assert motion.locator("#lanes .ball").count() == 4
     assert motion.locator("#lanes .bar").count() == 0
-    assert motion.locator("#lanes .lap").count() == 4
+    assert motion.locator("#lanes .lap-count").count() == 4
+    assert motion.locator("#lanes .ball .lap-count").count() == 0
+    assert motion.locator("#lanes .quote .timing").count() == 4
+    assert motion.evaluate("""() => [...document.querySelectorAll('#lanes .lane')].every(l => {
+      const q = l.querySelector('.quote');
+      return q && q.contains(l.querySelector('.timing')) && q.contains(l.querySelector('.lap-count'));
+    })""")
     assert motion.locator("#linear").count() == 0
 
     def ball_animations():
@@ -110,12 +116,12 @@ def check(browser, base, root):
       return progress;
     })""")
     assert all(0.49 <= p <= 0.51 for p in bounced), bounced
-    # The lap counter above the fastest ball reaches 1 after its round trip.
+    # The lap counter beside the fastest speed reaches 1 after its round trip.
     motion.wait_for_function("""() => {
-      const laps = [...document.querySelectorAll('#lanes .lap')].map(n => Number(n.textContent));
+      const laps = [...document.querySelectorAll('#lanes .lap-count')].map(n => Number(n.textContent));
       return laps[0] > 0;
     }""", timeout=3000)
-    laps = motion.evaluate("""() => [...document.querySelectorAll('#lanes .lap')].map(n => n.textContent)""")
+    laps = motion.evaluate("""() => [...document.querySelectorAll('#lanes .lap-count')].map(n => n.textContent)""")
     assert int(laps[0]) > 0, laps
     motion.select_option("#stat", "mean")
     motion.wait_for_selector("#plot-title:has-text('Mean query time')")
@@ -129,16 +135,16 @@ def check(browser, base, root):
     mean_durations = sorted({round(a["duration"], 3) for a in replay})
     assert mean_durations != median_durations, (median_durations, mean_durations)
     motion.wait_for_function("""() => {
-      const laps = [...document.querySelectorAll('#lanes .lap')].map(n => Number(n.textContent));
+      const laps = [...document.querySelectorAll('#lanes .lap-count')].map(n => Number(n.textContent));
       return laps[0] > 0;
     }""", timeout=3000)
     motion.click("#play")
     assert motion.locator("#play").get_attribute("aria-label") == "Play comparison animation"
     assert motion.evaluate("""() => [...document.getAnimations()]
       .filter(a => a.effect?.target?.matches?.('.ball')).every(a => a.playState === 'paused')""")
-    paused_laps = motion.evaluate("""() => [...document.querySelectorAll('#lanes .lap')].map(n => n.textContent)""")
+    paused_laps = motion.evaluate("""() => [...document.querySelectorAll('#lanes .lap-count')].map(n => n.textContent)""")
     motion.wait_for_timeout(300)
-    assert motion.evaluate("""() => [...document.querySelectorAll('#lanes .lap')].map(n => n.textContent)""") == paused_laps
+    assert motion.evaluate("""() => [...document.querySelectorAll('#lanes .lap-count')].map(n => n.textContent)""") == paused_laps
     motion.click("#play")
     assert motion.locator("#play").get_attribute("aria-label") == "Pause comparison animation"
     assert motion.evaluate("""() => [...document.getAnimations()]

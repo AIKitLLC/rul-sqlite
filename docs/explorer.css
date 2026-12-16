@@ -366,7 +366,7 @@ section {
   background: none;
   width: 100%;
   display: grid;
-  grid-template-columns: minmax(152px, 25%) 1fr 94px;
+  grid-template-columns: minmax(152px, 25%) 1fr max-content;
   align-items: center;
   text-align: left;
   padding: 0;
@@ -382,9 +382,36 @@ section {
   background: var(--color);
 }
 .timing {
-  font: 500 14px var(--mono);
+  font: 600 14px var(--mono);
   text-align: right;
-  color: var(--color);
+  color: #e8f5f1;
+  letter-spacing: -0.01em;
+}
+.quote {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 8px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.lap {
+  color: #00c805;
+  font: 600 12px/1.3 var(--mono);
+  text-shadow: 0 0 10px #00c80555;
+  white-space: nowrap;
+}
+.lap::before {
+  content: "▲";
+  margin-right: 3px;
+  font-size: 8px;
+}
+.lap-unit {
+  margin-left: 4px;
+  color: #63a581;
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
 }
 .track {
   display: flex;
@@ -413,22 +440,6 @@ section {
   transform: translate(-50%, -50%);
   pointer-events: none;
   z-index: 1;
-}
-.track .lap {
-  position: absolute;
-  left: 50%;
-  bottom: calc(100% + 4px);
-  transform: translateX(-50%);
-  padding: 0 5px;
-  border-radius: 99px;
-  background: #0b2625;
-  box-shadow: 0 0 0 1px #ffffff26;
-  color: var(--color);
-  font: 600 10px/1.5 var(--mono);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  pointer-events: none;
-  z-index: 2;
 }
 .plotfoot,
 .race small,
@@ -848,7 +859,7 @@ dd {
     gap: 16px;
   }
   #lanes .lane {
-    grid-template-columns: 146px 1fr 85px;
+    grid-template-columns: 146px 1fr max-content;
     gap: 10px;
     font-size: 13px;
   }
@@ -945,6 +956,11 @@ dd {
   }
   .timing {
     font-size: 12px;
+  }
+  .quote {
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0;
   }
   .plotfoot {
     gap: 9px;
