@@ -410,6 +410,19 @@ section {
   transform-origin: left center;
   min-width: 1px;
 }
+.track .ball {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--color);
+  box-shadow: 0 0 0 3px #102d2c, 0 0 12px var(--color);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 1;
+}
 .plotfoot,
 .race small,
 .endpoints {

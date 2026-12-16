@@ -59,15 +59,15 @@ def check(browser, base, root):
         page.wait_for_selector("#study-results tbody tr")
     assert (
         page.evaluate(
-            "document.getAnimations().filter(a => a.effect?.target?.classList?.contains('bar')).length"
+            "document.getAnimations().filter(a => a.effect?.target?.matches?.('.bar, .ball')).length"
         )
         == 0
     )
     assert not errors, errors
     page.close()
 
-    # Reduced motion keeps the static table, and a normal load starts a looping
-    # replay whose keyframes follow the selected statistic.
+    # Reduced motion keeps the static table. A normal load starts a bouncing
+    # data ball whose one-way time is set by the selected statistic.
     motion = browser.new_page(viewport={"width": 1280, "height": 900}, reduced_motion="no-preference")
     motion.on("pageerror", lambda exc: errors.append(str(exc)))
     motion.goto(base + "?q=Q5&stat=median#benchmarks")
@@ -75,27 +75,58 @@ def check(browser, base, root):
     assert motion.locator("#plot-title").inner_text() == "Median query time"
     assert motion.locator("#stat").input_value() == "median"
     assert "Pause comparison" in motion.inner_text("#play")
-    replay = motion.evaluate("""() => document.getAnimations()
-      .filter(a => a.effect?.target?.classList?.contains('bar'))
-      .map(a => ({state: a.playState, iterations: String(a.effect.getComputedTiming().iterations),
-                  progress: a.effect.getComputedTiming().progress}))""")
-    assert len(replay) == 4, replay
-    assert all(a["state"] == "running" and a["iterations"] == "Infinity" for a in replay), replay
-    motion.wait_for_function("""() => {
-      const bars = document.getAnimations().filter(a => a.effect?.target?.classList?.contains('bar'));
-      return bars.every(a => a.effect.getComputedTiming().progress < 0.1);
-    }""", timeout=5000)
+    assert motion.locator("#lanes .ball").count() == 4
+
+    def bounce_animations():
+        return motion.evaluate("""() => document.getAnimations()
+          .filter(a => a.effect?.target?.matches?.('.bar, .ball'))
+          .map(a => ({kind: a.effect.target.classList.contains('ball') ? 'ball' : 'bar',
+                      state: a.playState,
+                      iterations: String(a.effect.getComputedTiming().iterations),
+                      direction: a.effect.getTiming().direction,
+                      duration: a.effect.getTiming().duration}))""")
+
+    replay = bounce_animations()
+    assert len(replay) == 8, replay
+    assert all(
+        a["state"] == "running"
+        and a["iterations"] == "Infinity"
+        and a["direction"] == "alternate"
+        for a in replay
+    ), replay
+    median_durations = sorted({round(a["duration"], 3) for a in replay if a["kind"] == "bar"})
+    assert len(median_durations) == 4 and median_durations[0] < median_durations[-1], median_durations
+    ball_frames = motion.evaluate("""() => document.querySelector('#lanes .ball').getAnimations()[0]
+      .effect.getKeyframes().map(k => k.left)""")
+    assert ball_frames == ["0%", "100%"], ball_frames
+    # An alternate iteration runs the bar (and its ball) back from the end.
+    bounced = motion.evaluate("""() => [...document.querySelectorAll('#lanes .bar')].map(b => {
+      const a = b.getAnimations()[0], now = a.currentTime;
+      a.currentTime = a.effect.getTiming().duration * 1.5;
+      const progress = a.effect.getComputedTiming().progress;
+      a.currentTime = now;
+      return progress;
+    })""")
+    assert all(0.49 <= p <= 0.51 for p in bounced), bounced
     motion.select_option("#stat", "mean")
     motion.wait_for_selector("#plot-title:has-text('Mean query time')")
-    assert all(a["iterations"] == "Infinity" for a in motion.evaluate("""() => document.getAnimations()
-      .filter(a => a.effect?.target?.classList?.contains('bar'))
-      .map(a => ({state: a.playState, iterations: String(a.effect.getComputedTiming().iterations)}))"""))
+    replay = bounce_animations()
+    assert len(replay) == 8 and all(
+        a["state"] == "running"
+        and a["iterations"] == "Infinity"
+        and a["direction"] == "alternate"
+        for a in replay
+    ), replay
+    mean_durations = sorted({round(a["duration"], 3) for a in replay if a["kind"] == "bar"})
+    assert mean_durations != median_durations, (median_durations, mean_durations)
     motion.click("#play")
     assert motion.locator("#play").get_attribute("aria-label") == "Play comparison animation"
     assert motion.evaluate("""() => [...document.getAnimations()]
-      .filter(a => a.effect?.target?.classList?.contains('bar')).every(a => a.playState === 'paused')""")
+      .filter(a => a.effect?.target?.matches?.('.bar, .ball')).every(a => a.playState === 'paused')""")
     motion.click("#play")
     assert motion.locator("#play").get_attribute("aria-label") == "Pause comparison animation"
+    assert motion.evaluate("""() => [...document.getAnimations()]
+      .filter(a => a.effect?.target?.matches?.('.bar, .ball')).every(a => a.playState === 'running')""")
     motion.close()
     assert not errors, errors
 

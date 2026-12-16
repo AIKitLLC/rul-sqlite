@@ -154,7 +154,8 @@ function draw(animate = true) {
   );
   const min = metric(list[0]),
     max = metric(list.at(-1));
-  const scale = (n) => (linear ? n / max : Math.log1p(n / min) / Math.log1p(max / min));
+  const logScale = (n) => Math.log1p(n / min) / Math.log1p(max / min);
+  const scale = (n) => (linear ? n / max : logScale(n));
   const lanes = $("#lanes");
   for (const animation of replayAnimations) animation.cancel();
   replayAnimations = [];
@@ -162,29 +163,36 @@ function draw(animate = true) {
   const motion = animate && !reduceMotion.matches;
   for (const name of list) {
     const value = metric(name),
-      frac = scale(value);
+      frac = scale(value),
+      pace = logScale(value);
     const lane = button(null, () => inspect(name, q, data.samplesNS[name][q]), "lane");
     lane.dataset.engine = family(name);
     lane.title = "Inspect " + name + " · " + q;
     const track = el("span", null, "track");
     const bar = el("span", null, "bar");
     bar.style.width = 100 * frac + "%";
-    track.append(bar);
+    const ball = el("span", null, "ball");
+    ball.style.left = 100 * frac + "%";
+    ball.setAttribute("aria-hidden", "true");
+    track.append(bar, ball);
     const timing = el("span", time(value), "timing");
     lane.append(badge(name), track, timing);
     lanes.append(lane);
     if (motion) {
-      // One shared 2.2 s cycle: a lane reaches its measured width at offset
-      // `frac`, so faster lanes finish first, then every lane loops together.
+      // Each data ball crosses the full track at the selected statistic's
+      // pace (shorter time = faster), hits the right edge, then bounces back.
+      const duration = REPLAY_MS * pace;
       replayAnimations.push(
-        bar.animate(
-          [{ transform: "scaleX(0)" }, { transform: "scaleX(1)", offset: frac }, { transform: "scaleX(1)" }],
-          { duration: REPLAY_MS, iterations: Infinity },
-        ),
-        timing.animate(
-          [{ opacity: 0.22 }, { opacity: 0.22, offset: Math.min(0.99, frac) }, { opacity: 1 }],
-          { duration: REPLAY_MS, iterations: Infinity },
-        ),
+        bar.animate([{ transform: "scaleX(0)" }, { transform: "scaleX(1)" }], {
+          duration,
+          iterations: Infinity,
+          direction: "alternate",
+        }),
+        ball.animate([{ left: "0%" }, { left: "100%" }], {
+          duration,
+          iterations: Infinity,
+          direction: "alternate",
+        }),
       );
     }
   }
@@ -198,7 +206,7 @@ function draw(animate = true) {
     (all
       ? "All eight native configurations."
       : "Fastest per engine" + (other ? " plus your selection." : ".")) +
-    " Replay uses recorded times and loops until paused.";
+    " Data balls cross the track and bounce back at the selected statistic's pace until paused.";
   const speed = ratio === 1 ? "Tied with " : ratio > 1 ? "Faster than " : "Slower than ";
   $("#headline").replaceChildren(
     el("strong", fmtRatio(ratio >= 1 ? ratio : 1 / ratio)),
