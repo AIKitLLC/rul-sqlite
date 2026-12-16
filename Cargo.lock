@@ -1159,7 +1159,7 @@ dependencies = [
 [[package]]
 name = "rul"
 version = "1.3.1"
-source = "git+https://github.com/AIKitLLC/rul?rev=1ea5e16257e304383fa7b3463037b6bde48da723#1ea5e16257e304383fa7b3463037b6bde48da723"
+source = "git+https://github.com/AIKitLLC/rul?rev=39bc11d810b2571eebbb9ecf8a80c6cbd6900691#39bc11d810b2571eebbb9ecf8a80c6cbd6900691"
 
 [[package]]
 name = "rulite-bench"
