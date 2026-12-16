@@ -1,0 +1,338 @@
+{
+  "runs": [
+    {
+      "file": "bench_compare_2026-12-13_run0003.json",
+      "date": "2026-12-13",
+      "host": "Linux 7.0.0-56-generic x86_64, 4 logical CPUs",
+      "rows": 1000000,
+      "checks": 9,
+      "measurements": 58
+    },
+    {
+      "file": "bench_compare_2026-12-13_run0002.json",
+      "date": "2026-12-13",
+      "host": "Linux 7.0.0-56-generic x86_64, 4 logical CPUs",
+      "rows": 1000000,
+      "checks": 9,
+      "measurements": 58
+    },
+    {
+      "file": "bench_compare_2026-12-13.json",
+      "date": "2026-12-13",
+      "host": "Linux 7.0.0-56-generic x86_64, 4 logical CPUs",
+      "rows": 1000000,
+      "checks": 9,
+      "measurements": 58
+    },
+    {
+      "file": "bench_compare_2026-12-12_run0005.json",
+      "date": "2026-12-12",
+      "host": "Linux 7.0.0-1020-azure x86_64, 4 logical CPUs",
+      "rows": 1000000,
+      "checks": 9,
+      "measurements": 58
+    },
+    {
+      "file": "bench_compare_2026-12-12_run0004.json",
+      "date": "2026-12-12",
+      "host": "Linux 7.0.0-1020-azure x86_64, 4 logical CPUs",
+      "rows": 1000000,
+      "checks": 9,
+      "measurements": 58
+    },
+    {
+      "file": "bench_compare_2026-12-12_run0003.json",
+      "date": "2026-12-12",
+      "host": "Linux 7.0.0-1020-azure x86_64, 4 logical CPUs",
+      "rows": 1000000,
+      "checks": 9,
+      "measurements": 58
+    },
+    {
+      "file": "bench_compare_2026-12-12_run0002.json",
+      "date": "2026-12-12",
+      "host": "Linux 7.0.0-1020-azure x86_64, 4 logical CPUs",
+      "rows": 1000000,
+      "checks": 9,
+      "measurements": 58
+    },
+    {
+      "file": "bench_compare_2026-12-12.json",
+      "date": "2026-12-12",
+      "host": "Darwin 25.6.0 arm64, 8 logical CPUs",
+      "rows": 1000000,
+      "checks": 9,
+      "measurements": 58
+    },
+    {
+      "file": "bench_compare_2026-12-10_phase6-f9.json",
+      "date": "2026-12-10",
+      "host": null,
+      "rows": 1000000,
+      "checks": 36,
+      "measurements": 57
+    },
+    {
+      "file": "bench_compare_2026-12-10_phase6-f7.json",
+      "date": "2026-12-10",
+      "host": null,
+      "rows": 1000000,
+      "checks": 29,
+      "measurements": 51
+    },
+    {
+      "file": "bench_compare_2026-12-10_phase6-f5.json",
+      "date": "2026-12-10",
+      "host": null,
+      "rows": 1000000,
+      "checks": 34,
+      "measurements": 57
+    },
+    {
+      "file": "bench_compare_2026-12-10_phase6-f4.json",
+      "date": "2026-12-10",
+      "host": null,
+      "rows": 1000000,
+      "checks": 36,
+      "measurements": 57
+    },
+    {
+      "file": "bench_compare_2026-12-10_phase6-f3.json",
+      "date": "2026-12-10",
+      "host": null,
+      "rows": 1000000,
+      "checks": 36,
+      "measurements": 57
+    },
+    {
+      "file": "bench_compare_2026-12-10_phase6-f2.json",
+      "date": "2026-12-10",
+      "host": null,
+      "rows": 1000000,
+      "checks": 39,
+      "measurements": 57
+    },
+    {
+      "file": "bench_compare_2026-12-10_phase6-f1.json",
+      "date": "2026-12-10",
+      "host": null,
+      "rows": 1000000,
+      "checks": 36,
+      "measurements": 57
+    },
+    {
+      "file": "bench_compare_2026-12-09_phase5.json",
+      "date": "2026-12-09",
+      "host": null,
+      "rows": 1000000,
+      "checks": 29,
+      "measurements": 51
+    },
+    {
+      "file": "bench_compare_2026-12-09_phase4.json",
+      "date": "2026-12-09",
+      "host": null,
+      "rows": 1000000,
+      "checks": 29,
+      "measurements": 51
+    },
+    {
+      "file": "bench_compare_2026-12-09_phase3.json",
+      "date": "2026-12-09",
+      "host": null,
+      "rows": 1000000,
+      "checks": 24,
+      "measurements": 51
+    },
+    {
+      "file": "bench_compare_2026-12-09.json",
+      "date": "2026-12-09",
+      "host": null,
+      "rows": 1000000,
+      "checks": 14,
+      "measurements": 39
+    }
+  ],
+  "files": [
+    {
+      "path": "checks/bounded/times.json",
+      "bytes": 450
+    },
+    {
+      "path": "checks/codec/run1.jsonl",
+      "bytes": 3037
+    },
+    {
+      "path": "checks/codec/run2.jsonl",
+      "bytes": 3056
+    },
+    {
+      "path": "checks/codec/run3.jsonl",
+      "bytes": 3013
+    },
+    {
+      "path": "checks/cold/external.json",
+      "bytes": 1166
+    },
+    {
+      "path": "checks/cold/replica.json",
+      "bytes": 6553
+    },
+    {
+      "path": "checks/cold/times.json",
+      "bytes": 4825
+    },
+    {
+      "path": "checks/frame/rul-tree-samples.json",
+      "bytes": 104018
+    },
+    {
+      "path": "checks/frame/samples.json",
+      "bytes": 110033
+    },
+    {
+      "path": "checks/ivf/after.jsonl",
+      "bytes": 6561
+    },
+    {
+      "path": "checks/ivf/before.jsonl",
+      "bytes": 6573
+    },
+    {
+      "path": "checks/ivf/repeat-after.jsonl",
+      "bytes": 6567
+    },
+    {
+      "path": "checks/ivf/repeat-before.jsonl",
+      "bytes": 6552
+    },
+    {
+      "path": "checks/q2-linux.json",
+      "bytes": 7038
+    },
+    {
+      "path": "checks/q2-m1-native.json",
+      "bytes": 7020
+    },
+    {
+      "path": "checks/q2-m1.json",
+      "bytes": 6974
+    },
+    {
+      "path": "checks/readers/maintenance.json",
+      "bytes": 1875
+    },
+    {
+      "path": "checks/readers/replica.json",
+      "bytes": 51294
+    },
+    {
+      "path": "checks/readers/short.json",
+      "bytes": 55439
+    },
+    {
+      "path": "checks/readers/soak-1.json",
+      "bytes": 8504
+    },
+    {
+      "path": "checks/readers/soak-16.json",
+      "bytes": 9116
+    },
+    {
+      "path": "checks/readers/soak-4.json",
+      "bytes": 8760
+    },
+    {
+      "path": "checks/readers/soak-8.json",
+      "bytes": 8882
+    },
+    {
+      "path": "checks/rss/rss.json",
+      "bytes": 2136
+    },
+    {
+      "path": "checks/runtimes.json",
+      "bytes": 5823
+    },
+    {
+      "path": "checks/stream/notify.json.gz",
+      "bytes": 64475
+    },
+    {
+      "path": "checks/stream/samples.json.gz",
+      "bytes": 304417
+    },
+    {
+      "path": "checks/stream/stream.json.gz",
+      "bytes": 319447
+    },
+    {
+      "path": "checks/stream/summary.json",
+      "bytes": 4272
+    },
+    {
+      "path": "checks/tile/confirm256.json.gz",
+      "bytes": 171604
+    },
+    {
+      "path": "checks/tile/contention.json.gz",
+      "bytes": 118832
+    },
+    {
+      "path": "checks/tile/paced128.json.gz",
+      "bytes": 81450
+    },
+    {
+      "path": "checks/tile/paced256.json.gz",
+      "bytes": 84838
+    },
+    {
+      "path": "checks/tile/paced512.json.gz",
+      "bytes": 88164
+    },
+    {
+      "path": "checks/tile/paired.json.gz",
+      "bytes": 247132
+    },
+    {
+      "path": "checks/tile/range1.json",
+      "bytes": 17080
+    },
+    {
+      "path": "checks/tile/range2.json",
+      "bytes": 17078
+    },
+    {
+      "path": "checks/tile/range3.json",
+      "bytes": 17055
+    },
+    {
+      "path": "checks/tile/range4.json",
+      "bytes": 17044
+    },
+    {
+      "path": "checks/tile/range5.json",
+      "bytes": 17060
+    },
+    {
+      "path": "checks/tlc-balanced.json",
+      "bytes": 10023
+    },
+    {
+      "path": "checks/tlc-batch.json",
+      "bytes": 6292
+    },
+    {
+      "path": "checks/tlc-pilot.json",
+      "bytes": 6281
+    },
+    {
+      "path": "checks/tlc.json",
+      "bytes": 10078
+    },
+    {
+      "path": "checks/vector-io.json",
+      "bytes": 5313
+    }
+  ]
+}
