@@ -15,7 +15,23 @@ fn scan<K: Copy + Into<u32>>(keys: &[K], values: &[f64]) -> Groups {
     let mut counts = [0i64; 16];
     let mut sums = [0.; 16];
     let keys = &keys[..values.len()];
-    for (&key, &value) in keys.iter().zip(values) {
+    let (kchunks, krem) = keys.as_chunks::<4>();
+    let (vchunks, vrem) = values.as_chunks::<4>();
+    for (kc, vc) in kchunks.iter().zip(vchunks) {
+        let k0 = kc[0].into() as usize;
+        let k1 = kc[1].into() as usize;
+        let k2 = kc[2].into() as usize;
+        let k3 = kc[3].into() as usize;
+        counts[k0] += 1;
+        sums[k0] += vc[0];
+        counts[k1] += 1;
+        sums[k1] += vc[1];
+        counts[k2] += 1;
+        sums[k2] += vc[2];
+        counts[k3] += 1;
+        sums[k3] += vc[3];
+    }
+    for (&key, &value) in krem.iter().zip(vrem) {
         let k = key.into() as usize;
         counts[k] += 1;
         sums[k] += value;
