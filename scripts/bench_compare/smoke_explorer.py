@@ -57,8 +57,47 @@ def check(browser, base, root):
     for study in ["memory", "readers", "startup", "taxi"]:
         page.select_option("#study", study)
         page.wait_for_selector("#study-results tbody tr")
+    assert (
+        page.evaluate(
+            "document.getAnimations().filter(a => a.effect?.target?.classList?.contains('bar')).length"
+        )
+        == 0
+    )
     assert not errors, errors
     page.close()
+
+    # Reduced motion keeps the static table, and a normal load starts a looping
+    # replay whose keyframes follow the selected statistic.
+    motion = browser.new_page(viewport={"width": 1280, "height": 900}, reduced_motion="no-preference")
+    motion.on("pageerror", lambda exc: errors.append(str(exc)))
+    motion.goto(base + "?q=Q5&stat=median#benchmarks")
+    motion.wait_for_selector("#lanes .lane")
+    assert motion.locator("#plot-title").inner_text() == "Median query time"
+    assert motion.locator("#stat").input_value() == "median"
+    assert "Pause comparison" in motion.inner_text("#play")
+    replay = motion.evaluate("""() => document.getAnimations()
+      .filter(a => a.effect?.target?.classList?.contains('bar'))
+      .map(a => ({state: a.playState, iterations: String(a.effect.getComputedTiming().iterations),
+                  progress: a.effect.getComputedTiming().progress}))""")
+    assert len(replay) == 4, replay
+    assert all(a["state"] == "running" and a["iterations"] == "Infinity" for a in replay), replay
+    motion.wait_for_function("""() => {
+      const bars = document.getAnimations().filter(a => a.effect?.target?.classList?.contains('bar'));
+      return bars.every(a => a.effect.getComputedTiming().progress < 0.1);
+    }""", timeout=5000)
+    motion.select_option("#stat", "mean")
+    motion.wait_for_selector("#plot-title:has-text('Mean query time')")
+    assert all(a["iterations"] == "Infinity" for a in motion.evaluate("""() => document.getAnimations()
+      .filter(a => a.effect?.target?.classList?.contains('bar'))
+      .map(a => ({state: a.playState, iterations: String(a.effect.getComputedTiming().iterations)}))"""))
+    motion.click("#play")
+    assert motion.locator("#play").get_attribute("aria-label") == "Play comparison animation"
+    assert motion.evaluate("""() => [...document.getAnimations()]
+      .filter(a => a.effect?.target?.classList?.contains('bar')).every(a => a.playState === 'paused')""")
+    motion.click("#play")
+    assert motion.locator("#play").get_attribute("aria-label") == "Pause comparison animation"
+    motion.close()
+    assert not errors, errors
 
 
 def main():

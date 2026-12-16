@@ -32,6 +32,10 @@ const descriptions = [
 let data,
   q = qids.includes(params.get("q")) ? params.get("q") : "Q1";
 const sort = { native: null, resource: null };
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const REPLAY_MS = 2200;
+let replayAnimations = [];
+let replayActive = false;
 
 function el(tag, text, cls) {
   const x = document.createElement(tag);
@@ -120,7 +124,18 @@ function sync() {
     else url.searchParams.delete(key);
   history.replaceState(null, "", url);
 }
-function draw(animate = false) {
+function setReplayControl(active) {
+  replayActive = active;
+  $("#play path").setAttribute(
+    "d",
+    active ? "M7 5h4v14H7zm6 0h4v14h-4z" : "m7 4 12 8-12 8z",
+  );
+  $("#play span").firstChild.textContent = active ? "Pause" : "Play";
+  $("#play").setAttribute("aria-label", active ? "Pause comparison animation" : "Play comparison animation");
+  $("#play").title = active ? "Pause comparison animation" : "Play comparison animation";
+}
+
+function draw(animate = true) {
   const position = qids.indexOf(q);
   const display = kind.selectedOptions[0].text;
   $("#plot-title").textContent = display + " query time";
@@ -141,8 +156,10 @@ function draw(animate = false) {
     max = metric(list.at(-1));
   const scale = (n) => (linear ? n / max : Math.log1p(n / min) / Math.log1p(max / min));
   const lanes = $("#lanes");
+  for (const animation of replayAnimations) animation.cancel();
+  replayAnimations = [];
   lanes.replaceChildren();
-  const motion = animate && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const motion = animate && !reduceMotion.matches;
   for (const name of list) {
     const value = metric(name),
       frac = scale(value);
@@ -157,19 +174,31 @@ function draw(animate = false) {
     lane.append(badge(name), track, timing);
     lanes.append(lane);
     if (motion) {
-      const duration = 2200 * frac;
-      bar.animate([{ transform: "scaleX(0)" }, { transform: "scaleX(1)" }], { duration });
-      timing.animate([{ opacity: 0.22 }, { opacity: 0.22, offset: Math.min(0.99, frac) }, { opacity: 1 }], {
-        duration: 2200,
-      });
+      // One shared 2.2 s cycle: a lane reaches its measured width at offset
+      // `frac`, so faster lanes finish first, then every lane loops together.
+      replayAnimations.push(
+        bar.animate(
+          [{ transform: "scaleX(0)" }, { transform: "scaleX(1)", offset: frac }, { transform: "scaleX(1)" }],
+          { duration: REPLAY_MS, iterations: Infinity },
+        ),
+        timing.animate(
+          [{ opacity: 0.22 }, { opacity: 0.22, offset: Math.min(0.99, frac) }, { opacity: 1 }],
+          { duration: REPLAY_MS, iterations: Infinity },
+        ),
+      );
     }
   }
+  if (motion) {
+    const start = document.timeline.currentTime;
+    for (const animation of replayAnimations) animation.startTime = start;
+  }
+  setReplayControl(motion);
   $("#axis").textContent =
     (linear ? "Linear scale. " : "Log scale to show small differences. ") +
     (all
       ? "All eight native configurations."
       : "Fastest per engine" + (other ? " plus your selection." : ".")) +
-    " Replay uses recorded times.";
+    " Replay uses recorded times and loops until paused.";
   const speed = ratio === 1 ? "Tied with " : ratio > 1 ? "Faster than " : "Slower than ";
   $("#headline").replaceChildren(
     el("strong", fmtRatio(ratio >= 1 ? ratio : 1 / ratio)),
@@ -436,12 +465,23 @@ function setup() {
   }
   for (const id of ["#export", "#play", "#inspect", "#share"]) $(id).disabled = false;
   $("#play").onclick = () => {
-    if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    if (reduceMotion.matches) {
       $("#notice").textContent = "Reduced motion enabled. Showing final times.";
       clearTimeout(noticeTimer);
       noticeTimer = setTimeout(() => ($("#notice").textContent = ""), 2600);
+      return;
     }
-    draw(true);
+    if (replayAnimations.length === 0) {
+      draw(true);
+      return;
+    }
+    if (replayActive) {
+      for (const animation of replayAnimations) animation.pause();
+      setReplayControl(false);
+    } else {
+      for (const animation of replayAnimations) animation.play();
+      setReplayControl(true);
+    }
   };
   $("#inspect").onclick = () => inspect(primary, q, data.samplesNS[primary][q]);
   $("#share").onclick = () => {
@@ -461,6 +501,7 @@ function setup() {
     "cd rul-sqlite\n",
     "cd rul-sqlite\ngit checkout --detach " + data.revision + "\n",
   );
+  reduceMotion.addEventListener("change", () => draw());
   render();
   enableLive();
 }
