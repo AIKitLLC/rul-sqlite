@@ -16,7 +16,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-RUL_REV="1ea5e16257e304383fa7b3463037b6bde48da723"
+RUL_REV="39bc11d810b2571eebbb9ecf8a80c6cbd6900691"
 
 # --- 1. vendor patched rul -------------------------------------------------
 if [ ! -f vendor/rul-patched/src/engine.rs ]; then
@@ -40,9 +40,9 @@ RUSTFLAGS="-C target-feature=+simd128" \
 WASM_BIN="target/wasm32-unknown-unknown/release/rul_sqlite_wasm.wasm"
 
 # --- 3. bindgen for the three targets --------------------------------------
-wasm-bindgen "$WASM_BIN" --out-dir pkg-node    --target nodejs
-wasm-bindgen "$WASM_BIN" --out-dir pkg-web     --target web
-wasm-bindgen "$WASM_BIN" --out-dir pkg-bundler --target bundler
+wasm-bindgen "$WASM_BIN" --out-dir pkg-node    --target nodejs  --remove-name-section
+wasm-bindgen "$WASM_BIN" --out-dir pkg-web     --target web     --remove-name-section
+wasm-bindgen "$WASM_BIN" --out-dir pkg-bundler --target bundler --remove-name-section
 
 echo "--- sizes (bundler build) ---"
 ls -l pkg-bundler/rul_sqlite_wasm_bg.wasm | awk '{print "raw:  " $5 " bytes"}'

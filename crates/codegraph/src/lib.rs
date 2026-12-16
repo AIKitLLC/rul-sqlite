@@ -71,6 +71,7 @@ pub mod ingest_go;
 pub mod ingest_jvm;
 pub mod ingest_php;
 pub mod ingest_py;
+mod ingest_rust;
 pub mod ingest_scip;
 pub mod ingest_ts;
 pub mod metrics;
@@ -515,96 +516,74 @@ fn collect_rs_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// First identifier after any of `keywords` at a word boundary on
-/// the line (e.g. `fn`, `struct`). Returns (name, byte index just
-/// past the keyword).
-fn ident_after(line: &str, keywords: &[&str]) -> Option<String> {
-    let words: Vec<&str> = line
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty())
-        .collect();
-    for (i, w) in words.iter().enumerate() {
-        if keywords.contains(w) {
-            return words.get(i + 1).map(|s| s.to_string());
-        }
-    }
-    None
+/// One call site extracted by an ingest frontend.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedCall {
+    pub(crate) name: String,
+    pub(crate) qualifier: Option<String>,
+    pub(crate) same_file_only: bool,
 }
 
-/// Identifiers used as calls on a line: `name(` or `.name(`,
-/// excluding Rust keywords / control flow.
-fn call_names(line: &str) -> Vec<String> {
-    const NOT_CALLS: &[&str] = &[
-        "if",
-        "while",
-        "for",
-        "match",
-        "return",
-        "sizeof",
-        "vec",
-        "assert",
-        "assert_eq",
-        "assert_ne",
-        "debug_assert",
-        "debug_assert_eq",
-        "println",
-        "eprintln",
-        "print",
-        "eprint",
-        "format",
-        "panic",
-        "write",
-        "writeln",
-        "some",
-        "none",
-        "ok",
-        "err",
-        "self",
-        "super",
-        "crate",
-        "loop",
-        "move",
-    ];
-    let bytes = line.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let word = &line[start..i];
-            let mut j = i;
-            while j < bytes.len() && bytes[j] == b' ' {
-                j += 1;
-            }
-            if j < bytes.len()
-                && bytes[j] == b'('
-                && !NOT_CALLS.contains(&word.to_lowercase().as_str())
-            {
-                out.push(word.to_string());
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
+/// Optional scoping and workspace-dependency metadata passed into
+/// [`assemble_graph_with_resolution`].
+pub(crate) struct ResolutionContext<'a> {
+    pub(crate) allowed_module_deps: Option<&'a BTreeMap<String, BTreeSet<String>>>,
+    pub(crate) crate_ident_to_module: Option<&'a BTreeMap<String, String>>,
 }
+
+/// Ubiquitous cross-language stdlib method/helper names that must never resolve
+/// across module boundaries via bare/unqualified call heuristics.
+const GENERIC_CROSS_MODULE_CALLS: &[&str] = &[
+    "len",
+    "is_empty",
+    "push",
+    "pop",
+    "new",
+    "get",
+    "set",
+    "open",
+    "close",
+    "read",
+    "write",
+    "append",
+    "extend",
+    "join",
+    "split",
+    "trim",
+    "format",
+    "expect",
+    "unwrap",
+    "clone",
+    "default",
+    "iter",
+    "next",
+    "find",
+    "map",
+    "filter",
+    "collect",
+    "insert",
+    "remove",
+    "contains",
+    "clear",
+    "as_str",
+    "to_string",
+    "toString",
+    "valueOf",
+    "equals",
+    "hashCode",
+    "print",
+    "println",
+    "log",
+    "value",
+    "key",
+    "keys",
+    "values",
+    "peek",
+    "from",
+    "into",
+];
 
 /// Ingest a directory tree of Rust sources into a [`CodeGraph`].
-///
-/// Extraction (v1, deliberately lightweight — line/token based,
-/// no AST): per file, a file node; `mod` declarations → module
-/// nodes; `fn` → function nodes; `struct`/`enum`/`union` → type
-/// nodes; `trait` → trait nodes; `impl Trait for Type` → an
-/// inherits edge Type→Trait; `use …::name;` → an imports edge
-/// from the file node to the node named `name` (when it resolves);
-/// call-shaped identifiers inside a function body → calls edges
-/// to the function node of that name (same-file candidate wins,
-/// else the lowest node id — recorded here so the rule is part of
-/// the contract). Doc comments (`///`) and the identifiers in a
-/// node's span feed its embedding.
 pub fn ingest_dir(root: &Path) -> std::io::Result<CodeGraph> {
     Ok(ingest_dir_with_policy(root, DecodePolicy::Strict)?.graph)
 }
@@ -639,6 +618,7 @@ impl IngestReport {
 /// Only decoding failures are recoverable. Filesystem errors always propagate.
 pub fn ingest_dir_with_policy(root: &Path, policy: DecodePolicy) -> std::io::Result<IngestReport> {
     let files = collect_rs_files(root)?;
+    let workspace_deps = ingest_rust::discover_cargo_workspace_deps(root);
     let mut skipped = Vec::new();
     let mut loaded: Vec<(String, String)> = Vec::with_capacity(files.len());
 
@@ -668,209 +648,73 @@ pub fn ingest_dir_with_policy(root: &Path, policy: DecodePolicy) -> std::io::Res
         loaded.push((rel, text));
     }
 
+    let deps_opt = if workspace_deps.allowed_deps.is_empty() {
+        None
+    } else {
+        Some(&workspace_deps)
+    };
     Ok(IngestReport {
         files_seen: files.len(),
         skipped,
-        graph: ingest_rust_files(&loaded),
+        graph: ingest_rust::ingest_rust_files_with_deps(&loaded, deps_opt),
     })
 }
 
 /// Pure in-memory, WASM-safe Rust ingest over `(relative_path, source_text)` pairs.
 pub fn ingest_rust_files(files: &[(String, String)]) -> CodeGraph {
-    let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
-    // pending edges in key space: (src key, kind, dst name-or-key)
-    let mut pending_calls: Vec<(NodeKey, String)> = Vec::new(); // (caller, callee name)
-    let mut pending_imports: Vec<(NodeKey, String)> = Vec::new(); // (file, imported name)
-    let mut pending_inherits: Vec<(NodeKey, NodeKey)> = Vec::new(); // (type, trait)
-
-    let ensure = |raw: &mut BTreeMap<NodeKey, RawNode>, key: NodeKey| {
-        raw.entry(key).or_insert_with(|| RawNode {
-            tokens: Vec::new(),
-            line: 0,
-        });
-    };
-
-    let mut ordered: Vec<(String, &str)> = files
-        .iter()
-        .map(|(p, text)| (p.replace('\\', "/"), text.as_str()))
-        .collect();
-    ordered.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (rel, text) in ordered {
-        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
-        ensure(&mut raw, file_key.clone());
-
-        // Context stack: (node key, brace depth at which its body closes)
-        let mut depth: i64 = 0;
-        let mut stack: Vec<(NodeKey, i64)> = Vec::new();
-        let mut pending_doc: Vec<String> = Vec::new();
-
-        for (line_idx, line) in text.lines().enumerate() {
-            let line_no = (line_idx + 1) as u32;
-            let trimmed = line.trim();
-            // doc comments feed the NEXT declared node (and the file)
-            if let Some(doc) = trimmed.strip_prefix("///") {
-                pending_doc.extend(tokenize(doc));
-                continue;
-            }
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            let opens = line.matches('{').count() as i64;
-            let closes = line.matches('}').count() as i64;
-
-            // --- declarations ---
-            let mut declared: Option<NodeKey> = None;
-            if let Some(name) = ident_after(trimmed, &["fn"]).filter(|_| {
-                trimmed.contains("fn ") || trimmed.starts_with("fn ") || trimmed.contains("\tfn ")
-            }) {
-                // guard: `fn` as a type (`Fn(` trait bounds etc.) — a
-                // declaration has the name followed by `(` or `<`
-                let after_ok = trimmed
-                    .split(&format!("fn {name}"))
-                    .nth(1)
-                    .map(|rest| rest.trim_start().starts_with(['(', '<']))
-                    .unwrap_or(false);
-                if after_ok
-                    && !name.is_empty()
-                    && name
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_lowercase() || c == '_')
-                {
-                    declared = Some((rel.clone(), NodeKind::Function, name));
-                }
-            }
-            if declared.is_none() {
-                if let Some(name) = ident_after(trimmed, &["struct", "enum", "union"]) {
-                    if trimmed.contains("struct ")
-                        || trimmed.contains("enum ")
-                        || trimmed.contains("union ")
-                    {
-                        declared = Some((rel.clone(), NodeKind::Type, name));
-                    }
-                }
-            }
-            if declared.is_none() {
-                if let Some(name) = ident_after(trimmed, &["trait"]) {
-                    if trimmed.contains("trait ") && !trimmed.contains("trait_bounds") {
-                        declared = Some((rel.clone(), NodeKind::Trait, name));
-                    }
-                }
-            }
-            if declared.is_none()
-                && (trimmed.starts_with("mod ")
-                    || trimmed.contains(" mod ")
-                    || trimmed.starts_with("pub mod"))
-            {
-                if let Some(name) = ident_after(trimmed, &["mod"]) {
-                    declared = Some((rel.clone(), NodeKind::Module, name));
-                }
-            }
-
-            // impl Trait for Type -> inherits edge (type -> trait)
-            if trimmed.starts_with("impl") || trimmed.contains(" impl ") {
-                let words: Vec<&str> = trimmed
-                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                    .filter(|w| !w.is_empty())
-                    .collect();
-                if let Some(for_pos) = words.iter().position(|&w| w == "for") {
-                    if for_pos >= 2 {
-                        if let Some(type_name) = words.get(for_pos + 1) {
-                            pending_inherits.push((
-                                (rel.clone(), NodeKind::Type, type_name.to_string()),
-                                (rel.clone(), NodeKind::Trait, words[for_pos - 1].to_string()),
-                            ));
-                        }
-                    }
-                }
-            }
-
-            // use a::b::name; -> imports edge from the file node
-            if trimmed.starts_with("use ") || trimmed.starts_with("pub use ") {
-                let path_part = trimmed
-                    .trim_start_matches("pub ")
-                    .trim_start_matches("use ")
-                    .trim_end_matches(';');
-                if let Some(last) = path_part.rsplit("::").next() {
-                    let name = last.trim_matches(|c| c == '{' || c == '}' || c == ' ' || c == '*');
-                    if !name.is_empty() && name != "self" {
-                        pending_imports.push((file_key.clone(), name.to_string()));
-                    }
-                }
-            }
-
-            if let Some(key) = declared.clone() {
-                ensure(&mut raw, key.clone());
-                if let Some(node) = raw.get_mut(&key) {
-                    if node.line == 0 {
-                        node.line = line_no;
-                    }
-                    node.tokens.append(&mut pending_doc);
-                    node.tokens.extend(tokenize(&key.2));
-                }
-                if opens > closes {
-                    stack.push((key, depth + opens - closes));
-                }
-            } else {
-                pending_doc.clear();
-            }
-
-            // --- calls inside the innermost function context ---
-            let current_fn = stack
-                .iter()
-                .rev()
-                .find(|(k, _)| k.1 == NodeKind::Function)
-                .map(|(k, _)| k.clone());
-            if let Some(caller) = current_fn.clone() {
-                for callee in call_names(trimmed) {
-                    pending_calls.push((caller.clone(), callee));
-                }
-                if let Some(node) = raw.get_mut(&caller) {
-                    node.tokens.extend(tokenize(trimmed));
-                }
-            } else if let Some((top, _)) = stack.last().cloned() {
-                if let Some(node) = raw.get_mut(&top) {
-                    node.tokens.extend(tokenize(trimmed));
-                }
-            }
-
-            depth += opens - closes;
-            while let Some((_, close_depth)) = stack.last() {
-                if depth < *close_depth {
-                    stack.pop();
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    // inherits: resolve to key triples for the shared assembly
-    // (only pairs whose nodes were actually declared).
-    let extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)> = pending_inherits
-        .into_iter()
-        .filter(|(ty, tr)| raw.contains_key(ty) && raw.contains_key(tr))
-        .map(|(ty, tr)| (ty, EdgeKind::Inherits, tr))
-        .collect();
-    assemble_graph(raw, pending_calls, pending_imports, extra_edges)
+    ingest_rust::ingest_rust_files_with_deps(files, None)
 }
 
-/// Shared graph assembly for all ingest frontends (Rust in this
-/// module, TypeScript in `ingest_ts`): assign ids in sorted key
-/// order, build the dictionaries, resolve the name-based pending
-/// edges, and materialise adjacency. Deterministic by
-/// construction — identical inputs give an identical graph,
-/// whichever frontend produced them.
-///
-/// `extra_edges` are key-resolved (src, kind, dst) triples
-/// (e.g. inherits); they are inserted only when both endpoint
-/// keys exist and differ.
+/// True when `path` is a standalone Rust leaf compilation target (`tests/`,
+/// `examples/`, `benches/`, `src/bin/`) that library code or sibling leaf
+/// targets cannot call into.
+fn is_rust_leaf_target(path: &str) -> bool {
+    if !path.ends_with(".rs") {
+        return false;
+    }
+    let segs: Vec<&str> = path.split('/').collect();
+    if segs
+        .iter()
+        .any(|&s| matches!(s, "tests" | "examples" | "benches"))
+    {
+        return true;
+    }
+    segs.windows(2).any(|w| w[0] == "src" && w[1] == "bin")
+}
+
+/// Shared graph assembly for all ingest frontends (Rust, TypeScript, Python,
+/// Go, JVM, C/C++, PHP, SCIP): assign ids in sorted key order, build the
+/// dictionaries, resolve the name-based pending edges, and materialise
+/// adjacency. Deterministic by construction — identical inputs give an
+/// identical graph, whichever frontend produced them.
 pub(crate) fn assemble_graph(
     raw: BTreeMap<NodeKey, RawNode>,
     pending_calls: Vec<(NodeKey, String)>,
     pending_imports: Vec<(NodeKey, String)>,
     extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)>,
+) -> CodeGraph {
+    let calls: Vec<(NodeKey, ResolvedCall)> = pending_calls
+        .into_iter()
+        .map(|(caller, name)| {
+            (
+                caller,
+                ResolvedCall {
+                    name,
+                    qualifier: None,
+                    same_file_only: false,
+                },
+            )
+        })
+        .collect();
+    assemble_graph_with_resolution(raw, calls, pending_imports, extra_edges, None)
+}
+
+pub(crate) fn assemble_graph_with_resolution(
+    raw: BTreeMap<NodeKey, RawNode>,
+    pending_calls: Vec<(NodeKey, ResolvedCall)>,
+    pending_imports: Vec<(NodeKey, String)>,
+    extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)>,
+    ctx: Option<&ResolutionContext<'_>>,
 ) -> CodeGraph {
     // --- assign ids in sorted key order; build dictionaries ---
     let keys: Vec<NodeKey> = raw.keys().cloned().collect();
@@ -910,11 +754,56 @@ pub(crate) fn assemble_graph(
             .expect("embedding rows are finite and dim-aligned");
     }
 
-    // name -> candidate node ids (sorted by construction)
-    let mut by_name: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    // Pre-index candidates ONCE (zero per-call heap allocations):
+    // - `by_name`: all node ids with that symbol name
+    // - `fns_by_name`: function node ids with that symbol name
+    // - `type_or_mod_files`: paths that declare a Type or Module with a given name
+    // - `node_modules`: cached `module_of_path` per node id
+    let mut by_name: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+    let mut fns_by_name: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+    let mut type_or_mod_files: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut node_modules: Vec<String> = Vec::with_capacity(keys.len());
     for (i, key) in keys.iter().enumerate() {
-        by_name.entry(key.2.clone()).or_default().push(i as u32);
+        let id = i as u32;
+        by_name.entry(key.2.as_str()).or_default().push(id);
+        match key.1 {
+            NodeKind::Function => {
+                fns_by_name.entry(key.2.as_str()).or_default().push(id);
+            }
+            NodeKind::Type | NodeKind::Module | NodeKind::Trait => {
+                type_or_mod_files
+                    .entry(key.2.as_str())
+                    .or_default()
+                    .insert(key.0.as_str());
+            }
+            NodeKind::File => {}
+        }
+        node_modules.push(module_of_path(&key.0));
     }
+
+    let is_target_callable = |src_path: &str, dst_path: &str| -> bool {
+        if src_path == dst_path {
+            return true;
+        }
+        // Rust leaf targets (`tests/`, `examples/`, `benches/`, `src/bin/`)
+        // are standalone compilation roots: library code and other leaf targets
+        // cannot call into them.
+        !is_rust_leaf_target(dst_path)
+    };
+
+    let is_module_allowed = |src_mod: &str, dst_mod: &str| -> bool {
+        if src_mod == dst_mod {
+            return true;
+        }
+        if let Some(allowed_map) = ctx.and_then(|c| c.allowed_module_deps) {
+            if let Some(allowed) = allowed_map.get(src_mod) {
+                if allowed_map.contains_key(dst_mod) {
+                    return allowed.contains(dst_mod);
+                }
+            }
+        }
+        true
+    };
 
     let mut edge_set: BTreeSet<Edge> = BTreeSet::new();
     // uses: file -> each node it declares
@@ -929,40 +818,203 @@ pub(crate) fn assemble_graph(
             }
         }
     }
-    // calls: resolve callee name; same-file candidate wins, else lowest id
-    for (caller, callee) in &pending_calls {
-        if let (Some(&src), Some(cands)) = (id_of.get(caller), by_name.get(callee)) {
-            let fns: Vec<u32> = cands
-                .iter()
-                .copied()
-                .filter(|&c| keys[c as usize].1 == NodeKind::Function)
-                .collect();
-            if let Some(&dst) = fns
-                .iter()
-                .find(|&&c| keys[c as usize].0 == caller.0)
-                .or_else(|| fns.first())
-            {
-                if dst != src {
-                    edge_set.insert(Edge {
-                        src,
-                        kind: edge_kind_id(EdgeKind::Calls),
-                        dst,
-                    });
+
+    // imports: resolve first so call resolution can use imported-file affinity.
+    let mut imported_files_by_src: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (file_key, name) in &pending_imports {
+        let Some(&src) = id_of.get(file_key) else {
+            continue;
+        };
+        let Some(cands) = by_name.get(name.as_str()) else {
+            continue;
+        };
+        let src_mod = node_modules[src as usize].as_str();
+        let src_path = file_key.0.as_str();
+
+        let dst_opt = cands
+            .iter()
+            .copied()
+            .find(|&c| {
+                c != src
+                    && keys[c as usize].0 != src_path
+                    && is_target_callable(src_path, &keys[c as usize].0)
+                    && node_modules[c as usize] == src_mod
+            })
+            .or_else(|| {
+                let mut legal = cands.iter().copied().filter(|&c| {
+                    c != src
+                        && keys[c as usize].0 != src_path
+                        && is_target_callable(src_path, &keys[c as usize].0)
+                        && is_module_allowed(src_mod, &node_modules[c as usize])
+                });
+                let first = legal.next()?;
+                if legal.next().is_none() {
+                    Some(first)
+                } else {
+                    None
                 }
+            });
+
+        if let Some(dst) = dst_opt {
+            if dst != src {
+                imported_files_by_src
+                    .entry(src_path)
+                    .or_default()
+                    .insert(keys[dst as usize].0.as_str());
+                edge_set.insert(Edge {
+                    src,
+                    kind: edge_kind_id(EdgeKind::Imports),
+                    dst,
+                });
             }
         }
     }
-    // imports: file -> node of that name (any kind; lowest id)
-    for (file_key, name) in &pending_imports {
-        if let (Some(&src), Some(cands)) = (id_of.get(file_key), by_name.get(name)) {
-            if let Some(&dst) = cands.first() {
-                if dst != src {
-                    edge_set.insert(Edge {
-                        src,
-                        kind: edge_kind_id(EdgeKind::Imports),
-                        dst,
-                    });
+
+    // calls: scope-aware, ambiguity-safe resolution honoring Cargo DAG & target boundaries.
+    for (caller, call) in &pending_calls {
+        let Some(&src) = id_of.get(caller) else {
+            continue;
+        };
+        let Some(fns) = fns_by_name.get(call.name.as_str()) else {
+            continue;
+        };
+        let src_mod = node_modules[src as usize].as_str();
+        let src_path = caller.0.as_str();
+        let imp_files = imported_files_by_src.get(src_path);
+
+        let is_legal = |c: u32| -> bool {
+            c != src
+                && is_target_callable(src_path, &keys[c as usize].0)
+                && is_module_allowed(src_mod, &node_modules[c as usize])
+        };
+
+        let dst_opt: Option<u32> = if call.same_file_only {
+            fns.iter()
+                .copied()
+                .find(|&c| c != src && keys[c as usize].0 == src_path)
+        } else if let Some(qual) = call.qualifier.as_deref() {
+            // Qualified call (`Prefix::func()`): resolve against matching crate/module/file/type.
+            let mapped_mod = ctx
+                .and_then(|c| c.crate_ident_to_module)
+                .and_then(|m| m.get(qual))
+                .map(String::as_str);
+            let qual_lower = qual.to_ascii_lowercase();
+            let qual_files = type_or_mod_files.get(qual);
+
+            let matches_qual = |c: u32| -> bool {
+                if !is_legal(c) {
+                    return false;
                 }
+                let p = keys[c as usize].0.as_str();
+                if let Some(tm) = mapped_mod {
+                    if node_modules[c as usize] == tm {
+                        return true;
+                    }
+                }
+                if node_modules[c as usize].eq_ignore_ascii_case(qual)
+                    || node_modules[c as usize]
+                        .replace('-', "_")
+                        .eq_ignore_ascii_case(qual)
+                {
+                    return true;
+                }
+                if let Some(files_set) = qual_files {
+                    if files_set.contains(p) {
+                        return true;
+                    }
+                }
+                let stem = p
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(p)
+                    .strip_suffix(".rs")
+                    .unwrap_or(p);
+                stem.eq_ignore_ascii_case(&qual_lower)
+            };
+
+            fns.iter()
+                .copied()
+                .find(|&c| keys[c as usize].0 == src_path && matches_qual(c))
+                .or_else(|| {
+                    let mut same_mod_iter = fns
+                        .iter()
+                        .copied()
+                        .filter(|&c| node_modules[c as usize] == src_mod && matches_qual(c));
+                    let first = same_mod_iter.next()?;
+                    if same_mod_iter.next().is_none() {
+                        Some(first)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    let mut cross_iter = fns.iter().copied().filter(|&c| matches_qual(c));
+                    let first = cross_iter.next()?;
+                    if cross_iter.next().is_none() {
+                        Some(first)
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            // Unqualified bare call or non-stdlib method call.
+            // 1. Same-file candidate wins.
+            if let Some(c) = fns
+                .iter()
+                .copied()
+                .find(|&c| c != src && keys[c as usize].0 == src_path)
+            {
+                Some(c)
+            } else if let Some(c) = imp_files.and_then(|files_set| {
+                // 2. Imported-file affinity: if this file explicitly imported a symbol/type
+                //    from a legal file that defines `call.name`, prefer it (handles e.g.
+                //    `use rulite_sql::SqlDb; db.execute(...)` without false sibling cycles).
+                let mut imp_iter = fns
+                    .iter()
+                    .copied()
+                    .filter(|&c| is_legal(c) && files_set.contains(keys[c as usize].0.as_str()));
+                let first = imp_iter.next()?;
+                if imp_iter.next().is_none() {
+                    Some(first)
+                } else {
+                    None
+                }
+            }) {
+                Some(c)
+            } else {
+                // 3. Unique same-module candidate.
+                let mut same_mod_iter = fns
+                    .iter()
+                    .copied()
+                    .filter(|&c| is_legal(c) && node_modules[c as usize] == src_mod);
+                let first_same = same_mod_iter.next();
+                let second_same = same_mod_iter.next();
+                if let (Some(c), None) = (first_same, second_same) {
+                    Some(c)
+                } else if first_same.is_some()
+                    || GENERIC_CROSS_MODULE_CALLS.contains(&call.name.as_str())
+                {
+                    None
+                } else {
+                    // 4. Globally unique legal cross-module candidate.
+                    let mut legal_iter = fns.iter().copied().filter(|&c| is_legal(c));
+                    let first_legal = legal_iter.next();
+                    let second_legal = legal_iter.next();
+                    match (first_legal, second_legal) {
+                        (Some(c), None) => Some(c),
+                        _ => None,
+                    }
+                }
+            }
+        };
+
+        if let Some(dst) = dst_opt {
+            if dst != src {
+                edge_set.insert(Edge {
+                    src,
+                    kind: edge_kind_id(EdgeKind::Calls),
+                    dst,
+                });
             }
         }
     }

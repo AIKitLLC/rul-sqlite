@@ -14,23 +14,34 @@ fn inspect(values: &[f64]) -> (ArenaZoneMap, Option<u64>) {
     use rul::engine::L1_TILE_LEN;
     let mut tile_bounds = Vec::with_capacity(values.len().div_ceil(L1_TILE_LEN));
     let mut eligible = true;
+    let mut any_nan = false;
     let mut max = 0u64;
     for tile in values.chunks(L1_TILE_LEN) {
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
         for &x in tile {
-            eligible &= x.trunc() == x;
-            if x < lo {
-                lo = x;
-            }
-            if x > hi {
-                hi = x;
+            if x.is_nan() {
+                any_nan = true;
+                eligible = false;
+            } else {
+                eligible &= x.trunc() == x;
+                if x < lo {
+                    lo = x;
+                }
+                if x > hi {
+                    hi = x;
+                }
             }
         }
         eligible &= lo >= 0. && hi <= LIMIT as f64;
         max = max.max(hi as u64);
         tile_bounds.push((lo, hi));
     }
-    (ArenaZoneMap { tile_bounds }, eligible.then_some(max))
+    let zm = if any_nan {
+        ArenaZoneMap::from_tile_bounds(tile_bounds)
+    } else {
+        ArenaZoneMap::from_tile_bounds_no_nan(tile_bounds)
+    };
+    (zm, eligible.then_some(max))
 }
 
 fn encoding(n: u64, max: u64, threshold: f64) -> Option<Encoding> {

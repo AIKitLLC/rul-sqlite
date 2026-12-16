@@ -199,9 +199,15 @@ pub fn detect_smells(arch: &Architecture, g: &CodeGraph) -> Vec<SmellInstance> {
     //    appearing in functions/types across >= 4 coupled components.
     const GENERIC_TOKENS: &[&str] = &[
         "new", "get", "set", "run", "build", "init", "from", "into", "test", "tests", "lib", "mod",
-        "main", "src", "core", "util", "utils", "helper", "error", "result", "config", "data",
-        "item", "node", "type", "name", "path", "read", "write", "load", "save", "len", "push",
-        "pop", "fmt", "str", "json", "parse", "check", "value", "index", "count",
+        "main", "src", "core", "util", "utils", "helper", "helpers", "error", "result", "config",
+        "data", "item", "node", "type", "name", "path", "read", "write", "load", "save", "len",
+        "push", "pop", "fmt", "str", "json", "parse", "check", "value", "values", "index", "count",
+        "empty", "match", "matches", "exact", "default", "clone", "slice", "bytes", "string",
+        "option", "assert", "expect", "unwrap", "inner", "other", "first", "second", "start",
+        "finish", "clear", "insert", "remove", "contains", "append", "extend", "split", "merge",
+        "apply", "handle", "state", "entry", "entries", "field", "fields", "input", "output",
+        "inputs", "outputs", "valid", "invalid", "bench", "fixture", "sample", "dummy", "basic",
+        "simple", "common", "shared",
     ];
     if k >= 4 {
         let mut token_comps: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
