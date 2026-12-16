@@ -175,6 +175,8 @@ jobs:
           echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
       - name: Build and package WASM
         run: bash wasm/build.sh
+      - name: Check workspace WASM crates (rulite-rul, rulite-codegraph)
+        run: cargo check --locked -p rulite-rul -p rulite-codegraph --target wasm32-unknown-unknown
       - run: node wasm/cache.test.mjs
       - name: Compare native 1, 8 and 16 workers with actual WebAssembly
         run: |
