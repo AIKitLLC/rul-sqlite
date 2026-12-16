@@ -57,6 +57,33 @@ impl PrunePred {
             PrunePred::Range(lo, hi) => max < lo || min >= hi,
         }
     }
+    /// True iff EVERY value in [min,max] matches — the full-tile dual
+    /// of `disjoint`. Together they decide a tile from metadata alone;
+    /// a tile that is neither disjoint nor covered is `Partial` and
+    /// must be scanned (NaN bounds land there too: every comparison
+    /// is false, so nothing is ever decided on a NaN tile).
+    fn covers(&self, min: f64, max: f64) -> bool {
+        match *self {
+            PrunePred::Eq(x) => min == x && max == x,
+            PrunePred::Lt(x) => max < x,
+            PrunePred::Le(x) => max <= x,
+            PrunePred::Gt(x) => min > x,
+            PrunePred::Ge(x) => min >= x,
+            PrunePred::Range(lo, hi) => min >= lo && max < hi,
+        }
+    }
+}
+
+/// What a zone map can prove about one tile under a predicate,
+/// without reading any column bytes (#48).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileDecision {
+    /// Every row in the tile matches (tile min/max both satisfy pred).
+    All,
+    /// No row in the tile matches (the pre-#48 skip rule).
+    None,
+    /// Metadata cannot decide this tile; it must be scanned.
+    Partial,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -107,6 +134,17 @@ impl ColumnZoneMap {
     }
     pub fn can_skip(&self, t: usize, pred: PrunePred) -> bool {
         pred.disjoint(self.mins[t], self.maxs[t])
+    }
+    /// The #48 three-way decision for tile `t`: `All`/`None` are
+    /// proven from (min, max) alone, `Partial` means "scan the tile".
+    pub fn tile_decision(&self, t: usize, pred: PrunePred) -> TileDecision {
+        if pred.disjoint(self.mins[t], self.maxs[t]) {
+            TileDecision::None
+        } else if pred.covers(self.mins[t], self.maxs[t]) {
+            TileDecision::All
+        } else {
+            TileDecision::Partial
+        }
     }
 }
 
@@ -159,6 +197,46 @@ pub fn filter_agg_pruned(
         }
     }
     (count, sum, st)
+}
+
+/// COUNT(filter_col pred) answered from zone-map metadata ALONE (#48):
+/// the COUNT histogram over tiles. Returns `Some((count, stats))` iff
+/// EVERY tile is decidable — `TileDecision::All` contributes its full
+/// tile length, `TileDecision::None` contributes 0 — in which case the
+/// stats prove the metadata path touched no data: `rows_scanned == 0`
+/// and `column_bytes_read == 0` (the same 0-bytes contract as
+/// `exists_via_bloom`'s negative path). If any tile is `Partial`, or
+/// `zm` was built over a different column length, returns `None` and
+/// the caller MUST fall back to the normal scan (`filter_agg_pruned`)
+/// — metadata never changes results, it only avoids work that is
+/// provably unnecessary. SUM is never answered here: a zone map
+/// carries no per-tile sums.
+pub fn count_via_zone_map(
+    filter_col: &[f64],
+    pred: PrunePred,
+    zm: &ColumnZoneMap,
+) -> Option<(i64, PruneStats)> {
+    if zm.n != filter_col.len() {
+        return None;
+    }
+    let mut st = PruneStats {
+        tiles_total: zm.tiles(),
+        ..Default::default()
+    };
+    let mut count = 0i64;
+    for t in 0..st.tiles_total {
+        match zm.tile_decision(t, pred) {
+            TileDecision::All => {
+                let (s, e) = zm.tile_range(t);
+                count += (e - s) as i64;
+            }
+            TileDecision::None => {
+                st.tiles_skipped += 1;
+            }
+            TileDecision::Partial => return None,
+        }
+    }
+    Some((count, st))
 }
 
 // ---------------------------------------------------------------------------
@@ -419,6 +497,163 @@ mod tests {
             st.tiles_skipped,
             st.tiles_total
         );
+    }
+
+    #[test]
+    fn zone_map_count_metadata_only_zero_bytes() {
+        // #48: fully decidable layouts are answered from (min,max)
+        // alone — count exact vs the full scan, and the stats prove
+        // the metadata path read 0 column bytes and scanned 0 rows.
+        let cases: Vec<(Vec<f64>, PrunePred, i64)> = vec![
+            (vec![5.0; 3000], PrunePred::Eq(5.0), 3000), // all-match tiles
+            (vec![5.0; 3000], PrunePred::Eq(7.0), 0),    // no-match tiles
+            (vec![5.0; 3000], PrunePred::Lt(5.0), 0),
+            (vec![5.0; 3000], PrunePred::Le(5.0), 3000),
+            (vec![42.0], PrunePred::Eq(42.0), 1), // single row total
+            (vec![], PrunePred::Eq(1.0), 0),      // empty column
+            // constant per tile, boundary jumps: tiles are 0,100,200
+            (
+                (0..2048).map(|i| (i / TILE) as f64 * 100.0).collect(),
+                PrunePred::Ge(100.0),
+                1024,
+            ),
+            (
+                (0..2048).map(|i| (i / TILE) as f64 * 100.0).collect(),
+                PrunePred::Range(100.0, 200.0),
+                1024,
+            ),
+            (
+                (0..2048).map(|i| (i / TILE) as f64 * 100.0).collect(),
+                PrunePred::Range(0.0, 0.0),
+                0,
+            ),
+        ];
+        for (col, pred, want) in &cases {
+            let zm = ColumnZoneMap::build(col);
+            let (count, st) = count_via_zone_map(col, *pred, &zm)
+                .unwrap_or_else(|| panic!("pred {pred:?} must be metadata-decidable"));
+            assert_eq!(count, *want, "pred {pred:?}");
+            assert_eq!(count, brute(col, *pred).0, "vs full scan, pred {pred:?}");
+            assert_eq!(st.column_bytes_read, 0, "metadata path read column bytes");
+            assert_eq!(st.rows_scanned, 0, "metadata path scanned rows");
+            assert_eq!(st.tiles_total, zm.tiles());
+        }
+    }
+
+    #[test]
+    fn zone_map_count_equals_full_scan_whenever_decidable() {
+        // #48 adversarial sweep (same layouts/preds as the scan gate):
+        // whenever the metadata path answers, its COUNT is exactly the
+        // full-scan COUNT; Partial tiles may only ever cause fallback.
+        let mut cases: Vec<Vec<f64>> = vec![
+            vec![5.0; 3000],
+            (0..1025).map(|i| i as f64).collect(),
+            (0..2048).map(|i| (i / TILE) as f64 * 100.0).collect(),
+            vec![42.0],
+            vec![],
+        ];
+        let ds = gen_dataset(5000);
+        cases.push(ds.amount.clone());
+        cases.push(ds.clustered().amount);
+        // tile-constant synthetic: every tile decidable for Ge cuts
+        let mut synth = vec![0.0f64; 5000];
+        for t in 0..synth.len().div_ceil(TILE) {
+            let (s, e) = (t * TILE, ((t + 1) * TILE).min(synth.len()));
+            for v in &mut synth[s..e] {
+                *v = (t * 7) as f64;
+            }
+        }
+        cases.push(synth);
+        let preds = [
+            PrunePred::Eq(5.0),
+            PrunePred::Eq(0.0),
+            PrunePred::Lt(5.0),
+            PrunePred::Le(5.0),
+            PrunePred::Gt(99.0),
+            PrunePred::Ge(100.0),
+            PrunePred::Ge(14.0),
+            PrunePred::Range(100.0, 200.0),
+            PrunePred::Range(0.0, 0.0),
+            PrunePred::Eq(10_000.0),
+        ];
+        let mut answered = 0usize;
+        for col in &cases {
+            let zm = ColumnZoneMap::build(col);
+            for p in preds {
+                if let Some((count, st)) = count_via_zone_map(col, p, &zm) {
+                    answered += 1;
+                    assert_eq!(count, brute(col, p).0, "metadata != scan pred={p:?}");
+                    assert_eq!(st.column_bytes_read, 0);
+                    assert_eq!(st.rows_scanned, 0);
+                }
+            }
+        }
+        // the sweep must actually exercise the metadata path, not
+        // vacuously fall back everywhere
+        assert!(answered > 20, "only {answered} metadata answers in sweep");
+    }
+
+    #[test]
+    fn zone_map_count_mixed_falls_back() {
+        // #48: any Partial tile -> None, so the caller falls back to
+        // the exact scan (whose result the fallback then returns).
+        let col: Vec<f64> = (0..2048).map(|i| i as f64).collect(); // tile 1 spans the cut
+        let zm = ColumnZoneMap::build(&col);
+        let pred = PrunePred::Ge(1500.0);
+        assert!(count_via_zone_map(&col, pred, &zm).is_none());
+        let (c, _, _) = filter_agg_pruned(&col, &col, pred, Some(&zm), true);
+        assert_eq!(c, brute(&col, pred).0);
+
+        // a zone map built over a different column must never answer
+        let other = ColumnZoneMap::build(&vec![1.0; 10]);
+        assert!(count_via_zone_map(&col, pred, &other).is_none());
+
+        // random data: tiles are ~always Partial for in-domain preds
+        let ds = gen_dataset(5000);
+        let zmr = ColumnZoneMap::build(&ds.amount);
+        assert!(count_via_zone_map(&ds.amount, PrunePred::Gt(5000.0), &zmr).is_none());
+    }
+
+    #[test]
+    fn tile_decision_agrees_with_tile_rows() {
+        // All => every row matches; None => no row matches. (Partial
+        // makes no row-level promise: [min,max] can straddle a Range
+        // window without any row inside it — fallback covers it.)
+        let mut cases: Vec<Vec<f64>> = vec![
+            vec![5.0; 3000],
+            (0..2048).map(|i| (i / TILE) as f64 * 100.0).collect(),
+            (0..3000).map(|i| i as f64).collect(),
+        ];
+        cases.push(gen_dataset(5000).amount);
+        let preds = [
+            PrunePred::Eq(5.0),
+            PrunePred::Lt(5.0),
+            PrunePred::Ge(100.0),
+            PrunePred::Range(100.0, 200.0),
+        ];
+        for col in &cases {
+            let zm = ColumnZoneMap::build(col);
+            for p in preds {
+                for t in 0..zm.tiles() {
+                    let (s, e) = zm.tile_range(t);
+                    match zm.tile_decision(t, p) {
+                        TileDecision::All => {
+                            assert!(
+                                col[s..e].iter().all(|&v| p.matches(v)),
+                                "tile {t} pred {p:?}"
+                            )
+                        }
+                        TileDecision::None => {
+                            assert!(
+                                !col[s..e].iter().any(|&v| p.matches(v)),
+                                "tile {t} pred {p:?}"
+                            )
+                        }
+                        TileDecision::Partial => {}
+                    }
+                }
+            }
+        }
     }
 
     #[test]
