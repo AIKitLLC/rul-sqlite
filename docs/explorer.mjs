@@ -185,13 +185,16 @@ function draw(animate = true) {
     const track = el("span", null, "track");
     const ball = el("span", null, "ball");
     ball.style.left = 100 * frac + "%";
-    const counter = el("span", "0", "lap");
+    const counter = el("span", "0", "lap-count");
     counter.title = "Completed laps";
     counter.setAttribute("aria-label", "0 completed laps");
-    ball.append(counter);
     track.append(ball);
+    const lap = el("span", null, "lap");
+    lap.append(counter, el("span", "laps", "lap-unit"));
+    const quote = el("span", null, "quote");
     const timing = el("span", time(value), "timing");
-    lane.append(badge(name), track, timing);
+    quote.append(timing, lap);
+    lane.append(badge(name), track, quote);
     lanes.append(lane);
     if (motion) {
       // Each data ball crosses the full track at the selected statistic's
@@ -216,7 +219,7 @@ function draw(animate = true) {
     (all
       ? "All eight native configurations."
       : "Fastest per engine" + (other ? " plus your selection." : ".")) +
-    " Each data ball laps the full track and back; the number above it counts " +
+    " Each data ball laps the full track and back; the number beside the speed counts " +
     "completed laps at the selected statistic's pace until paused.";
   const speed = ratio === 1 ? "Tied with " : ratio > 1 ? "Faster than " : "Slower than ";
   $("#headline").replaceChildren(
