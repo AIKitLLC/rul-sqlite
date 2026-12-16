@@ -36,6 +36,8 @@ const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const REPLAY_MS = 2200;
 let replayAnimations = [];
 let replayActive = false;
+let lapCounters = [];
+let lapFrame = 0;
 
 function el(tag, text, cls) {
   const x = document.createElement(tag);
@@ -118,7 +120,6 @@ function sync() {
     stat: kind.value,
     vs: rival.value,
     all: $("#all").checked ? "1" : "",
-    scale: $("#linear").checked ? "linear" : "",
   }))
     if (val) url.searchParams.set(key, val);
     else url.searchParams.delete(key);
@@ -135,6 +136,20 @@ function setReplayControl(active) {
   $("#play").title = active ? "Pause comparison animation" : "Play comparison animation";
 }
 
+function updateLapCounters() {
+  for (const { counter, animation, duration } of lapCounters) {
+    const completed = Math.floor((animation.currentTime ?? 0) / (2 * duration));
+    if (counter.textContent !== String(completed)) {
+      counter.textContent = completed;
+      counter.setAttribute(
+        "aria-label",
+        completed + (completed === 1 ? " completed lap" : " completed laps"),
+      );
+    }
+  }
+  lapFrame = requestAnimationFrame(updateLapCounters);
+}
+
 function draw(animate = true) {
   const position = qids.indexOf(q);
   const display = kind.selectedOptions[0].text;
@@ -147,66 +162,62 @@ function draw(animate = true) {
   const ratio = other ? metric(other) / metric(primary) : best.ratio;
   const selected = other || best.names.join(" / ");
   const sorted = native.slice().sort((a, b) => metric(a) - metric(b));
-  const all = $("#all").checked,
-    linear = $("#linear").checked;
+  const all = $("#all").checked;
   const list = sorted.filter(
     (n, i) => all || n === other || sorted.findIndex((x) => family(x) === family(n)) === i,
   );
   const min = metric(list[0]),
     max = metric(list.at(-1));
   const logScale = (n) => Math.log1p(n / min) / Math.log1p(max / min);
-  const scale = (n) => (linear ? n / max : logScale(n));
   const lanes = $("#lanes");
+  cancelAnimationFrame(lapFrame);
+  lapCounters = [];
   for (const animation of replayAnimations) animation.cancel();
   replayAnimations = [];
   lanes.replaceChildren();
   const motion = animate && !reduceMotion.matches;
   for (const name of list) {
     const value = metric(name),
-      frac = scale(value),
-      pace = logScale(value);
+      frac = logScale(value);
     const lane = button(null, () => inspect(name, q, data.samplesNS[name][q]), "lane");
     lane.dataset.engine = family(name);
     lane.title = "Inspect " + name + " · " + q;
     const track = el("span", null, "track");
-    const bar = el("span", null, "bar");
-    bar.style.width = 100 * frac + "%";
     const ball = el("span", null, "ball");
     ball.style.left = 100 * frac + "%";
-    ball.setAttribute("aria-hidden", "true");
-    track.append(bar, ball);
+    const counter = el("span", "0", "lap");
+    counter.title = "Completed laps";
+    counter.setAttribute("aria-label", "0 completed laps");
+    ball.append(counter);
+    track.append(ball);
     const timing = el("span", time(value), "timing");
     lane.append(badge(name), track, timing);
     lanes.append(lane);
     if (motion) {
       // Each data ball crosses the full track at the selected statistic's
       // pace (shorter time = faster), hits the right edge, then bounces back.
-      const duration = REPLAY_MS * pace;
-      replayAnimations.push(
-        bar.animate([{ transform: "scaleX(0)" }, { transform: "scaleX(1)" }], {
-          duration,
-          iterations: Infinity,
-          direction: "alternate",
-        }),
-        ball.animate([{ left: "0%" }, { left: "100%" }], {
-          duration,
-          iterations: Infinity,
-          direction: "alternate",
-        }),
-      );
+      const duration = REPLAY_MS * frac;
+      const animation = ball.animate([{ left: "0%" }, { left: "100%" }], {
+        duration,
+        iterations: Infinity,
+        direction: "alternate",
+      });
+      replayAnimations.push(animation);
+      lapCounters.push({ counter, animation, duration });
     }
   }
   if (motion) {
     const start = document.timeline.currentTime;
     for (const animation of replayAnimations) animation.startTime = start;
+    lapFrame = requestAnimationFrame(updateLapCounters);
   }
   setReplayControl(motion);
   $("#axis").textContent =
-    (linear ? "Linear scale. " : "Log scale to show small differences. ") +
     (all
       ? "All eight native configurations."
       : "Fastest per engine" + (other ? " plus your selection." : ".")) +
-    " Data balls cross the track and bounce back at the selected statistic's pace until paused.";
+    " Each data ball laps the full track and back; the number above it counts " +
+    "completed laps at the selected statistic's pace until paused.";
   const speed = ratio === 1 ? "Tied with " : ratio > 1 ? "Faster than " : "Slower than ";
   $("#headline").replaceChildren(
     el("strong", fmtRatio(ratio >= 1 ? ratio : 1 / ratio)),
@@ -462,9 +473,8 @@ function setup() {
   native.slice(1).forEach((n) => rival.add(new Option(n, n)));
   if (native.slice(1).includes(params.get("vs"))) rival.value = params.get("vs");
   if ([...kind.options].some((o) => o.value === params.get("stat"))) kind.value = params.get("stat");
-  $("#linear").checked = params.get("scale") === "linear";
   $("#all").checked = params.get("all") === "1";
-  for (const control of [kind, rival, $("#linear"), $("#all")]) {
+  for (const control of [kind, rival, $("#all")]) {
     control.disabled = false;
     control.onchange = () => {
       sync();
@@ -537,7 +547,7 @@ navigate();
 document
   .querySelectorAll("[data-copy]")
   .forEach((b) => (b.onclick = () => copy($("#" + b.dataset.copy).textContent)));
-for (const id of ["#share", "#stat", "#linear", "#all"]) $(id).disabled = true;
+for (const id of ["#share", "#stat", "#all"]) $(id).disabled = true;
 try {
   const response = await fetch("./benchmark.json", { cache: "no-cache" });
   if (!response.ok) throw Error("Missing measurement file");

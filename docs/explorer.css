@@ -401,15 +401,6 @@ section {
   position: absolute;
   width: 100%;
 }
-.track .bar {
-  display: block;
-  position: relative;
-  background: var(--color);
-  height: 11px;
-  border-radius: 2px 5px 5px 2px;
-  transform-origin: left center;
-  min-width: 1px;
-}
 .track .ball {
   position: absolute;
   top: 50%;
@@ -422,6 +413,22 @@ section {
   transform: translate(-50%, -50%);
   pointer-events: none;
   z-index: 1;
+}
+.track .lap {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 4px);
+  transform: translateX(-50%);
+  padding: 0 5px;
+  border-radius: 99px;
+  background: #0b2625;
+  box-shadow: 0 0 0 1px #ffffff26;
+  color: var(--color);
+  font: 600 10px/1.5 var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 2;
 }
 .plotfoot,
 .race small,
