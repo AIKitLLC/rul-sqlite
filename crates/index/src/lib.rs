@@ -34,8 +34,9 @@ pub mod vector;
 pub use vector::{nearest_k, Metric as VectorMetric, NearestK, Neighbor};
 pub mod pruning;
 pub use pruning::{
-    exists_via_bloom, filter_agg_pruned, ColumnPruning, ColumnZoneMap, ExistenceResult, PrunePred,
-    PruneStats, SparsePkIndex, TablePruning, TableZoneMaps, TileBloom, BLOOM_BITS, BLOOM_K, TILE,
+    count_via_zone_map, exists_via_bloom, filter_agg_pruned, ColumnPruning, ColumnZoneMap,
+    ExistenceResult, PrunePred, PruneStats, SparsePkIndex, TablePruning, TableZoneMaps, TileBloom,
+    TileDecision, BLOOM_BITS, BLOOM_K, TILE,
 };
 
 use std::time::Duration;

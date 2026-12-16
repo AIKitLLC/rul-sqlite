@@ -26,8 +26,9 @@ pub use rulite_frames::{Agg, Frame, Pred, Query, COL_CITY, COL_STATUS};
 pub use rulite_index::PkIndex;
 pub use rulite_index::{build_code_index, build_pk_index, CodeIndex};
 pub use rulite_index::{
-    exists_via_bloom, filter_agg_pruned, ColumnPruning, ColumnZoneMap, ExistenceResult, PrunePred,
-    PruneStats, SparsePkIndex, TablePruning, TableZoneMaps, TileBloom,
+    count_via_zone_map, exists_via_bloom, filter_agg_pruned, ColumnPruning, ColumnZoneMap,
+    ExistenceResult, PrunePred, PruneStats, SparsePkIndex, TablePruning, TableZoneMaps, TileBloom,
+    TileDecision,
 };
 pub use rulite_index::{
     nearest_k, HnswIndex, HnswParams, IvfIndex, IvfParams, NearestK, Neighbor, VectorMetric,
