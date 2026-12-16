@@ -59,7 +59,7 @@ def check(browser, base, root):
         page.wait_for_selector("#study-results tbody tr")
     assert (
         page.evaluate(
-            "document.getAnimations().filter(a => a.effect?.target?.matches?.('.bar, .ball')).length"
+            "document.getAnimations().filter(a => a.effect?.target?.matches?.('.ball')).length"
         )
         == 0
     )
@@ -67,7 +67,7 @@ def check(browser, base, root):
     page.close()
 
     # Reduced motion keeps the static table. A normal load starts a bouncing
-    # data ball whose one-way time is set by the selected statistic.
+    # data ball with a lap counter whose pace is set by the selected statistic.
     motion = browser.new_page(viewport={"width": 1280, "height": 900}, reduced_motion="no-preference")
     motion.on("pageerror", lambda exc: errors.append(str(exc)))
     motion.goto(base + "?q=Q5&stat=median#benchmarks")
@@ -76,31 +76,33 @@ def check(browser, base, root):
     assert motion.locator("#stat").input_value() == "median"
     assert "Pause comparison" in motion.inner_text("#play")
     assert motion.locator("#lanes .ball").count() == 4
+    assert motion.locator("#lanes .bar").count() == 0
+    assert motion.locator("#lanes .lap").count() == 4
+    assert motion.locator("#linear").count() == 0
 
-    def bounce_animations():
+    def ball_animations():
         return motion.evaluate("""() => document.getAnimations()
-          .filter(a => a.effect?.target?.matches?.('.bar, .ball'))
-          .map(a => ({kind: a.effect.target.classList.contains('ball') ? 'ball' : 'bar',
-                      state: a.playState,
+          .filter(a => a.effect?.target?.matches?.('.ball'))
+          .map(a => ({state: a.playState,
                       iterations: String(a.effect.getComputedTiming().iterations),
                       direction: a.effect.getTiming().direction,
                       duration: a.effect.getTiming().duration}))""")
 
-    replay = bounce_animations()
-    assert len(replay) == 8, replay
+    replay = ball_animations()
+    assert len(replay) == 4, replay
     assert all(
         a["state"] == "running"
         and a["iterations"] == "Infinity"
         and a["direction"] == "alternate"
         for a in replay
     ), replay
-    median_durations = sorted({round(a["duration"], 3) for a in replay if a["kind"] == "bar"})
+    median_durations = sorted({round(a["duration"], 3) for a in replay})
     assert len(median_durations) == 4 and median_durations[0] < median_durations[-1], median_durations
     ball_frames = motion.evaluate("""() => document.querySelector('#lanes .ball').getAnimations()[0]
       .effect.getKeyframes().map(k => k.left)""")
     assert ball_frames == ["0%", "100%"], ball_frames
-    # An alternate iteration runs the bar (and its ball) back from the end.
-    bounced = motion.evaluate("""() => [...document.querySelectorAll('#lanes .bar')].map(b => {
+    # An alternate iteration runs the ball back from the end to the start.
+    bounced = motion.evaluate("""() => [...document.querySelectorAll('#lanes .ball')].map(b => {
       const a = b.getAnimations()[0], now = a.currentTime;
       a.currentTime = a.effect.getTiming().duration * 1.5;
       const progress = a.effect.getComputedTiming().progress;
@@ -108,28 +110,41 @@ def check(browser, base, root):
       return progress;
     })""")
     assert all(0.49 <= p <= 0.51 for p in bounced), bounced
+    # The lap counter above the fastest ball reaches 1 after its round trip.
+    motion.wait_for_function("""() => {
+      const laps = [...document.querySelectorAll('#lanes .lap')].map(n => Number(n.textContent));
+      return laps[0] > 0;
+    }""", timeout=3000)
+    laps = motion.evaluate("""() => [...document.querySelectorAll('#lanes .lap')].map(n => n.textContent)""")
+    assert int(laps[0]) > 0, laps
     motion.select_option("#stat", "mean")
     motion.wait_for_selector("#plot-title:has-text('Mean query time')")
-    replay = bounce_animations()
-    assert len(replay) == 8 and all(
+    replay = ball_animations()
+    assert len(replay) == 4 and all(
         a["state"] == "running"
         and a["iterations"] == "Infinity"
         and a["direction"] == "alternate"
         for a in replay
     ), replay
-    mean_durations = sorted({round(a["duration"], 3) for a in replay if a["kind"] == "bar"})
+    mean_durations = sorted({round(a["duration"], 3) for a in replay})
     assert mean_durations != median_durations, (median_durations, mean_durations)
+    motion.wait_for_function("""() => {
+      const laps = [...document.querySelectorAll('#lanes .lap')].map(n => Number(n.textContent));
+      return laps[0] > 0;
+    }""", timeout=3000)
     motion.click("#play")
     assert motion.locator("#play").get_attribute("aria-label") == "Play comparison animation"
     assert motion.evaluate("""() => [...document.getAnimations()]
-      .filter(a => a.effect?.target?.matches?.('.bar, .ball')).every(a => a.playState === 'paused')""")
+      .filter(a => a.effect?.target?.matches?.('.ball')).every(a => a.playState === 'paused')""")
+    paused_laps = motion.evaluate("""() => [...document.querySelectorAll('#lanes .lap')].map(n => n.textContent)""")
+    motion.wait_for_timeout(300)
+    assert motion.evaluate("""() => [...document.querySelectorAll('#lanes .lap')].map(n => n.textContent)""") == paused_laps
     motion.click("#play")
     assert motion.locator("#play").get_attribute("aria-label") == "Pause comparison animation"
     assert motion.evaluate("""() => [...document.getAnimations()]
-      .filter(a => a.effect?.target?.matches?.('.bar, .ball')).every(a => a.playState === 'running')""")
+      .filter(a => a.effect?.target?.matches?.('.ball')).every(a => a.playState === 'running')""")
     motion.close()
     assert not errors, errors
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
