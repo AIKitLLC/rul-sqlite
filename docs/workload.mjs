@@ -22,7 +22,7 @@ export function genColumns(n) {
 
 // Each call measures the actual WASM API, including its JS bindings.
 // The browser may round very short calls to zero. Never invent a duration.
-export function runWasm(Engine, nowNS, browserReference = null) {
+export function runWasm(Engine, nowNS, browserReference = null, onQuery = () => {}) {
   const data = genColumns(1_000_000);
   const db = new Engine();
   try {
@@ -37,6 +37,7 @@ export function runWasm(Engine, nowNS, browserReference = null) {
       () => db.group_by("events", 1, 2),
     ];
     return queries.map((fn, q) => {
+      onQuery(q);
       if (browserReference && (q === 2 || q === 3)) {
         const {keys, expected} = browserReference;
         const point = q === 3;

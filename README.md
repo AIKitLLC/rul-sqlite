@@ -49,12 +49,17 @@ Controlled A/B benchmarking on `AIKitLLC/lumilink-be` (387-file `organization` m
 ## Reproducible benchmarks
 
 [Compare native engines](https://aikitllc.github.io/rul-sqlite/#benchmarks) ·
+[Memory and CPU](https://aikitllc.github.io/rul-sqlite/#resources) ·
+[Workloads](https://aikitllc.github.io/rul-sqlite/#studies) ·
+[Q1–Q26 and data files](https://aikitllc.github.io/rul-sqlite/#index) ·
 [Run real WebAssembly in your browser](https://aikitllc.github.io/rul-sqlite/#wasm-live) ·
 [Inspect raw samples, versions and expected outputs](docs/benchmark.json)
 
 The table reads measured samples from a single run on one machine. Inputs and query keys
 are deterministic. Each of the 15 timed calls per query must match the integer reference.
-The page reports medians after three warmups. Native Rust, SQLite, DuckDB and Polars
+Select a cell to inspect the SQL, reference answer and 15 samples after three warmups.
+Use the statistic selector to switch from the median to the mean, p95 or an extreme.
+Play the comparison to replay recorded timings or export the full CSV. Native Rust, SQLite, DuckDB and Polars
 use different interfaces. Node.js WASM and live browser WASM are shown separately.
 See the [reproduction instructions](scripts/bench_compare/README.md).
 The [paired Q2 benchmark](docs/q2.md) rotates the original and single-pass

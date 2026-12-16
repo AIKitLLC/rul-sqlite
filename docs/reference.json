@@ -1,0 +1,92 @@
+{
+  "revision": "d1c25413a7b275adda3ab4aeaa0534a929a05abd",
+  "checks": {
+    "Q1": [
+      "count=1000000 sum=5005159729"
+    ],
+    "Q2": [
+      "count=10118 sum=100677934 (selectivity 1.01%)"
+    ],
+    "Q3": [
+      "count=1000 sum=4972290"
+    ],
+    "Q4": [
+      "amount=6109"
+    ],
+    "Q5": [
+      "16 groups, counts and sums exact"
+    ],
+    "Q6": [
+      "min=1 max=10000 filtered min=9901 max=10000 (empty selection → NULL semantics exact)"
+    ],
+    "Q7": [
+      "avg=5005.159729 filtered avg=9950.378928642023"
+    ],
+    "Q8": [
+      "count-distinct category=16 amount=10000"
+    ],
+    "Q9": [
+      "multi-pred AND count=3187 sum=Some(23995746.0) min=Some(5001.0) max=Some(9997.0) avg=Some(7529.258236586131) (rul + glue)"
+    ],
+    "Q10": [
+      "multi-column group-by: 159691 (category,amount) groups, 176 (category,bucket) groups"
+    ],
+    "Q11": [
+      "text equality agg (rul + glue) city=\"City116\", unicode, empty-string, status, missing-value cases exact"
+    ],
+    "Q12": [
+      "text IN agg count=10382 sum=52162828 (incl. missing-value and empty-IN cases)"
+    ],
+    "Q13": [
+      "group-by city: 200 groups, string keys exact",
+      "group-by status: 12 groups, string keys exact"
+    ],
+    "Q14": [
+      "text point lookup (first row 1, 179 rows for key) + code range [0,10) count=5208"
+    ],
+    "Q15": [
+      "join events⋈dim count=1000000 sum(amount)=5005159729 sum(bonus)=84966930 (build=dim, probe=events)"
+    ],
+    "Q16": [
+      "fan-out join events⋈facts count=16762000 (×16.8 fan-out) sum(amount)=83900323510 sum(score)=41539129000"
+    ],
+    "Q17": [
+      "group-by category (events side, dim join): 16 groups exact",
+      "group-by tier (dim side, dim join): 4 groups exact",
+      "group-by region (fact side, fan-out join): 8 groups exact"
+    ],
+    "Q18": [
+      "store round-trip 1000000 rows bit-exact, count=1000000 sum=5005159729, 16 groups exact vs SQLite (epoch 2)"
+    ],
+    "Q19": [
+      "update category=3 set amount=777: count=1000000 sum=4738993636 exact vs SQLite",
+      "delete amount<100: count=990693 sum=4738529865 exact vs SQLite",
+      "append 1000 rows: count=991693 sum=4739029865 exact vs SQLite"
+    ],
+    "Q20": [
+      "pinned epoch 6 stable while multi-table commit published epoch 7"
+    ],
+    "Q21": [
+      "(clustered-by-category) category=7 count=62578 sum=313956532 exact; tiles skipped 915/977",
+      "(random layout) category=7 count=62578 sum=313956532 exact; tiles skipped 0/977",
+      "id-range [100000,200000) via zone map on column 0 of 3-column TablePruning: count=100000 sum=501103194"
+    ],
+    "Q22": [
+      "sparse PK index: bounds == binary-search bounds on 6 ranges; slice count=1000 sum=4972290 exact vs SQLite (tiles for range: (488, 490))"
+    ],
+    "Q23": [
+      "bloom existence at 1000000 rows: 2000/2000 missing keys answered with 0 column bytes read (100.00%), false-positive tiles total=0"
+    ],
+    "Q24": [
+      "approx-count-distinct within 2% of SQLite exact on amount+category at 1000000 rows (HLL state 16384 B)"
+    ],
+    "Q25": [
+      "approx-quantile p50/p90/p99 rank error <=1% at 1000000 rows, single-pass and merged (sketch state 9696 B, 605 centroids)"
+    ],
+    "Q26": [
+      "exact NearestK == reference brute force at 100k x 128 (L2Squared + Cosine, k=1/10/100)",
+      "duplicate vectors + query == stored vector: ties by row id (0,1,3)",
+      "filtered NearestK (category==7 selection, 6250 rows) == reference over the subset"
+    ]
+  }
+}

@@ -3,107 +3,108 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>rul-sqlite — frame-first columnar engine on rul (WASM demo + benchmarks)</title>
-<style>
-  :root{
-    --bg:#0b0e13; --panel:#12161f; --panel2:#171c28; --line:#232b3a;
-    --txt:#dbe2ee; --mut:#8b96a9; --acc:#5ec8f2; --acc2:#c792ea;
-    --ok:#3fb96f; --bad:#e5534b; --warn:#e0a83e;
-  }
-  *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--txt);
-    font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-    line-height:1.55;font-size:15px}
-  a{color:var(--acc);text-decoration:none} a:hover{text-decoration:underline}
-  .wrap{max-width:1080px;margin:0 auto;padding:0 20px 64px}
-  header{padding:56px 0 8px}
-  h1{font-size:42px;margin:0 0 6px;letter-spacing:-.5px}
-  h1 .thin{color:var(--acc)}
-  .tag{color:var(--mut);font-size:17px;max-width:760px}
-  h2{font-size:24px;margin:44px 0 6px;padding-top:22px;border-top:1px solid var(--line)}
-  h3{font-size:17px;margin:22px 0 6px}
-  p{max-width:820px}
-  .claim{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--acc);
-    padding:14px 18px;border-radius:8px;margin:22px 0;font-size:16px}
-  .claim small{display:block;color:var(--mut);margin-top:8px;font-size:13px}
-  .links a{display:inline-block;margin:4px 10px 4px 0;padding:7px 13px;border:1px solid var(--line);
-    border-radius:999px;background:var(--panel);font-size:14px}
-  table{border-collapse:collapse;width:100%;margin:12px 0;font-size:14px}
-  th,td{border:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top}
-  th{background:var(--panel2);font-weight:600}
-  td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
-  .cap{color:var(--mut);font-size:13px;margin:6px 0 16px;max-width:900px}
-  .caveat{background:#1d1810;border:1px solid #3a2f1a;border-left:3px solid var(--warn);
-    padding:10px 16px;border-radius:8px;margin:14px 0;font-size:14px;max-width:920px}
-  .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px;margin:16px 0}
-  button{background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:8px;
-    padding:8px 14px;font-size:14px;cursor:pointer;margin:3px 4px 3px 0}
-  button:hover{border-color:var(--acc)} button:disabled{opacity:.45;cursor:default}
-  button.primary{background:#123a4d;border-color:#1f5b78}
-  select,input[type=number]{background:var(--panel2);color:var(--txt);border:1px solid var(--line);
-    border-radius:8px;padding:8px 10px;font-size:14px}
-  .status{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;background:#0a0d12;
-    border:1px solid var(--line);border-radius:8px;padding:10px 14px;white-space:pre-wrap;
-    word-break:break-word;min-height:44px;margin:10px 0}
-  .qgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
-  .qcard{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:14px}
-  .qcard h4{margin:0 0 4px;font-size:15px}
-  .qcard .res{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;white-space:pre-wrap;word-break:break-word}
-  .ms{color:var(--acc);font-weight:600}
-  .pass{color:var(--ok);font-weight:700}.fail{color:var(--bad);font-weight:700}
-  .bar-row{display:flex;align-items:center;gap:8px;font-size:12px;margin:2px 0}
-  .bar-row .lab{width:86px;color:var(--mut);font-variant-numeric:tabular-nums}
-  .bar{height:12px;background:linear-gradient(90deg,var(--acc),var(--acc2));border-radius:3px;min-width:2px}
-  .bar-row .val{font-variant-numeric:tabular-nums}
-  .mods{display:flex;flex-wrap:wrap;gap:10px;align-items:stretch;margin:14px 0}
-  .mod{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;width:228px}
-  .mod b{font-size:14px}.mod .loc{color:var(--acc);font-size:12px}
-  .mod p{font-size:12.5px;color:var(--mut);margin:4px 0 0}
-  .arrow{align-self:center;color:var(--mut);font-size:18px}
-  .foot{color:var(--mut);font-size:13px;margin-top:48px;border-top:1px solid var(--line);padding-top:16px}
-  code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em;background:#0a0d12;padding:1px 5px;border-radius:4px}
-  .kpis{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0}
-  .kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 16px}
-  .kpi b{font-size:20px;display:block}.kpi span{color:var(--mut);font-size:12.5px}
-  .scroll{overflow-x:auto}.scroll td,.scroll th{white-space:nowrap}
-  #wasm-version{overflow-wrap:anywhere}
-</style>
+<meta name="description" content="Explore measured query times and memory use for rul-sqlite, SQLite, DuckDB and Polars. Run real WebAssembly in your browser.">
+<title>rul-sqlite · Benchmark explorer</title>
+<link rel="icon" href="./mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./explorer.css">
 </head>
 <body>
-<div class="wrap">
-
-<header>
-  <h1>rul&#8209;sqlite <span class="thin">/ frame&#8209;first analytics for agents</span></h1>
-  <p class="tag">A minimal columnar query engine built on the real
-  <a href="https://github.com/AIKitLLC/rul">rul</a> binary language: typed 16-byte query
-  <b>frames</b> are translated into verified rul programs and executed by rul's Tier-2 fused
-  SIMD engine over structure-of-arrays <code>f64</code> columns — no SQL parsing, no query
-  planner, no per-query front door. A SQL subset frontend (L3, shipped) compiles down to
-  the same frames — frames stay the canonical interface.</p>
-
-  <div class="claim">
-    <b>One million rows. Five queries. Check the results yourself.</b>
-    <small><a href="#benchmarks">Compare native engines</a> or
-    <a href="#wasm-live">run WebAssembly on this device</a>. The input and query keys
-    are deterministic. Timings depend on the machine and load.</small>
+<a class="skip" href="#benchmarks">Skip to benchmarks</a>
+<header><div class="wrap mast">
+  <a class="brand" href="#top"><img src="./mark.svg" alt="" width="30" height="30">rul-sqlite</a>
+  <nav aria-label="Page sections">
+    <a href="#benchmarks">Compare</a><a href="#resources">Resources</a>
+    <a href="#wasm-live">WASM lab</a><a href="#index">Data index</a><a href="#developers">Dev guide</a>
+  </nav>
+  <a class="repo" href="https://github.com/AIKitLLC/rul-sqlite">GitHub <span aria-hidden="true">↗</span></a>
+</div></header>
+<main class="wrap" id="top">
+<div class="intro">
+  <div><h1>Benchmark explorer</h1><p>Compare <a href="#developers">rul-sqlite</a>, a columnar engine built on Rul, with SQLite, DuckDB and Polars.</p></div>
+  <div class="actions"><button id="export" disabled><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>Export CSV</button>
+  <a id="quick-run" class="button primary" href="#wasm-live"><svg viewBox="0 0 24 24"><path d="m7 4 12 8-12 8z"/></svg>Run in browser</a></div>
+</div>
+<noscript>Enable JavaScript to run queries or <a href="./benchmark.json">open the recorded measurements</a>.</noscript>
+<section id="benchmarks" aria-label="Native performance">
+<div class="race">
+  <div class="racehead"><div class="eyebrow"><span class="signal"></span>Native benchmark</div>
+  <span id="snapshot" role="status">Loading recorded samples…</span></div>
+  <div id="query-tabs" role="group" aria-label="Select query"></div>
+  <div class="racebody">
+    <div class="plot">
+      <div class="plothead"><h2 id="plot-title">Query time</h2>
+      <button id="play" disabled><svg viewBox="0 0 24 24"><path d="m7 4 12 8-12 8z"/></svg><span>Play<span class="wide"> comparison</span></span></button></div>
+      <div id="lanes"></div>
+      <div class="plotfoot"><span>Shorter is faster</span>
+      <label><input id="linear" type="checkbox"> Linear scale</label>
+      <label><input id="all" type="checkbox"> All configs</label></div>
+      <small id="axis"></small>
+    </div>
+    <aside><label for="rival">Compare against</label>
+      <select id="rival" disabled><option>Best competitor</option></select>
+      <div id="headline" aria-live="polite"></div>
+      <div id="spread"></div>
+      <button id="inspect" disabled>Samples &amp; SQL <span aria-hidden="true">↗</span></button>
+    </aside>
   </div>
+</div>
+<p class="caption" id="scope"></p>
+<div class="row"><div><h2>Native results</h2><p>Select a time to inspect all 15 samples. Sort by any query.</p></div>
+<div class="actions"><label>Statistic <select id="stat"><option value="median">Median</option><option value="mean">Mean</option><option value="p95">P95</option><option value="min">Minimum</option><option value="max">Maximum</option></select></label>
+<button id="share">Copy link</button></div></div>
+<div id="native-table" class="scroll" role="region" aria-label="Native time comparison" tabindex="0"></div>
+<p class="caption">The fastest time in each column is highlighted. Vs best divides the fastest competitor’s time by the rul-sqlite time. Above 1× favors rul-sqlite. P95 is the largest of 15 samples by nearest rank.</p>
+<details><summary>Machine, versions &amp; measurement method</summary>
+<p id="measured" class="status"></p>
+<p>Each configuration ran three warmups and 15 measured calls per query on the same one million SplitMix64 events. Results must match the integer reference including every group.</p>
+<p class="cap">Q1 counts rows and sums amounts. Q2 applies amount &gt; 9900. On this integer dataset native
+rul-sqlite verifies the bounds at preparation and computes both values in
+<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/q2.md">one Rul reduction</a>. Compare the
+<a href="checks/q2-linux.json">interleaved before/after samples</a> separately. Q3 covers IDs
+[500000, 501000). Q4 looks up 15 different keys, one per sample. The native engine checks at
+snapshot build that sorted IDs equal their zero-based positions. Q4 then uses
+direct offsets on this dataset and binary search on other key layouts. Q5 groups by category.
+Q3 and Q4 include substantial API overhead. Shorter times are better.</p>
+<p class="cap">rul-sqlite uses prepared reductions, a sorted index and a single-pass group kernel.
+SQLite uses prepared SQL in memory with an integer primary key. DuckDB runs SQL through Python
+in memory and over Parquet. Polars uses lazy Parquet queries. t1 and t4 indicate thread settings.
+Setup, loading and index construction are excluded. The interfaces and physical layouts differ. Concurrent machine load can skew these sequential measurements.</p>
+<div class="links"><a href="./benchmark.json">Raw samples and reference results</a>
+<a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/scripts/bench_compare">Reproduce the run</a>
+<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/checks/frame/reduction.md">Paired frame results</a>
+<a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/docs">Historical reports</a></div>
 
-  <div class="links">
-    <a href="https://github.com/AIKitLLC/rul-sqlite">GitHub: AIKitLLC/rul-sqlite</a>
-    <a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/docs">Docs &amp; raw benchmark files</a>
-    <a href="https://github.com/AIKitLLC/rul">AIKitLLC/rul (fork of rul-lang/rul)</a>
-    <a href="#demo">▼ Live WASM demo</a>
-    <a href="./magnet/">🧲 Magnet player — open a rulite snapshot from a magnet link</a>
-  </div>
-</header>
 
-<!-- ============================ LIVE DEMO ============================ -->
-<h2 id="demo">Interactive queries · WebAssembly in this browser</h2>
-<p>Each WASM button runs the compiled engine locally. The two plain JS buttons time JavaScript.
-The interactive demo reports the median of five calls after one warmup. Choose a generated
-dataset or reload the column buffers from IndexedDB. The <a href="#wasm-live">full benchmark</a>
-below always uses a separate one-million-row dataset.</p>
+</details></section>
+<section id="resources">
+<div class="row"><div><h2>Resource usage</h2><p>Whole processes including setup, warmups and queries. Select a column to sort.</p></div>
+<a href="./benchmark.json">Raw JSON ↗</a></div>
+<div id="resource-table" class="scroll" role="region" tabindex="0" aria-label="Memory, CPU and storage"></div>
+<p class="caption">Lower is better for memory, CPU time and storage. CPU usage can exceed 100% across cores. Native ratios exclude Node.js. Average RAM may be based on very few samples.</p>
+<details><summary>How these metrics are collected</summary><p class="cap"><b>Avg RAM</b> is the arithmetic mean of periodic 20 ms process RSS polls (<code>/proc/&lt;pid&gt;/status</code> on Linux, <code>ps</code> on macOS);
+<b>Peak RAM</b> is per-process <code>VmHWM</code> on Linux (or kernel <code>ru_maxrss</code> on macOS). <b>Avg CPU</b> is <code>(user + sys CPU) / wall × 100%</code> across the isolated run
+(100% = one full core; <code>t4</code> multi-threaded runs can exceed 100%) and <b>CPU time</b> is total user + system CPU work.
+<b>Disk (1M rows)</b> is the persisted on-disk footprint of the identical 1,000,000-row table in each engine's native storage format
+(<code>L4 F1 compressed store</code> for rul-sqlite, <code>.db</code> for SQLite, <code>.duckdb</code> for DuckDB memory,
+<code>events.parquet</code> for Parquet engines, and the size of the three <code>Float64Array</code> buffers for WASM, excluding IndexedDB overhead).
+Lower values are better for RAM, CPU time and Disk (ratios above 1× favor rul-sqlite; below 1× favor the named competitor).</p>
 
+</details></section>
+<section id="wasm-live">
+<div class="row"><div><h2>WebAssembly lab</h2><p>Run all five queries on this device. No upload or install.</p></div>
+<button class="primary" id="run-all" disabled>Run Q1–Q5 in browser</button></div>
+<div class="live panel">
+  <div class="row"><div><h3>This browser · WASM</h3><p id="live-status" role="status">One million rows generated locally. Results stay on this device.</p></div>
+  <a hidden id="download-run" download="rul-sqlite-browser.json">Download run ↓</a></div>
+  <progress hidden id="progress" max="5" aria-label="Queries completed"></progress>
+  <div class="scroll" id="browser-table"></div>
+  <h3>Recorded · WASM in Node.js</h3>
+  <div class="scroll" id="node-table"></div>
+  <p class="caption">These runs use different machines. Both report medians. The browser batches Q3 and Q4 to overcome clock resolution. Its times per call include the JavaScript bindings and loop, with Q4 cycling all 15 keys.</p>
+  <details><summary>Runtime and module</summary><p id="wasm-version"></p></details>
+</div>
+<details id="demo"><summary>Query playground · choose row count, save and restore data</summary>
+<p>Choose 100,000 or one million rows for an independent dataset. Each timing uses five calls or batches after a warmup. Q1 and Q5 also include plain JavaScript controls. Local saves use IndexedDB.</p>
 <div class="panel">
   <div>
     <label>Rows:
@@ -112,15 +113,15 @@ below always uses a separate one-million-row dataset.</p>
         <option value="1000000" selected>1,000,000</option>
       </select>
     </label>
-    <button id="btn-gen" class="primary">Generate data</button>
-    <button id="btn-save" disabled>Save to web storage (IndexedDB)</button>
-    <button id="btn-load" disabled>Load from web storage</button>
-    <button id="btn-clear" disabled>Clear storage</button>
+    <button id="btn-gen" disabled class="primary">Generate data</button>
+    <button id="btn-save" disabled>Save locally</button>
+    <button id="btn-load" disabled>Restore</button>
+    <button id="btn-clear" disabled>Delete saved data</button>
   </div>
-  <div class="status" id="status">WASM module loading…</div>
+  <div class="status" id="status" role="status">WASM module loading…</div>
   <div class="status" id="storage-status">storage: checking IndexedDB…</div>
 
-  <h3>Queries (WASM frame API vs plain-JS baseline)</h3>
+  <h3>Try individual queries</h3>
   <div class="qgrid">
     <div class="qcard">
       <h4>Q1 — COUNT + SUM(amount), full scan</h4>
@@ -140,7 +141,7 @@ below always uses a separate one-million-row dataset.</p>
     </div>
     <div class="qcard">
       <h4>Q4 — point lookup by id (PK index)</h4>
-      id <input type="number" id="q4-id" value="731947" style="width:110px">
+      id <input type="number" aria-label="Row ID" min="0" step="1" id="q4-id" value="731947" style="width:110px">
       <button data-q="q4" disabled>Run Q4</button>
       <div class="res" id="r-q4">—</div>
     </div>
@@ -163,364 +164,40 @@ below always uses a separate one-million-row dataset.</p>
   Q3 and Q4 use the sorted primary-key index built when the table loads.</p>
 </div>
 
-<!-- ============================ BENCHMARKS ============================ -->
-<h2 id="benchmarks">Head-to-head · native engines</h2>
-<p>One million events generated with SplitMix64. Each cell shows the median of 15 measured
-calls after three warmups. Every measured result must match the integer reference, including
-counts and sums for all 16 groups. Hover over a cell for the individual samples.</p>
-<p id="measured" class="status" aria-live="polite">Loading recorded samples…</p>
-<div class="scroll" id="native-table"></div>
-<p class="note">Vs best divides the fastest competing native median by the rul-sqlite median for each query. Above 1× favors rul-sqlite. Below 1× favors the named competitor.</p>
-<p class="cap">Q1 counts rows and sums amounts. Q2 applies amount &gt; 9900. On this integer dataset native
-rul-sqlite verifies the bounds at preparation and computes both values in
-<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/q2.md">one Rul reduction</a>. Compare the
-<a href="checks/q2-linux.json">interleaved before/after samples</a> separately. Q3 covers IDs
-[500000, 501000). Q4 looks up 15 different keys, one per sample. The native engine checks at
-snapshot build that sorted IDs equal their zero-based positions. Q4 then uses
-direct offsets on this dataset and binary search on other key layouts. Q5 groups by category.
-Q3 and Q4 include substantial API overhead. Shorter times are better.</p>
-<p class="cap">rul-sqlite uses prepared reductions, a sorted index and a single-pass group kernel.
-SQLite uses prepared SQL in memory with an integer primary key. DuckDB runs SQL through Python
-in memory and over Parquet. Polars uses lazy Parquet queries. t1 and t4 indicate thread settings.
-Setup, loading and index construction are excluded. The interfaces and physical layouts differ. Concurrent machine load can skew these sequential measurements.</p>
-<div class="links"><a href="./benchmark.json">Raw samples and reference results</a>
-<a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/scripts/bench_compare">Reproduce the run</a>
-<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/checks/frame/reduction.md">Paired frame results</a>
-<a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/docs">Historical reports</a></div>
 
-<h3 id="resources">Resource usage · Avg RAM, Peak RAM, Avg CPU &amp; Disk (1M rows)</h3>
-<p>Measured from the same isolated per-engine processes that produced the Q1–Q5 timings above
-(setup, 3 warmups and 15 verified calls per query). Hover over a cell for sample counts and raw bytes.</p>
-<div class="scroll" id="resource-table"></div>
-<p class="cap"><b>Avg RAM</b> is the arithmetic mean of periodic 20 ms process RSS polls (<code>/proc/&lt;pid&gt;/status</code> on Linux, <code>ps</code> on macOS);
-<b>Peak RAM</b> is per-process <code>VmHWM</code> on Linux (or kernel <code>ru_maxrss</code> on macOS). <b>Avg CPU</b> is <code>(user + sys CPU) / wall × 100%</code> across the isolated run
-(100% = one full core; <code>t4</code> multi-threaded runs can exceed 100%) and <b>CPU time</b> is total user + system CPU work.
-<b>Disk (1M rows)</b> is the persisted on-disk footprint of the identical 1,000,000-row table in each engine's native storage format
-(<code>L4 F1 compressed store</code> for rul-sqlite, <code>.db</code> for SQLite, <code>.duckdb</code> for DuckDB memory,
-<code>events.parquet</code> for Parquet engines, and the three <code>Float64Array</code> column buffers stored in IndexedDB for WASM).
-Lower values are better for RAM, CPU time and Disk (ratios above 1× favor rul-sqlite; below 1× favor the named competitor).</p>
-
-<p class="cap">Separate tests include startup, index construction, durable writes and data preparation.
-Each report gives its own workload, machine and raw samples.</p>
-<div class="links">
-<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/checks/cold/README.md">Process startup</a>
-<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/checks/rss/README.md">Peak memory</a>
-<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/bench_realdata_2026-12-12.md">NYC Green Taxi</a>
-<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/checks/readers/README.md">Concurrent readers</a>
-<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/checks/stream/README.md">Streaming ingest</a>
-<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/checks/tile/README.md">Short Rul reductions</a>
-<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/checks/bounded/README.md">Bounded reads</a>
-<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/checks/codec/README.md">Compression by shape</a>
-<a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/checks/ivf/README.md">IVF prototype</a>
-</div>
-
-<h2 id="wasm-live">WebAssembly · recorded and live</h2>
-<p>Both rows execute the compiled WASM engine through its JavaScript bindings.
-Only the live row measures your browser. For Q3 and Q4 it reports the median of 15
-batch averages per call, including loop and binding overhead. Q3 repeats the range.
-Q4 rotates through the same 15 keys each batch. These are warm throughput measurements,
-not isolated request latencies.</p>
-<p class="cap" id="wasm-version"></p>
-<div class="scroll" id="node-table"></div>
-<div class="panel">
-  <button id="run-all" class="primary" disabled>Run Q1–Q5 in this browser · 1M rows</button>
-  <p id="live-status" role="status">Runs locally. The page may pause briefly.</p>
-  <div class="scroll" id="browser-table"></div>
-  <a hidden id="download-run" download="rul-sqlite-browser.json">Download this browser run (JSON)</a>
-</div>
-
-<h2>Project visibility — modules, roadmap, tests</h2>
-
-<h3>Module map</h3>
-<div class="mods">
-  <div class="mod"><b>rulite-bench</b><p>Harness binaries + helpers. The <i>only</i> crate with rusqlite.</p></div>
-  <div class="arrow">↓</div>
-  <div class="mod"><b>rulite-engine</b><p>Thin facade: Engine, inputs_for, curated re-exports.</p></div>
-  <div class="arrow">↓</div>
-  <div class="mod"><b>rulite-index</b><p>v2 PK sorted-array index → depends on columns.</p></div>
-  <div class="mod"><b>rulite-kernels</b><p>Group-by single-pass + threaded chunks, on raw slices. Depends on nothing.</p></div>
-  <div class="mod"><b>rulite-rul</b><p>The <i>only</i> native crate depending on rul: frame→program, verify, Tier-2, zone maps → depends on frames.</p></div>
-  <div class="arrow">↓</div>
-  <div class="mod"><b>rulite-columns</b><p>SoA storage, splitmix64 generation, column-file IO. Depends on nothing.</p></div>
-  <div class="mod"><b>rulite-frames</b><p>Query/Pred shapes, the real 16-byte frame codec, arena rules. Depends on nothing.</p></div>
-  <div class="mod"><b>rul-sqlite-wasm</b><p>Standalone workspace: wasm-bindgen frame API (the module this page runs). Depends on vendored patched rul, not on engine.</p></div>
-</div>
-<p class="cap">For historical module scores and methodology see the
-<a href="https://github.com/AIKitLLC/rul-sqlite/tree/6a2fa09/docs">project archive</a>.</p>
-
-<h3>Roadmap — compatibility layers (frame-first rule: SQL compiles down to frames, never a parallel engine; no feature may regress the frame path &gt;3%)</h3>
-<table>
-<tr><th>Layer</th><th>What</th><th>Status</th><th>Issue</th></tr>
-<tr><td>Phase 1</td><td>Quick kernels: MIN/MAX, AVG, exact COUNT DISTINCT, multi-predicate AND, multi-column GROUP BY + F8 plan cache</td><td><b>shipped</b> (PR #19; F8 ≤1 µs target met for the verified SumAll handle — #8 closed after PR #217)</td><td><a href="https://github.com/AIKitLLC/rul-sqlite/issues/14">#14</a>–<a href="https://github.com/AIKitLLC/rul-sqlite/issues/18">#18</a></td></tr>
-<tr><td>L1</td><td>TEXT via dictionary encoding (equality/IN/GROUP BY on code columns)</td><td><b>shipped</b> (PR #20; gates Q11–Q14)</td><td><a href="https://github.com/AIKitLLC/rul-sqlite/issues/1">#1</a></td></tr>
-<tr><td>L2</td><td>Hash JOIN in glue (inner equi-join, gather indices)</td><td><b>shipped</b> (PR #21; gates Q15–Q17)</td><td><a href="https://github.com/AIKitLLC/rul-sqlite/issues/2">#2</a></td></tr>
-<tr><td>L3</td><td>SQL parser subset frontend (sqlparser-rs → frames; UNSUPPORTED outside subset)</td><td><b>shipped</b> (PR #23; parity suite 228/228 vs SQLite, negative suite 24/24 UNSUPPORTED)</td><td><a href="https://github.com/AIKitLLC/rul-sqlite/issues/3">#3</a></td></tr>
-<tr><td>L4</td><td>Persistence + transactions, <b>single writer per table</b> (one step finer than SQLite's single-writer-per-database; lock ordering by table-id, global commit epoch, separate DDL lock)</td><td><b>shipped</b> (PR #22; gates Q18–Q20, kill -9 recovery 20/20)</td><td><a href="https://github.com/AIKitLLC/rul-sqlite/issues/4">#4</a></td></tr>
-</table>
-<h3>Roadmap — feature adoption from famous databases (F-series, scored I+F−E)</h3>
-<table>
-<tr><th>Feature</th><th>Borrowed from</th><th class="num">Score</th><th>Issue</th></tr>
-<tr><td>F1 Column compression codecs</td><td>ClickHouse</td><td class="num">7</td><td>Raw, Delta, DoubleDelta, Gorilla and LZ4 shipped in <a href="https://github.com/AIKitLLC/rul-sqlite/issues/5">#5</a>. ZSTD is proposed in <a href="https://github.com/AIKitLLC/rul-sqlite/issues/37">#37</a>.</td></tr>
-<tr><td>F4 Approximate aggregates (HyperLogLog, quantile sketches)</td><td>ClickHouse</td><td class="num">7</td><td><b>shipped (Phase 6, PR #26)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/6">#6</a></td></tr>
-<tr><td>F5 Pruning &amp; membership (zone maps all columns, sparse PK index, per-tile bloom)</td><td>ClickHouse / Redis</td><td class="num">7</td><td><b>shipped (Phase 6, PR #25)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/7">#7</a></td></tr>
-<tr><td>F8 Frame optimiser and plan cache</td><td>Polars / DataFusion</td><td class="num">6</td><td>Cached plans, dense range bounds and <a href="https://github.com/AIKitLLC/rul-sqlite/pull/185">selective numeric reads</a> are available. The ≤1 µs target was met for the verified SumAll handle (972 ns paired / 156 ns handle, post-merge Linux run on a77beb2) and <a href="https://github.com/AIKitLLC/rul-sqlite/issues/8">#8</a> is closed.</td></tr>
-<tr><td>F2 Vector columns and nearest neighbors</td><td>LanceDB / Turso</td><td class="num">6</td><td>Exact search is the default. <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/benchmarks.md#ann-prototypes-vs-the-9-bar-108-p3-2026-12-10">IVF and HNSW are experimental</a>. <a href="https://github.com/AIKitLLC/rul-sqlite/issues/9">#9</a> requires recall@10 ≥0.95 and ≥5× exact throughput on 1M × 128 vectors.</td></tr>
-<tr><td>F3 Maintained aggregates / materialised views</td><td>Kafka / ClickHouse</td><td class="num">6</td><td><b>shipped (Phase 6, PR #28)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/10">#10</a></td></tr>
-<tr><td>F9 Full-text search (token inverted index, TextMatch any/all/phrase)</td><td>SQLite FTS5</td><td class="num">5</td><td><b>shipped (Phase 6, PR #29)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/12">#12</a></td></tr>
-<tr><td>F7 Data interchange (Arrow IPC, CSV/JSONL, Parquet ingest)</td><td>DuckDB / Polars</td><td class="num">6</td><td><b>shipped (Phase 6, PR #24)</b>; <a href="https://github.com/AIKitLLC/rul-sqlite/issues/11">#11</a></td></tr>
-<tr><td>F9 FTS inverted index over dictionary text</td><td>SQLite FTS5</td><td class="num">5</td><td><a href="https://github.com/AIKitLLC/rul-sqlite/issues/12">#12</a></td></tr>
-<tr><td>F-small Generated columns + snapshot TTL</td><td>SQLite / Redis</td><td class="num">5</td><td><a href="https://github.com/AIKitLLC/rul-sqlite/issues/13">#13</a></td></tr>
-</table>
-<p class="cap">Rejected, with reasons recorded: DuckDB-style out-of-core spilling (contradicts the
-RAM-resident premise) and Postgres-style pluggable index types (no second customer yet).
-Deferred: cost-based optimiser and window/pivot (until L3), Turso-style replicas/sync (a
-distributed-systems product of its own). Already core, no workstream needed: vectorised batch
-execution (that <i>is</i> Tier-2) and MVCC (that <i>is</i> the L4 snapshot + commit-epoch design).</p>
-
-<h3>Test-suite status</h3>
-<p><a href="https://github.com/AIKitLLC/rul-sqlite/actions/workflows/ci.yml">View current test runs on GitHub Actions</a></p>
-<div class="foot">
-  Built by <b>AI Kit LLC</b> · Engine &amp; this site: <a href="https://github.com/AIKitLLC/rul-sqlite">AIKitLLC/rul-sqlite</a>
-  (site source: <code>docs/</code> in that repo, served by GitHub Pages) ·
-  Native results are recorded. Interactive timings come from your browser.
-</div>
-
-</div>
-
-<script type="module">
-import init, { Engine } from "./wasm/rul_sqlite_wasm.js";
-
-import { genColumns, timeBatches } from "./workload.mjs";
-
-// ---------------- state ---------------------------------------------------
-let engine = null;          // wasm Engine with table "events" loaded
-let cols = null;            // {id, category, amount} Float64Arrays in JS memory
-let curN = 0;
-const $ = (s) => document.querySelector(s);
-const status = (s) => { $("#status").textContent = s; };
-const sstatus = (s) => { $("#storage-status").textContent = s; };
-const fmt = (x) => x.toLocaleString("en-US");
-
-function medianMs(fn) {
-  fn(); // warmup
-  const ts = [];
-  for (let i = 0; i < 5; i++) {
-    const t = performance.now(); fn(); ts.push(performance.now() - t);
-  }
-  ts.sort((a, b) => a - b);
-  return ts[2];
-}
-function timedLookup(fn) {
-  const {first, ns, calls} = timeBatches(fn, () => Math.round(performance.now()*1e6), [0], 5, 1);
-  const median = ns.sort((a,b) => a-b)[2];
-  const value = median === 0 ? "Below timer resolution" :
-    median < 1000 ? median.toFixed(1)+" ns" : (median / 1000).toFixed(2)+" µs";
-  return [first[0], value+" per call (median of 5 batches × "+calls+" repeats)"];
-}
-function setQueryButtons(on) {
-  document.querySelectorAll("[data-q]").forEach(b => b.disabled = !on);
-  $("#btn-save").disabled = !on;
-}
-function rangeFor(n) { const lo = Math.floor(n / 2); return [lo, lo + Math.max(100, Math.floor(n / 1000))]; }
-
-function loadIntoEngine(c, label) {
-  engine?.free();
-  engine = new Engine();
-  engine.create_table("events");
-  let t = performance.now();
-  engine.add_column("events", c.id);
-  engine.add_column("events", c.category);
-  engine.add_column("events", c.amount);
-  const loadMs = performance.now() - t;
-  t = performance.now();
-  engine.build_pk_index("events", 0);
-  const idxMs = performance.now() - t;
-  cols = c; curN = c.id.length;
-  const [lo, hi] = rangeFor(curN);
-  $("#q3-lo").textContent = fmt(lo); $("#q3-hi").textContent = fmt(hi);
-  $("#q4-id").value = Math.floor(curN * 0.731947);
-  setQueryButtons(true);
-  status(`${label}: ${fmt(curN)} rows loaded into WASM engine in ${loadMs.toFixed(1)} ms; ` +
-         `PK index built in ${idxMs.toFixed(1)} ms. Ready — run the queries below.`);
-  checkQ1 = checkQ5 = null;
-  for (let i = 1; i <= 5; i++) $("#r-q" + i).textContent = "—";
-  $("#r-q5js").textContent = "";
-  $("#q5-chart").innerHTML = "";
-  $("#r-check").textContent = "run Q1 and Q5 to verify";
-}
-
-// ---------------- IndexedDB storage ---------------------------------------
-// DB "rul-sqlite-demo", store "kv": keys id/category/amount hold the raw
-// ArrayBuffers of the Float64Array columns; key "meta" holds
-// {n, bytes, savedAt}. Load reconstructs the arrays from the buffers —
-// no regeneration anywhere on the load path.
-function idbOpen() {
-  return new Promise((res, rej) => {
-    const rq = indexedDB.open("rul-sqlite-demo", 1);
-    rq.onupgradeneeded = () => rq.result.createObjectStore("kv");
-    rq.onsuccess = () => res(rq.result);
-    rq.onerror = () => rej(rq.error);
-  });
-}
-function idbReq(db, mode, fn) {
-  return new Promise((res, rej) => {
-    const tx = db.transaction("kv", mode);
-    const rq = fn(tx.objectStore("kv"));
-    rq.onsuccess = () => res(rq.result);
-    rq.onerror = () => rej(rq.error);
-    tx.onerror = () => rej(tx.error);
-  });
-}
-const idbGet = async (db, k) => idbReq(db, "readonly", s => s.get(k));
-const idbPut = async (db, k, v) => idbReq(db, "readwrite", s => s.put(v, k));
-const idbDel = async (db, k) => idbReq(db, "readwrite", s => s.delete(k));
-
-async function refreshStorageStatus() {
-  try {
-    const db = await idbOpen();
-    const meta = await idbGet(db, "meta");
-    if (meta) {
-      sstatus(`storage: ${fmt(meta.n)} rows stored · ${fmt(meta.bytes)} bytes ` +
-              `(3 column buffers) · saved ${new Date(meta.savedAt).toLocaleString()} · ` +
-              `“Load from web storage” restores these exact buffers — no regeneration.`);
-      $("#btn-load").disabled = false; $("#btn-clear").disabled = false;
-    } else {
-      sstatus("storage: empty — generate data, then “Save to web storage”.");
-      $("#btn-load").disabled = true; $("#btn-clear").disabled = true;
-    }
-  } catch (e) { sstatus("storage: IndexedDB unavailable in this browser/context (" + e.message + ")"); }
-}
-
-// ---------------- wiring ----------------------------------------------------
-import {showMeasurements, enableLive} from "./benchmark.mjs";
-const recorded = showMeasurements();
-await init();
-enableLive(Engine, await recorded);
-status("WASM module loaded. Generate data, or load a previously saved dataset from web storage.");
-await refreshStorageStatus();
-
-$("#btn-gen").onclick = () => {
-  const n = Number($("#rowsel").value);
-  const t = performance.now();
-  const c = genColumns(n);
-  const ms = performance.now() - t;
-  loadIntoEngine(c, `generated in ${ms.toFixed(1)} ms`);
-};
-$("#btn-save").onclick = async () => {
-  if (!cols) return;
-  const db = await idbOpen();
-  const bytes = cols.id.byteLength + cols.category.byteLength + cols.amount.byteLength;
-  await idbPut(db, "id", cols.id.buffer);
-  await idbPut(db, "category", cols.category.buffer);
-  await idbPut(db, "amount", cols.amount.buffer);
-  await idbPut(db, "meta", { n: curN, bytes, savedAt: Date.now() });
-  status(`saved ${fmt(curN)} rows (${fmt(bytes)} bytes) to IndexedDB. Reload the page and use “Load from web storage”.`);
-  await refreshStorageStatus();
-};
-$("#btn-load").onclick = async () => {
-  const db = await idbOpen();
-  const meta = await idbGet(db, "meta");
-  if (!meta) { status("nothing stored yet."); return; }
-  const [bId, bCat, bAmt] = [await idbGet(db, "id"), await idbGet(db, "category"), await idbGet(db, "amount")];
-  const c = { id: new Float64Array(bId), category: new Float64Array(bCat), amount: new Float64Array(bAmt) };
-  loadIntoEngine(c, `loaded from IndexedDB (${fmt(meta.bytes)} bytes, saved ${new Date(meta.savedAt).toLocaleString()}) — restored from stored buffers, NOT regenerated`);
-};
-$("#btn-clear").onclick = async () => {
-  const db = await idbOpen();
-  for (const k of ["id", "category", "amount", "meta"]) await idbDel(db, k);
-  status("web storage cleared.");
-  await refreshStorageStatus();
-};
-
-// ---------------- queries ---------------------------------------------------
-function jsRef() { // independent plain-JS references over the same arrays
-  let sum = 0; for (let i = 0; i < curN; i++) sum += cols.amount[i];
-  return sum;
-}
-function jsGroups() {
-  const counts = new Float64Array(16), sums = new Float64Array(16);
-  for (let i = 0; i < curN; i++) {
-    const c = cols.category[i];
-    counts[c]++;
-    sums[c] += cols.amount[i];
-  }
-  return { counts, sums };
-}
-
-function groupsMatch(groups, ref) {
-  return groups.length === ref.counts.length &&
-    new Set(groups.map(g => g.k)).size === groups.length &&
-    groups.every(({ k, c, s }) => Number.isInteger(k) &&
-      c === ref.counts[k] && s === ref.sums[k]);
-}
-
-let checkQ1 = null, checkQ5 = null;
-function updateCheck() {
-  if (checkQ1 === null || checkQ5 === null) return;
-  const parts = [];
-  parts.push(`Q1 sum vs JS reference: ${checkQ1 ? "PASS" : "FAIL"}`);
-  parts.push(`Q5 count and sum for each category vs JS reference: ${checkQ5 ? "PASS" : "FAIL"}`);
-  $("#r-check").innerHTML = parts.map(p =>
-    `<span class="${p.includes("PASS") ? "pass" : "fail"}">${p}</span>`).join("\n");
-}
-
-const handlers = {
-  q1() {
-    let out;
-    const ms = medianMs(() => { out = engine.count_sum("events", 2); });
-    $("#r-q1").textContent = `count = ${fmt(out[0])}\nsum(amount) = ${fmt(out[1])}\nmedian ${ms.toFixed(3)} ms`;
-    checkQ1 = (out[1] === jsRef() && out[0] === curN); updateCheck();
-  },
-  q1js() {
-    let cnt = 0, sum = 0;
-    const ms = medianMs(() => { cnt = 0; sum = 0; for (let i = 0; i < curN; i++) { cnt++; sum += cols.amount[i]; } });
-    $("#r-q1").textContent = `plain JS: count = ${fmt(cnt)}\nsum(amount) = ${fmt(sum)}\nmedian ${ms.toFixed(3)} ms`;
-  },
-  q2() {
-    let out;
-    const ms = medianMs(() => { out = engine.filter_count_sum("events", 2, "gt", 9900, 2); });
-    $("#r-q2").textContent = `count = ${fmt(out[0])}\nsum(amount) = ${fmt(out[1])}\nmedian ${ms.toFixed(3)} ms`;
-  },
-  q3() {
-    const [lo, hi] = rangeFor(curN);
-    const [out, timing] = timedLookup(() => engine.range_count_sum("events", lo, hi, 2));
-    $("#r-q3").textContent = `count = ${fmt(out[0])}\nsum(amount) = ${fmt(out[1])}\n${timing}`;
-  },
-  q4() {
-    const idWanted = Number($("#q4-id").value);
-    const [v, timing] = timedLookup(() => engine.point("events", idWanted, 2));
-    const ref = (idWanted >= 0 && idWanted < curN) ? cols.amount[idWanted] : NaN;
-    const ok = (Number.isNaN(v) && Number.isNaN(ref)) || v === ref;
-    $("#r-q4").innerHTML =
-      `amount(id=${fmt(idWanted)}) = ${Number.isNaN(v) ? "not found (NaN)" : fmt(v)}\n${timing} · JS reference: ${Number.isNaN(ref) ? "not found" : fmt(ref)} · <span class="${ok ? "pass" : "fail"}">${ok ? "MATCH" : "MISMATCH"}</span>`;
-  },
-  q5() {
-    let g;
-    const ms = medianMs(() => { g = engine.group_by("events", 1, 2); });
-    const rows = [];
-    const groups = [];
-    for (let i = 0; i < g.keys.length; i++) {
-      if (!Number.isFinite(g.keys[i]) || !Number.isFinite(g.counts[i]) || !Number.isFinite(g.sums[i])) continue;
-      groups.push({ k: g.keys[i], c: g.counts[i], s: g.sums[i] });
-    }
-    for (const gr of groups) { rows.push(`cat ${gr.k}: count=${fmt(gr.c)} sum=${fmt(gr.s)}`); }
-    $("#r-q5").textContent = `WASM: ${groups.length} groups in median ${ms.toFixed(3)} ms\n` + rows.join("\n");
-    const max = Math.max(...groups.map(gr => gr.s));
-    $("#q5-chart").innerHTML = groups.map(gr =>
-      `<div class="bar-row"><span class="lab">cat ${gr.k} · ${fmt(gr.c)}</span>` +
-      `<div class="bar" style="width:${Math.max(2, (gr.s / max) * 55)}%"></div>` +
-      `<span class="val">${fmt(gr.s)}</span></div>`).join("");
-    checkQ5 = groupsMatch(groups, jsGroups()); updateCheck();
-  },
-  q5js() {
-    let ref;
-    const ms = medianMs(() => { ref = jsGroups(); });
-    const tot = ref.sums.reduce((sum, value) => sum + value, 0);
-    $("#r-q5js").textContent = `plain JS: 16 groups, Σ sums = ${fmt(tot)}\nmedian ${ms.toFixed(3)} ms`;
-  },
-};
-document.querySelectorAll("[data-q]").forEach(b =>
-  b.addEventListener("click", () => { try { handlers[b.dataset.q](); } catch (e) { status("error: " + e.message); } }));
-</script>
-</body>
-</html>
+</details>
+</section>
+<section id="studies">
+<div class="row"><div><h2>Workload comparisons</h2><p>Historical measurements from separate experiments.</p></div>
+<select id="study" aria-label="Choose workload"><option value="taxi">NYC Green Taxi</option><option value="startup">Process startup</option><option value="memory">Peak memory</option><option value="readers">Concurrent reads</option></select></div>
+<div class="scroll" id="study-results" role="region" aria-label="Workload results" tabindex="0"></div>
+<p class="caption" id="study-note"></p>
+</section>
+<section id="index">
+<div class="row"><div><h2>Data index</h2><p>Find a query, test result or measurement file. <a href="#studies">Compare workloads ↑</a></p></div>
+<input type="search" aria-label="Search data index" id="search" placeholder="Search by name or ID"></div>
+<div id="collections" role="group" aria-label="Dataset"></div>
+<p id="index-note" class="caption"></p>
+<div id="records" class="scroll" tabindex="0" role="region" aria-label="Indexed results"></div>
+</section>
+<section id="developers">
+<h2>Developer quickstart</h2><p>Use a typed frame to run a query, or compile a supported SQL statement to the same engine.</p>
+<div class="links"><a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/onboarding.md">Installation guide</a><a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/packages.md">MCP packages</a><a href="./magnet/">Magnet player</a><a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/concepts.md">Concepts</a><a href="https://github.com/AIKitLLC/rul">Rul language</a></div>
+<details open><summary>Reproduce the benchmark locally</summary>
+<p>Use Rust, Python 3.12 and Node.js 24+ on Linux or macOS. Run on an idle machine. <a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/scripts/bench_compare">Full protocol ↗</a></p>
+<pre id="command">git clone https://github.com/AIKitLLC/rul-sqlite.git
+cd rul-sqlite
+python3.12 -m venv /tmp/rul-bench
+/tmp/rul-bench/bin/python -m pip install -r scripts/bench_compare/requirements.txt
+/tmp/rul-bench/bin/python scripts/bench_compare/snapshot.py --verify</pre><button data-copy="command">Copy commands</button></details>
+<details><summary>Try the MCP server from a checkout</summary><p>With Rust and Python installed, build the pinned server and check both tools on 128 rows.</p><pre id="mcp">python3 scripts/smoke_mcp.py</pre><button data-copy="mcp">Copy command</button></details>
+<details><summary>Architecture, roadmap and tests</summary>
+<div class="links"><a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/crates">Workspace crates</a><a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/compatibility_roadmap.md">Compatibility roadmap</a><a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/feature_matrix_sqlite_2026-12-09.md">SQL feature matrix</a><a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/quality.md">Quality checks</a><a href="https://github.com/AIKitLLC/rul-sqlite/actions/workflows/ci.yml">Current CI runs</a><a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/docs">All documentation</a></div></details>
+</section>
+<footer>Built by AI Kit LLC <a href="#top">Back to top ↑</a></footer>
+</main>
+<dialog id="detail" aria-labelledby="detail-title"><form method="dialog"><button aria-label="Close details">×</button></form><h2 id="detail-title"></h2><div id="content"></div></dialog>
+<div id="notice" role="status"></div>
+<script type="module" src="./explorer.mjs"></script>
+<script type="module" src="./playground.mjs"></script>
+</body></html>

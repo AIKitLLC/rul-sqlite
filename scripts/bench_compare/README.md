@@ -16,7 +16,32 @@ python3.12 -m venv /tmp/rul-bench
 /tmp/rul-bench/bin/python scripts/bench_compare/snapshot.py --verify
 ```
 
-To publish a fresh run, commit source changes first and omit --verify. The script builds
+To publish a fresh run, commit source changes first. Use the verified-benchmark
+and native-reference artifacts from the same successful CI run. Copy the
+unmodified benchmark.json into docs and update the matching reference and
+archive index. With the extracted artifact directories in the repository root, run
+
+```sh
+cp verified-benchmark/benchmark.json docs/
+python3 scripts/bench_compare/site_index.py --log native-reference/reference.log
+python3 scripts/bench_compare/site_index.py --check
+node --test scripts/bench_compare/*.test.mjs
+```
+
+For an archive-only update, run site_index.py without arguments. To exercise
+the site locally use `python3 -m http.server 8000 --directory docs`.
+The browser worker requires HTTPS or localhost to check the WASM hash.
+With Chrome and Python Playwright 1.66.0 installed, run
+`python3 scripts/bench_compare/smoke_explorer.py` against the local files.
+The Pages workflow runs the same checks on the built site.
+
+The native replay shows the fastest configuration per engine by default.
+The log view uses log(1 + time / fastest) relative to the slowest displayed
+value. Switch to linear for proportional lengths. Animation duration follows
+bar length. Ratios and table values always use unscaled measurements.
+CSV rows repeat the whole-process metrics for each query. Do not sum them.
+
+For a local candidate, omit --verify. The script builds
 the native release binary and executes the web module in docs/wasm. If the WASM source
 changed, install wasm-bindgen-cli 0.2.130, run bash wasm/build.sh from a clean checkout,
 and copy wasm/pkg-web/rul_sqlite_wasm* to docs/wasm before committing the source.
