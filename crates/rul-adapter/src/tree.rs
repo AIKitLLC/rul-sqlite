@@ -6,7 +6,9 @@ use rul::engine::{ArenaZoneMap, ExecError, RuntimeValue, VerifiedProgram, L1_TIL
 
 const BLOCK: usize = 256 * L1_TILE_LEN;
 
-#[cfg(not(target_arch = "wasm32"))]
+// Allowed dead_code because `wasm/src/lib.rs` includes this file via `#[path]`
+// and only calls `sum_verified`, while `rulite-rul` calls `sum` on native and wasm32.
+#[allow(dead_code)]
 pub fn sum(
     p: &RulProgram,
     inputs: &[&[f64]],
