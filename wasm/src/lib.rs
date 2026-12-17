@@ -209,7 +209,15 @@ fn prog_sum_all(n: usize) -> RulProgram {
 }
 
 /// Filter aggregate over columns laid out as [filter] (filter == value)
-/// or [filter, value]. pred: Gt | Lt | Eq.
+/// or [filter, value]. pred: 0 Gt | 1 Lt | 2 Eq | 3 Ge | 4 Le | 5 Ne.
+/// Ge/Le have no rul opcode: composed as MaskOr(CmpGt, CmpEq) /
+/// MaskOr(CmpLt, CmpEq), exactly as `rulite_frames::Pred` / the native
+/// rul-adapter do. Ne is MaskOr(CmpGt, CmpLt) — MaskNot(CmpEq) is NOT
+/// usable here: the rul verifier rejects a column MaskNot
+/// (ShapeMismatch Scalar vs Column, verified 2026-12-16, #261).
+/// The composed forms run two compare passes over the filter column
+/// (O(N) time / O(N) mask space, unchanged Big O; ~2x constant on the
+/// compare step only).
 fn prog_filter(n: usize, pred: u8, thr: f64, same_col: bool, count: bool) -> RulProgram {
     let (mut b, s) = builder(n as u32, if same_col { 1 } else { 2 });
     b.emit_arena_input("$f", 0, 1, s).expect("filter input");
@@ -217,8 +225,24 @@ fn prog_filter(n: usize, pred: u8, thr: f64, same_col: bool, count: bool) -> Rul
         b.emit_arena_input("$amt", 1, 1, s).expect("value input");
     }
     b.emit_const_f64("$thr", thr, s).expect("const");
-    let op = [Opcode::CmpGt, Opcode::CmpLt, Opcode::CmpEq][pred as usize];
-    b.emit_binary_op("$m", op, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp");
+    match pred {
+        0 | 1 | 2 => {
+            let op = [Opcode::CmpGt, Opcode::CmpLt, Opcode::CmpEq][pred as usize];
+            b.emit_binary_op("$m", op, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp");
+        }
+        3 | 4 => {
+            let strict = if pred == 3 { Opcode::CmpGt } else { Opcode::CmpLt };
+            b.emit_binary_op("$ms", strict, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp strict");
+            b.emit_binary_op("$me", Opcode::CmpEq, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp eq");
+            b.emit_binary_op("$m", Opcode::MaskOr, TypeLane::MASKX8, "$ms", "$me", s).expect("mask or");
+        }
+        5 => {
+            b.emit_binary_op("$ms", Opcode::CmpGt, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp gt");
+            b.emit_binary_op("$me", Opcode::CmpLt, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp lt");
+            b.emit_binary_op("$m", Opcode::MaskOr, TypeLane::MASKX8, "$ms", "$me", s).expect("mask or");
+        }
+        _ => unreachable!("filter_count_sum validates the predicate code"),
+    }
     let val_sym = if same_col { "$f" } else { "$amt" };
     if count {
         b.emit_const_f64("$one", 1.0, s).expect("one");
@@ -376,7 +400,7 @@ impl Engine {
     }
 
     /// Frame: [COUNT, SUM(value_col)] over rows where
-    /// filter_col (gt|lt|eq) thr. Native Q2 shape (two rul programs).
+    /// filter_col (gt|lt|eq|ge|le|ne) thr. Native Q2 shape (two rul programs).
     pub fn filter_count_sum(
         &self,
         table: &str,
@@ -393,7 +417,10 @@ impl Engine {
             "gt" => 0,
             "lt" => 1,
             "eq" => 2,
-            other => return Err(JsError::new(&format!("unknown predicate '{other}' (use gt|lt|eq)"))),
+            "ge" => 3,
+            "le" => 4,
+            "ne" => 5,
+            other => return Err(JsError::new(&format!("unknown predicate '{other}' (use gt|lt|eq|ge|le|ne)"))),
         };
         let sum = t.run(Plan::Filter(op, thr.to_bits(), same, false), &inputs)?;
         let cnt = t.run(Plan::Filter(op, thr.to_bits(), same, true), &inputs)?;
