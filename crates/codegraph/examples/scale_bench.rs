@@ -159,7 +159,15 @@ fn run_scale(label: &str, files: usize, fns_per_file: usize, calls_per_fn: usize
         let t = Instant::now();
         let fast = build_report_rul_grouped(&mut host, &g).expect("report grouped");
         let f_ms = ms(t);
-        assert_eq!(host.row_visits, (7 * e + v) as u64);
+        let scored_fns = oracle
+            .node_fans
+            .iter()
+            .filter(|f| {
+                f.kind == "function"
+                    && (f.cyclomatic > 0 || f.cognitive > 0 || f.max_loop_depth > 0)
+            })
+            .count() as u64;
+        assert_eq!(host.row_visits, (7 * e + v) as u64 + scored_fns);
         println!("grouped runs={} row_visits={}", host.runs, host.row_visits);
         assert_eq!(fast, oracle, "grouped report must equal oracle at scale");
         let mut host = RulHost::new();

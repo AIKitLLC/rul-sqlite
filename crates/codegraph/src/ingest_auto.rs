@@ -11,7 +11,7 @@ use std::path::Path;
 
 use rulite_columns::{Dictionary, VectorColumn};
 
-use crate::{CodeGraph, Edge, Node, NodeKey, EMBED_DIM};
+use crate::{CodeGraph, Edge, FnComplexity, Node, NodeKey, EMBED_DIM};
 
 const SKIP_DIRS: &[&str] = &[
     "target",
@@ -74,7 +74,7 @@ pub fn merge_graphs(graphs: Vec<CodeGraph>) -> CodeGraph {
     }
 
     // Collect unique nodes by canonical NodeKey = (path, kind, name).
-    let mut node_meta: BTreeMap<NodeKey, (u32, Vec<f32>)> = BTreeMap::new();
+    let mut node_meta: BTreeMap<NodeKey, (u32, FnComplexity, Vec<f32>)> = BTreeMap::new();
     for g in &graphs {
         for id in 0..g.node_count() as u32 {
             let key: NodeKey = (
@@ -82,9 +82,18 @@ pub fn merge_graphs(graphs: Vec<CodeGraph>) -> CodeGraph {
                 g.kind_of(id),
                 g.name_of(id).to_string(),
             );
+            let comp = g.complexity_of(id);
             node_meta
                 .entry(key)
-                .or_insert_with(|| (g.line_of(id), g.embedding_of(id).to_vec()));
+                .and_modify(|(line, existing_comp, _)| {
+                    if *line == 0 && g.line_of(id) > 0 {
+                        *line = g.line_of(id);
+                    }
+                    if existing_comp.loc == 0 && comp.loc > 0 {
+                        *existing_comp = comp;
+                    }
+                })
+                .or_insert_with(|| (g.line_of(id), comp, g.embedding_of(id).to_vec()));
         }
     }
 
@@ -105,7 +114,7 @@ pub fn merge_graphs(graphs: Vec<CodeGraph>) -> CodeGraph {
     let mut embeddings = VectorColumn::new(EMBED_DIM).expect("EMBED_DIM >= 1");
     for (idx, key) in keys.iter().enumerate() {
         key_to_id.insert(key.clone(), idx as u32);
-        let (line, emb) = &node_meta[key];
+        let (line, comp, emb) = &node_meta[key];
         let name = name_dict.intern(&key.2);
         let path = path_dict.intern(&key.0);
         nodes.push(Node {
@@ -113,6 +122,10 @@ pub fn merge_graphs(graphs: Vec<CodeGraph>) -> CodeGraph {
             name,
             path,
             line: *line,
+            cyclomatic: comp.cyclomatic,
+            cognitive: comp.cognitive,
+            max_loop_depth: comp.max_loop_depth,
+            loc: comp.loc,
         });
         embeddings
             .push_row(emb)

@@ -18,7 +18,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::{assemble_graph, tokenize, CodeGraph, EdgeKind, NodeKey, NodeKind, RawNode};
+use crate::complexity::{CStyleFnTracker, LangFlavor};
+use crate::{
+    assemble_graph, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode,
+};
 
 /// Collect `.kt` and `.java` files under `root`, recursively, in sorted order.
 /// `target`, `build`, `.gradle`, `node_modules`, and hidden directories are skipped.
@@ -453,6 +456,7 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
         raw.entry(key).or_insert_with(|| RawNode {
             tokens: Vec::new(),
             line: 0,
+            complexity: FnComplexity::default(),
         });
     };
 
@@ -469,6 +473,7 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
 
         let mut depth: i64 = 0;
         let mut stack: Vec<(NodeKey, i64)> = Vec::new();
+        let mut fn_trackers: Vec<(NodeKey, CStyleFnTracker)> = Vec::new();
         let mut pending_doc: Vec<String> = Vec::new();
         let mut in_block_comment = false;
 
@@ -548,6 +553,7 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                 }
             }
 
+            let mut tracker_pushed_this_line = false;
             if let Some(src) = declared.clone() {
                 if src.1 == NodeKind::Type || src.1 == NodeKind::Trait {
                     for parent in extract_super_names(trimmed, is_kotlin) {
@@ -563,10 +569,31 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                     node.tokens.extend(tokenize(&src.2));
                 }
                 if opens > closes {
-                    stack.push((src, depth + opens - closes));
+                    let close_depth = depth + opens - closes;
+                    if src.1 == NodeKind::Function {
+                        let mut tracker = CStyleFnTracker::new(line_no, depth);
+                        tracker.scan_line(line, line_no, LangFlavor::Jvm { is_kotlin }, false);
+                        fn_trackers.push((src.clone(), tracker));
+                        tracker_pushed_this_line = true;
+                    }
+                    stack.push((src, close_depth));
+                } else if src.1 == NodeKind::Function && opens > 0 && opens == closes {
+                    let mut tracker = CStyleFnTracker::new(line_no, depth);
+                    tracker.scan_line(line, line_no, LangFlavor::Jvm { is_kotlin }, false);
+                    if let Some(node) = raw.get_mut(&src) {
+                        if node.complexity.loc == 0 {
+                            node.complexity = tracker.finish();
+                        }
+                    }
                 }
             } else {
                 pending_doc.clear();
+            }
+
+            if !tracker_pushed_this_line {
+                if let Some((_, tracker)) = fn_trackers.last_mut() {
+                    tracker.scan_line(line, line_no, LangFlavor::Jvm { is_kotlin }, false);
+                }
             }
 
             let current_fn = stack
@@ -592,9 +619,24 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
             depth += opens - closes;
             while let Some((_, close_depth)) = stack.last() {
                 if depth < *close_depth {
-                    stack.pop();
+                    let (popped_key, _) = stack.pop().expect("non-empty stack");
+                    if fn_trackers.last().is_some_and(|(k, _)| k == &popped_key) {
+                        let (fkey, tracker) = fn_trackers.pop().expect("non-empty fn_trackers");
+                        if let Some(node) = raw.get_mut(&fkey) {
+                            if node.complexity.loc == 0 {
+                                node.complexity = tracker.finish();
+                            }
+                        }
+                    }
                 } else {
                     break;
+                }
+            }
+        }
+        while let Some((fkey, tracker)) = fn_trackers.pop() {
+            if let Some(node) = raw.get_mut(&fkey) {
+                if node.complexity.loc == 0 {
+                    node.complexity = tracker.finish();
                 }
             }
         }

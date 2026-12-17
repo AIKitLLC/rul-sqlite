@@ -39,12 +39,16 @@ use std::sync::Arc;
 use rulite_index::{Neighbor, VectorMetric};
 use rulite_rul::{group_by_bucket_sum_i64, VerifiedHandle};
 
-use crate::arcade::{CouplingEntry, ModuleStats, NodeFan, Report, Summary};
+use crate::arcade::{
+    write_perf_hotspots_json, CouplingEntry, ModuleStats, NodeFan, PerfHotspot, Report, Summary,
+    PERF_HOTSPOTS_TOP_N,
+};
 use crate::{module_of_path, BlastRadius, CodeGraph, EdgeKind, NodeKind, EMBED_DIM};
 
 const COUNT_EQ1: &str = include_str!("../rul/count_eq1.rl");
 const COUNT_EQ2: &str = include_str!("../rul/count_eq2.rl");
 const COUNT_EQ3: &str = include_str!("../rul/count_eq3.rl");
+const PERF_HOTSPOT: &str = include_str!("../rul/perf_hotspot.rl");
 /// Format an id as an f64 literal for a `.rl` const (`7` ->
 /// `7.0`). Ids are far below 2^53, so this is exact.
 fn id_lit(v: usize) -> String {
@@ -231,6 +235,7 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
     // per-kind via count_eq2. O(V * E) + O(V * K * E).
     let mut node_fans: Vec<NodeFan> = Vec::with_capacity(v);
     for id in 0..v as u32 {
+        let comp = g.complexity_of(id);
         let mut fan = NodeFan {
             node: id,
             name: g.name_of(id).to_string(),
@@ -241,6 +246,10 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
             fan_out: 0,
             fan_in_by_kind: [0; 4],
             fan_out_by_kind: [0; 4],
+            cyclomatic: comp.cyclomatic,
+            cognitive: comp.cognitive,
+            max_loop_depth: comp.max_loop_depth,
+            loc: comp.loc,
         };
         if e > 0 {
             fan.fan_in = host.count1(&cols.edge_dst, id as usize)?;
@@ -328,6 +337,7 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
     } else {
         largest_scc_size as f64 * 100.0 / v as f64
     };
+    let perf_hotspots = compute_perf_hotspots_rul(host, &node_fans)?;
     Ok(Report {
         summary: Summary {
             nodes: v,
@@ -345,6 +355,7 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
         coupling,
         sccs,
         self_loops,
+        perf_hotspots,
     })
 }
 
@@ -407,6 +418,7 @@ pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Rep
             by_in[k] = fan_in_pk[id * K + k] as usize;
             by_out[k] = fan_out_pk[id * K + k] as usize;
         }
+        let comp = g.complexity_of(id as u32);
         node_fans.push(NodeFan {
             node: id as u32,
             name: g.name_of(id as u32).to_string(),
@@ -417,6 +429,10 @@ pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Rep
             fan_out: fan_out_t[id] as usize,
             fan_in_by_kind: by_in,
             fan_out_by_kind: by_out,
+            cyclomatic: comp.cyclomatic,
+            cognitive: comp.cognitive,
+            max_loop_depth: comp.max_loop_depth,
+            loc: comp.loc,
         });
     }
 
@@ -496,6 +512,7 @@ pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Rep
     } else {
         largest_scc_size as f64 * 100.0 / v as f64
     };
+    let perf_hotspots = compute_perf_hotspots_rul(host, &node_fans)?;
     Ok(Report {
         summary: Summary {
             nodes: v,
@@ -512,7 +529,77 @@ pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Rep
         coupling,
         sccs,
         self_loops,
+        perf_hotspots,
     })
+}
+
+/// Score function performance hotspots via the verified Rul SIMD program
+/// `perf_hotspot.rl` (`O(V)` single pass over candidate function nodes) and
+/// rank the top [`PERF_HOTSPOTS_TOP_N`].
+fn compute_perf_hotspots_rul(
+    host: &mut RulHost,
+    node_fans: &[NodeFan],
+) -> Result<Vec<PerfHotspot>, String> {
+    let cands: Vec<&NodeFan> = node_fans
+        .iter()
+        .filter(|f| {
+            f.kind == "function" && (f.cyclomatic > 0 || f.cognitive > 0 || f.max_loop_depth > 0)
+        })
+        .collect();
+    if cands.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let n = cands.len();
+    let prog = host.program(PERF_HOTSPOT.replace("__N__", &n.to_string()))?;
+    let mut fan_in = Vec::with_capacity(n);
+    let mut cyc = Vec::with_capacity(n);
+    let mut cog = Vec::with_capacity(n);
+    let mut loop_d = Vec::with_capacity(n);
+    for f in &cands {
+        fan_in.push(f.fan_in as f64);
+        cyc.push(f64::from(f.cyclomatic));
+        cog.push(f64::from(f.cognitive));
+        loop_d.push(f64::from(f.max_loop_depth));
+    }
+    let scores = prog.execute_column(&[&fan_in, &cyc, &cog, &loop_d])?;
+    host.runs += 1;
+    host.row_visits += n as u64;
+    if scores.len() != n {
+        return Err("unexpected perf_hotspot score column length".into());
+    }
+
+    let mut hotspots: Vec<PerfHotspot> = cands
+        .iter()
+        .enumerate()
+        .map(|(i, f)| PerfHotspot {
+            node: f.node,
+            name: f.name.clone(),
+            path: f.path.clone(),
+            module: f.module.clone(),
+            fan_in: f.fan_in,
+            cyclomatic: f.cyclomatic,
+            cognitive: f.cognitive,
+            max_loop_depth: f.max_loop_depth,
+            loc: f.loc,
+            score: scores[i] as u64,
+        })
+        .collect();
+
+    let order = |a: &PerfHotspot, b: &PerfHotspot| {
+        b.score
+            .cmp(&a.score)
+            .then(b.max_loop_depth.cmp(&a.max_loop_depth))
+            .then(b.fan_in.cmp(&a.fan_in))
+            .then(b.cyclomatic.cmp(&a.cyclomatic))
+            .then(a.node.cmp(&b.node))
+    };
+    if hotspots.len() > PERF_HOTSPOTS_TOP_N {
+        hotspots.select_nth_unstable_by(PERF_HOTSPOTS_TOP_N, order);
+        hotspots.truncate(PERF_HOTSPOTS_TOP_N);
+    }
+    hotspots.sort_unstable_by(order);
+    Ok(hotspots)
 }
 
 /// The report path callers should use: grouped single-pass
@@ -686,6 +773,12 @@ pub fn report_summary_json_from_report(report: &Report) -> String {
         by_kind_json(&f.fan_in_by_kind, &mut out);
         out.push_str(",\"fan_out_by_kind\":");
         by_kind_json(&f.fan_out_by_kind, &mut out);
+        if f.kind == "function" {
+            out.push_str(&format!(
+                ",\"cyclomatic\":{},\"cognitive\":{},\"max_loop_depth\":{},\"loc\":{}",
+                f.cyclomatic, f.cognitive, f.max_loop_depth, f.loc
+            ));
+        }
         out.push('}');
     }
     out.push_str(&format!(
@@ -701,6 +794,8 @@ pub fn report_summary_json_from_report(report: &Report) -> String {
         }
         out.push_str(&sz.to_string());
     }
+    out.push_str("],\n\"perf_hotspots\":[");
+    write_perf_hotspots_json(&report.perf_hotspots, &mut out);
     out.push_str("],\n\"stats\":");
     out.push_str(&stats_json(report));
     out.push_str(",\n\"complexity\":");
@@ -722,6 +817,7 @@ const COMPLEXITY_JSON: &str = "{\
 \"module_node_counts\":{\"time\":\"O(V) grouped\",\"space\":\"O(M)\",\"note\":\"one grouped pass; fallback O(M*V) per-group programs\"},\
 \"nearest\":{\"time\":\"O(V*D)\",\"space\":\"O(V+D)\",\"note\":\"ordered Rul reductions across batches of 512 and bounded top-k selection\"},\
 \"expand\":{\"time\":\"O(V+E) traversal plus O(V log V) output sort\",\"space\":\"O(V)\",\"note\":\"Rul filters incident adjacency rows in blocks of 256\"},\
+\"perf_hotspots\":{\"time\":\"O(V)\",\"space\":\"O(V)\",\"note\":\"Rul SIMD scoring in 256-lane blocks plus O(V) top-k selection\"},\
 \"scc\":{\"time\":\"O(V+E)\",\"space\":\"O(V+E)\",\"note\":\"Rust oracle — GAP: not expressible in Rul today, see ADR\"}}";
 
 /// Which engine produced each block of this report.
@@ -732,6 +828,7 @@ const PROVENANCE_JSON: &str = "{\
 \"module_node_counts\":\"rul:group_by_bucket_sum_i64 (grouped) or rul:count_eq1 (fallback)\",\
 \"afferent_efferent\":\"host sums of rul coupling counts\",\
 \"instability\":\"host scalar assembly of rul counts\",\
+\"perf_hotspots\":\"rul:perf_hotspot.rl (SIMD f64x8 scoring)\",\
 \"stats\":\"host aggregation of rul-computed values\",\
 \"sccs\":\"rust-oracle (gap — see docs/codegraph_arcade_adr.md)\",\
 \"self_loops\":\"rust-oracle (gap — see docs/codegraph_arcade_adr.md)\"}";
@@ -1195,7 +1292,11 @@ mod tests {
         assert!(json.contains("\"complexity\":{"));
         assert!(json.contains("\"fan_in_out\":{\"time\":\"O(E) grouped\""));
         assert!(json.contains("\"provenance\":{"));
+        assert!(json.contains("\"perf_hotspots\":"));
         assert!(json.contains("\"sccs\":\"rust-oracle (gap"));
+        let summary = report_summary_json_rul(&mut host, &g).unwrap();
+        assert!(summary.contains("\"perf_hotspots\":["));
+        assert!(summary.contains("\"cyclomatic\":"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1235,15 +1336,21 @@ mod tests {
 
         let e = g.edge_count() as u64;
         let v = g.node_count() as u64;
-        // 8 grouped passes total: kind counts, fan totals x2,
-        // fan per-kind x2, coupling totals, coupling per-kind,
-        // module counts — 7 over E rows + 1 over V rows.
+        let scored_fns = oracle
+            .node_fans
+            .iter()
+            .filter(|f| {
+                f.kind == "function"
+                    && (f.cyclomatic > 0 || f.cognitive > 0 || f.max_loop_depth > 0)
+            })
+            .count() as u64;
+        // 8 grouped count passes (7*E + V) + 1 perf_hotspot SIMD pass over scored functions.
         assert!(
-            h2.runs <= 8,
+            h2.runs <= 9,
             "grouped path must be a constant number of passes, got {} runs",
             h2.runs
         );
-        assert_eq!(h2.row_visits, 7 * e + v);
+        assert_eq!(h2.row_visits, 7 * e + v + scored_fns);
         assert!(
             h2.row_visits < h1.row_visits,
             "grouped visits {} must beat per-group visits {}",

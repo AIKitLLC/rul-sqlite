@@ -16,7 +16,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::{assemble_graph, tokenize, CodeGraph, EdgeKind, NodeKey, NodeKind, RawNode};
+use crate::complexity::complexity_for_source_span;
+use crate::{
+    assemble_graph, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode,
+};
 
 // SCIP SymbolRole bitmask (official scip.proto).
 const ROLE_DEFINITION: i32 = 0x1;
@@ -374,18 +377,18 @@ fn range_end_line_0(range: &[i32]) -> Option<u32> {
 /// Ingest raw bytes of a binary `.scip` index into a [`CodeGraph`].
 pub fn ingest_scip_bytes(bytes: &[u8]) -> io::Result<CodeGraph> {
     let index = decode_index(bytes)?;
-    build_graph_from_indices(vec![index])
+    build_graph_from_indices(vec![index], None)
 }
 
 /// Ingest a `.scip` file OR a directory containing `index.scip` / `*.scip`
 /// files into a [`CodeGraph`].
 pub fn ingest_scip_path(path: &Path) -> io::Result<CodeGraph> {
-    let scip_files: Vec<PathBuf> = if path.is_file() {
-        vec![path.to_path_buf()]
+    let (scip_files, source_root): (Vec<PathBuf>, Option<&Path>) = if path.is_file() {
+        (vec![path.to_path_buf()], path.parent())
     } else if path.is_dir() {
         let default_idx = path.join("index.scip");
         if default_idx.is_file() {
-            vec![default_idx]
+            (vec![default_idx], Some(path))
         } else {
             let mut found = Vec::new();
             for entry in std::fs::read_dir(path)? {
@@ -402,7 +405,7 @@ pub fn ingest_scip_path(path: &Path) -> io::Result<CodeGraph> {
                     format!("no .scip index file found in {}", path.display()),
                 ));
             }
-            found
+            (found, Some(path))
         }
     } else {
         return Err(io::Error::new(
@@ -416,7 +419,7 @@ pub fn ingest_scip_path(path: &Path) -> io::Result<CodeGraph> {
         let bytes = std::fs::read(&file)?;
         indices.push(decode_index(&bytes)?);
     }
-    build_graph_from_indices(indices)
+    build_graph_from_indices(indices, source_root)
 }
 
 struct DefSpan {
@@ -425,7 +428,10 @@ struct DefSpan {
     key: NodeKey,
 }
 
-fn build_graph_from_indices(indices: Vec<ScipIndex>) -> io::Result<CodeGraph> {
+fn build_graph_from_indices(
+    indices: Vec<ScipIndex>,
+    source_root: Option<&Path>,
+) -> io::Result<CodeGraph> {
     let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
     let mut symbol_info: HashMap<String, ScipSymbolInfo> = HashMap::new();
     let mut symbol_to_key: HashMap<String, NodeKey> = HashMap::new();
@@ -451,9 +457,23 @@ fn build_graph_from_indices(indices: Vec<ScipIndex>) -> io::Result<CodeGraph> {
             let entry = raw.entry(file_key).or_insert_with(|| RawNode {
                 tokens: Vec::new(),
                 line: 0,
+                complexity: FnComplexity::default(),
             });
             entry.tokens.extend(tokenize(&rel));
         }
+
+        // Phase-2 optional side-pass: read source file if present alongside the `.scip` index.
+        let source_text: Option<String> = source_root.and_then(|root| {
+            if rel.is_empty() {
+                return None;
+            }
+            let candidate = root.join(&rel);
+            if candidate.is_file() {
+                std::fs::read_to_string(candidate).ok()
+            } else {
+                None
+            }
+        });
 
         for sym in &doc.symbols {
             if !is_local_symbol(&sym.symbol) {
@@ -494,9 +514,15 @@ fn build_graph_from_indices(indices: Vec<ScipIndex>) -> io::Result<CodeGraph> {
             let entry = raw.entry(key.clone()).or_insert_with(|| RawNode {
                 tokens: Vec::new(),
                 line: 0,
+                complexity: FnComplexity::default(),
             });
             if entry.line == 0 {
                 entry.line = line_1;
+            }
+            if kind == NodeKind::Function && entry.complexity.loc == 0 {
+                if let Some(ref src) = source_text {
+                    entry.complexity = complexity_for_source_span(&rel, src, start_0, enc_end);
+                }
             }
             entry.tokens.extend(tokenize(&name));
             if let Some(i) = info {

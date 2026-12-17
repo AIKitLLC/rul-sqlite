@@ -13,7 +13,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::{assemble_graph, tokenize, CodeGraph, EdgeKind, NodeKey, NodeKind, RawNode};
+use crate::complexity::{CStyleFnTracker, LangFlavor};
+use crate::{
+    assemble_graph, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode,
+};
 
 const SKIP_DIRS: &[&str] = &["vendor", "node_modules", "target", "dist", "build"];
 
@@ -264,11 +267,13 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
         raw.entry(file_key.clone()).or_insert_with(|| RawNode {
             tokens: tokenize(&rel),
             line: 1,
+            complexity: FnComplexity::default(),
         });
 
         let mut in_import_block = false;
         let mut depth = 0i32;
         let mut stack: Vec<(NodeKey, i32)> = Vec::new();
+        let mut fn_trackers: Vec<(NodeKey, CStyleFnTracker)> = Vec::new();
 
         for (line_idx, raw_line) in src.lines().enumerate() {
             let line_no = (line_idx + 1) as u32;
@@ -304,6 +309,7 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                     raw.entry(mod_key).or_insert_with(|| RawNode {
                         tokens: tokenize(pkg),
                         line: line_no,
+                        complexity: FnComplexity::default(),
                     });
                 }
                 continue;
@@ -317,9 +323,22 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                     raw.entry(key.clone()).or_insert_with(|| RawNode {
                         tokens: tokenize(&fn_name),
                         line: line_no,
+                        complexity: FnComplexity::default(),
                     });
                     if opens > closes {
-                        stack.push((key, depth + 1));
+                        let close_depth = depth + opens - closes;
+                        let mut tracker = CStyleFnTracker::new(line_no, i64::from(depth));
+                        tracker.scan_line(raw_line, line_no, LangFlavor::Go, false);
+                        fn_trackers.push((key.clone(), tracker));
+                        stack.push((key, close_depth));
+                    } else if opens > 0 && opens == closes {
+                        let mut tracker = CStyleFnTracker::new(line_no, i64::from(depth));
+                        tracker.scan_line(raw_line, line_no, LangFlavor::Go, false);
+                        if let Some(node) = raw.get_mut(&key) {
+                            if node.complexity.loc == 0 {
+                                node.complexity = tracker.finish();
+                            }
+                        }
                     }
                     depth += opens - closes;
                     continue;
@@ -329,13 +348,18 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                     raw.entry(key.clone()).or_insert_with(|| RawNode {
                         tokens: tokenize(&ty_name),
                         line: line_no,
+                        complexity: FnComplexity::default(),
                     });
                     if opens > closes {
-                        stack.push((key, depth + 1));
+                        stack.push((key, depth + opens - closes));
                     }
                     depth += opens - closes;
                     continue;
                 }
+            }
+
+            if let Some((_, tracker)) = fn_trackers.last_mut() {
+                tracker.scan_line(raw_line, line_no, LangFlavor::Go, false);
             }
 
             // Inside struct/interface body: embedded single-token type name -> Inherits
@@ -374,9 +398,24 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
             depth = (depth + opens - closes).max(0);
             while let Some(&(_, close_depth)) = stack.last() {
                 if depth < close_depth {
-                    stack.pop();
+                    let (popped_key, _) = stack.pop().expect("non-empty stack");
+                    if fn_trackers.last().is_some_and(|(k, _)| k == &popped_key) {
+                        let (fkey, tracker) = fn_trackers.pop().expect("non-empty fn_trackers");
+                        if let Some(node) = raw.get_mut(&fkey) {
+                            if node.complexity.loc == 0 {
+                                node.complexity = tracker.finish();
+                            }
+                        }
+                    }
                 } else {
                     break;
+                }
+            }
+        }
+        while let Some((fkey, tracker)) = fn_trackers.pop() {
+            if let Some(node) = raw.get_mut(&fkey) {
+                if node.complexity.loc == 0 {
+                    node.complexity = tracker.finish();
                 }
             }
         }
