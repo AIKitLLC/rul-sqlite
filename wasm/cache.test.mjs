@@ -32,6 +32,13 @@ twice(() => db.filter_count_sum("t", 0, "le", 2, 1), [2,30], 2);
 twice(() => db.filter_count_sum("t", 0, "le", 1, 1), [1,10], 2);
 twice(() => db.filter_count_sum("t", 0, "ne", 2, 1), [3,80], 2);
 twice(() => db.range_count_sum("t", 2, 4, 1), [2,50], 2);
+// #268: fractional bounds — scan must give lo <= key < hi exactly,
+// identical to the PK-index path (old lo-1.0 trick returned [3,60]).
+twice(() => db.range_count_sum("t", 1.5, 3.5, 1), [2,50], 2);
+twice(() => db.range_count_sum("t", 1.5, 3.5, 0), [2,5], 2);
+// #268: empty-range guard on the scan path too (was index-only).
+twice(() => db.range_count_sum("t", 3, 2.5, 1), [0,0], 0);
+twice(() => db.range_count_sum("t", NaN, 3, 1), [0,0], 0);
 twice(() => db.point("t", 3, 1), 30, 1);
 twice(() => db.point("t", 4, 1), 40, 1);
 assert.throws(() => db.filter_count_sum("t", 0, "bad", 2, 1), /predicate/);
@@ -57,6 +64,27 @@ assert.throws(() => db.group_by("t", 2, 1), /NaN/);
 twice(() => db.sum("t", 1), 100, 1);
 db.free();
 console.log("PASS WASM plan reuse, eviction, invalidation, indexed bounds and fractional groups");
+
+// #268 parity: scan and PK-index paths must agree on fractional keys,
+// empty ranges and lo >= 2^53 (where lo - 1.0 == lo).
+const frac = new Engine();
+frac.create_table("f");
+frac.add_column("f", Float64Array.of(0.1, 0.2, 0.3, 1));
+frac.add_column("f", Float64Array.of(10, 20, 30, 40));
+assert.deepEqual([...frac.range_count_sum("f", 0.15, 0.35, 1)], [2,50]);
+assert.deepEqual([...frac.range_count_sum("f", 0.3, 0.25, 1)], [0,0]);
+frac.build_pk_index("f", 0);
+assert.deepEqual([...frac.range_count_sum("f", 0.15, 0.35, 1)], [2,50]);
+assert.deepEqual([...frac.range_count_sum("f", 0.3, 0.25, 1)], [0,0]);
+frac.free();
+const big = new Engine();
+big.create_table("b");
+const B = 2 ** 53;
+big.add_column("b", Float64Array.of(B, B + 2));
+big.add_column("b", Float64Array.of(1, 2));
+assert.deepEqual([...big.range_count_sum("b", B, B + 4, 1)], [2,3]);
+big.free();
+console.log("PASS WASM range scan/index parity on fractional, empty and 2^53 bounds (#268)");
 
 const empty = new Engine();
 empty.create_table("empty");

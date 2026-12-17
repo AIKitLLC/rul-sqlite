@@ -255,17 +255,25 @@ fn prog_filter(n: usize, pred: u8, thr: f64, same_col: bool, count: bool) -> Rul
 }
 
 /// Range aggregate over columns laid out as [key] (key == value) or
-/// [key, value]: lo <= key < hi (integer-key convention, as natively:
-/// key > lo-1 AND key < hi).
+/// [key, value]: lo <= key < hi for every f64 bound (#268). Ge has no
+/// rul opcode, so the lower bound is composed as MaskOr(CmpGt, CmpEq)
+/// exactly as in `prog_filter` — the old `key > lo - 1.0` trick was
+/// only equivalent for integer keys and broke fractional bounds and
+/// lo >= 2^53 (where lo - 1.0 == lo). The composed form runs two
+/// compare passes over the key column (O(N) time / O(N) mask space,
+/// unchanged Big O; ~2x constant on the lower-bound compare only),
+/// matching the PK-index path bit-for-bit in membership.
 fn prog_range(n: usize, lo: f64, hi: f64, same_col: bool, count: bool) -> RulProgram {
     let (mut b, s) = builder(n as u32, if same_col { 1 } else { 2 });
     b.emit_arena_input("$k", 0, 1, s).expect("key input");
     if !same_col {
         b.emit_arena_input("$amt", 1, 1, s).expect("value input");
     }
-    b.emit_const_f64("$lo", lo - 1.0, s).expect("lo");
+    b.emit_const_f64("$lo", lo, s).expect("lo");
     b.emit_const_f64("$hi", hi, s).expect("hi");
-    b.emit_binary_op("$mlo", Opcode::CmpGt, TypeLane::MASKX8, "$k", "$lo", s).expect("cmplo");
+    b.emit_binary_op("$mgt", Opcode::CmpGt, TypeLane::MASKX8, "$k", "$lo", s).expect("cmpgt");
+    b.emit_binary_op("$meq", Opcode::CmpEq, TypeLane::MASKX8, "$k", "$lo", s).expect("cmpeq");
+    b.emit_binary_op("$mlo", Opcode::MaskOr, TypeLane::MASKX8, "$mgt", "$meq", s).expect("mask or");
     b.emit_binary_op("$mhi", Opcode::CmpLt, TypeLane::MASKX8, "$k", "$hi", s).expect("cmphi");
     b.emit_binary_op("$m", Opcode::MaskAnd, TypeLane::MASKX8, "$mlo", "$mhi", s).expect("and");
     let val_sym = if same_col { "$k" } else { "$amt" };
@@ -439,11 +447,14 @@ impl Engine {
     ) -> Result<Float64Array, JsError> {
         let t = self.table(table)?;
         t.col(value_col)?;
+        // Empty-range guard applies to BOTH paths (#268): previously it
+        // lived only in the PK-index branch, so the scan path returned
+        // rows for hi <= lo and disagreed with the indexed path.
+        if lo.is_nan() || hi.is_nan() || hi <= lo {
+            return Ok(Float64Array::from(&[0., 0.][..]));
+        }
         if let Some(pk) = &t.pk {
             let keys = &pk.sorted_cols[pk.key_col];
-            if lo.is_nan() || hi.is_nan() || hi <= lo {
-                return Ok(Float64Array::from(&[0., 0.][..]));
-            }
             let start = keys.partition_point(|&v| v < lo);
             let end = keys.partition_point(|&v| v < hi);
             let slice = &pk.sorted_cols[value_col][start..end];
