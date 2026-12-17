@@ -427,3 +427,59 @@ fn negative_suite_all_unsupported() {
     assert_eq!(passed, cases.len());
     assert!(cases.len() >= 10);
 }
+
+/// #269: an out-of-range ORDER BY ordinal must be a normal error on
+/// every path (grouped, aggregate, plain row) — never a panic, never
+/// silently unsorted — with SQLite's out-of-range wording; in-range
+/// ordinals keep sorting exactly as SQLite does.
+#[test]
+fn order_by_ordinal_out_of_range_is_error_not_panic() {
+    let mut db = rulite_db();
+    let conn = sqlite_db();
+    for sql in [
+        // Grouped path (panicked before the fix).
+        "SELECT category, SUM(amount) FROM events GROUP BY category ORDER BY 99",
+        // Aggregate without GROUP BY (same output-row sorter).
+        "SELECT COUNT(*), SUM(amount) FROM events ORDER BY 3",
+        // Plain row path (silently accepted before the fix).
+        "SELECT id, amount FROM events ORDER BY 99",
+        // Star projection: width is the expanded column count (6).
+        "SELECT * FROM dim ORDER BY 5",
+        // Second term out of range.
+        "SELECT id, amount FROM events ORDER BY 1, 3",
+    ] {
+        // SQLite rejects every one of these.
+        assert!(
+            sqlite_rows_err(&conn, sql),
+            "SQLite unexpectedly accepted `{sql}`"
+        );
+        match db.execute(sql) {
+            Err(SqlError::Schema(msg)) => {
+                assert!(
+                    msg.contains("ORDER BY term out of range"),
+                    "rulite error for `{sql}` should mirror SQLite wording, got: {msg}"
+                );
+            }
+            other => panic!("expected Schema error for `{sql}`, got {other:?}"),
+        }
+    }
+    // In-range ordinals still sort, exactly as SQLite.
+    for sql in [
+        "SELECT category, SUM(amount) AS s FROM events GROUP BY category ORDER BY 2 DESC, 1",
+        "SELECT id, amount FROM events ORDER BY 2 DESC, 1 LIMIT 5",
+        "SELECT * FROM dim ORDER BY 4",
+    ] {
+        assert_eq!(
+            rulite_rows(&mut db, sql),
+            sqlite_rows(&conn, sql),
+            "in-range ordinal sort diverged for `{sql}`"
+        );
+    }
+}
+
+fn sqlite_rows_err(conn: &rusqlite::Connection, sql: &str) -> bool {
+    conn.prepare(sql)
+        .and_then(|mut stmt| stmt.query([]).map(|_| ()))
+        .is_err()
+        || conn.execute(sql, []).is_err()
+}
