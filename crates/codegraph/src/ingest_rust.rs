@@ -1148,6 +1148,10 @@ pub(crate) fn ingest_rust_files_with_deps(
         let sanitized = sanitize_rust_source(text);
         let mut depth: i64 = 0;
         let mut stack: Vec<(NodeKey, i64)> = Vec::new();
+        // Function declared on a line whose body brace opens on a LATER line
+        // (multi-line signature, #246): remember it so the opening-brace line
+        // can push it onto the scope stack.
+        let mut pending_fn: Option<NodeKey> = None;
         let mut pending_doc: Vec<String> = Vec::new();
         let mut pending_cfg_test = false;
         let mut test_skip_depth: Option<i64> = None;
@@ -1327,9 +1331,29 @@ pub(crate) fn ingest_rust_files_with_deps(
                 }
                 if opens > closes {
                     stack.push((key, depth + opens - closes));
+                    pending_fn = None;
+                } else if key.1 == NodeKind::Function && !trimmed.contains(';') {
+                    // Multi-line signature: body brace arrives on a later
+                    // line (#246). A `;` means a body-less prototype
+                    // (trait/impl declaration) — nothing to push.
+                    pending_fn = Some(key);
+                } else {
+                    pending_fn = None;
                 }
             } else {
                 pending_doc.clear();
+                if let Some(key) = pending_fn.take() {
+                    if opens > closes {
+                        // The pending function's opening brace line.
+                        stack.push((key, depth + opens - closes));
+                    } else if trimmed.ends_with(';') || trimmed.starts_with('}') {
+                        // Signature terminated without a body, or the
+                        // enclosing scope closed first — drop it.
+                    } else {
+                        // Still inside the multi-line signature.
+                        pending_fn = Some(key);
+                    }
+                }
             }
 
             // --- calls inside the innermost function context ---

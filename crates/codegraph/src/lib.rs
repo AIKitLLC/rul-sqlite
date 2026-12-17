@@ -1207,6 +1207,62 @@ impl Speak for Robot {}
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn callers_of(g: &CodeGraph, callee_name: &str) -> Vec<String> {
+        let callee = find(g, NodeKind::Function, callee_name);
+        let calls = EdgeKind::Calls as u32;
+        let mut out: Vec<String> = g
+            .edges
+            .iter()
+            .filter(|e| e.dst == callee && e.kind == calls)
+            .map(|e| g.name_of(e.src).to_string())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Regression #246: a brace inside a string in an earlier function plus
+    /// a multi-line signature on the real caller must not steal or drop the
+    /// call edge.
+    #[test]
+    fn rust_multiline_signature_and_string_brace_call_attribution() {
+        let src = r#"pub fn before() {
+    let _ = "{";
+}
+pub fn callee() {}
+pub fn after(
+    _n: usize,
+) {
+    callee();
+}
+"#;
+        let g = ingest_rust_files(&[("lib.rs".to_string(), src.to_string())]);
+        assert_eq!(callers_of(&g, "callee"), vec!["after".to_string()]);
+    }
+
+    /// Regression #246 variants: raw-string and char-literal braces, and a
+    /// body-less trait prototype between the brace holder and the caller.
+    #[test]
+    fn rust_brace_literals_and_trait_prototype_do_not_leak_scope() {
+        let src = r##"pub fn holder() {
+    let _ = r#"{"#;
+    let _ = '}';
+}
+pub trait T {
+    fn proto(
+        &self,
+    );
+}
+pub fn callee() {}
+pub fn real_caller(
+    _x: u8,
+) {
+    callee();
+}
+"##;
+        let g = ingest_rust_files(&[("lib.rs".to_string(), src.to_string())]);
+        assert_eq!(callers_of(&g, "callee"), vec!["real_caller".to_string()]);
+    }
+
     #[test]
     fn nearest_matches_naive_reference_with_and_without_filter() {
         let dir = write_fixture("nearest");
