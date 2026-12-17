@@ -1712,6 +1712,21 @@ fn parse_join_on(expr: &Expr, scope: &Scope) -> Result<(ColRef, ColRef)> {
     }
 }
 
+/// English ordinal (`1st`, `2nd`, `3rd`, `4th`, …) for error messages
+/// that mirror SQLite's wording.
+fn ordinal_label(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (1, 11) => "th",
+        (1, _) => "st",
+        (2, 12) => "th",
+        (2, _) => "nd",
+        (3, 13) => "th",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
 fn parse_order_by(q: &Query, scope: &Scope, proj: &[ProjItem]) -> Result<Vec<OrderTerm>> {
     let mut out = Vec::new();
     if let Some(ob) = &q.order_by {
@@ -1719,7 +1734,19 @@ fn parse_order_by(q: &Query, scope: &Scope, proj: &[ProjItem]) -> Result<Vec<Ord
             OrderByKind::Expressions(e) => e,
             OrderByKind::All(_) => return unsupported("ORDER BY ALL form"),
         };
-        for t in exprs {
+        // Effective output width: `*` expands to every scoped column,
+        // every other projection item contributes exactly one column.
+        // ORDER BY ordinals are validated against it here, at bind
+        // time, so the grouped path cannot panic on an out-of-range
+        // index and the row path cannot silently ignore it (#269).
+        let width: usize = proj
+            .iter()
+            .map(|p| match p.proj {
+                Proj::Star => scope.tables.iter().map(|(_, t)| t.cols.len()).sum(),
+                _ => 1,
+            })
+            .sum();
+        for (ti, t) in exprs.iter().enumerate() {
             let desc = t.options.asc == Some(false);
             if t.options.nulls_first.is_some() {
                 return unsupported(
@@ -1734,6 +1761,12 @@ fn parse_order_by(q: &Query, scope: &Scope, proj: &[ProjItem]) -> Result<Vec<Ord
                             .map_err(|_| SqlError::Parse(format!("bad ORDER BY ordinal {s}")))?;
                         if n == 0 {
                             return Err(SqlError::Schema("ORDER BY ordinal 0".into()));
+                        }
+                        if n > width {
+                            return Err(SqlError::Schema(format!(
+                                "{} ORDER BY term out of range - should be between 1 and {width}",
+                                ordinal_label(ti + 1)
+                            )));
                         }
                         out.push(OrderTerm {
                             alias: None,
