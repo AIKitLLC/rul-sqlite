@@ -722,6 +722,7 @@ mod tests {
             crate::RawNode {
                 tokens: vec![],
                 line: 0,
+                complexity: crate::FnComplexity::default(),
             },
         );
         raw.insert(
@@ -729,6 +730,7 @@ mod tests {
             crate::RawNode {
                 tokens: vec!["alpha".to_string()],
                 line: 2,
+                complexity: crate::FnComplexity::default(),
             },
         );
         raw.insert(
@@ -736,6 +738,7 @@ mod tests {
             crate::RawNode {
                 tokens: vec!["beta".to_string()],
                 line: 5,
+                complexity: crate::FnComplexity::default(),
             },
         );
         raw.insert(
@@ -743,6 +746,7 @@ mod tests {
             crate::RawNode {
                 tokens: vec!["alpha".to_string(), "save".to_string()],
                 line: 10,
+                complexity: crate::FnComplexity::default(),
             },
         );
         raw.insert(
@@ -750,6 +754,7 @@ mod tests {
             crate::RawNode {
                 tokens: vec!["alpha".to_string(), "load".to_string()],
                 line: 12,
+                complexity: crate::FnComplexity::default(),
             },
         );
         let g = crate::assemble_graph(raw, Vec::new(), Vec::new(), Vec::new());

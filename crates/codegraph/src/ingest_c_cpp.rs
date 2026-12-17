@@ -22,7 +22,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::{assemble_graph, tokenize, CodeGraph, EdgeKind, NodeKey, NodeKind, RawNode};
+use crate::complexity::{CStyleFnTracker, LangFlavor};
+use crate::{
+    assemble_graph, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode,
+};
 
 const C_EXTS: &[&str] = &["c", "h"];
 const CPP_EXTS: &[&str] = &[
@@ -484,6 +487,7 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
         raw.entry(key).or_insert_with(|| RawNode {
             tokens: Vec::new(),
             line: 0,
+            complexity: FnComplexity::default(),
         });
     };
 
@@ -514,6 +518,7 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
         let lines: Vec<&str> = text.lines().collect();
         let mut depth: i64 = 0;
         let mut stack: Vec<(NodeKey, i64)> = Vec::new();
+        let mut fn_trackers: Vec<(NodeKey, CStyleFnTracker)> = Vec::new();
         let mut pending_doc: Vec<String> = Vec::new();
         let mut in_block_comment = false;
 
@@ -544,6 +549,7 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
                 declared = Some((rel.clone(), NodeKind::Function, name));
             }
 
+            let mut tracker_pushed_this_line = false;
             if let Some(src) = declared.clone() {
                 if src.1 == NodeKind::Type {
                     for base in extract_cpp_bases(trimmed) {
@@ -559,12 +565,40 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
                     node.tokens.extend(tokenize(&src.2));
                 }
                 if opens > closes {
-                    stack.push((src, depth + opens - closes));
+                    let close_depth = depth + opens - closes;
+                    if src.1 == NodeKind::Function {
+                        let mut tracker = CStyleFnTracker::new(line_no, depth);
+                        tracker.scan_line(trimmed, line_no, LangFlavor::CCpp, true);
+                        fn_trackers.push((src.clone(), tracker));
+                        tracker_pushed_this_line = true;
+                    }
+                    stack.push((src, close_depth));
+                } else if src.1 == NodeKind::Function && opens > 0 && opens == closes {
+                    let mut tracker = CStyleFnTracker::new(line_no, depth);
+                    tracker.scan_line(trimmed, line_no, LangFlavor::CCpp, true);
+                    if let Some(node) = raw.get_mut(&src) {
+                        if node.complexity.loc == 0 {
+                            node.complexity = tracker.finish();
+                        }
+                    }
                 } else if next_starts_with_brace {
-                    stack.push((src, depth + 1));
+                    let close_depth = depth + 1;
+                    if src.1 == NodeKind::Function {
+                        let mut tracker = CStyleFnTracker::new(line_no, depth);
+                        tracker.scan_line(trimmed, line_no, LangFlavor::CCpp, true);
+                        fn_trackers.push((src.clone(), tracker));
+                        tracker_pushed_this_line = true;
+                    }
+                    stack.push((src, close_depth));
                 }
             } else {
                 pending_doc.clear();
+            }
+
+            if !tracker_pushed_this_line {
+                if let Some((_, tracker)) = fn_trackers.last_mut() {
+                    tracker.scan_line(trimmed, line_no, LangFlavor::CCpp, true);
+                }
             }
 
             let current_fn = stack
@@ -593,9 +627,24 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
             depth += opens - closes;
             while let Some((_, close_depth)) = stack.last() {
                 if depth < *close_depth && !next_starts_with_brace {
-                    stack.pop();
+                    let (popped_key, _) = stack.pop().expect("non-empty stack");
+                    if fn_trackers.last().is_some_and(|(k, _)| k == &popped_key) {
+                        let (fkey, tracker) = fn_trackers.pop().expect("non-empty fn_trackers");
+                        if let Some(node) = raw.get_mut(&fkey) {
+                            if node.complexity.loc == 0 {
+                                node.complexity = tracker.finish();
+                            }
+                        }
+                    }
                 } else {
                     break;
+                }
+            }
+        }
+        while let Some((fkey, tracker)) = fn_trackers.pop() {
+            if let Some(node) = raw.get_mut(&fkey) {
+                if node.complexity.loc == 0 {
+                    node.complexity = tracker.finish();
                 }
             }
         }

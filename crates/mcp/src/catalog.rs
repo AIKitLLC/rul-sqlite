@@ -230,7 +230,7 @@ pub fn catalog() -> Vec<OpDef> {
         OpDef {
             name: "graph_lookup",
             channel: "graph",
-            description: "Graph channel: find nodes by id, exact name, or partial name (case-insensitive substring; exact:true for exact name match). Each match carries kind, path, fan_in and fan_out. At most 100 matches.",
+            description: "Graph channel: find nodes by id, exact name, or partial name (case-insensitive substring; exact:true for exact name match). Each match carries kind, path, fan_in, fan_out, and (for function nodes) cyclomatic, cognitive, max_loop_depth, loc. At most 100 matches.",
             properties: vec![
                 ("handle", str_prop("graph handle from the graph_ingest operation")),
                 ("name", str_prop("node name (exact or partial)")),
@@ -272,7 +272,7 @@ pub fn catalog() -> Vec<OpDef> {
         OpDef {
             name: "arcade_report",
             channel: "graph",
-            description: "Graph channel: the ARCADE metrics report (fan-in/out, module coupling, SCC, stats + complexity + provenance blocks) for an ingested graph, computed by the Rul port. mode=summary returns headline blocks + top-50 fans only (the full per-node table is tens of MB at 100k nodes). Text content is the byte-canonical report JSON.",
+            description: "Graph channel: the ARCADE metrics report (fan-in/out, per-function complexity, perf_hotspots, module coupling, SCC, stats + complexity + provenance blocks) for an ingested graph, computed by the Rul port. mode=summary returns headline blocks + top-50 fans + perf_hotspots (compact). Text content is the byte-canonical report JSON.",
             properties: vec![
                 ("handle", str_prop("graph handle from the graph_ingest operation")),
                 (
@@ -285,7 +285,7 @@ pub fn catalog() -> Vec<OpDef> {
         OpDef {
             name: "arcade_delta",
             channel: "graph",
-            description: "Graph channel: the ARCADE delta between two ingested graphs (base/head handles) — only changed metrics: summary counters, added/removed nodes, fan movers, coupling/module changes, added/removed SCCs. Text content is the delta JSON.",
+            description: "Graph channel: the ARCADE delta between two ingested graphs (base/head handles) — only changed metrics: summary counters, added/removed nodes, fan movers, complexity_movers, coupling/module changes, added/removed SCCs. Text content is the delta JSON.",
             properties: vec![
                 ("base", str_prop("base graph handle from the graph_ingest operation")),
                 ("head", str_prop("head graph handle from the graph_ingest operation")),

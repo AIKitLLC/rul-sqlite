@@ -160,6 +160,62 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
     }
     out.push_str(&format!("],\n\"fan_movers_total\":{mover_total}"));
 
+    // --- complexity movers (functions present in both whose complexity changed)
+    let mut comp_movers: Vec<(&String, &NodeFan, &NodeFan, bool)> = Vec::new();
+    for (k, b) in &bf {
+        if let Some(h) = hf.get(k.as_str()) {
+            if b.kind == "function"
+                && h.kind == "function"
+                && (b.cyclomatic != h.cyclomatic
+                    || b.cognitive != h.cognitive
+                    || b.max_loop_depth != h.max_loop_depth
+                    || b.loc != h.loc)
+            {
+                let regression = h.max_loop_depth > b.max_loop_depth
+                    || h.cyclomatic > b.cyclomatic
+                    || h.cognitive > b.cognitive;
+                comp_movers.push((k, b, h, regression));
+            }
+        }
+    }
+    let comp_impact = |b: &NodeFan, h: &NodeFan| -> usize {
+        let hub = h.fan_in.max(b.fan_in) + 1;
+        let dl = b.max_loop_depth.abs_diff(h.max_loop_depth) as usize * 8;
+        let dc = b.cyclomatic.abs_diff(h.cyclomatic) as usize;
+        let dg = b.cognitive.abs_diff(h.cognitive) as usize;
+        hub * (dl + dc + dg)
+    };
+    comp_movers.sort_by(|a, b| {
+        b.3.cmp(&a.3)
+            .then_with(|| comp_impact(b.1, b.2).cmp(&comp_impact(a.1, a.2)))
+            .then_with(|| b.1.loc.abs_diff(b.2.loc).cmp(&a.1.loc.abs_diff(a.2.loc)))
+            .then(a.0.cmp(b.0))
+    });
+    let comp_total = comp_movers.len();
+    comp_movers.truncate(100);
+    out.push_str(",\n\"complexity_movers\":[");
+    for (i, (name, b, h, regression)) in comp_movers.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        push_str_field(&mut out, "node", name);
+        out.push_str(&format!(
+            ",\"fan_in\":{},\"regression\":{},\"cyclomatic\":{{\"base\":{},\"head\":{}}},\"cognitive\":{{\"base\":{},\"head\":{}}},\"max_loop_depth\":{{\"base\":{},\"head\":{}}},\"loc\":{{\"base\":{},\"head\":{}}}}}",
+            h.fan_in,
+            regression,
+            b.cyclomatic,
+            h.cyclomatic,
+            b.cognitive,
+            h.cognitive,
+            b.max_loop_depth,
+            h.max_loop_depth,
+            b.loc,
+            h.loc
+        ));
+    }
+    out.push_str(&format!("],\n\"complexity_movers_total\":{comp_total}"));
+
     // --- coupling changes
     fn cmap(r: &Report) -> BTreeMap<(String, String), &CouplingEntry> {
         r.coupling
@@ -374,6 +430,56 @@ mod tests {
         let r = build_report(&ingest_ts_dir(&dir).unwrap());
         let d = delta_json(&r, &r);
         assert!(d.contains("\"changed\":false"), "{d}");
+        assert!(d.contains("\"complexity_movers_total\":0"), "{d}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delta_complexity_movers_flags_regressions_on_high_fan_in_hubs() {
+        let base_src = r#"
+pub fn leaf_fn() -> i32 { 1 }
+pub fn hub_fn() -> i32 { 2 }
+pub fn c1() -> i32 { hub_fn() + leaf_fn() }
+pub fn c2() -> i32 { hub_fn() }
+pub fn c3() -> i32 { hub_fn() }
+"#;
+        let head_src = r#"
+pub fn leaf_fn() -> i32 {
+    for i in 0..3 {
+        if i > 1 { return i; }
+    }
+    0
+}
+pub fn hub_fn() -> i32 {
+    let mut s = 0;
+    for i in 0..5 {
+        for j in 0..5 {
+            if i == j { s += 1; }
+        }
+    }
+    s
+}
+pub fn c1() -> i32 { hub_fn() + leaf_fn() }
+pub fn c2() -> i32 { hub_fn() }
+pub fn c3() -> i32 { hub_fn() }
+"#;
+        let base = build_report(&crate::ingest_rust_files(&[(
+            "m.rs".into(),
+            base_src.into(),
+        )]));
+        let head = build_report(&crate::ingest_rust_files(&[(
+            "m.rs".into(),
+            head_src.into(),
+        )]));
+        let d = delta_json(&base, &head);
+        assert!(d.contains("\"changed\":true"), "{d}");
+        assert!(d.contains("\"complexity_movers_total\":2"), "{d}");
+        assert!(d.contains("\"regression\":true"), "{d}");
+        let hub_pos = d.find("\"node\":\"m.rs::hub_fn\"").expect("hub_fn mover");
+        let leaf_pos = d.find("\"node\":\"m.rs::leaf_fn\"").expect("leaf_fn mover");
+        assert!(
+            hub_pos < leaf_pos,
+            "higher fan_in nested-loop hub regression must rank before leaf regression: {d}"
+        );
     }
 }

@@ -107,7 +107,8 @@ pub use docs::DocRegistry;
 pub const MAX_K: usize = 100;
 pub const MAX_HOPS: usize = 16;
 
-/// One graph node as JSON: id + resolved dictionary fields (+ 1-based `line` when present).
+/// One graph node as JSON: id + resolved dictionary fields (+ 1-based `line` when present,
+/// plus complexity metrics for `function` nodes).
 pub fn node_json(g: &CodeGraph, id: u32) -> Value {
     let mut fields = vec![
         ("id", json::num(id as f64)),
@@ -118,6 +119,13 @@ pub fn node_json(g: &CodeGraph, id: u32) -> Value {
     let line = g.line_of(id);
     if line > 0 {
         fields.push(("line", json::num(line as f64)));
+    }
+    if g.kind_of(id) == NodeKind::Function {
+        let c = g.complexity_of(id);
+        fields.push(("cyclomatic", json::num(f64::from(c.cyclomatic))));
+        fields.push(("cognitive", json::num(f64::from(c.cognitive))));
+        fields.push(("max_loop_depth", json::num(f64::from(c.max_loop_depth))));
+        fields.push(("loc", json::num(f64::from(c.loc))));
     }
     json::obj(fields)
 }
@@ -375,7 +383,7 @@ mod tests {
     #[test]
     fn p1_graph_channels_exact_fixture() {
         let dir = write_fixture("fx");
-        let srv = McpServer::new(1_000);
+        let srv = crate::McpServer::new(1_000);
         let handle = ingest_mcp(&srv, &dir);
         let g = ingest_dir(&dir).expect("direct ingest");
         let mut host = RulHost::new();
@@ -523,7 +531,7 @@ mod tests {
             .join("../..")
             .canonicalize()
             .expect("repo root");
-        let srv = McpServer::new(1_000);
+        let srv = crate::McpServer::new(1_000);
         let handle = ingest_mcp(&srv, &root);
         let g = ingest_dir(&root).expect("direct dogfood ingest");
         assert!(
@@ -583,13 +591,12 @@ mod tests {
 mod lookup_tests {
     use super::tests::*;
     use super::*;
-    use crate::McpServer;
     use rulite_codegraph::{build_report, ingest_dir};
 
     #[test]
     fn p1_graph_lookup_exact_vs_direct() {
         let dir = write_fixture("lk");
-        let srv = McpServer::new(1_000);
+        let srv = crate::McpServer::new(1_000);
         let handle = ingest_mcp(&srv, &dir);
         let g = ingest_dir(&dir).expect("direct ingest");
         let report = build_report(&g);
@@ -690,7 +697,6 @@ mod lookup_tests {
 mod p4_tests {
     use super::tests::*;
     use super::*;
-    use crate::McpServer;
     use rulite_codegraph::delta::delta_json;
     use rulite_codegraph::ingest_ts::ingest_ts_dir;
     use rulite_codegraph::{build_report, ingest_dir};
@@ -713,7 +719,7 @@ mod p4_tests {
     fn p4_delta_and_ts_ingest_exact_vs_direct() {
         let base_dir = write_fixture("p4base");
         let head_dir = write_fixture("p4head");
-        let srv = McpServer::new(1_000);
+        let srv = crate::McpServer::new(1_000);
         let h_base = ingest_mcp(&srv, &base_dir);
         let h_head = ingest_mcp(&srv, &head_dir);
 
@@ -883,4 +889,141 @@ fn quality_query_precision() {
     for n in [1e100, -1e100] {
         assert!(parse(n).is_err());
     }
+}
+
+#[test]
+fn lookup_report_and_delta_expose_complexity_and_hotspots() {
+    let base_dir =
+        std::env::temp_dir().join(format!("rulite-mcp-comp-base-{}", std::process::id()));
+    let head_dir =
+        std::env::temp_dir().join(format!("rulite-mcp-comp-head-{}", std::process::id()));
+    for d in [&base_dir, &head_dir] {
+        let _ = std::fs::remove_dir_all(d);
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(
+        base_dir.join("app.ts"),
+        "export function hotFn(n: number): number {\n    return n;\n}\nexport function caller(): number { return hotFn(1); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        head_dir.join("app.ts"),
+        "export function hotFn(n: number): number {\n    let s = 0;\n    for (let i = 0; i < n; i++) {\n        for (let j = 0; j < n; j++) {\n            if (i === j) { s += 1; }\n        }\n    }\n    return s;\n}\nexport function caller(): number { return hotFn(1); }\n",
+    )
+    .unwrap();
+
+    let srv = crate::McpServer::new(1_000);
+    let call_exec = |op: &str, args: Value| -> Value {
+        let req = json::obj(vec![
+            ("jsonrpc", Value::Str("2.0".into())),
+            ("id", json::num(1.0)),
+            ("method", Value::Str("tools/call".into())),
+            (
+                "params",
+                json::obj(vec![
+                    ("name", Value::Str("rulite.execute".into())),
+                    (
+                        "arguments",
+                        json::obj(vec![("op", Value::Str(op.into())), ("arguments", args)]),
+                    ),
+                ]),
+            ),
+        ]);
+        let resp = srv.handle(&json::stringify(&req)).unwrap();
+        json::parse(&resp).unwrap().get("result").unwrap().clone()
+    };
+
+    let ing = |p: &std::path::Path| -> String {
+        let res = call_exec(
+            "graph_ingest",
+            json::obj(vec![
+                ("path", Value::Str(p.to_string_lossy().into_owned())),
+                ("lang", Value::Str("ts".into())),
+            ]),
+        );
+        res.get("structuredContent")
+            .unwrap()
+            .get("handle")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let h_base = ing(&base_dir);
+    let h_head = ing(&head_dir);
+
+    // graph_lookup returns complexity on function node and omits it on file node.
+    let lk = call_exec(
+        "graph_lookup",
+        json::obj(vec![
+            ("handle", Value::Str(h_head.clone())),
+            ("name", Value::Str("hotFn".into())),
+            ("exact", Value::Bool(true)),
+        ]),
+    );
+    let fn_node = &lk
+        .get("structuredContent")
+        .unwrap()
+        .get("nodes")
+        .unwrap()
+        .as_arr()
+        .unwrap()[0];
+    assert_eq!(fn_node.get("cyclomatic").and_then(Value::as_f64), Some(4.0));
+    assert_eq!(
+        fn_node.get("max_loop_depth").and_then(Value::as_f64),
+        Some(2.0)
+    );
+    assert_eq!(fn_node.get("loc").and_then(Value::as_f64), Some(9.0));
+
+    let lk_file = call_exec(
+        "graph_lookup",
+        json::obj(vec![
+            ("handle", Value::Str(h_head.clone())),
+            ("name", Value::Str("app.ts".into())),
+            ("exact", Value::Bool(true)),
+        ]),
+    );
+    let f_node = &lk_file
+        .get("structuredContent")
+        .unwrap()
+        .get("nodes")
+        .unwrap()
+        .as_arr()
+        .unwrap()[0];
+    assert!(f_node.get("cyclomatic").is_none());
+
+    // arcade_report summary exposes perf_hotspots.
+    let sum = call_exec(
+        "arcade_report",
+        json::obj(vec![
+            ("handle", Value::Str(h_head.clone())),
+            ("mode", Value::Str("summary".into())),
+        ]),
+    );
+    let sum_text = sum.get("content").unwrap().as_arr().unwrap()[0]
+        .get("text")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(sum_text.contains("\"perf_hotspots\":[{\"node\":"));
+    assert!(sum_text.contains("\"name\":\"hotFn\""));
+
+    // arcade_delta exposes complexity_movers.
+    let delta = call_exec(
+        "arcade_delta",
+        json::obj(vec![
+            ("base", Value::Str(h_base)),
+            ("head", Value::Str(h_head)),
+        ]),
+    );
+    let delta_text = delta.get("content").unwrap().as_arr().unwrap()[0]
+        .get("text")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(delta_text.contains("\"complexity_movers\":[{"));
+    assert!(delta_text.contains("\"regression\":true"));
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let _ = std::fs::remove_dir_all(&head_dir);
 }

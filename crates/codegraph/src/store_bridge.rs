@@ -71,6 +71,10 @@ pub fn save_graph(store: &Store, g: &CodeGraph) -> Result<u64, StoreError> {
                     kind: ColKind::Vector(EMBED_DIM as u32),
                 },
                 f64_col("line"),
+                f64_col("cyclomatic"),
+                f64_col("cognitive"),
+                f64_col("max_loop_depth"),
+                f64_col("loc"),
             ],
             vec![],
         )?;
@@ -104,6 +108,10 @@ pub fn save_graph(store: &Store, g: &CodeGraph) -> Result<u64, StoreError> {
                 ColumnBatch::F64(codes(&g.nodes, |n| n.path)),
                 ColumnBatch::Vector(flat),
                 ColumnBatch::F64(codes(&g.nodes, |n| n.line)),
+                ColumnBatch::F64(codes(&g.nodes, |n| u32::from(n.cyclomatic))),
+                ColumnBatch::F64(codes(&g.nodes, |n| u32::from(n.cognitive))),
+                ColumnBatch::F64(codes(&g.nodes, |n| u32::from(n.max_loop_depth))),
+                ColumnBatch::F64(codes(&g.nodes, |n| n.loc)),
             ],
         ),
         (
@@ -166,9 +174,19 @@ pub fn load_graph(store: &Store) -> Result<Option<CodeGraph>, StoreError> {
     let kinds = f64s(&nodes_t, 0);
     let names = f64s(&nodes_t, 1);
     let paths = f64s(&nodes_t, 2);
-    // Backward-compatible with v1 4-column cg_nodes stores that predate declaration line spans.
+    // Backward-compatible with v1 4-column and v2 5-column cg_nodes stores.
     let lines = if nodes_t.columns.len() >= 5 {
         Some(f64s(&nodes_t, 4))
+    } else {
+        None
+    };
+    let complexity_cols = if nodes_t.columns.len() >= 9 {
+        Some((
+            f64s(&nodes_t, 5),
+            f64s(&nodes_t, 6),
+            f64s(&nodes_t, 7),
+            f64s(&nodes_t, 8),
+        ))
     } else {
         None
     };
@@ -178,6 +196,18 @@ pub fn load_graph(store: &Store) -> Result<Option<CodeGraph>, StoreError> {
             name: names[i] as u32,
             path: paths[i] as u32,
             line: lines.as_ref().map_or(0, |l| l[i] as u32),
+            cyclomatic: complexity_cols
+                .as_ref()
+                .map_or(0, |(c, _, _, _)| c[i] as u16),
+            cognitive: complexity_cols
+                .as_ref()
+                .map_or(0, |(_, cog, _, _)| cog[i] as u16),
+            max_loop_depth: complexity_cols
+                .as_ref()
+                .map_or(0, |(_, _, ld, _)| ld[i] as u8),
+            loc: complexity_cols
+                .as_ref()
+                .map_or(0, |(_, _, _, loc)| loc[i] as u32),
         })
         .collect();
     let embeddings: VectorColumn = match &nodes_t.columns[3] {
@@ -274,6 +304,10 @@ mod tests {
             loaded.nodes.iter().any(|n| n.line > 0),
             "reloaded graph must preserve non-zero declaration line numbers"
         );
+        assert!(
+            loaded.nodes.iter().any(|n| n.cyclomatic > 0 && n.loc > 0),
+            "reloaded graph must preserve function complexity metrics"
+        );
         // Reports byte-identical after reload, both paths.
         assert_eq!(
             crate::build_report(&loaded).to_json(),
@@ -290,6 +324,100 @@ mod tests {
         // Empty store loads as None.
         let empty = Store::open(&tmp("empty")).unwrap();
         assert!(load_graph(&empty).unwrap().is_none());
+    }
+
+    #[test]
+    fn load_legacy_5col_store_defaults_complexity_to_zero() {
+        let dir = tmp("legacy5");
+        let store = Store::open(&dir).unwrap();
+        store
+            .create_table(
+                T_NODES,
+                "cg_nodes",
+                vec![
+                    f64_col("kind"),
+                    f64_col("name"),
+                    f64_col("path"),
+                    ColumnDef {
+                        name: "embedding".to_string(),
+                        kind: ColKind::Vector(EMBED_DIM as u32),
+                    },
+                    f64_col("line"),
+                ],
+                vec![],
+            )
+            .unwrap();
+        store
+            .create_table(
+                T_EDGES,
+                "cg_edges",
+                vec![f64_col("src"), f64_col("kind"), f64_col("dst")],
+                vec![],
+            )
+            .unwrap();
+        for (id, name) in [
+            (T_DICT_KIND, "cg_dict_kind"),
+            (T_DICT_NAME, "cg_dict_name"),
+            (T_DICT_PATH, "cg_dict_path"),
+            (T_DICT_EDGE_KIND, "cg_dict_edge_kind"),
+        ] {
+            store
+                .create_table(id, name, vec![text_col("value")], vec![])
+                .unwrap();
+        }
+        store
+            .append_multi(vec![
+                (
+                    T_NODES,
+                    vec![
+                        ColumnBatch::F64(vec![2.0]),
+                        ColumnBatch::F64(vec![0.0]),
+                        ColumnBatch::F64(vec![0.0]),
+                        ColumnBatch::Vector(vec![0.0; EMBED_DIM]),
+                        ColumnBatch::F64(vec![12.0]),
+                    ],
+                ),
+                (
+                    T_EDGES,
+                    vec![
+                        ColumnBatch::F64(vec![]),
+                        ColumnBatch::F64(vec![]),
+                        ColumnBatch::F64(vec![]),
+                    ],
+                ),
+                (
+                    T_DICT_KIND,
+                    vec![ColumnBatch::Text(vec![
+                        "file".into(),
+                        "module".into(),
+                        "function".into(),
+                        "type".into(),
+                        "trait".into(),
+                    ])],
+                ),
+                (
+                    T_DICT_NAME,
+                    vec![ColumnBatch::Text(vec!["legacy_fn".into()])],
+                ),
+                (T_DICT_PATH, vec![ColumnBatch::Text(vec!["lib.rs".into()])]),
+                (
+                    T_DICT_EDGE_KIND,
+                    vec![ColumnBatch::Text(vec![
+                        "calls".into(),
+                        "imports".into(),
+                        "uses".into(),
+                        "inherits".into(),
+                    ])],
+                ),
+            ])
+            .unwrap();
+
+        let loaded = load_graph(&store).unwrap().expect("legacy graph loads");
+        assert_eq!(loaded.line_of(0), 12);
+        assert_eq!(loaded.cyclomatic_of(0), 0);
+        assert_eq!(loaded.cognitive_of(0), 0);
+        assert_eq!(loaded.max_loop_depth_of(0), 0);
+        assert_eq!(loaded.loc_of(0), 0);
     }
 
     /// Child-process writer for the kill-9 test: ingests the

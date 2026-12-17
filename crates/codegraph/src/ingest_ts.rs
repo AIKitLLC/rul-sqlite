@@ -20,18 +20,23 @@ use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BindingPattern, CallExpression, Class, Declaration, ExportDefaultDeclaration,
+    ArrowFunctionExpression, BindingPattern, CallExpression, CatchClause, Class,
+    ConditionalExpression, Declaration, DoWhileStatement, ExportDefaultDeclaration,
     ExportDefaultDeclarationKind, ExportFromDeclaration, ExportNamedDeclaration, Expression,
-    Function, ImportDeclaration, ImportDeclarationSpecifier, JSXElementName, JSXOpeningElement,
-    MethodDefinition, NewExpression, PropertyDefinition, Statement, TSEnumDeclaration,
-    TSInterfaceDeclaration, TSTypeAliasDeclaration, TSTypeName, VariableDeclaration,
-    VariableDeclarator,
+    ForInStatement, ForOfStatement, ForStatement, Function, IfStatement, ImportDeclaration,
+    ImportDeclarationSpecifier, JSXElementName, JSXOpeningElement, LogicalExpression,
+    MethodDefinition, NewExpression, PropertyDefinition, Statement, SwitchStatement,
+    TSEnumDeclaration, TSInterfaceDeclaration, TSTypeAliasDeclaration, TSTypeName,
+    VariableDeclaration, VariableDeclarator, WhileStatement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
+use oxc_syntax::operator::LogicalOperator;
 
-use crate::{assemble_graph, tokenize, CodeGraph, EdgeKind, NodeKey, NodeKind, RawNode};
+use crate::{
+    assemble_graph, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode,
+};
 
 const MAX_NODE_SLICE_BYTES: usize = 8 * 1024;
 
@@ -217,6 +222,7 @@ fn recover_declarations_on_panicked_file(
             let entry = raw.entry(key).or_insert_with(|| RawNode {
                 tokens: Vec::new(),
                 line: 0,
+                complexity: FnComplexity::default(),
             });
             if entry.line == 0 {
                 entry.line = (idx + 1) as u32;
@@ -224,6 +230,19 @@ fn recover_declarations_on_panicked_file(
             entry.tokens.extend(tokenize(&name));
         }
     }
+}
+
+struct TsFnTracker {
+    key: NodeKey,
+    expr_span: Span,
+    loc: u32,
+    cyclomatic: u16,
+    cognitive: u16,
+    max_loop_depth: u8,
+    loop_depth: u8,
+    nesting: u16,
+    else_if_next: bool,
+    last_logic_op: Option<LogicalOperator>,
 }
 
 struct TsFileVisitor<'s, 'g> {
@@ -238,6 +257,8 @@ struct TsFileVisitor<'s, 'g> {
     outer_stmt_start: Option<u32>,
     /// Active enclosing function stack (innermost last).
     fn_stack: Vec<NodeKey>,
+    /// Active function complexity stack (innermost last).
+    complexity_stack: Vec<TsFnTracker>,
     raw: &'g mut BTreeMap<NodeKey, RawNode>,
     pending_calls: &'g mut Vec<(NodeKey, String)>,
     pending_imports: &'g mut Vec<(NodeKey, String)>,
@@ -251,6 +272,7 @@ impl<'s, 'g> TsFileVisitor<'s, 'g> {
         let entry = self.raw.entry(key.clone()).or_insert_with(|| RawNode {
             tokens: Vec::new(),
             line: 0,
+            complexity: FnComplexity::default(),
         });
         if entry.line == 0 {
             entry.line = line_no;
@@ -283,6 +305,65 @@ impl<'s, 'g> TsFileVisitor<'s, 'g> {
     fn current_caller(&self) -> Option<NodeKey> {
         self.fn_stack.last().cloned()
     }
+
+    fn push_fn_complexity(
+        &mut self,
+        key: NodeKey,
+        decl_offset: u32,
+        body_span: Span,
+        expr_span: Span,
+    ) {
+        let start_line = self.lines.line_at(decl_offset);
+        let end_off = body_span.end.saturating_sub(1).max(decl_offset);
+        let end_line = self.lines.line_at(end_off);
+        let loc = end_line.saturating_sub(start_line) + 1;
+        self.complexity_stack.push(TsFnTracker {
+            key,
+            expr_span,
+            loc,
+            cyclomatic: 1,
+            cognitive: 0,
+            max_loop_depth: 0,
+            loop_depth: 0,
+            nesting: 0,
+            else_if_next: false,
+            last_logic_op: None,
+        });
+    }
+
+    fn pop_fn_complexity(&mut self) {
+        if let Some(t) = self.complexity_stack.pop() {
+            if let Some(entry) = self.raw.get_mut(&t.key) {
+                if entry.complexity.loc == 0 {
+                    entry.complexity = FnComplexity {
+                        cyclomatic: t.cyclomatic,
+                        cognitive: t.cognitive,
+                        max_loop_depth: t.max_loop_depth,
+                        loc: t.loc,
+                    };
+                }
+            }
+        }
+    }
+
+    fn record_loop_enter(&mut self) {
+        if let Some(t) = self.complexity_stack.last_mut() {
+            t.cyclomatic = t.cyclomatic.saturating_add(1);
+            t.cognitive = t.cognitive.saturating_add(1 + t.nesting);
+            t.loop_depth = t.loop_depth.saturating_add(1);
+            t.max_loop_depth = t.max_loop_depth.max(t.loop_depth);
+            t.nesting = t.nesting.saturating_add(1);
+            t.last_logic_op = None;
+        }
+    }
+
+    fn record_loop_exit(&mut self) {
+        if let Some(t) = self.complexity_stack.last_mut() {
+            t.nesting = t.nesting.saturating_sub(1);
+            t.loop_depth = t.loop_depth.saturating_sub(1);
+            t.last_logic_op = None;
+        }
+    }
 }
 
 impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
@@ -314,8 +395,14 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                     "default".to_string(),
                 );
                 self.register_node(key.clone(), f.span.start, f.span);
-                self.fn_stack.push(key);
-                walk::walk_function(self, f, oxc_syntax::scope::ScopeFlags::empty());
+                self.fn_stack.push(key.clone());
+                if f.body.is_some() {
+                    self.push_fn_complexity(key, f.span.start, f.span, f.span);
+                    walk::walk_function(self, f, oxc_syntax::scope::ScopeFlags::empty());
+                    self.pop_fn_complexity();
+                } else {
+                    walk::walk_function(self, f, oxc_syntax::scope::ScopeFlags::empty());
+                }
                 self.fn_stack.pop();
                 self.outer_stmt_start = prev;
                 return;
@@ -367,15 +454,17 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
             if let Some(init) = &it.init {
                 let unwrapped = unwrap_expr(init);
                 match unwrapped {
-                    Expression::ArrowFunctionExpression(_) => {
+                    Expression::ArrowFunctionExpression(arrow) => {
                         let key = (
                             self.rel.to_string(),
                             NodeKind::Function,
                             ident.name.to_string(),
                         );
                         self.register_node(key.clone(), ident.span.start, it.span);
-                        self.fn_stack.push(key);
+                        self.fn_stack.push(key.clone());
+                        self.push_fn_complexity(key, ident.span.start, it.span, arrow.span);
                         walk::walk_expression(self, init);
+                        self.pop_fn_complexity();
                         self.fn_stack.pop();
                         return;
                     }
@@ -386,11 +475,13 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                             ident.name.to_string(),
                         );
                         self.register_node(key.clone(), ident.span.start, it.span);
-                        self.fn_stack.push(key);
+                        self.fn_stack.push(key.clone());
                         // Walk body directly so an anonymous `function()` doesn't
                         // duplicate or shadow `ident`.
                         if let Some(body) = &f.body {
+                            self.push_fn_complexity(key, ident.span.start, it.span, f.span);
                             walk::walk_function_body(self, body);
+                            self.pop_fn_complexity();
                         }
                         self.fn_stack.pop();
                         return;
@@ -426,11 +517,192 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                 ident.name.to_string(),
             );
             self.register_node(key.clone(), ident.span.start, it.span);
-            self.fn_stack.push(key);
-            walk::walk_function(self, it, flags);
+            self.fn_stack.push(key.clone());
+            if it.body.is_some() {
+                self.push_fn_complexity(key, ident.span.start, it.span, it.span);
+                walk::walk_function(self, it, flags);
+                self.pop_fn_complexity();
+            } else {
+                walk::walk_function(self, it, flags);
+            }
             self.fn_stack.pop();
+        } else if let Some(t) = self.complexity_stack.last_mut() {
+            if t.expr_span != it.span {
+                t.nesting = t.nesting.saturating_add(1);
+                walk::walk_function(self, it, flags);
+                if let Some(t) = self.complexity_stack.last_mut() {
+                    t.nesting = t.nesting.saturating_sub(1);
+                }
+            } else {
+                walk::walk_function(self, it, flags);
+            }
         } else {
             walk::walk_function(self, it, flags);
+        }
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        if let Some(t) = self.complexity_stack.last_mut() {
+            if t.expr_span != it.span {
+                t.nesting = t.nesting.saturating_add(1);
+                walk::walk_arrow_function_expression(self, it);
+                if let Some(t) = self.complexity_stack.last_mut() {
+                    t.nesting = t.nesting.saturating_sub(1);
+                }
+                return;
+            }
+        }
+        walk::walk_arrow_function_expression(self, it);
+    }
+
+    fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
+        let is_else_if = self
+            .complexity_stack
+            .last_mut()
+            .map(|t| {
+                let was = t.else_if_next;
+                t.else_if_next = false;
+                t.cyclomatic = t.cyclomatic.saturating_add(1);
+                t.cognitive = t
+                    .cognitive
+                    .saturating_add(if was { 1 } else { 1 + t.nesting });
+                t.last_logic_op = None;
+                was
+            })
+            .unwrap_or(false);
+        let _ = is_else_if;
+
+        self.visit_expression(&it.test);
+        if let Some(t) = self.complexity_stack.last_mut() {
+            t.nesting = t.nesting.saturating_add(1);
+            t.last_logic_op = None;
+        }
+        self.visit_statement(&it.consequent);
+        if let Some(t) = self.complexity_stack.last_mut() {
+            t.nesting = t.nesting.saturating_sub(1);
+            t.last_logic_op = None;
+        }
+
+        if let Some(alt) = &it.alternate {
+            if matches!(alt, Statement::IfStatement(_)) {
+                if let Some(t) = self.complexity_stack.last_mut() {
+                    t.else_if_next = true;
+                }
+                self.visit_statement(alt);
+            } else {
+                if let Some(t) = self.complexity_stack.last_mut() {
+                    t.cognitive = t.cognitive.saturating_add(1);
+                    t.nesting = t.nesting.saturating_add(1);
+                    t.last_logic_op = None;
+                }
+                self.visit_statement(alt);
+                if let Some(t) = self.complexity_stack.last_mut() {
+                    t.nesting = t.nesting.saturating_sub(1);
+                    t.last_logic_op = None;
+                }
+            }
+        }
+    }
+
+    fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
+        self.record_loop_enter();
+        walk::walk_for_statement(self, it);
+        self.record_loop_exit();
+    }
+
+    fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+        self.record_loop_enter();
+        walk::walk_for_in_statement(self, it);
+        self.record_loop_exit();
+    }
+
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        self.record_loop_enter();
+        walk::walk_for_of_statement(self, it);
+        self.record_loop_exit();
+    }
+
+    fn visit_while_statement(&mut self, it: &WhileStatement<'a>) {
+        self.record_loop_enter();
+        walk::walk_while_statement(self, it);
+        self.record_loop_exit();
+    }
+
+    fn visit_do_while_statement(&mut self, it: &DoWhileStatement<'a>) {
+        self.record_loop_enter();
+        walk::walk_do_while_statement(self, it);
+        self.record_loop_exit();
+    }
+
+    fn visit_switch_statement(&mut self, it: &SwitchStatement<'a>) {
+        let non_default = it.cases.iter().filter(|c| c.test.is_some()).count() as u16;
+        if let Some(t) = self.complexity_stack.last_mut() {
+            t.cyclomatic = t.cyclomatic.saturating_add(non_default);
+            t.cognitive = t.cognitive.saturating_add(1 + t.nesting);
+            t.nesting = t.nesting.saturating_add(1);
+            t.last_logic_op = None;
+        }
+        walk::walk_switch_statement(self, it);
+        if let Some(t) = self.complexity_stack.last_mut() {
+            t.nesting = t.nesting.saturating_sub(1);
+            t.last_logic_op = None;
+        }
+    }
+
+    fn visit_conditional_expression(&mut self, it: &ConditionalExpression<'a>) {
+        if let Some(t) = self.complexity_stack.last_mut() {
+            t.cyclomatic = t.cyclomatic.saturating_add(1);
+            t.cognitive = t.cognitive.saturating_add(1 + t.nesting);
+            t.nesting = t.nesting.saturating_add(1);
+        }
+        walk::walk_conditional_expression(self, it);
+        if let Some(t) = self.complexity_stack.last_mut() {
+            t.nesting = t.nesting.saturating_sub(1);
+        }
+    }
+
+    fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
+        if let Some(t) = self.complexity_stack.last_mut() {
+            t.cyclomatic = t.cyclomatic.saturating_add(1);
+            t.cognitive = t.cognitive.saturating_add(1 + t.nesting);
+            t.nesting = t.nesting.saturating_add(1);
+            t.last_logic_op = None;
+        }
+        walk::walk_catch_clause(self, it);
+        if let Some(t) = self.complexity_stack.last_mut() {
+            t.nesting = t.nesting.saturating_sub(1);
+            t.last_logic_op = None;
+        }
+    }
+
+    fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
+        let is_bool = matches!(it.operator, LogicalOperator::And | LogicalOperator::Or);
+        let prev_op = if is_bool {
+            self.complexity_stack.last_mut().map(|t| {
+                let prev = t.last_logic_op;
+                t.cyclomatic = t.cyclomatic.saturating_add(1);
+                if prev != Some(it.operator) {
+                    t.cognitive = t.cognitive.saturating_add(1);
+                    t.last_logic_op = Some(it.operator);
+                }
+                prev
+            })
+        } else {
+            None
+        };
+        self.visit_expression(&it.left);
+        if is_bool {
+            if let Some(t) = self.complexity_stack.last_mut() {
+                t.last_logic_op = Some(it.operator);
+            }
+        }
+        self.visit_expression(&it.right);
+        if let Some(prev) = prev_op {
+            if prev.is_none() {
+                if let Some(t) = self.complexity_stack.last_mut() {
+                    t.last_logic_op = None;
+                }
+            }
         }
     }
 
@@ -460,9 +732,11 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
         if let Some(name) = name.filter(|n| !n.is_empty() && n != "constructor") {
             let key = (self.rel.to_string(), NodeKind::Function, name);
             self.register_node(key.clone(), it.key.span().start, it.span);
-            self.fn_stack.push(key);
+            self.fn_stack.push(key.clone());
             if let Some(body) = &it.value.body {
+                self.push_fn_complexity(key, it.key.span().start, it.span, it.value.span);
                 walk::walk_function_body(self, body);
+                self.pop_fn_complexity();
             }
             self.fn_stack.pop();
             return;
@@ -472,8 +746,9 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
 
     fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
         if let Some(val) = &it.value {
+            let unwrapped = unwrap_expr(val);
             if matches!(
-                unwrap_expr(val),
+                unwrapped,
                 Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
             ) {
                 if let Some(name) = it
@@ -484,8 +759,15 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                     if !name.is_empty() {
                         let key = (self.rel.to_string(), NodeKind::Function, name);
                         self.register_node(key.clone(), it.key.span().start, it.span);
-                        self.fn_stack.push(key);
+                        self.fn_stack.push(key.clone());
+                        self.push_fn_complexity(
+                            key,
+                            it.key.span().start,
+                            it.span,
+                            unwrapped.span(),
+                        );
                         walk::walk_expression(self, val);
+                        self.pop_fn_complexity();
                         self.fn_stack.pop();
                         return;
                     }
@@ -608,6 +890,7 @@ pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
         let file_entry = raw.entry(file_key.clone()).or_insert_with(|| RawNode {
             tokens: Vec::new(),
             line: 0,
+            complexity: FnComplexity::default(),
         });
         file_entry.tokens.extend(tokenize(&rel));
 
@@ -647,6 +930,7 @@ pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
             leading_comments,
             outer_stmt_start: None,
             fn_stack: Vec::new(),
+            complexity_stack: Vec::new(),
             raw: &mut raw,
             pending_calls: &mut pending_calls,
             pending_imports: &mut pending_imports,

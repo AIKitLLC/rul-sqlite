@@ -34,6 +34,9 @@ use std::collections::BTreeMap;
 
 use crate::{CodeGraph, EdgeKind};
 
+/// Maximum number of `perf_hotspots` entries emitted per report.
+pub const PERF_HOTSPOTS_TOP_N: usize = 25;
+
 /// Edge kinds in report order (matches [`EdgeKind`] discriminants).
 const KIND_ORDER: [EdgeKind; 4] = [
     EdgeKind::Calls,
@@ -52,7 +55,7 @@ pub fn module_of_path(path: &str) -> String {
     }
 }
 
-/// Fan-in / fan-out for one node.
+/// Fan-in / fan-out (and complexity for function nodes) for one node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeFan {
     pub node: u32,
@@ -65,6 +68,25 @@ pub struct NodeFan {
     /// Per edge kind, indexed by [`EdgeKind`] discriminant.
     pub fan_in_by_kind: [usize; 4],
     pub fan_out_by_kind: [usize; 4],
+    pub cyclomatic: u16,
+    pub cognitive: u16,
+    pub max_loop_depth: u8,
+    pub loc: u32,
+}
+
+/// Ranked function performance hotspot (#263).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PerfHotspot {
+    pub node: u32,
+    pub name: String,
+    pub path: String,
+    pub module: String,
+    pub fan_in: usize,
+    pub cyclomatic: u16,
+    pub cognitive: u16,
+    pub max_loop_depth: u8,
+    pub loc: u32,
+    pub score: u64,
 }
 
 /// Aggregated cross-module edges for one (from, to) module pair.
@@ -121,6 +143,52 @@ pub struct Report {
     pub sccs: Vec<Scc>,
     /// Nodes with a self-loop in the calls/imports graph, sorted.
     pub self_loops: Vec<u32>,
+    /// Top function performance hotspots ranked by `(fan_in + 1) * (cyclomatic + cognitive + 8 * max_loop_depth^2)`.
+    pub perf_hotspots: Vec<PerfHotspot>,
+}
+
+/// Deterministic integer hotspot score matching `rul/perf_hotspot.rl` bit-for-bit.
+pub(crate) fn perf_hotspot_score(
+    fan_in: usize,
+    cyclomatic: u16,
+    cognitive: u16,
+    max_loop_depth: u8,
+) -> u64 {
+    let cw = u64::from(cyclomatic)
+        + u64::from(cognitive)
+        + 8 * u64::from(max_loop_depth) * u64::from(max_loop_depth);
+    (fan_in as u64 + 1) * cw
+}
+
+pub(crate) fn rank_perf_hotspots(node_fans: &[NodeFan], top_n: usize) -> Vec<PerfHotspot> {
+    let mut hotspots: Vec<PerfHotspot> = node_fans
+        .iter()
+        .filter(|f| {
+            f.kind == "function" && (f.cyclomatic > 0 || f.cognitive > 0 || f.max_loop_depth > 0)
+        })
+        .map(|f| PerfHotspot {
+            node: f.node,
+            name: f.name.clone(),
+            path: f.path.clone(),
+            module: f.module.clone(),
+            fan_in: f.fan_in,
+            cyclomatic: f.cyclomatic,
+            cognitive: f.cognitive,
+            max_loop_depth: f.max_loop_depth,
+            loc: f.loc,
+            score: perf_hotspot_score(f.fan_in, f.cyclomatic, f.cognitive, f.max_loop_depth),
+        })
+        .collect();
+    hotspots.sort_unstable_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then(b.max_loop_depth.cmp(&a.max_loop_depth))
+            .then(b.fan_in.cmp(&a.fan_in))
+            .then(b.cyclomatic.cmp(&a.cyclomatic))
+            .then(a.node.cmp(&b.node))
+    });
+    hotspots.truncate(top_n);
+    hotspots
 }
 
 /// Kosaraju SCC over an explicit edge list using flat CSR adjacency
@@ -293,6 +361,7 @@ pub fn build_report(g: &CodeGraph) -> Report {
         let mid = path_to_mod[g.nodes[id as usize].path as usize];
         node_mod.push(mid);
         module_nodes[mid] += 1;
+        let comp = g.complexity_of(id);
         node_fans.push(NodeFan {
             node: id,
             name: g.name_of(id).to_string(),
@@ -303,6 +372,10 @@ pub fn build_report(g: &CodeGraph) -> Report {
             fan_out: 0,
             fan_in_by_kind: [0; 4],
             fan_out_by_kind: [0; 4],
+            cyclomatic: comp.cyclomatic,
+            cognitive: comp.cognitive,
+            max_loop_depth: comp.max_loop_depth,
+            loc: comp.loc,
         });
     }
 
@@ -371,6 +444,8 @@ pub fn build_report(g: &CodeGraph) -> Report {
         largest_scc_size as f64 * 100.0 / n as f64
     };
 
+    let perf_hotspots = rank_perf_hotspots(&node_fans, PERF_HOTSPOTS_TOP_N);
+
     Report {
         summary: Summary {
             nodes: n,
@@ -387,6 +462,7 @@ pub fn build_report(g: &CodeGraph) -> Report {
         coupling,
         sccs,
         self_loops,
+        perf_hotspots,
     }
 }
 
@@ -494,6 +570,12 @@ impl Report {
             by_kind_json(&f.fan_in_by_kind, &mut s);
             s.push_str(",\"fan_out_by_kind\":");
             by_kind_json(&f.fan_out_by_kind, &mut s);
+            if f.kind == "function" {
+                s.push_str(&format!(
+                    ",\"cyclomatic\":{},\"cognitive\":{},\"max_loop_depth\":{},\"loc\":{}",
+                    f.cyclomatic, f.cognitive, f.max_loop_depth, f.loc
+                ));
+            }
             s.push('}');
         }
         s.push_str("],\n\"sccs\":[");
@@ -517,8 +599,28 @@ impl Report {
             }
             s.push_str(&id.to_string());
         }
+        s.push_str("],\n\"perf_hotspots\":[");
+        write_perf_hotspots_json(&self.perf_hotspots, &mut s);
         s.push_str("]\n}\n");
         s
+    }
+}
+
+pub(crate) fn write_perf_hotspots_json(hotspots: &[PerfHotspot], s: &mut String) {
+    for (i, h) in hotspots.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!("{{\"node\":{},\"name\":", h.node));
+        esc(&h.name, s);
+        s.push_str(",\"path\":");
+        esc(&h.path, s);
+        s.push_str(",\"module\":");
+        esc(&h.module, s);
+        s.push_str(&format!(
+            ",\"fan_in\":{},\"cyclomatic\":{},\"cognitive\":{},\"max_loop_depth\":{},\"loc\":{},\"score\":{}}}",
+            h.fan_in, h.cyclomatic, h.cognitive, h.max_loop_depth, h.loc, h.score
+        ));
     }
 }
 
@@ -696,6 +798,43 @@ pub fn call_into_aa() {
         let g2 = ingest_dir(&dir).unwrap();
         assert_eq!(a, build_report(&g2).to_json());
         assert!(a.contains("\"largest_scc_pct\""));
+        assert!(a.contains("\"perf_hotspots\""));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn perf_hotspots_ranks_nested_loops_and_hubs() {
+        let src = r#"
+pub fn thin_wrapper() {}
+pub fn c1() { thin_wrapper(); }
+pub fn c2() { thin_wrapper(); }
+pub fn c3() { thin_wrapper(); }
+pub fn c4() { thin_wrapper(); }
+pub fn c5() { thin_wrapper(); }
+
+pub fn hot_nested(n: usize) -> usize {
+    let mut s = 0;
+    for i in 0..n {
+        for j in 0..n {
+            if i == j {
+                s += 1;
+            }
+        }
+    }
+    s
+}
+pub fn caller_a() { hot_nested(10); }
+pub fn caller_b() { hot_nested(20); }
+"#;
+        let g = crate::ingest_rust_files(&[("hot.rs".into(), src.into())]);
+        let r = build_report(&g);
+        assert!(!r.perf_hotspots.is_empty());
+        assert_eq!(
+            r.perf_hotspots[0].name, "hot_nested",
+            "nested loop hub must outrank thin wrapper: {:?}",
+            r.perf_hotspots
+        );
+        assert_eq!(r.perf_hotspots[0].max_loop_depth, 2);
+        assert!(r.perf_hotspots[0].score > r.perf_hotspots[1].score);
     }
 }

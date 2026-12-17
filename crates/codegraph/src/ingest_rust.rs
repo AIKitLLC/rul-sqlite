@@ -23,9 +23,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::arcade::module_of_path;
+use crate::complexity::{CStyleFnTracker, LangFlavor};
 use crate::{
-    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, NodeKey, NodeKind, RawNode,
-    ResolutionContext, ResolvedCall,
+    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
+    RawNode, ResolutionContext, ResolvedCall,
 };
 
 /// Result of lexically sanitizing one Rust source file.
@@ -1130,6 +1131,7 @@ pub(crate) fn ingest_rust_files_with_deps(
         raw.entry(key).or_insert_with(|| RawNode {
             tokens: Vec::new(),
             line: 0,
+            complexity: FnComplexity::default(),
         });
     };
 
@@ -1147,11 +1149,11 @@ pub(crate) fn ingest_rust_files_with_deps(
 
         let sanitized = sanitize_rust_source(text);
         let mut depth: i64 = 0;
-        let mut stack: Vec<(NodeKey, i64)> = Vec::new();
+        let mut stack: Vec<(NodeKey, i64, Option<CStyleFnTracker>)> = Vec::new();
         // Function declared on a line whose body brace opens on a LATER line
-        // (multi-line signature, #246): remember it so the opening-brace line
-        // can push it onto the scope stack.
-        let mut pending_fn: Option<NodeKey> = None;
+        // (multi-line signature, #246): remember `(key, decl_line)` so the
+        // opening-brace line can push it onto the scope & complexity stacks.
+        let mut pending_fn: Option<(NodeKey, u32)> = None;
         let mut pending_doc: Vec<String> = Vec::new();
         let mut pending_cfg_test = false;
         let mut test_skip_depth: Option<i64> = None;
@@ -1229,7 +1231,7 @@ pub(crate) fn ingest_rust_files_with_deps(
             }
 
             // Multi-line `use ...;` accumulation (at module/file scope, outside functions).
-            let inside_fn = stack.iter().any(|(k, _)| k.1 == NodeKind::Function);
+            let inside_fn = stack.iter().any(|(k, _, _)| k.1 == NodeKind::Function);
             if !use_buf.is_empty() {
                 use_buf.push(' ');
                 use_buf.push_str(trimmed);
@@ -1242,9 +1244,16 @@ pub(crate) fn ingest_rust_files_with_deps(
                     use_lines = 0;
                 }
                 depth += opens - closes;
-                while let Some((_, close_depth)) = stack.last() {
+                while let Some((_, close_depth, _)) = stack.last() {
                     if depth < *close_depth {
-                        stack.pop();
+                        let (popped_key, _, tracker_opt) = stack.pop().expect("non-empty stack");
+                        if let Some(tracker) = tracker_opt {
+                            if let Some(node) = raw.get_mut(&popped_key) {
+                                if node.complexity.loc == 0 {
+                                    node.complexity = tracker.finish();
+                                }
+                            }
+                        }
                     } else {
                         break;
                     }
@@ -1320,6 +1329,7 @@ pub(crate) fn ingest_rust_files_with_deps(
                 pending_inherits_named.push((rel.clone(), type_name, trait_name));
             }
 
+            let mut tracker_pushed_this_line = false;
             if let Some(key) = declared.clone() {
                 ensure(&mut raw, key.clone());
                 if let Some(node) = raw.get_mut(&key) {
@@ -1330,29 +1340,70 @@ pub(crate) fn ingest_rust_files_with_deps(
                     node.tokens.extend(tokenize(&key.2));
                 }
                 if opens > closes {
-                    stack.push((key, depth + opens - closes));
+                    let close_depth = depth + opens - closes;
+                    let tracker_opt = if key.1 == NodeKind::Function {
+                        let mut tracker = CStyleFnTracker::new(line_no, depth);
+                        tracker.scan_line(trimmed, line_no, LangFlavor::Rust, true);
+                        tracker_pushed_this_line = true;
+                        Some(tracker)
+                    } else {
+                        None
+                    };
+                    stack.push((key, close_depth, tracker_opt));
+                    pending_fn = None;
+                } else if key.1 == NodeKind::Function && opens > 0 && opens == closes {
+                    // Single-line function `fn foo() { ... }`.
+                    let mut tracker = CStyleFnTracker::new(line_no, depth);
+                    tracker.scan_line(trimmed, line_no, LangFlavor::Rust, true);
+                    if let Some(node) = raw.get_mut(&key) {
+                        if node.complexity.loc == 0 {
+                            node.complexity = tracker.finish();
+                        }
+                    }
                     pending_fn = None;
                 } else if key.1 == NodeKind::Function && !trimmed.contains(';') {
                     // Multi-line signature: body brace arrives on a later
                     // line (#246). A `;` means a body-less prototype
                     // (trait/impl declaration) — nothing to push.
-                    pending_fn = Some(key);
+                    pending_fn = Some((key, line_no));
                 } else {
                     pending_fn = None;
                 }
             } else {
                 pending_doc.clear();
-                if let Some(key) = pending_fn.take() {
+                if let Some((key, decl_line)) = pending_fn.take() {
                     if opens > closes {
+                        let close_depth = depth + opens - closes;
+                        let mut tracker = CStyleFnTracker::new(decl_line, depth);
+                        tracker.scan_line(trimmed, line_no, LangFlavor::Rust, true);
+                        tracker_pushed_this_line = true;
                         // The pending function's opening brace line.
-                        stack.push((key, depth + opens - closes));
+                        stack.push((key, close_depth, Some(tracker)));
+                    } else if opens > 0 && opens == closes {
+                        let mut tracker = CStyleFnTracker::new(decl_line, depth);
+                        tracker.scan_line(trimmed, line_no, LangFlavor::Rust, true);
+                        if let Some(node) = raw.get_mut(&key) {
+                            if node.complexity.loc == 0 {
+                                node.complexity = tracker.finish();
+                            }
+                        }
                     } else if trimmed.ends_with(';') || trimmed.starts_with('}') {
                         // Signature terminated without a body, or the
                         // enclosing scope closed first — drop it.
                     } else {
                         // Still inside the multi-line signature.
-                        pending_fn = Some(key);
+                        pending_fn = Some((key, decl_line));
                     }
+                }
+            }
+
+            if !tracker_pushed_this_line {
+                if let Some((_, _, Some(tracker))) = stack
+                    .iter_mut()
+                    .rev()
+                    .find(|(k, _, t)| k.1 == NodeKind::Function && t.is_some())
+                {
+                    tracker.scan_line(trimmed, line_no, LangFlavor::Rust, true);
                 }
             }
 
@@ -1360,8 +1411,8 @@ pub(crate) fn ingest_rust_files_with_deps(
             let current_fn = stack
                 .iter()
                 .rev()
-                .find(|(k, _)| k.1 == NodeKind::Function)
-                .map(|(k, _)| k.clone());
+                .find(|(k, _, _)| k.1 == NodeKind::Function)
+                .map(|(k, _, _)| k.clone());
             if let Some(caller) = current_fn {
                 // Do not treat the function's own declaration line as a self-call.
                 if declared.as_ref() != Some(&caller) {
@@ -1372,18 +1423,34 @@ pub(crate) fn ingest_rust_files_with_deps(
                 if let Some(node) = raw.get_mut(&caller) {
                     node.tokens.extend(tokenize(trimmed));
                 }
-            } else if let Some((top, _)) = stack.last().cloned() {
+            } else if let Some((top, _, _)) = stack.last().cloned() {
                 if let Some(node) = raw.get_mut(&top) {
                     node.tokens.extend(tokenize(trimmed));
                 }
             }
 
             depth += opens - closes;
-            while let Some((_, close_depth)) = stack.last() {
+            while let Some((_, close_depth, _)) = stack.last() {
                 if depth < *close_depth {
-                    stack.pop();
+                    let (popped_key, _, tracker_opt) = stack.pop().expect("non-empty stack");
+                    if let Some(tracker) = tracker_opt {
+                        if let Some(node) = raw.get_mut(&popped_key) {
+                            if node.complexity.loc == 0 {
+                                node.complexity = tracker.finish();
+                            }
+                        }
+                    }
                 } else {
                     break;
+                }
+            }
+        }
+        while let Some((fkey, _, tracker_opt)) = stack.pop() {
+            if let Some(tracker) = tracker_opt {
+                if let Some(node) = raw.get_mut(&fkey) {
+                    if node.complexity.loc == 0 {
+                        node.complexity = tracker.finish();
+                    }
                 }
             }
         }

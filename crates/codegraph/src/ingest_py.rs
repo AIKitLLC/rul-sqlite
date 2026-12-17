@@ -14,7 +14,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::{assemble_graph, tokenize, CodeGraph, EdgeKind, NodeKey, NodeKind, RawNode};
+use crate::complexity::PyFnTracker;
+use crate::{
+    assemble_graph, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode,
+};
 
 const SKIP_DIRS: &[&str] = &[
     "__pycache__",
@@ -334,6 +337,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
         raw.entry(file_key.clone()).or_insert_with(|| RawNode {
             tokens: tokenize(&rel),
             line: 1,
+            complexity: FnComplexity::default(),
         });
 
         let rel_path = Path::new(&rel);
@@ -348,6 +352,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                     raw.entry(mod_key).or_insert_with(|| RawNode {
                         tokens: tokenize(&pkg),
                         line: 1,
+                        complexity: FnComplexity::default(),
                     });
                 }
             }
@@ -355,6 +360,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
 
         // Indentation scope stack: (node_key, declaration_indent)
         let mut scope_stack: Vec<(NodeKey, usize)> = Vec::new();
+        let mut fn_trackers: Vec<(NodeKey, PyFnTracker)> = Vec::new();
         let mut in_triple: Option<&'static str> = None;
 
         for (line_idx, raw_line) in src.lines().enumerate() {
@@ -390,7 +396,15 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
             let indent = leading_indent(raw_line);
             while let Some(&(_, decl_indent)) = scope_stack.last() {
                 if indent <= decl_indent {
-                    scope_stack.pop();
+                    let (popped_key, _) = scope_stack.pop().expect("non-empty scope_stack");
+                    if fn_trackers.last().is_some_and(|(k, _)| k == &popped_key) {
+                        let (fkey, tracker) = fn_trackers.pop().expect("non-empty fn_trackers");
+                        if let Some(node) = raw.get_mut(&fkey) {
+                            if node.complexity.loc == 0 {
+                                node.complexity = tracker.finish();
+                            }
+                        }
+                    }
                 } else {
                     break;
                 }
@@ -410,6 +424,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                 raw.entry(key.clone()).or_insert_with(|| RawNode {
                     tokens: tokenize(&cls_name),
                     line: line_no,
+                    complexity: FnComplexity::default(),
                 });
                 for base in bases {
                     pending_inherits.push((key.clone(), base));
@@ -423,9 +438,15 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                 raw.entry(key.clone()).or_insert_with(|| RawNode {
                     tokens: tokenize(&fn_name),
                     line: line_no,
+                    complexity: FnComplexity::default(),
                 });
+                fn_trackers.push((key.clone(), PyFnTracker::new(line_no)));
                 scope_stack.push((key, indent));
                 continue;
+            }
+
+            if let Some((_, tracker)) = fn_trackers.last_mut() {
+                tracker.scan_line(trimmed, indent, line_no);
             }
 
             let current_fn = scope_stack
@@ -443,6 +464,13 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
             } else if let Some((top, _)) = scope_stack.last().cloned() {
                 if let Some(node) = raw.get_mut(&top) {
                     node.tokens.extend(tokenize(trimmed));
+                }
+            }
+        }
+        while let Some((fkey, tracker)) = fn_trackers.pop() {
+            if let Some(node) = raw.get_mut(&fkey) {
+                if node.complexity.loc == 0 {
+                    node.complexity = tracker.finish();
                 }
             }
         }

@@ -62,6 +62,7 @@ use rulite_index::{nearest_k, NearestK, Neighbor, VectorMetric};
 pub mod arcade;
 pub mod atlas_export;
 pub mod bm25;
+pub mod complexity;
 pub mod conformance;
 pub mod context;
 pub mod delta;
@@ -80,6 +81,7 @@ pub mod rul_host;
 pub mod smells;
 pub mod store_bridge;
 pub use arcade::{build_report, module_of_path, Report};
+pub use complexity::FnComplexity;
 
 /// Embedding dimension for v1 lexical embeddings.
 pub const EMBED_DIM: usize = 128;
@@ -140,12 +142,18 @@ impl EdgeKind {
 /// One node row (ids are dictionary ids; resolve via the graph).
 /// `line` is the 1-based declaration line in `path` (`0` for file nodes or
 /// nodes without a source declaration line).
+/// Complexity fields (`cyclomatic`, `cognitive`, `max_loop_depth`, `loc`) are
+/// populated for `function` nodes with a body and `0` for all other nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Node {
     pub kind: u32,
     pub name: u32,
     pub path: u32,
     pub line: u32,
+    pub cyclomatic: u16,
+    pub cognitive: u16,
+    pub max_loop_depth: u8,
+    pub loc: u32,
 }
 
 /// One edge row.
@@ -213,6 +221,33 @@ impl CodeGraph {
     /// 1-based declaration line of `node` in its file, or `0` for file/synthetic nodes.
     pub fn line_of(&self, node: u32) -> u32 {
         self.nodes[node as usize].line
+    }
+
+    /// Function-level complexity metrics of `node` (all zero for non-function nodes).
+    pub fn complexity_of(&self, node: u32) -> FnComplexity {
+        let n = &self.nodes[node as usize];
+        FnComplexity {
+            cyclomatic: n.cyclomatic,
+            cognitive: n.cognitive,
+            max_loop_depth: n.max_loop_depth,
+            loc: n.loc,
+        }
+    }
+
+    pub fn cyclomatic_of(&self, node: u32) -> u16 {
+        self.nodes[node as usize].cyclomatic
+    }
+
+    pub fn cognitive_of(&self, node: u32) -> u16 {
+        self.nodes[node as usize].cognitive
+    }
+
+    pub fn max_loop_depth_of(&self, node: u32) -> u8 {
+        self.nodes[node as usize].max_loop_depth
+    }
+
+    pub fn loc_of(&self, node: u32) -> u32 {
+        self.nodes[node as usize].loc
     }
 
     pub fn embedding_of(&self, node: u32) -> &[f32] {
@@ -489,6 +524,7 @@ pub(crate) type NodeKey = (String, NodeKind, String);
 pub(crate) struct RawNode {
     pub(crate) tokens: Vec<String>,
     pub(crate) line: u32,
+    pub(crate) complexity: FnComplexity,
 }
 
 /// Collect `.rs` files under `root`, recursively, in sorted
@@ -743,14 +779,24 @@ pub(crate) fn assemble_graph_with_resolution(
     for key in &keys {
         let name = name_dict.intern(&key.2);
         let path = path_dict.intern(&key.0);
+        let raw_node = &raw[key];
+        let c = if key.1 == NodeKind::Function {
+            raw_node.complexity
+        } else {
+            FnComplexity::default()
+        };
         nodes.push(Node {
             kind: kind_id(key.1),
             name,
             path,
-            line: raw[key].line,
+            line: raw_node.line,
+            cyclomatic: c.cyclomatic,
+            cognitive: c.cognitive,
+            max_loop_depth: c.max_loop_depth,
+            loc: c.loc,
         });
         embeddings
-            .push_row(&embed_tokens(&raw[key].tokens))
+            .push_row(&embed_tokens(&raw_node.tokens))
             .expect("embedding rows are finite and dim-aligned");
     }
 
