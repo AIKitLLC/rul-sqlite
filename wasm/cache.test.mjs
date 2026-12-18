@@ -86,6 +86,24 @@ assert.deepEqual([...big.range_count_sum("b", B, B + 4, 1)], [2,3]);
 big.free();
 console.log("PASS WASM range scan/index parity on fractional, empty and 2^53 bounds (#268)");
 
+// #267: "ne" is exactly `v != thr` (SQL CmpOp::Ne), the complement of
+// "eq" — NaN rows are selected, and a NaN threshold selects every row.
+// The old MaskOr(CmpGt, CmpLt) composition returned [2,40] / [0,0].
+const nanf = new Engine();
+nanf.create_table("n");
+nanf.add_column("n", Float64Array.of(1, NaN, 3));
+nanf.add_column("n", Float64Array.of(10, 20, 30));
+assert.deepEqual([...nanf.filter_count_sum("n", 0, "ne", 2, 1)], [3,60]);
+assert.deepEqual([...nanf.filter_count_sum("n", 0, "ne", NaN, 1)], [3,60]);
+assert.deepEqual([...nanf.filter_count_sum("n", 0, "eq", NaN, 1)], [0,0]);
+assert.deepEqual([...nanf.filter_count_sum("n", 0, "eq", 2, 1)], [0,0]);
+// Same-column: the NaN row is counted; its value makes the sum NaN, as SQL.
+const nanSame = nanf.filter_count_sum("n", 0, "ne", 2, 0);
+assert.equal(nanSame[0], 3);
+assert.ok(Number.isNaN(nanSame[1]));
+nanf.free();
+console.log("PASS WASM ne NaN contract: complement of eq, SQL != semantics (#267)");
+
 const empty = new Engine();
 empty.create_table("empty");
 empty.add_column("empty", new Float64Array());

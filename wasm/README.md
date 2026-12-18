@@ -77,7 +77,7 @@ python3 wasm/check_size.py docs/wasm/rul_sqlite_wasm_bg.wasm
 | `count(table)` | COUNT(*) | metadata |
 | `sum(table, value_col)` | Q1 SUM | rul Tier-2 program |
 | `count_sum(table, value_col)` | Q1 COUNT+SUM | rul program + count |
-| `filter_count_sum(table, filter_col, "gt"\|"lt"\|"eq", thr, value_col)` | Q2 filter agg | 2 rul programs |
+| `filter_count_sum(table, filter_col, "gt"\|"lt"\|"eq"\|"ge"\|"le"\|"ne", thr, value_col)` | Q2 filter agg | 2 rul programs; `"ne"` is exact `v != thr` (SQL semantics): NaN rows are selected and a NaN `thr` selects every row (#267) |
 | `range_count_sum(table, lo, hi, value_col)` | Q3 range agg, `lo <= key < hi` | PK index bounds + rul slice sum, else scan programs |
 | `point(table, key, value_col)` | Q4 point lookup | PK index binary search (NaN if absent), else unique-key scan |
 | `group_by(table, group_col, value_col)` | Q5 GROUP BY | v3 single-pass glue; returns `{keys, counts, sums}` Float64Arrays; fractional keys are supported, both zeros compare equal and NaN keys return an error |

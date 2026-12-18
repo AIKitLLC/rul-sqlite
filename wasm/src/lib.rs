@@ -212,9 +212,18 @@ fn prog_sum_all(n: usize) -> RulProgram {
 /// or [filter, value]. pred: 0 Gt | 1 Lt | 2 Eq | 3 Ge | 4 Le | 5 Ne.
 /// Ge/Le have no rul opcode: composed as MaskOr(CmpGt, CmpEq) /
 /// MaskOr(CmpLt, CmpEq), exactly as `rulite_frames::Pred` / the native
-/// rul-adapter do. Ne is MaskOr(CmpGt, CmpLt) — MaskNot(CmpEq) is NOT
-/// usable here: the rul verifier rejects a column MaskNot
-/// (ShapeMismatch Scalar vs Column, verified 2026-12-16, #261).
+/// rul-adapter do. Ne (#267) is the exact complement of Eq, NOT
+/// MaskOr(CmpGt, CmpLt): under IEEE semantics Gt/Lt are both false for
+/// NaN, so the composed form silently dropped NaN rows and returned
+/// [0, 0] for a NaN threshold, while the SQL path's `CmpOp::Ne`
+/// evaluates `v != thr` — true for NaN rows and for every row when
+/// `thr` is NaN. MaskNot(CmpEq) is NOT usable here either: the rul
+/// verifier rejects a column MaskNot (ShapeMismatch Scalar vs Column,
+/// verified 2026-12-16, #261). So Ne selects via arithmetic inside the
+/// program: `sel = base - SelectZero(CmpEq, base)` where `base` is the
+/// value (or 1.0 for COUNT) — per-element exact (0 or base), and the
+/// canonical ReduceSum then runs over exactly the `v != thr` subset,
+/// NaN values included (a selected NaN value sums to NaN, as in SQL).
 /// The composed forms run two compare passes over the filter column
 /// (O(N) time / O(N) mask space, unchanged Big O; ~2x constant on the
 /// compare step only).
@@ -237,9 +246,19 @@ fn prog_filter(n: usize, pred: u8, thr: f64, same_col: bool, count: bool) -> Rul
             b.emit_binary_op("$m", Opcode::MaskOr, TypeLane::MASKX8, "$ms", "$me", s).expect("mask or");
         }
         5 => {
-            b.emit_binary_op("$ms", Opcode::CmpGt, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp gt");
-            b.emit_binary_op("$me", Opcode::CmpLt, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp lt");
-            b.emit_binary_op("$m", Opcode::MaskOr, TypeLane::MASKX8, "$ms", "$me", s).expect("mask or");
+            // Ne = complement of Eq (#267, see doc comment above).
+            let val_sym = if same_col { "$f" } else { "$amt" };
+            let base = if count {
+                b.emit_const_f64("$one", 1.0, s).expect("one");
+                "$one"
+            } else {
+                val_sym
+            };
+            b.emit_binary_op("$me", Opcode::CmpEq, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp eq");
+            b.emit_binary_op("$seq", Opcode::SelectZero, TypeLane::F64X8, "$me", base, s).expect("sel eq");
+            b.emit_binary_op("$sel", Opcode::Sub, TypeLane::F64X8, base, "$seq", s).expect("sel ne");
+            b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
+            return b.finish("$sum").expect("finish");
         }
         _ => unreachable!("filter_count_sum validates the predicate code"),
     }
