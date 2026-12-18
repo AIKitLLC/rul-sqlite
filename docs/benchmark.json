@@ -18,7 +18,7 @@
   "rows": 1000000,
   "seed": "0xa175eed00000001",
   "csvSHA256": "c28843e76b12bac67b770994e17d65198c466928dd18b5e14ec63005519eaa65",
-  "wasmSHA256": "9f6b565768e92385b67c84cd09a3af82b44d4cb8d5ad1e954f8bf44d046dacd5",
+  "wasmSHA256": "a01eefe641cce7e245e71ec18a18c5d5ae67666dc2a1ede209a2de088b95dee3",
   "sql": [
     "SELECT COUNT(*), SUM(amount) FROM events",
     "SELECT COUNT(*), SUM(amount) FROM events WHERE amount > 9900",
