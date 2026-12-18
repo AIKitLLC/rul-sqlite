@@ -1,0 +1,17 @@
+[package]
+name = "fleet-telemetry"
+version = "0.2.0"
+edition = "2021"
+description = "Integration example (#84): a real, anonymised GitHub Actions telemetry extract materialised into rulite, exact-equal vs a SQLite oracle."
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone crate (detached from the root workspace, like magnet-iroh).
+[workspace]
+
+[dependencies]
+rulite-sql = { path = "../../crates/sql" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[profile.release]
+opt-level = 3
