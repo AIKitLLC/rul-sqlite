@@ -98,7 +98,7 @@ export class Engine {
     }
     /**
      * Frame: [COUNT, SUM(value_col)] over rows where
-     * filter_col (gt|lt|eq) thr. Native Q2 shape (two rul programs).
+     * filter_col (gt|lt|eq|ge|le|ne) thr. Native Q2 shape (two rul programs).
      * @param {string} table
      * @param {number} filter_col
      * @param {string} pred

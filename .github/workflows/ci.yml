@@ -175,6 +175,12 @@ jobs:
           echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
       - name: Build and package WASM
         run: bash wasm/build.sh
+      - name: Guard — docs/wasm must serve the current predicate surface (#266)
+        # Behavioural, not byte-compare: wasm binaries are not
+        # byte-reproducible across toolchains (verified on PR #276 —
+        # the CI-built module differed from a local build at one byte
+        # range while .js/.d.ts matched exactly).
+        run: node wasm/docs-wasm.test.mjs
       - name: Check workspace WASM crates (rulite-rul, rulite-codegraph)
         run: cargo check --locked -p rulite-rul -p rulite-codegraph --target wasm32-unknown-unknown
       - run: node wasm/cache.test.mjs
