@@ -1,0 +1,760 @@
+workflow,event,conclusion,duration_s,started_date,started_hour
+pages build and deployment,dynamic,success,45,2026-12-09,19
+pages build and deployment,dynamic,success,47,2026-12-09,19
+pages build and deployment,dynamic,success,40,2026-12-09,19
+pages build and deployment,dynamic,success,39,2026-12-09,19
+pages build and deployment,dynamic,success,36,2026-12-09,20
+pages build and deployment,dynamic,success,39,2026-12-09,20
+pages build and deployment,dynamic,success,43,2026-12-09,20
+pages build and deployment,dynamic,success,40,2026-12-09,21
+pages build and deployment,dynamic,success,54,2026-12-09,21
+pages build and deployment,dynamic,success,37,2026-12-09,21
+pages build and deployment,dynamic,success,43,2026-12-09,21
+pages build and deployment,dynamic,cancelled,32,2026-12-09,22
+pages build and deployment,dynamic,success,42,2026-12-09,22
+pages build and deployment,dynamic,cancelled,35,2026-12-09,23
+pages build and deployment,dynamic,success,43,2026-12-09,23
+pages build and deployment,dynamic,success,38,2026-12-09,23
+pages build and deployment,dynamic,cancelled,28,2026-12-09,23
+pages build and deployment,dynamic,success,44,2026-12-09,23
+pages build and deployment,dynamic,success,41,2026-12-10,0
+pages build and deployment,dynamic,success,40,2026-12-10,0
+pages build and deployment,dynamic,cancelled,33,2026-12-10,0
+pages build and deployment,dynamic,success,50,2026-12-10,0
+pages build and deployment,dynamic,success,37,2026-12-10,1
+pages build and deployment,dynamic,success,41,2026-12-10,1
+pages build and deployment,dynamic,success,42,2026-12-10,1
+pages build and deployment,dynamic,cancelled,36,2026-12-10,2
+pages build and deployment,dynamic,success,52,2026-12-10,2
+pages build and deployment,dynamic,cancelled,36,2026-12-10,2
+pages build and deployment,dynamic,success,38,2026-12-10,2
+pages build and deployment,dynamic,cancelled,35,2026-12-10,2
+pages build and deployment,dynamic,success,38,2026-12-10,2
+pages build and deployment,dynamic,cancelled,40,2026-12-10,4
+pages build and deployment,dynamic,success,38,2026-12-10,4
+pages build and deployment,dynamic,success,41,2026-12-10,4
+pages build and deployment,dynamic,success,37,2026-12-10,4
+pages build and deployment,dynamic,success,40,2026-12-10,4
+pages build and deployment,dynamic,success,61,2026-12-10,5
+CI,pull_request,failure,176,2026-12-10,5
+CI,pull_request,failure,296,2026-12-10,5
+CI,pull_request,failure,360,2026-12-10,5
+pages build and deployment,dynamic,cancelled,31,2026-12-10,11
+pages build and deployment,dynamic,success,36,2026-12-10,11
+pages build and deployment,dynamic,success,41,2026-12-10,13
+pages build and deployment,dynamic,cancelled,40,2026-12-10,15
+pages build and deployment,dynamic,cancelled,38,2026-12-10,15
+pages build and deployment,dynamic,success,44,2026-12-10,15
+pages build and deployment,dynamic,success,38,2026-12-10,15
+pages build and deployment,dynamic,success,38,2026-12-10,15
+pages build and deployment,dynamic,success,59,2026-12-10,15
+pages build and deployment,dynamic,success,49,2026-12-10,15
+pages build and deployment,dynamic,success,52,2026-12-10,15
+pages build and deployment,dynamic,success,52,2026-12-10,15
+pages build and deployment,dynamic,success,56,2026-12-10,16
+pages build and deployment,dynamic,success,199,2026-12-10,17
+pages build and deployment,dynamic,success,48,2026-12-10,17
+pages build and deployment,dynamic,success,48,2026-12-10,18
+pages build and deployment,dynamic,cancelled,10,2026-12-10,19
+pages build and deployment,dynamic,success,45,2026-12-10,19
+pages build and deployment,dynamic,success,43,2026-12-10,20
+pages build and deployment,dynamic,success,38,2026-12-10,20
+magnet-seed-verify,pull_request,success,14,2026-12-10,20
+pages build and deployment,dynamic,success,41,2026-12-10,20
+magnet-seed-verify,push,success,13,2026-12-10,20
+CI,pull_request,failure,153,2026-12-10,20
+pages build and deployment,dynamic,success,40,2026-12-10,20
+pages build and deployment,dynamic,success,38,2026-12-10,21
+pages build and deployment,dynamic,success,39,2026-12-10,21
+pages build and deployment,dynamic,success,45,2026-12-10,21
+pages build and deployment,dynamic,cancelled,35,2026-12-10,22
+pages build and deployment,dynamic,success,43,2026-12-10,22
+CI,push,failure,183,2026-12-10,22
+CI,pull_request,success,141,2026-12-10,22
+pages build and deployment,dynamic,success,39,2026-12-10,22
+CI,push,failure,468,2026-12-10,22
+CI,pull_request,success,229,2026-12-11,3
+pages build and deployment,dynamic,success,41,2026-12-11,9
+perf-timing,push,success,33,2026-12-11,9
+CI,push,success,144,2026-12-11,9
+CI,pull_request,failure,181,2026-12-11,12
+CI,pull_request,success,170,2026-12-11,12
+pages build and deployment,dynamic,success,40,2026-12-11,12
+perf-timing,push,success,38,2026-12-11,12
+CI,push,success,150,2026-12-11,12
+CI,pull_request,success,207,2026-12-11,12
+CI,pull_request,cancelled,145,2026-12-11,12
+magnet-seed-verify,pull_request,success,14,2026-12-11,12
+CI,pull_request,cancelled,13,2026-12-11,12
+CI,pull_request,cancelled,199,2026-12-11,12
+CI,pull_request,success,204,2026-12-11,12
+CI,pull_request,success,189,2026-12-11,12
+pages build and deployment,dynamic,success,37,2026-12-11,12
+CI,push,cancelled,142,2026-12-11,12
+perf-timing,push,success,31,2026-12-11,12
+pages build and deployment,dynamic,success,50,2026-12-11,12
+perf-timing,push,success,27,2026-12-11,12
+CI,push,success,192,2026-12-11,12
+CI,pull_request,success,201,2026-12-11,13
+pages build and deployment,dynamic,success,41,2026-12-11,13
+perf-timing,push,success,26,2026-12-11,13
+CI,push,success,116,2026-12-11,13
+"LLM PR Insight (local model, advisory)",pull_request,cancelled,45,2026-12-11,14
+CI,pull_request,success,196,2026-12-11,14
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,248,2026-12-11,14
+CI,pull_request,success,181,2026-12-11,14
+CI,pull_request,success,152,2026-12-11,14
+CI,pull_request,success,198,2026-12-11,14
+"LLM PR Insight (local model, advisory)",pull_request,success,166,2026-12-11,14
+CI,push,cancelled,153,2026-12-11,14
+perf-timing,push,success,29,2026-12-11,14
+pages build and deployment,dynamic,success,45,2026-12-11,14
+pages build and deployment,dynamic,success,40,2026-12-11,14
+perf-timing,push,success,23,2026-12-11,14
+CI,push,success,199,2026-12-11,14
+"LLM PR Insight (local model, advisory)",pull_request,success,98,2026-12-11,15
+CI,pull_request,success,203,2026-12-11,15
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,200,2026-12-11,15
+magnet-seed-verify,pull_request,success,14,2026-12-11,16
+CI,pull_request,success,223,2026-12-11,16
+pages build and deployment,dynamic,success,50,2026-12-11,16
+perf-timing,push,success,22,2026-12-11,16
+magnet-seed-verify,push,success,13,2026-12-11,16
+CI,push,success,181,2026-12-11,16
+CI,pull_request,success,154,2026-12-11,16
+pages build and deployment,dynamic,success,69,2026-12-11,16
+CI,push,success,213,2026-12-11,16
+perf-timing,push,success,31,2026-12-11,16
+CI,pull_request,failure,155,2026-12-11,17
+CI,pull_request,failure,204,2026-12-11,17
+CI,pull_request,success,127,2026-12-11,19
+pages build and deployment,dynamic,success,45,2026-12-11,19
+CI,push,success,200,2026-12-11,19
+perf-timing,push,success,30,2026-12-11,19
+CI,pull_request,success,196,2026-12-11,22
+pages build and deployment,dynamic,success,40,2026-12-11,22
+perf-timing,push,success,36,2026-12-11,22
+CI,push,success,187,2026-12-11,22
+magnet-seed-verify,pull_request,success,13,2026-12-11,22
+CI,pull_request,cancelled,141,2026-12-11,22
+magnet-seed-verify,pull_request,success,16,2026-12-11,22
+CI,pull_request,success,187,2026-12-11,22
+pages build and deployment,dynamic,success,42,2026-12-11,22
+perf-timing,push,success,23,2026-12-11,22
+CI,push,success,155,2026-12-11,22
+magnet-seed-verify,push,success,12,2026-12-11,22
+CI,pull_request,success,199,2026-12-11,22
+CI,push,success,159,2026-12-11,23
+pages build and deployment,dynamic,success,54,2026-12-11,23
+perf-timing,push,success,25,2026-12-11,23
+CI,pull_request,success,191,2026-12-12,3
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,389,2026-12-12,3
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,207,2026-12-12,3
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,209,2026-12-12,3
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,88,2026-12-12,3
+CI,pull_request,success,204,2026-12-12,4
+CI,pull_request,success,178,2026-12-12,4
+CI,pull_request,success,198,2026-12-12,4
+CI,pull_request,success,187,2026-12-12,4
+CI,pull_request,cancelled,2,2026-12-12,4
+CI,pull_request,success,151,2026-12-12,4
+"LLM PR Insight (local model, advisory)",pull_request,success,115,2026-12-12,4
+CI,pull_request,success,182,2026-12-12,4
+pages build and deployment,dynamic,cancelled,46,2026-12-12,4
+perf-timing,push,success,27,2026-12-12,4
+CI,push,cancelled,58,2026-12-12,4
+CI,pull_request,success,195,2026-12-12,4
+pages build and deployment,dynamic,success,50,2026-12-12,4
+perf-timing,push,success,30,2026-12-12,4
+CI,push,cancelled,228,2026-12-12,4
+perf-timing,push,success,26,2026-12-12,4
+CI,push,success,187,2026-12-12,4
+pages build and deployment,dynamic,success,38,2026-12-12,4
+"LLM PR Insight (local model, advisory)",pull_request,success,271,2026-12-12,4
+CI,pull_request,success,188,2026-12-12,4
+CI,pull_request,success,184,2026-12-12,4
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,164,2026-12-12,4
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,352,2026-12-12,4
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,153,2026-12-12,4
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,119,2026-12-12,4
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,121,2026-12-12,4
+CI,pull_request,success,186,2026-12-12,4
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,157,2026-12-12,4
+CI,pull_request,success,162,2026-12-12,5
+CI,push,success,204,2026-12-12,5
+perf-timing,push,success,26,2026-12-12,5
+pages build and deployment,dynamic,success,33,2026-12-12,5
+perf-timing,push,success,32,2026-12-12,5
+CI,push,success,154,2026-12-12,5
+pages build and deployment,dynamic,success,38,2026-12-12,5
+CI,pull_request,success,191,2026-12-12,5
+"LLM PR Insight (local model, advisory)",pull_request,success,190,2026-12-12,5
+CI,pull_request,success,644,2026-12-12,5
+CI,pull_request,success,161,2026-12-12,5
+CI,pull_request,success,188,2026-12-12,5
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,1261,2026-12-12,5
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,390,2026-12-12,5
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,224,2026-12-12,5
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,96,2026-12-12,5
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,110,2026-12-12,5
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,78,2026-12-12,5
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,110,2026-12-12,5
+"LLM PR Insight (local model, advisory)",pull_request,success,228,2026-12-12,6
+CI,pull_request,success,135,2026-12-12,6
+CI,pull_request,success,161,2026-12-12,6
+CI,pull_request,success,209,2026-12-12,6
+CI,pull_request,success,194,2026-12-12,6
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,676,2026-12-12,6
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,404,2026-12-12,6
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,364,2026-12-12,6
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,177,2026-12-12,6
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,158,2026-12-12,6
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,176,2026-12-12,6
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,162,2026-12-12,6
+CI,pull_request,success,148,2026-12-12,6
+CI,push,success,124,2026-12-12,6
+perf-timing,push,success,29,2026-12-12,6
+pages build and deployment,dynamic,success,39,2026-12-12,6
+CI,pull_request,success,163,2026-12-12,6
+"LLM PR Insight (local model, advisory)",pull_request,success,332,2026-12-12,6
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,208,2026-12-12,6
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,390,2026-12-12,6
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,276,2026-12-12,6
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,363,2026-12-12,6
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,256,2026-12-12,6
+"LLM PR Insight (local model, advisory)",workflow_dispatch,success,1346,2026-12-12,6
+CI,pull_request,success,195,2026-12-12,6
+pages build and deployment,dynamic,success,39,2026-12-12,6
+CI,push,success,235,2026-12-12,6
+perf-timing,push,failure,29,2026-12-12,6
+CI,pull_request,success,194,2026-12-12,6
+pages build and deployment,dynamic,success,39,2026-12-12,7
+perf-timing,push,success,30,2026-12-12,7
+CI,push,success,218,2026-12-12,7
+CI,pull_request,success,223,2026-12-12,7
+pages build and deployment,dynamic,success,48,2026-12-12,7
+CI,push,success,151,2026-12-12,7
+perf-timing,push,success,25,2026-12-12,7
+CI,pull_request,success,178,2026-12-12,7
+pages build and deployment,dynamic,success,40,2026-12-12,7
+perf-timing,push,success,25,2026-12-12,7
+CI,push,success,240,2026-12-12,7
+CI,pull_request,success,232,2026-12-12,7
+pages build and deployment,dynamic,success,42,2026-12-12,7
+perf-timing,push,success,31,2026-12-12,7
+CI,push,success,195,2026-12-12,7
+pages build and deployment,dynamic,cancelled,10,2026-12-12,14
+perf-timing,push,cancelled,9,2026-12-12,14
+CI,push,cancelled,18,2026-12-12,14
+pages build and deployment,dynamic,cancelled,10,2026-12-12,14
+perf-timing,push,cancelled,6,2026-12-12,14
+CI,push,cancelled,6,2026-12-12,14
+pages build and deployment,dynamic,cancelled,6,2026-12-12,14
+perf-timing,push,cancelled,15,2026-12-12,14
+CI,push,cancelled,5,2026-12-12,14
+pages build and deployment,dynamic,success,38,2026-12-12,14
+perf-timing,push,success,33,2026-12-12,14
+CI,push,success,258,2026-12-12,14
+CI,pull_request,success,137,2026-12-12,15
+pages build and deployment,dynamic,success,40,2026-12-12,16
+CI,push,success,104,2026-12-12,16
+perf-timing,push,success,30,2026-12-12,16
+CI,pull_request,success,155,2026-12-12,16
+perf-timing,push,success,35,2026-12-12,16
+CI,push,success,158,2026-12-12,16
+pages build and deployment,dynamic,success,38,2026-12-12,16
+CI,pull_request,success,138,2026-12-12,16
+magnet-seed-verify,pull_request,success,13,2026-12-12,16
+pages build and deployment,dynamic,success,42,2026-12-12,16
+magnet-seed-verify,push,success,13,2026-12-12,16
+perf-timing,push,success,31,2026-12-12,16
+CI,push,success,171,2026-12-12,16
+CI,pull_request,cancelled,86,2026-12-12,16
+CI,pull_request,success,190,2026-12-12,16
+perf-timing,push,success,32,2026-12-12,16
+CI,push,success,128,2026-12-12,16
+pages build and deployment,dynamic,success,39,2026-12-12,16
+CI,pull_request,success,106,2026-12-12,17
+CI,push,success,156,2026-12-12,17
+perf-timing,push,success,37,2026-12-12,17
+pages build and deployment,dynamic,success,46,2026-12-12,17
+CI,pull_request,success,137,2026-12-12,17
+pages build and deployment,dynamic,success,38,2026-12-12,17
+perf-timing,push,success,25,2026-12-12,17
+CI,push,success,171,2026-12-12,17
+CI,pull_request,success,157,2026-12-12,19
+CI,pull_request,success,155,2026-12-12,19
+pages build and deployment,dynamic,success,37,2026-12-12,19
+CI,push,success,170,2026-12-12,19
+perf-timing,push,success,24,2026-12-12,19
+CI,pull_request,success,170,2026-12-12,19
+CI,pull_request,success,111,2026-12-12,19
+CI,push,cancelled,136,2026-12-12,19
+perf-timing,push,success,31,2026-12-12,19
+pages build and deployment,dynamic,success,41,2026-12-12,19
+Vector snapshot,pull_request,success,96,2026-12-12,19
+CI,pull_request,success,115,2026-12-12,19
+pages build and deployment,dynamic,success,39,2026-12-12,19
+perf-timing,push,success,24,2026-12-12,19
+CI,push,cancelled,84,2026-12-12,19
+CI,push,success,177,2026-12-12,19
+pages build and deployment,dynamic,success,38,2026-12-12,19
+perf-timing,push,success,27,2026-12-12,19
+CI,pull_request,success,140,2026-12-12,19
+pages build and deployment,dynamic,success,46,2026-12-12,19
+perf-timing,push,success,25,2026-12-12,19
+CI,push,cancelled,155,2026-12-12,19
+CI,pull_request,success,108,2026-12-12,19
+pages build and deployment,dynamic,success,40,2026-12-12,19
+CI,push,success,178,2026-12-12,19
+perf-timing,push,success,24,2026-12-12,19
+CI,pull_request,failure,171,2026-12-12,19
+CI,pull_request,success,171,2026-12-12,20
+CI,pull_request,success,136,2026-12-12,20
+pages build and deployment,dynamic,success,41,2026-12-12,20
+CI,push,success,148,2026-12-12,20
+perf-timing,push,success,28,2026-12-12,20
+pages build and deployment,dynamic,success,43,2026-12-12,20
+CI,push,success,170,2026-12-12,20
+perf-timing,push,success,26,2026-12-12,20
+magnet-seed-verify,pull_request,success,13,2026-12-12,20
+Frame delta,pull_request,failure,322,2026-12-12,20
+CI,pull_request,failure,171,2026-12-12,20
+CI,pull_request,success,109,2026-12-12,20
+Feature report,pull_request,success,259,2026-12-12,20
+Frame delta,pull_request,success,265,2026-12-12,20
+CI,pull_request,failure,108,2026-12-12,20
+magnet-seed-verify,pull_request,success,36,2026-12-12,20
+CI,pull_request,success,137,2026-12-12,20
+Feature report,pull_request,success,153,2026-12-12,20
+magnet-seed-verify,pull_request,success,15,2026-12-12,20
+Frame delta,pull_request,success,161,2026-12-12,20
+Feature report,pull_request,success,264,2026-12-12,20
+CI,pull_request,success,161,2026-12-12,20
+pages build and deployment,dynamic,success,40,2026-12-12,20
+CI,push,success,165,2026-12-12,20
+perf-timing,push,success,26,2026-12-12,20
+pages build and deployment,dynamic,success,43,2026-12-12,20
+perf-timing,push,success,26,2026-12-12,20
+CI,push,success,170,2026-12-12,20
+magnet-seed-verify,push,success,10,2026-12-12,20
+Feature report,pull_request,success,224,2026-12-12,20
+CI,pull_request,success,115,2026-12-12,20
+pages build and deployment,dynamic,success,36,2026-12-12,20
+perf-timing,push,success,29,2026-12-12,20
+CI,push,success,133,2026-12-12,20
+CI,pull_request,success,173,2026-12-12,20
+"LLM PR Insight (local model, advisory)",pull_request,success,187,2026-12-12,20
+Frame delta,pull_request,success,106,2026-12-12,20
+Vector snapshot,pull_request,success,126,2026-12-12,20
+magnet-seed-verify,pull_request,success,13,2026-12-12,20
+Feature report,pull_request,success,244,2026-12-12,20
+perf-timing,push,success,30,2026-12-12,20
+magnet-seed-verify,push,success,9,2026-12-12,20
+CI,push,success,171,2026-12-12,20
+pages build and deployment,dynamic,success,49,2026-12-12,20
+CI,pull_request,success,137,2026-12-12,20
+pages build and deployment,dynamic,success,43,2026-12-12,20
+perf-timing,push,success,22,2026-12-12,20
+CI,push,success,170,2026-12-12,20
+Pages,pull_request,success,21,2026-12-12,20
+CI,pull_request,success,157,2026-12-12,20
+perf-timing,push,success,29,2026-12-12,20
+CI,push,success,171,2026-12-12,20
+Pages,push,success,37,2026-12-12,20
+CI,pull_request,success,168,2026-12-12,21
+Pages,pull_request,success,26,2026-12-12,21
+Feature report,workflow_dispatch,success,260,2026-12-12,21
+Pages,push,success,44,2026-12-12,21
+perf-timing,push,success,32,2026-12-12,21
+CI,push,success,167,2026-12-12,21
+CI,pull_request,success,142,2026-12-12,21
+Pages,pull_request,success,29,2026-12-12,21
+Pages,push,success,39,2026-12-12,21
+CI,push,success,167,2026-12-12,21
+perf-timing,push,success,37,2026-12-12,21
+CI,pull_request,success,158,2026-12-12,21
+CI,push,success,130,2026-12-12,21
+perf-timing,push,success,26,2026-12-12,21
+Pages,push,success,37,2026-12-12,21
+TLC reference,pull_request,success,152,2026-12-12,21
+CI,pull_request,success,125,2026-12-12,21
+Pages,pull_request,success,27,2026-12-12,21
+perf-timing,push,success,136,2026-12-12,21
+Pages,push,success,35,2026-12-12,21
+CI,push,success,120,2026-12-12,21
+Pages,pull_request,success,26,2026-12-12,21
+CI,pull_request,success,106,2026-12-12,21
+perf-timing,workflow_dispatch,success,42,2026-12-12,21
+Feature report,workflow_dispatch,success,185,2026-12-12,21
+Pages,push,success,36,2026-12-12,21
+perf-timing,push,success,29,2026-12-12,21
+CI,push,success,109,2026-12-12,21
+CI,pull_request,success,118,2026-12-12,21
+Pages,pull_request,success,25,2026-12-12,21
+Feature report,pull_request,success,177,2026-12-12,21
+Pages,push,success,41,2026-12-12,21
+perf-timing,push,success,23,2026-12-12,21
+CI,push,success,160,2026-12-12,21
+Pages,pull_request,success,26,2026-12-12,22
+CI,pull_request,success,145,2026-12-12,22
+Feature report,workflow_dispatch,success,165,2026-12-12,22
+Pages,push,success,38,2026-12-12,22
+CI,push,success,165,2026-12-12,22
+perf-timing,push,success,25,2026-12-12,22
+Portable MCP packages,pull_request,success,183,2026-12-12,22
+CI,pull_request,success,130,2026-12-12,22
+Pages,pull_request,success,27,2026-12-12,22
+Portable MCP packages,push,success,183,2026-12-12,22
+perf-timing,push,success,23,2026-12-12,22
+CI,push,success,159,2026-12-12,22
+Pages,push,success,39,2026-12-12,22
+Pages,pull_request,success,25,2026-12-12,22
+CI,pull_request,success,158,2026-12-12,22
+CI,push,success,156,2026-12-12,22
+Pages,push,success,79,2026-12-12,22
+perf-timing,push,success,34,2026-12-12,22
+CI,pull_request,success,160,2026-12-12,22
+Pages,pull_request,success,25,2026-12-12,22
+Feature report,workflow_dispatch,success,225,2026-12-12,22
+Pages,push,success,37,2026-12-12,22
+CI,push,success,174,2026-12-12,22
+perf-timing,push,success,29,2026-12-12,22
+Pages,pull_request,success,23,2026-12-12,22
+CI,pull_request,success,166,2026-12-12,22
+Feature report,pull_request,success,245,2026-12-12,22
+Frame delta,pull_request,success,110,2026-12-12,22
+Feature report,workflow_dispatch,success,252,2026-12-12,22
+Pages,push,success,40,2026-12-12,23
+CI,push,success,185,2026-12-12,23
+perf-timing,push,success,31,2026-12-12,23
+Feature report,pull_request,success,211,2026-12-12,23
+Pages,pull_request,success,26,2026-12-12,23
+CI,pull_request,success,130,2026-12-12,23
+Pages,push,success,36,2026-12-12,23
+perf-timing,push,success,28,2026-12-12,23
+CI,push,success,111,2026-12-12,23
+CI,pull_request,success,168,2026-12-13,5
+perf-timing,push,success,27,2026-12-13,5
+Pages,push,success,44,2026-12-13,5
+CI,push,success,153,2026-12-13,5
+CI,pull_request,success,158,2026-12-13,7
+Pages,pull_request,success,29,2026-12-13,7
+perf-timing,push,success,21,2026-12-13,7
+CI,push,success,166,2026-12-13,7
+Pages,push,success,49,2026-12-13,7
+CI,pull_request,success,131,2026-12-13,9
+Pages,pull_request,success,26,2026-12-13,9
+perf-timing,push,success,27,2026-12-13,9
+CI,push,success,174,2026-12-13,9
+Pages,push,success,39,2026-12-13,9
+CI,pull_request,success,160,2026-12-13,11
+Pages,pull_request,success,26,2026-12-13,11
+CI,push,success,170,2026-12-13,11
+Pages,push,success,33,2026-12-13,11
+perf-timing,push,success,30,2026-12-13,11
+CI,pull_request,failure,155,2026-12-13,16
+Pages,pull_request,success,25,2026-12-13,16
+Portable MCP packages,pull_request,success,174,2026-12-13,16
+CI,pull_request,success,175,2026-12-13,16
+Pages,pull_request,success,26,2026-12-13,16
+Portable MCP packages,pull_request,success,122,2026-12-13,16
+Pages,pull_request,success,27,2026-12-13,17
+Portable MCP packages,pull_request,success,167,2026-12-13,17
+CI,pull_request,success,154,2026-12-13,17
+Pages,push,success,41,2026-12-13,17
+perf-timing,push,success,26,2026-12-13,17
+Portable MCP packages,push,success,171,2026-12-13,17
+CI,push,success,168,2026-12-13,17
+CI,pull_request,failure,130,2026-12-14,6
+Frame delta,pull_request,success,157,2026-12-14,6
+Feature report,pull_request,success,245,2026-12-14,6
+Portable MCP packages,pull_request,success,125,2026-12-14,6
+CI,pull_request,success,162,2026-12-14,6
+CI,pull_request,success,167,2026-12-14,6
+Portable MCP packages,pull_request,success,123,2026-12-14,6
+CI,pull_request,failure,188,2026-12-14,6
+Pages,pull_request,success,29,2026-12-14,6
+CI,pull_request,success,162,2026-12-14,6
+Portable MCP packages,pull_request,success,127,2026-12-14,6
+Pages,push,success,45,2026-12-14,6
+perf-timing,push,success,25,2026-12-14,6
+Portable MCP packages,push,success,113,2026-12-14,6
+CI,push,success,171,2026-12-14,6
+CI,pull_request,success,136,2026-12-14,8
+Feature report,pull_request,success,174,2026-12-14,8
+Pages,pull_request,success,24,2026-12-14,8
+CI,pull_request,success,171,2026-12-14,13
+Pages,pull_request,success,24,2026-12-14,13
+CI,push,cancelled,64,2026-12-14,14
+perf-timing,push,success,32,2026-12-14,14
+Pages,push,success,40,2026-12-14,14
+Pages,push,success,47,2026-12-14,14
+perf-timing,push,success,27,2026-12-14,14
+CI,push,success,191,2026-12-14,14
+CI,pull_request,success,172,2026-12-14,15
+Pages,pull_request,success,35,2026-12-14,15
+perf-timing,push,success,28,2026-12-14,15
+CI,push,success,161,2026-12-14,15
+Pages,push,success,36,2026-12-14,15
+CI,pull_request,success,154,2026-12-14,16
+Pages,push,success,47,2026-12-14,16
+CI,push,cancelled,45,2026-12-14,16
+perf-timing,push,success,26,2026-12-14,16
+CI,pull_request,success,133,2026-12-14,16
+Pages,push,success,54,2026-12-14,16
+perf-timing,push,success,27,2026-12-14,16
+CI,push,success,152,2026-12-14,16
+Feature report,pull_request,success,342,2026-12-14,17
+Pages,pull_request,success,24,2026-12-14,17
+CI,pull_request,success,119,2026-12-14,17
+Portable MCP packages,pull_request,success,397,2026-12-14,17
+Frame delta,pull_request,success,161,2026-12-14,17
+Pages,push,success,44,2026-12-14,17
+Portable MCP packages,push,success,166,2026-12-14,17
+CI,push,success,171,2026-12-14,17
+perf-timing,push,success,26,2026-12-14,17
+CI,pull_request,success,180,2026-12-14,19
+perf-timing,push,success,30,2026-12-14,19
+CI,push,success,158,2026-12-14,19
+Pages,push,success,42,2026-12-14,19
+Portable MCP packages,pull_request,success,369,2026-12-14,22
+CI,pull_request,success,122,2026-12-14,22
+CI,pull_request,success,121,2026-12-14,22
+Portable MCP packages,pull_request,failure,902,2026-12-14,22
+perf-timing,push,success,27,2026-12-14,22
+Pages,push,success,37,2026-12-14,22
+CI,push,success,157,2026-12-14,22
+Portable MCP packages,push,success,112,2026-12-14,22
+Portable MCP packages,push,failure,902,2026-12-14,22
+Pages,push,success,40,2026-12-14,22
+perf-timing,push,success,29,2026-12-14,22
+CI,push,success,136,2026-12-14,22
+CI,pull_request,success,162,2026-12-14,22
+Portable MCP packages,pull_request,failure,902,2026-12-14,22
+CI,pull_request,success,149,2026-12-14,22
+Portable MCP packages,pull_request,success,441,2026-12-14,22
+Portable MCP packages,pull_request,success,393,2026-12-14,23
+CI,pull_request,success,163,2026-12-14,23
+perf-timing,push,cancelled,8,2026-12-14,23
+CI,push,cancelled,17,2026-12-14,23
+Pages,push,success,46,2026-12-14,23
+Portable MCP packages,push,failure,902,2026-12-14,23
+Portable MCP packages,push,success,438,2026-12-14,23
+CI,push,success,220,2026-12-14,23
+perf-timing,push,success,44,2026-12-14,23
+Pages,push,success,81,2026-12-14,23
+Pages,push,success,46,2026-12-14,23
+perf-timing,push,success,22,2026-12-14,23
+Portable MCP packages,push,failure,902,2026-12-14,23
+CI,push,success,143,2026-12-14,23
+CI,pull_request,success,171,2026-12-14,23
+Pages,pull_request,success,31,2026-12-14,23
+Portable MCP packages,pull_request,success,132,2026-12-14,23
+Pages,push,success,40,2026-12-14,23
+Portable MCP packages,push,success,159,2026-12-14,23
+perf-timing,push,success,32,2026-12-14,23
+CI,push,success,171,2026-12-14,23
+Portable MCP packages,pull_request,failure,902,2026-12-14,23
+CI,pull_request,success,178,2026-12-14,23
+CI,push,success,177,2026-12-14,23
+perf-timing,push,success,30,2026-12-14,23
+Portable MCP packages,push,success,700,2026-12-14,23
+Pages,push,success,38,2026-12-14,23
+CI,pull_request,success,172,2026-12-14,23
+Portable MCP packages,pull_request,success,673,2026-12-14,23
+Portable MCP packages,push,failure,902,2026-12-14,23
+CI,push,success,178,2026-12-14,23
+Pages,push,success,41,2026-12-14,23
+perf-timing,push,success,26,2026-12-14,23
+CI,pull_request,success,179,2026-12-15,0
+Portable MCP packages,pull_request,success,145,2026-12-15,0
+CI,pull_request,success,137,2026-12-15,2
+perf-timing,push,success,27,2026-12-15,2
+Pages,push,success,42,2026-12-15,2
+CI,push,success,170,2026-12-15,2
+CI,pull_request,success,139,2026-12-15,3
+Portable MCP packages,pull_request,success,142,2026-12-15,3
+CI,pull_request,success,169,2026-12-15,6
+Portable MCP packages,pull_request,success,166,2026-12-15,6
+Portable MCP packages,pull_request,success,167,2026-12-15,7
+CI,pull_request,success,188,2026-12-15,7
+Pages,push,success,81,2026-12-15,14
+CI,push,cancelled,65,2026-12-15,14
+Portable MCP packages,push,success,136,2026-12-15,14
+perf-timing,push,success,37,2026-12-15,14
+CI,push,success,191,2026-12-15,14
+Pages,push,success,72,2026-12-15,14
+Portable MCP packages,push,failure,902,2026-12-15,14
+perf-timing,push,success,24,2026-12-15,14
+CI,pull_request,success,178,2026-12-15,18
+Frame delta,pull_request,success,135,2026-12-15,18
+Feature report,pull_request,success,183,2026-12-15,18
+Portable MCP packages,pull_request,success,886,2026-12-15,18
+Portable MCP packages,push,failure,904,2026-12-15,18
+Pages,push,success,55,2026-12-15,18
+CI,push,success,149,2026-12-15,18
+perf-timing,push,success,33,2026-12-15,18
+Pages,pull_request,success,26,2026-12-15,20
+Portable MCP packages,pull_request,failure,902,2026-12-15,20
+Feature report,pull_request,success,264,2026-12-15,20
+Frame delta,pull_request,success,144,2026-12-15,20
+CI,pull_request,success,168,2026-12-15,20
+CI,push,success,175,2026-12-15,20
+perf-timing,push,success,37,2026-12-15,20
+Portable MCP packages,push,success,151,2026-12-15,20
+Pages,push,success,57,2026-12-15,20
+CI,pull_request,success,168,2026-12-16,3
+Frame delta,pull_request,success,169,2026-12-16,3
+Portable MCP packages,pull_request,failure,902,2026-12-16,3
+Feature report,pull_request,success,216,2026-12-16,3
+perf-timing,push,success,21,2026-12-16,3
+CI,push,success,172,2026-12-16,3
+Portable MCP packages,push,success,162,2026-12-16,3
+Pages,push,success,34,2026-12-16,3
+CI,pull_request,failure,216,2026-12-16,4
+Pages,pull_request,success,26,2026-12-16,4
+Portable MCP packages,pull_request,success,165,2026-12-16,4
+Feature report,pull_request,success,209,2026-12-16,4
+Frame delta,pull_request,failure,171,2026-12-16,4
+CI,pull_request,success,272,2026-12-16,4
+Feature report,pull_request,success,170,2026-12-16,4
+Pages,pull_request,success,26,2026-12-16,4
+Portable MCP packages,pull_request,success,158,2026-12-16,4
+Frame delta,pull_request,failure,493,2026-12-16,4
+Portable MCP packages,pull_request,success,121,2026-12-16,4
+Frame delta,pull_request,failure,131,2026-12-16,4
+Feature report,pull_request,success,153,2026-12-16,4
+Pages,pull_request,success,30,2026-12-16,4
+CI,pull_request,success,262,2026-12-16,4
+CI,pull_request,success,246,2026-12-16,4
+Frame delta,pull_request,success,118,2026-12-16,4
+Pages,pull_request,success,29,2026-12-16,4
+Feature report,pull_request,success,140,2026-12-16,4
+Portable MCP packages,pull_request,success,156,2026-12-16,4
+CI,push,success,276,2026-12-16,4
+perf-timing,push,success,34,2026-12-16,4
+Pages,push,success,39,2026-12-16,4
+Portable MCP packages,push,success,156,2026-12-16,4
+Release,push,success,356,2026-12-16,5
+CI,pull_request,success,167,2026-12-16,6
+Portable MCP packages,pull_request,success,155,2026-12-16,6
+Pages,pull_request,success,28,2026-12-16,6
+Feature report,pull_request,success,162,2026-12-16,6
+Pages,pull_request,success,32,2026-12-16,6
+CI,pull_request,success,267,2026-12-16,6
+CI,push,success,249,2026-12-16,6
+perf-timing,push,success,25,2026-12-16,6
+Pages,push,success,79,2026-12-16,6
+CI,pull_request,success,207,2026-12-16,13
+Pages,pull_request,success,44,2026-12-16,13
+CI,push,success,188,2026-12-16,13
+Pages,push,success,69,2026-12-16,13
+perf-timing,push,success,24,2026-12-16,13
+perf-timing,push,success,44,2026-12-16,14
+Pages,push,failure,28,2026-12-16,14
+Portable MCP packages,push,success,150,2026-12-16,14
+CI,push,success,171,2026-12-16,14
+CI,pull_request,success,186,2026-12-16,20
+Pages,pull_request,success,34,2026-12-16,20
+Pages,push,success,75,2026-12-16,20
+perf-timing,push,success,40,2026-12-16,20
+CI,push,success,270,2026-12-16,20
+Pages,pull_request,success,54,2026-12-16,22
+CI,pull_request,success,274,2026-12-16,22
+CI,push,success,168,2026-12-16,22
+perf-timing,push,success,26,2026-12-16,22
+Pages,push,success,50,2026-12-16,22
+CI,pull_request,success,269,2026-12-16,22
+Pages,pull_request,success,63,2026-12-16,22
+perf-timing,push,success,26,2026-12-16,22
+Pages,push,success,45,2026-12-16,22
+CI,push,success,272,2026-12-16,22
+CI,pull_request,success,249,2026-12-16,22
+Pages,pull_request,success,53,2026-12-16,22
+perf-timing,push,success,28,2026-12-16,22
+Pages,push,success,57,2026-12-16,22
+CI,push,success,245,2026-12-16,22
+Portable MCP packages,pull_request,success,157,2026-12-17,3
+CI,pull_request,success,205,2026-12-17,3
+Portable MCP packages,push,success,187,2026-12-17,3
+perf-timing,push,success,26,2026-12-17,3
+Pages,push,success,48,2026-12-17,3
+CI,push,success,173,2026-12-17,3
+CI,pull_request,success,224,2026-12-17,5
+perf-timing,push,success,26,2026-12-17,5
+Pages,push,success,62,2026-12-17,5
+CI,push,success,205,2026-12-17,5
+Portable MCP packages,pull_request,success,143,2026-12-17,7
+CI,pull_request,success,248,2026-12-17,7
+Portable MCP packages,push,success,115,2026-12-17,7
+perf-timing,push,success,23,2026-12-17,7
+CI,push,success,311,2026-12-17,7
+Pages,push,success,62,2026-12-17,7
+Pages,pull_request,failure,26,2026-12-17,11
+CI,pull_request,cancelled,78,2026-12-17,11
+Pages,pull_request,success,52,2026-12-17,11
+CI,pull_request,success,284,2026-12-17,11
+perf-timing,push,success,25,2026-12-17,11
+Pages,push,success,76,2026-12-17,11
+CI,push,success,251,2026-12-17,11
+Portable MCP packages,pull_request,failure,902,2026-12-17,17
+CI,pull_request,success,251,2026-12-17,17
+CI,push,success,180,2026-12-17,17
+Portable MCP packages,push,failure,902,2026-12-17,17
+Pages,push,success,58,2026-12-17,17
+perf-timing,push,success,27,2026-12-17,17
+CI,pull_request,success,186,2026-12-17,21
+perf-timing,push,success,33,2026-12-17,21
+CI,push,success,240,2026-12-17,21
+Pages,push,success,52,2026-12-17,21
+CI,pull_request,cancelled,85,2026-12-18,1
+Portable MCP packages,pull_request,success,131,2026-12-18,1
+Feature report,pull_request,success,216,2026-12-18,1
+Frame delta,pull_request,cancelled,87,2026-12-18,1
+CI,pull_request,success,196,2026-12-18,1
+Portable MCP packages,pull_request,success,398,2026-12-18,1
+Frame delta,pull_request,success,190,2026-12-18,1
+Feature report,pull_request,success,271,2026-12-18,1
+Pages,push,success,106,2026-12-18,1
+perf-timing,push,success,32,2026-12-18,1
+CI,push,success,267,2026-12-18,1
+Portable MCP packages,push,success,157,2026-12-18,1
+CI,pull_request,success,278,2026-12-18,3
+Pages,push,success,96,2026-12-18,3
+CI,push,success,225,2026-12-18,3
+perf-timing,push,success,20,2026-12-18,3
+Pages,pull_request,failure,28,2026-12-18,5
+magnet-seed-verify,pull_request,success,16,2026-12-18,5
+CI,pull_request,cancelled,235,2026-12-18,5
+Pages,pull_request,success,43,2026-12-18,5
+CI,pull_request,cancelled,105,2026-12-18,5
+magnet-seed-verify,pull_request,success,23,2026-12-18,5
+Feature report,pull_request,success,244,2026-12-18,5
+magnet-seed-verify,pull_request,success,20,2026-12-18,5
+Pages,pull_request,success,45,2026-12-18,5
+CI,pull_request,success,292,2026-12-18,5
+Feature report,pull_request,success,266,2026-12-18,5
+CI,push,success,255,2026-12-18,5
+Pages,push,success,85,2026-12-18,5
+magnet-seed-verify,push,success,20,2026-12-18,5
+perf-timing,push,success,49,2026-12-18,5
+Pages,pull_request,success,54,2026-12-18,7
+CI,pull_request,failure,219,2026-12-18,7
+Feature report,pull_request,success,263,2026-12-18,7
+Pages,pull_request,success,65,2026-12-18,7
+Feature report,pull_request,success,182,2026-12-18,7
+CI,pull_request,success,257,2026-12-18,7
+perf-timing,push,success,33,2026-12-18,7
+Pages,push,success,73,2026-12-18,7
+CI,push,success,273,2026-12-18,7
+CI,pull_request,success,265,2026-12-18,11
+Pages,pull_request,success,62,2026-12-18,11
+CI,push,success,247,2026-12-18,11
+perf-timing,push,success,33,2026-12-18,11
+Pages,push,success,69,2026-12-18,11
+CI,pull_request,success,248,2026-12-18,13
+Pages,pull_request,success,39,2026-12-18,13
+perf-timing,push,success,33,2026-12-18,13
+Pages,push,success,74,2026-12-18,13
+CI,push,success,273,2026-12-18,13

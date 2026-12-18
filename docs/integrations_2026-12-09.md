@@ -190,6 +190,30 @@ on the shared sandbox VM put rulite at 0.30–0.81 ms vs SQLite
 scope; the point of the example is the read-only projection
 workflow, not a speed claim at 3k rows.
 
+## Part 6 — Fleet telemetry example (path 2, issue #84, 2026-12-18)
+
+Runnable example: `integrations/fleet-telemetry/` — the first
+integration example on **real** data: an anonymised extract of the
+759 completed GitHub Actions runs of this repo itself
+(2026-12-09 → 2026-12-18, via `gh run list`), keeping only
+workflow, event, conclusion, whole-second duration, start date and
+start hour; run id, actor, head SHA, branch and URL were stripped
+before commit (regenerate with the crate's `extract.sh`). The
+extract is materialised into rulite and a SQLite oracle, and the 6
+standard fleet questions (duration by workflow, runs by
+conclusion, failures by workflow, duration by event, runs by day,
+slow runs ≥ 300 s by workflow) are answered on both engines.
+
+**Correctness gate:** 6/6 answers **exact-equal** (ordered
+comparison). Medians of 15 on the shared sandbox VM put rulite at
+0.04–0.17 ms vs SQLite 0.05–0.20 ms per question — and SQLite won
+Q3 (failed runs by workflow, 0.051 vs 0.057 ms), recorded in
+`integrations/fleet-telemetry/results_2026-12-18.json` with
+machine scope. At 759 rows per-query setup dominates; the point
+of the example is that a real fleet extract now flows through the
+materialise-once/answer-by-frame workflow with an equality proof,
+not a speed claim.
+
 ## Recommended next integration step
 
 1. **Specify path 1 into lumilink-be #7950**: the
