@@ -35,6 +35,9 @@ fn scan<K: Copy + Into<u32>>(keys: &[K], values: &[f64]) -> Groups {
 ///
 /// Cost: O(n + (n / 65 536) * n_groups) time, O(n_groups * log(n / 65 536))
 /// partial space on the recursion stack.
+// Used through the #[path] inclusion of this file in the WASM crate
+// (wasm/src/lib.rs group_by); the kernels lib itself has no caller yet.
+#[allow(dead_code)]
 pub fn reduce_wide<K: Copy + Into<u32>>(
     keys: &[K],
     values: &[f64],
