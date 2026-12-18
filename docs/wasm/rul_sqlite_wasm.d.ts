@@ -33,7 +33,7 @@ export class Engine {
     create_table(name: string): void;
     /**
      * Frame: [COUNT, SUM(value_col)] over rows where
-     * filter_col (gt|lt|eq) thr. Native Q2 shape (two rul programs).
+     * filter_col (gt|lt|eq|ge|le|ne) thr. Native Q2 shape (two rul programs).
      */
     filter_count_sum(table: string, filter_col: number, pred: string, thr: number, value_col: number): Float64Array;
     /**

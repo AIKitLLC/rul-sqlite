@@ -175,6 +175,14 @@ jobs:
           echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
       - name: Build and package WASM
         run: bash wasm/build.sh
+      - name: Guard — docs/wasm must match the freshly built pkg-web module (#266)
+        run: |
+          for f in rul_sqlite_wasm.d.ts rul_sqlite_wasm.js rul_sqlite_wasm_bg.wasm rul_sqlite_wasm_bg.wasm.d.ts; do
+            cmp "wasm/pkg-web/$f" "docs/wasm/$f" || {
+              echo "::error::docs/wasm/$f is stale — rebuild with bash wasm/build.sh and copy wasm/pkg-web/rul_sqlite_wasm* into docs/wasm/"
+              exit 1
+            }
+          done
       - name: Check workspace WASM crates (rulite-rul, rulite-codegraph)
         run: cargo check --locked -p rulite-rul -p rulite-codegraph --target wasm32-unknown-unknown
       - run: node wasm/cache.test.mjs
