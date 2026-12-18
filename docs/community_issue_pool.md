@@ -24,7 +24,7 @@ issue number.** Related existing issues are noted per line.
 
 ## Ecosystem examples
 
-9. sqlite-vec comparison example: same embedding workload, sqlite-vec vs rulite exact NearestK, both configured per their docs — relates #9. *(batch 1)*
+9. ~~sqlite-vec comparison example: same embedding workload, sqlite-vec vs rulite exact NearestK, both configured per their docs — relates #9. *(batch 1)*~~ — DONE: `examples/sqlite-vec-compare/` (#39).
 10. DuckDB VSS comparison example: same workload vs DuckDB + VSS extension — relates #9. *(batch 1)*
 11. “rulite as an MCP aggregate tool” runnable example from `integrations/booking-pilot` — relates integrations doc. *(batch 1)*
 12. LanceDB comparison example: embedded vector search + filter, same dataset — relates #9. *(batch 2, #53)*
