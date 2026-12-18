@@ -167,6 +167,29 @@ recorded in `integrations/sheets-snapshot/results_2026-12-18.json`
 with machine scope; the point of the example is the workflow
 (materialise once, answer by frame), not a speed claim at 2.4k rows.
 
+## Part 5 — CRM snapshot example (path 6, issue #86, 2026-12-18)
+
+Runnable example: `integrations/crm-snapshot/` — a synthetic
+nexus-crm-shaped reporting projection (3,000 deal rows, fixed-seed
+LCG, integer cents; no real CRM data) built from a source-shaped
+SQLite database and materialised into rulite. The source database
+is re-opened `SQLITE_OPEN_READ_ONLY` as the oracle, and the example
+asserts its file hash is unchanged after the run — the projection
+is provably read-only. The 6 standard reporting questions (won
+revenue by segment/region, open pipeline by stage, monthly won
+trend, deal volume by segment, overdue open deals by region) are
+answered on both engines.
+
+**Correctness gate:** 6/6 answers **exact-equal** (ordered
+comparison). One finding worth recording: the open-pipeline
+question is written `stage != 'won' AND stage != 'lost'` because
+the L3 subset composes WHERE with AND only (no OR). Medians of 15
+on the shared sandbox VM put rulite at 0.30–0.81 ms vs SQLite
+0.40–1.07 ms per question at this size — recorded in
+`integrations/crm-snapshot/results_2026-12-18.json` with machine
+scope; the point of the example is the read-only projection
+workflow, not a speed claim at 3k rows.
+
 ## Recommended next integration step
 
 1. **Specify path 1 into lumilink-be #7950**: the
