@@ -474,6 +474,27 @@ if __name__ == "__main__":
                     if len(times) != 15 or not all(type(t) is int and t > 0 for t in times):
                         raise ValueError(f"invalid published timings for {engine} {query}")
             validate_resources(published.get("resources"), result["samplesNS"].keys())
+            # The published snapshot must describe code in HEAD's history.
+            # Strict equality with HEAD is impossible by construction (the
+            # publishing commit necessarily follows the generating run), so
+            # require ancestry and report the distance instead of letting a
+            # stale or foreign revision stay silently green (#270).
+            revision = published.get("revision")
+            if not isinstance(revision, str) or not revision:
+                raise ValueError("published revision missing")
+            ancestor = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", revision, "HEAD"],
+                cwd=ROOT,
+            ).returncode
+            if ancestor != 0:
+                raise ValueError(
+                    f"published revision {revision} is not an ancestor of HEAD"
+                )
+            behind = run("git", "rev-list", "--count", f"{revision}..HEAD")
+            print(
+                f"published snapshot revision {revision[:12]} "
+                f"is {behind} commit(s) behind HEAD"
+            )
             candidate.replace(ROOT / "target/benchmark.json")
             sys.exit(0)
         OUT.with_suffix(".tmp").write_text(json.dumps(result, indent=2) + "\n")
