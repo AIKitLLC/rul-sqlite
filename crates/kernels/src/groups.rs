@@ -23,6 +23,49 @@ fn scan<K: Copy + Into<u32>>(keys: &[K], values: &[f64]) -> Groups {
     (counts, sums)
 }
 
+/// Canonical balanced-tree reduction for an arbitrary number of groups.
+///
+/// Same split shape as [`reduce`]: the row range is halved until a block
+/// of at most 65 536 rows remains, a block is scanned in row order, and
+/// partials are joined pairwise. The summation order for a group therefore
+/// depends only on the row count — never on the number of groups, the
+/// chunking, or the core count — and for `n_groups <= 16` the per-group
+/// sums are bit-identical to [`reduce`]. This removes the sequential
+/// fallback the WASM `group_by` needed for >16 groups (#271).
+///
+/// Cost: O(n + (n / 65 536) * n_groups) time, O(n_groups * log(n / 65 536))
+/// partial space on the recursion stack.
+// Used through the #[path] inclusion of this file in the WASM crate
+// (wasm/src/lib.rs group_by); the kernels lib itself has no caller yet.
+#[allow(dead_code)]
+pub fn reduce_wide<K: Copy + Into<u32>>(
+    keys: &[K],
+    values: &[f64],
+    n_groups: usize,
+) -> (Vec<i64>, Vec<f64>) {
+    const BLOCK: usize = 65536;
+    let n = values.len();
+    if n <= BLOCK {
+        let mut counts = vec![0i64; n_groups];
+        let mut sums = vec![0f64; n_groups];
+        for (&key, &value) in keys[..n].iter().zip(values) {
+            let k = key.into() as usize;
+            counts[k] += 1;
+            sums[k] += value;
+        }
+        return (counts, sums);
+    }
+    let (kl, kr) = keys.split_at(n / 2);
+    let (vl, vr) = values.split_at(n / 2);
+    let (mut cl, mut sl) = reduce_wide(kl, vl, n_groups);
+    let (cr, sr) = reduce_wide(kr, vr, n_groups);
+    for i in 0..n_groups {
+        cl[i] += cr[i];
+        sl[i] += sr[i];
+    }
+    (cl, sl)
+}
+
 pub fn reduce<K: Copy + Sync + Into<u32>>(keys: &[K], values: &[f64], workers: usize) -> Groups {
     const BLOCK: usize = 65536;
     let n = values.len();
@@ -41,4 +84,52 @@ pub fn reduce<K: Copy + Sync + Into<u32>>(keys: &[K], values: &[f64], workers: u
     }
     let _ = workers;
     join(reduce(kl, vl, 1), reduce(kr, vr, 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // #271 acceptance: for non-integer amounts the wide reduction must be
+    // bit-identical to the canonical 16-bucket tree where they overlap,
+    // and its per-group order must not change when the group count does.
+    #[test]
+    fn reduce_wide_matches_reduce_for_16_groups_over_block_boundary() {
+        let n = 70_000; // > BLOCK, so both paths build a tree
+        let keys: Vec<u32> = (0..n).map(|i| (i % 16) as u32).collect();
+        let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64 / 97.0).collect();
+        let (counts, sums) = reduce(&keys, &values, 1);
+        let (wcounts, wsums) = reduce_wide(&keys, &values, 16);
+        assert_eq!(counts.as_slice(), &wcounts[..]);
+        for (a, b) in sums.iter().zip(&wsums) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn reduce_wide_17_groups_over_block_boundary() {
+        // The >16 case that used to fall back to sequential accumulation:
+        // counts must be exact and the result deterministic across calls.
+        let n = 70_000;
+        let values: Vec<f64> = (0..n).map(|i| (i % 97) as f64 / 97.0).collect();
+        let k17: Vec<u32> = (0..n).map(|i| (i % 17) as u32).collect();
+        let (counts, sums) = reduce_wide(&k17, &values, 17);
+        assert_eq!(counts.iter().sum::<i64>(), n as i64);
+        assert_eq!(counts[0], (0..n).filter(|i| i % 17 == 0).count() as i64);
+        let (_, sums2) = reduce_wide(&k17, &values, 17);
+        for (a, b) in sums.iter().zip(&sums2) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn reduce_wide_counts_and_sums_small() {
+        let keys: Vec<u32> = vec![0, 20, 20, 1, 20];
+        let values: Vec<f64> = vec![1.5, 2.0, 0.5, 4.0, 1.0];
+        let (counts, sums) = reduce_wide(&keys, &values, 21);
+        assert_eq!(counts[20], 3);
+        assert_eq!(sums[20], 3.5);
+        assert_eq!(counts[0], 1);
+        assert_eq!(sums[1], 4.0);
+    }
 }

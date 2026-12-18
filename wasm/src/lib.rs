@@ -507,18 +507,14 @@ impl Engine {
         let amount = t.col(value_col)?;
         let mut counts = vec![0f64; gi.keys.len()];
         let mut sums = vec![0f64; gi.keys.len()];
-        if gi.keys.len() <= 16 {
-            let (c, s) = groups::reduce(&gi.row_group, amount, 1);
-            for i in 0..gi.keys.len() {
-                counts[i] = c[i] as f64;
-                sums[i] = s[i];
-            }
-        } else {
-            for (i, &a) in amount.iter().enumerate() {
-                let g = gi.row_group[i] as usize;
-                counts[g] += 1.0;
-                sums[g] += a;
-            }
+        // Canonical balanced-tree reduction for every group count (#271):
+        // the old >16 sequential fallback made float sums depend on the
+        // number of groups. `reduce_wide` is bit-identical to the 16-bucket
+        // `groups::reduce` where they overlap.
+        let (c, s) = groups::reduce_wide(&gi.row_group, amount, gi.keys.len());
+        for i in 0..gi.keys.len() {
+            counts[i] = c[i] as f64;
+            sums[i] = s[i];
         }
         let obj = Object::new();
         Reflect::set(&obj, &"keys".into(), &Float64Array::from(&gi.keys[..])).unwrap();
