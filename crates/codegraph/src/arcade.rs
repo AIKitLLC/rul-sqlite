@@ -170,7 +170,7 @@ pub struct Report {
 }
 
 /// Deterministic integer hotspot score matching `rul/perf_hotspot.rl` bit-for-bit.
-pub(crate) fn perf_hotspot_score(
+pub fn perf_hotspot_score(
     fan_in: usize,
     cyclomatic: u16,
     cognitive: u16,

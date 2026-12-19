@@ -188,7 +188,7 @@ keep the graph in memory between ingestion and lookup. Use the same
 | rulite.search | search | All catalogs, channels, limits and pack discovery |
 | rulite.execute | execute | describe, context, run_frame, run_rul |
 | rulite.execute | execute | sql_query, vector_search |
-| rulite.execute | execute | graph_ingest, graph_lookup, graph_expand, graph_blast_radius, arcade_report, arcade_delta, arcade_analyze, arcade_guard, arcade_context, arcade_changelog |
+| rulite.execute | execute | graph_ingest, graph_save, graph_load, graph_hotspots, graph_lookup, graph_expand, graph_blast_radius, arcade_report, arcade_delta, arcade_analyze, arcade_guard, arcade_context, arcade_changelog |
 | rulite.execute | execute | doc_ingest, doc_search |
 | rulite.execute | execute | Dynamic pack operations with their discovered names and arguments |
 

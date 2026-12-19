@@ -3,13 +3,17 @@
 //! handles (module boundary: graph channel; see `super` for
 //! the shared registry/helpers).
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
+use rulite_codegraph::arcade::perf_hotspot_score;
 use rulite_codegraph::rul_host::{
     expand_rul, report_json_from_report, report_summary_json_from_report,
     semantic_blast_radius_rul, RulHost,
 };
+use rulite_codegraph::store_bridge::{load_graph, save_graph};
 use rulite_codegraph::{ingest_dir, CodeGraph, EdgeKind, NodeKind};
+use rulite_store::Store;
 
 use super::{neighbor_json, node_json, MAX_K};
 
@@ -470,5 +474,183 @@ impl McpServer {
         Ok(rulite_codegraph::context::changelog_architecture_json(
             &base_arch, &base_g, &head_arch, &head_g,
         ))
+    }
+
+    /// `graph_save` — persist an ingested code graph to a `rulite-store`
+    /// directory (atomic manifest + checksummed columns, including line
+    /// numbers, complexity metrics, embeddings, and dictionaries) for
+    /// zero-cold-start reload via `graph_load`.
+    pub fn graph_save(&self, handle: &str, store_path: &str) -> Result<Value, String> {
+        self.with_graph(handle, |e| {
+            let store = Store::open(Path::new(store_path))
+                .map_err(|err| format!("open store {store_path:?}: {err}"))?;
+            let store_epoch = save_graph(&store, &e.graph)
+                .map_err(|err| format!("save_graph {store_path:?}: {err}"))?;
+            Ok(json::obj(vec![
+                ("handle", Value::Str(handle.to_string())),
+                ("store_path", Value::Str(store_path.to_string())),
+                ("store_epoch", json::num(store_epoch as f64)),
+                ("nodes", json::num(e.graph.node_count() as f64)),
+                ("edges", json::num(e.graph.edge_count() as f64)),
+                ("saved", Value::Bool(true)),
+            ]))
+        })
+    }
+
+    /// `graph_load` — load a previously persisted code graph from a
+    /// `rulite-store` directory (zero re-parsing, exact structural equality)
+    /// and register it under a fresh handle.
+    pub fn graph_load(&self, store_path: &str) -> Result<Value, String> {
+        let dir = Path::new(store_path);
+        if !dir.join("MANIFEST").is_file() {
+            return Err(format!(
+                "graph_load: store directory {store_path:?} does not contain a MANIFEST"
+            ));
+        }
+        let store = Store::open(dir).map_err(|err| format!("open store {store_path:?}: {err}"))?;
+        let graph = load_graph(&store)
+            .map_err(|err| format!("load_graph {store_path:?}: {err}"))?
+            .ok_or_else(|| {
+                format!("graph_load: store {store_path:?} contains no persisted code graph")
+            })?;
+        let nodes = graph.node_count();
+        let edges = graph.edge_count();
+        let by_kind: Vec<Value> = [
+            NodeKind::File,
+            NodeKind::Module,
+            NodeKind::Function,
+            NodeKind::Type,
+            NodeKind::Trait,
+        ]
+        .iter()
+        .map(|k| {
+            json::obj(vec![
+                ("kind", Value::Str(k.as_str().to_string())),
+                ("count", json::num(graph.count_kind(*k) as f64)),
+            ])
+        })
+        .collect();
+        let mut reg = self.graphs.borrow_mut();
+        reg.next_id += 1;
+        reg.epoch += 1;
+        let handle = format!("g{}", reg.next_id);
+        let epoch = reg.epoch;
+        reg.entries.insert(
+            handle.clone(),
+            GraphEntry {
+                graph,
+                host: RulHost::new(),
+                root: store_path.to_string(),
+                epoch,
+                cached_report: None,
+                cached_report_json: None,
+                cached_summary_json: None,
+                name_index: None,
+            },
+        );
+        Ok(json::obj(vec![
+            ("handle", Value::Str(handle)),
+            ("store_path", Value::Str(store_path.to_string())),
+            ("graph_epoch", json::num(epoch as f64)),
+            ("nodes", json::num(nodes as f64)),
+            ("edges", json::num(edges as f64)),
+            ("nodes_by_kind", Value::Arr(by_kind)),
+            ("loaded_from_store", Value::Bool(true)),
+        ]))
+    }
+
+    /// `graph_hotspots` — filterable, deterministic performance & structural
+    /// risk hotspots ranked by the `rul/perf_hotspot.rl` formula
+    /// `(fan_in + 1) * (cyclomatic + cognitive + 8 * max_loop_depth^2)`,
+    /// enriched with declaration `line`, `fan_out`, and `in_scc` membership.
+    #[allow(clippy::too_many_arguments)]
+    pub fn graph_hotspots(
+        &self,
+        handle: &str,
+        min_cyclomatic: u16,
+        min_loop_depth: u8,
+        min_fan_in: usize,
+        path_prefix: Option<&str>,
+        in_scc_only: bool,
+        limit: usize,
+    ) -> Result<Value, String> {
+        self.with_graph(handle, |e| {
+            let epoch = e.epoch;
+            let _ = e.ensure_report()?;
+            let report = e.cached_report.as_ref().expect("populated above");
+            let mut scc_nodes: BTreeSet<u32> = BTreeSet::new();
+            for scc in &report.sccs {
+                for &nid in &scc.nodes {
+                    scc_nodes.insert(nid);
+                }
+            }
+            for &nid in &report.self_loops {
+                scc_nodes.insert(nid);
+            }
+
+            let mut matched: Vec<(u64, &rulite_codegraph::arcade::NodeFan, bool)> = report
+                .node_fans
+                .iter()
+                .filter(|f| f.kind == "function")
+                .filter(|f| f.cyclomatic >= min_cyclomatic)
+                .filter(|f| f.max_loop_depth >= min_loop_depth)
+                .filter(|f| f.fan_in >= min_fan_in)
+                .filter(|f| match path_prefix {
+                    Some(pref) if !pref.is_empty() => f.path.starts_with(pref),
+                    _ => true,
+                })
+                .filter_map(|f| {
+                    let in_scc = scc_nodes.contains(&f.node);
+                    if in_scc_only && !in_scc {
+                        return None;
+                    }
+                    let score =
+                        perf_hotspot_score(f.fan_in, f.cyclomatic, f.cognitive, f.max_loop_depth);
+                    Some((score, f, in_scc))
+                })
+                .collect();
+
+            matched.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then(b.1.max_loop_depth.cmp(&a.1.max_loop_depth))
+                    .then(b.1.fan_in.cmp(&a.1.fan_in))
+                    .then(b.1.cyclomatic.cmp(&a.1.cyclomatic))
+                    .then(a.1.node.cmp(&b.1.node))
+            });
+
+            let total_matched = matched.len();
+            let capped = limit.min(MAX_K);
+            matched.truncate(capped);
+
+            let items: Vec<Value> = matched
+                .iter()
+                .map(|&(score, f, in_scc)| {
+                    let line = e.graph.line_of(f.node);
+                    json::obj(vec![
+                        ("node", json::num(f.node as f64)),
+                        ("name", Value::Str(f.name.clone())),
+                        ("path", Value::Str(f.path.clone())),
+                        ("module", Value::Str(f.module.clone())),
+                        ("line", json::num(line as f64)),
+                        ("fan_in", json::num(f.fan_in as f64)),
+                        ("fan_out", json::num(f.fan_out as f64)),
+                        ("cyclomatic", json::num(f64::from(f.cyclomatic))),
+                        ("cognitive", json::num(f64::from(f.cognitive))),
+                        ("max_loop_depth", json::num(f64::from(f.max_loop_depth))),
+                        ("loc", json::num(f64::from(f.loc))),
+                        ("in_scc", Value::Bool(in_scc)),
+                        ("score", json::num(score as f64)),
+                    ])
+                })
+                .collect();
+
+            Ok(json::obj(vec![
+                ("handle", Value::Str(handle.to_string())),
+                ("graph_epoch", json::num(epoch as f64)),
+                ("total_matched", json::num(total_matched as f64)),
+                ("returned", json::num(items.len() as f64)),
+                ("hotspots", Value::Arr(items)),
+            ]))
+        })
     }
 }
