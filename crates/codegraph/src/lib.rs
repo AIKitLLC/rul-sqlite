@@ -941,6 +941,7 @@ pub(crate) fn assemble_graph_with_resolution(
             fns.iter()
                 .copied()
                 .find(|&c| c != src && keys[c as usize].0 == src_path)
+                .or_else(|| (call.name == caller.2).then_some(src))
         } else if let Some(qual) = call.qualifier.as_deref() {
             // Qualified call (`Prefix::func()`): resolve against matching crate/module/file/type.
             let mapped_mod = ctx
@@ -1007,13 +1008,16 @@ pub(crate) fn assemble_graph_with_resolution(
                 })
         } else {
             // Unqualified bare call or non-stdlib method call.
-            // 1. Same-file candidate wins.
+            // 1. Same-file candidate wins (including direct self-recursion when
+            //    no other function with the same name exists in this file).
             if let Some(c) = fns
                 .iter()
                 .copied()
                 .find(|&c| c != src && keys[c as usize].0 == src_path)
             {
                 Some(c)
+            } else if call.name == caller.2 && fns.contains(&src) {
+                Some(src)
             } else if let Some(c) = imp_files.and_then(|files_set| {
                 // 2. Imported-file affinity: if this file explicitly imported a symbol/type
                 //    from a legal file that defines `call.name`, prefer it (handles e.g.
@@ -1058,13 +1062,11 @@ pub(crate) fn assemble_graph_with_resolution(
         };
 
         if let Some(dst) = dst_opt {
-            if dst != src {
-                edge_set.insert(Edge {
-                    src,
-                    kind: edge_kind_id(EdgeKind::Calls),
-                    dst,
-                });
-            }
+            edge_set.insert(Edge {
+                src,
+                kind: edge_kind_id(EdgeKind::Calls),
+                dst,
+            });
         }
     }
 

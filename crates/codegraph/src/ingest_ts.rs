@@ -21,13 +21,13 @@ use std::path::{Path, PathBuf};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingPattern, CallExpression, CatchClause, Class,
-    ConditionalExpression, Declaration, DoWhileStatement, ExportDefaultDeclaration,
-    ExportDefaultDeclarationKind, ExportFromDeclaration, ExportNamedDeclaration, Expression,
-    ForInStatement, ForOfStatement, ForStatement, Function, IfStatement, ImportDeclaration,
-    ImportDeclarationSpecifier, JSXElementName, JSXOpeningElement, LogicalExpression,
-    MethodDefinition, NewExpression, PropertyDefinition, Statement, SwitchStatement,
-    TSEnumDeclaration, TSInterfaceDeclaration, TSTypeAliasDeclaration, TSTypeName,
-    VariableDeclaration, VariableDeclarator, WhileStatement,
+    ConditionalExpression, Declaration, DoWhileStatement, ExportAllDeclaration,
+    ExportDefaultDeclaration, ExportDefaultDeclarationKind, ExportFromDeclaration,
+    ExportNamedDeclaration, Expression, ForInStatement, ForOfStatement, ForStatement, Function,
+    IfStatement, ImportDeclaration, ImportDeclarationSpecifier, JSXElementName, JSXOpeningElement,
+    LogicalExpression, MethodDefinition, NewExpression, ObjectPropertyKind, PropertyDefinition,
+    Statement, SwitchStatement, TSEnumDeclaration, TSInterfaceDeclaration, TSTypeAliasDeclaration,
+    TSTypeName, VariableDeclaration, VariableDeclarator, WhileStatement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -262,6 +262,7 @@ struct TsFileVisitor<'s, 'g> {
     raw: &'g mut BTreeMap<NodeKey, RawNode>,
     pending_calls: &'g mut Vec<(NodeKey, String)>,
     pending_imports: &'g mut Vec<(NodeKey, String)>,
+    pending_export_all: &'g mut Vec<(NodeKey, String)>,
     pending_extends: &'g mut Vec<(NodeKey, String)>,
     pending_news: &'g mut Vec<(NodeKey, String)>,
 }
@@ -384,11 +385,8 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
     fn visit_export_default_declaration(&mut self, it: &ExportDefaultDeclaration<'a>) {
         let prev = self.outer_stmt_start;
         self.outer_stmt_start = Some(it.span.start);
-        // Handle `export default function() {}` / `export default () => {}`
-        // only when it has an explicit identifier; named declarations are
-        // picked up by `visit_function` / `visit_class` below.
-        if let ExportDefaultDeclarationKind::FunctionDeclaration(f) = &it.declaration {
-            if f.id.is_none() {
+        match &it.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(f) if f.id.is_none() => {
                 let key = (
                     self.rel.to_string(),
                     NodeKind::Function,
@@ -406,6 +404,63 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                 self.fn_stack.pop();
                 self.outer_stmt_start = prev;
                 return;
+            }
+            ExportDefaultDeclarationKind::ClassDeclaration(c) if c.id.is_none() => {
+                let key = (self.rel.to_string(), NodeKind::Type, "default".to_string());
+                self.register_node(key.clone(), c.span.start, c.span);
+                if let Some(heritage) = &c.heritage {
+                    if let Some(parent) = callee_name(&heritage.expression) {
+                        self.pending_extends.push((key.clone(), parent));
+                    }
+                }
+                for imp in &c.implements {
+                    if let Some(parent) = ts_type_name_leaf(&imp.expression) {
+                        self.pending_extends.push((key.clone(), parent));
+                    }
+                }
+                walk::walk_class_body(self, &c.body);
+                self.outer_stmt_start = prev;
+                return;
+            }
+            _ => {
+                if let Some(expr) = it.declaration.as_expression() {
+                    let unwrapped = unwrap_expr(expr);
+                    match unwrapped {
+                        Expression::ArrowFunctionExpression(arrow) => {
+                            let key = (
+                                self.rel.to_string(),
+                                NodeKind::Function,
+                                "default".to_string(),
+                            );
+                            self.register_node(key.clone(), arrow.span.start, it.span);
+                            self.fn_stack.push(key.clone());
+                            self.push_fn_complexity(key, arrow.span.start, it.span, arrow.span);
+                            walk::walk_expression(self, expr);
+                            self.pop_fn_complexity();
+                            self.fn_stack.pop();
+                            self.outer_stmt_start = prev;
+                            return;
+                        }
+                        Expression::FunctionExpression(f) if f.id.is_none() => {
+                            let key = (
+                                self.rel.to_string(),
+                                NodeKind::Function,
+                                "default".to_string(),
+                            );
+                            self.register_node(key.clone(), f.span.start, it.span);
+                            self.fn_stack.push(key.clone());
+                            if let Some(body) = &f.body {
+                                self.push_fn_complexity(key, f.span.start, it.span, f.span);
+                                walk::walk_function_body(self, body);
+                                self.pop_fn_complexity();
+                            }
+                            self.fn_stack.pop();
+                            self.outer_stmt_start = prev;
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         walk::walk_export_default_declaration(self, it);
@@ -436,6 +491,15 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
             let name = spec.local.name().to_string();
             if !name.is_empty() {
                 self.pending_imports.push((self.file_key.clone(), name));
+            }
+        }
+    }
+
+    fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
+        if let Some(spec) = it.source.value.as_str() {
+            if !spec.is_empty() {
+                self.pending_export_all
+                    .push((self.file_key.clone(), spec.to_string()));
             }
         }
     }
@@ -500,6 +564,45 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                             }
                         }
                         walk::walk_class_body(self, &c.body);
+                        return;
+                    }
+                    Expression::ObjectExpression(obj) => {
+                        for prop in &obj.properties {
+                            if let ObjectPropertyKind::ObjectProperty(p) = prop {
+                                let val_unwrapped = unwrap_expr(&p.value);
+                                if matches!(
+                                    val_unwrapped,
+                                    Expression::ArrowFunctionExpression(_)
+                                        | Expression::FunctionExpression(_)
+                                ) {
+                                    if let Some(mname) = p
+                                        .key
+                                        .static_name()
+                                        .and_then(|n| n.as_str().map(str::to_string))
+                                    {
+                                        if !mname.is_empty() {
+                                            let key =
+                                                (self.rel.to_string(), NodeKind::Function, mname);
+                                            self.register_node(
+                                                key.clone(),
+                                                p.key.span().start,
+                                                p.span,
+                                            );
+                                            self.fn_stack.push(key.clone());
+                                            self.push_fn_complexity(
+                                                key,
+                                                p.key.span().start,
+                                                p.span,
+                                                val_unwrapped.span(),
+                                            );
+                                            walk::walk_expression(self, &p.value);
+                                            self.pop_fn_complexity();
+                                            self.fn_stack.pop();
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         return;
                     }
                     _ => {}
@@ -867,12 +970,53 @@ pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
     Ok(ingest_ts_files(&loaded))
 }
 
+fn resolve_ts_relative_file(
+    from_rel: &str,
+    spec: &str,
+    file_keys_by_path: &HashMap<String, NodeKey>,
+) -> Option<NodeKey> {
+    if !spec.starts_with('.') {
+        return None;
+    }
+    let mut parts: Vec<&str> = from_rel
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.split('/').filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    for seg in spec.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let base = parts.join("/");
+    if let Some(k) = file_keys_by_path.get(&base) {
+        return Some(k.clone());
+    }
+    for ext in TS_EXTS {
+        let cand = format!("{base}.{ext}");
+        if let Some(k) = file_keys_by_path.get(&cand) {
+            return Some(k.clone());
+        }
+    }
+    for ext in TS_EXTS {
+        let cand = format!("{base}/index.{ext}");
+        if let Some(k) = file_keys_by_path.get(&cand) {
+            return Some(k.clone());
+        }
+    }
+    None
+}
+
 /// Pure in-memory, WASM-safe TypeScript/JavaScript/TSX ingest over
 /// `(relative_path, source_text)` pairs.
 pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
     let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
     let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
     let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_export_all: Vec<(NodeKey, String)> = Vec::new();
     let mut pending_extends: Vec<(NodeKey, String)> = Vec::new();
     let mut pending_news: Vec<(NodeKey, String)> = Vec::new();
 
@@ -882,6 +1026,10 @@ pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
     let mut ordered: Vec<(String, &str)> = files
         .iter()
         .map(|(p, text)| (p.replace('\\', "/"), text.as_str()))
+        .filter(|(p, _)| {
+            let lower = p.to_ascii_lowercase();
+            !(lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts"))
+        })
         .collect();
     ordered.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -934,6 +1082,7 @@ pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
             raw: &mut raw,
             pending_calls: &mut pending_calls,
             pending_imports: &mut pending_imports,
+            pending_export_all: &mut pending_export_all,
             pending_extends: &mut pending_extends,
             pending_news: &mut pending_news,
         };
@@ -945,16 +1094,26 @@ pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
 
     // Index type nodes by name once (O(V)) for fast O(1) lookup of extends/implements/new.
     let mut types_by_name: HashMap<String, Vec<NodeKey>> = HashMap::new();
+    let mut file_keys_by_path: HashMap<String, NodeKey> = HashMap::new();
     for key in raw.keys() {
         if key.1 == NodeKind::Type {
             types_by_name
                 .entry(key.2.clone())
                 .or_default()
                 .push(key.clone());
+        } else if key.1 == NodeKind::File {
+            file_keys_by_path.insert(key.0.clone(), key.clone());
         }
     }
 
     let mut extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)> = Vec::new();
+    for (file_key, spec) in &pending_export_all {
+        if let Some(target_key) = resolve_ts_relative_file(&file_key.0, spec, &file_keys_by_path) {
+            if &target_key != file_key {
+                extra_edges.push((file_key.clone(), EdgeKind::Imports, target_key));
+            }
+        }
+    }
     for (src, parent) in &pending_extends {
         if let Some(cands) = types_by_name.get(parent) {
             let dst = cands

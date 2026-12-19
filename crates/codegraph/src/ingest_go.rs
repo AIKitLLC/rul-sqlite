@@ -97,34 +97,83 @@ fn is_valid_ident(s: &str) -> bool {
     }
 }
 
-fn strip_go_line_comment(line: &str) -> &str {
+fn strip_go_comments_and_strings(
+    line: &str,
+    in_block_comment: &mut bool,
+    in_raw_string: &mut bool,
+) -> String {
     let bytes = line.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
     let mut in_dq = false;
-    let mut in_bt = false;
     let mut escaped = false;
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if escaped {
-            escaped = false;
+        if *in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                out.push(' ');
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if *in_raw_string {
+            if b == b'`' {
+                *in_raw_string = false;
+                out.push(' ');
+            }
             i += 1;
             continue;
         }
-        if b == b'\\' && in_dq {
-            escaped = true;
+        if in_dq {
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+                out.push('"');
+                i += 1;
+                continue;
+            }
+            let ch = line[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            *in_block_comment = true;
+            out.push(' ');
+            i += 2;
+            continue;
+        }
+        if b == b'`' {
+            *in_raw_string = true;
+            out.push(' ');
             i += 1;
             continue;
         }
-        if b == b'"' && !in_bt {
-            in_dq = !in_dq;
-        } else if b == b'`' && !in_dq {
-            in_bt = !in_bt;
-        } else if !in_dq && !in_bt && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            return &line[..i];
+        if b == b'"' {
+            in_dq = true;
+            out.push('"');
+            i += 1;
+            continue;
         }
-        i += 1;
+        out.push(line[i..].chars().next().unwrap_or(' '));
+        i += line[i..].chars().next().map_or(1, char::len_utf8);
     }
-    line
+    out
 }
 
 fn brace_delta(line: &str) -> (i32, i32) {
@@ -203,13 +252,36 @@ fn parse_go_func(trimmed: &str) -> Option<String> {
 
 fn parse_go_type(trimmed: &str) -> Option<(String, NodeKind)> {
     let rest = trimmed.strip_prefix("type ")?.trim();
-    let mut parts = rest.split_whitespace();
-    let name_raw = parts.next()?;
-    let name = name_raw.split('[').next().unwrap_or(name_raw);
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
     if !is_valid_ident(name) {
         return None;
     }
-    let kind_tok = parts.next().unwrap_or("");
+    let mut after = rest[end..].trim_start();
+    // Skip optional generic type parameter list `[T any, K comparable]`
+    if after.starts_with('[') {
+        let mut depth = 0usize;
+        let mut close_idx = None;
+        for (idx, ch) in after.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close_idx = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(ci) = close_idx {
+            after = after[ci + 1..].trim_start();
+        }
+    }
+    let kind_tok = after.split_whitespace().next().unwrap_or("");
     let kind = if kind_tok == "interface" || kind_tok.starts_with("interface{") {
         NodeKind::Trait
     } else {
@@ -266,19 +338,22 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
         let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
         raw.entry(file_key.clone()).or_insert_with(|| RawNode {
             tokens: tokenize(&rel),
-            line: 1,
+            line: 0,
             complexity: FnComplexity::default(),
         });
 
         let mut in_import_block = false;
+        let mut in_block_comment = false;
+        let mut in_raw_string = false;
         let mut depth = 0i32;
         let mut stack: Vec<(NodeKey, i32)> = Vec::new();
         let mut fn_trackers: Vec<(NodeKey, CStyleFnTracker)> = Vec::new();
 
         for (line_idx, raw_line) in src.lines().enumerate() {
             let line_no = (line_idx + 1) as u32;
-            let code = strip_go_line_comment(raw_line);
-            let trimmed = code.trim();
+            let code_owned =
+                strip_go_comments_and_strings(raw_line, &mut in_block_comment, &mut in_raw_string);
+            let trimmed = code_owned.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -337,6 +412,15 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                         if let Some(node) = raw.get_mut(&key) {
                             if node.complexity.loc == 0 {
                                 node.complexity = tracker.finish();
+                            }
+                        }
+                        if let Some(body_off) = trimmed.find('{') {
+                            let body = &trimmed[body_off + 1..];
+                            for callee in go_call_names(body) {
+                                pending_calls.push((key.clone(), callee));
+                            }
+                            if let Some(node) = raw.get_mut(&key) {
+                                node.tokens.extend(tokenize(body));
                             }
                         }
                     }
