@@ -448,7 +448,8 @@ pub fn filter_count_sum(
 // Tile encode/decode dispatch
 // ---------------------------------------------------------------------------
 
-fn compress_tile(chunk: &[f64]) -> Tile {
+/// Compress a single tile of up to [`TILE`] values, picking the smallest codec.
+pub fn compress_tile(chunk: &[f64]) -> Tile {
     let mut best = Tile {
         codec: CodecId::Raw,
         data: encode_raw(chunk),

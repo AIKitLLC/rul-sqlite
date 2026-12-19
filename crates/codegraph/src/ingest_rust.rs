@@ -465,13 +465,9 @@ fn is_cfg_test_attr(trimmed: &str) -> bool {
 /// Parse a `use ...;` statement (single-line or accumulated multi-line) into
 /// `(optional_crate_or_mod_prefix, imported_symbol_names)`.
 fn parse_use_statement(stmt: &str) -> Vec<(Option<String>, String)> {
-    let body = stmt
-        .trim()
-        .trim_start_matches("pub(crate)")
-        .trim_start_matches("pub(super)")
-        .trim_start_matches("pub")
-        .trim_start()
-        .trim_start_matches("use")
+    let body = strip_vis_prefix(stmt.trim())
+        .strip_prefix("use")
+        .unwrap_or("")
         .trim()
         .trim_end_matches(';')
         .trim();
@@ -1159,6 +1155,8 @@ pub(crate) fn ingest_rust_files_with_deps(
         let mut test_skip_depth: Option<i64> = None;
         let mut use_buf = String::new();
         let mut use_lines = 0usize;
+        let mut impl_buf = String::new();
+        let mut impl_lines = 0usize;
 
         for (line_idx, line) in sanitized.code.lines().enumerate() {
             let line_no = (line_idx + 1) as u32;
@@ -1260,12 +1258,7 @@ pub(crate) fn ingest_rust_files_with_deps(
                 }
                 continue;
             }
-            if !inside_fn
-                && (trimmed.starts_with("use ")
-                    || trimmed.starts_with("pub use ")
-                    || trimmed.starts_with("pub(crate) use ")
-                    || trimmed.starts_with("pub(super) use "))
-            {
+            if !inside_fn && strip_vis_prefix(trimmed).starts_with("use ") {
                 if trimmed.contains(';') {
                     for (_hint, sym) in parse_use_statement(trimmed) {
                         pending_imports.push((file_key.clone(), sym));
@@ -1276,6 +1269,31 @@ pub(crate) fn ingest_rust_files_with_deps(
                 }
                 depth += opens - closes;
                 continue;
+            }
+
+            // Multi-line `impl<...> \n Trait for Type \n {` header accumulation.
+            if !impl_buf.is_empty() {
+                impl_buf.push(' ');
+                impl_buf.push_str(trimmed);
+                impl_lines += 1;
+                if trimmed.contains('{') || trimmed.contains(';') || impl_lines >= 16 {
+                    if let Some((trait_name, type_name)) = parse_impl_trait_for(&impl_buf) {
+                        pending_inherits_named.push((rel.clone(), type_name, trait_name));
+                    }
+                    impl_buf.clear();
+                    impl_lines = 0;
+                }
+            } else if !inside_fn
+                && (trimmed.starts_with("impl ")
+                    || trimmed.starts_with("impl<")
+                    || trimmed == "impl"
+                    || trimmed.starts_with("unsafe impl ")
+                    || trimmed.starts_with("unsafe impl<"))
+                && !trimmed.contains('{')
+                && !trimmed.contains(';')
+            {
+                impl_buf.push_str(trimmed);
+                impl_lines = 1;
             }
 
             // --- declarations ---
@@ -1328,6 +1346,53 @@ pub(crate) fn ingest_rust_files_with_deps(
             if let Some((trait_name, type_name)) = parse_impl_trait_for(trimmed) {
                 pending_inherits_named.push((rel.clone(), type_name, trait_name));
             }
+            // Single-line `impl ... { pub fn m(...) { ... } }` (possibly preceded by `struct S; `):
+            // extract inline method declarations and their single-line body calls.
+            if let Some(impl_idx) = trimmed.find("impl ") {
+                let impl_part = &trimmed[impl_idx..];
+                if let Some((trait_name, type_name)) = parse_impl_trait_for(impl_part) {
+                    if impl_idx > 0 {
+                        pending_inherits_named.push((rel.clone(), type_name, trait_name));
+                    }
+                }
+                if let Some(brace_off) = impl_part.find('{') {
+                    let after_impl_brace = impl_part[brace_off + 1..].trim();
+                    if is_fn_declaration_line(after_impl_brace) {
+                        if let Some(mname) = ident_after(after_impl_brace, &["fn"]) {
+                            let after_ok = after_impl_brace
+                                .split(&format!("fn {mname}"))
+                                .nth(1)
+                                .map(|rest| rest.trim_start().starts_with(['(', '<']))
+                                .unwrap_or(false);
+                            if after_ok
+                                && !mname.is_empty()
+                                && mname
+                                    .chars()
+                                    .next()
+                                    .is_some_and(|c| c.is_lowercase() || c == '_')
+                            {
+                                let mkey: NodeKey = (rel.clone(), NodeKind::Function, mname);
+                                ensure(&mut raw, mkey.clone());
+                                if let Some(node) = raw.get_mut(&mkey) {
+                                    if node.line == 0 {
+                                        node.line = line_no;
+                                    }
+                                    node.tokens.extend(tokenize(&mkey.2));
+                                }
+                                if let Some(mbody_off) = after_impl_brace.find('{') {
+                                    let mbody = &after_impl_brace[mbody_off + 1..];
+                                    for call in extract_rust_calls(mbody) {
+                                        pending_calls.push((mkey.clone(), call));
+                                    }
+                                    if let Some(node) = raw.get_mut(&mkey) {
+                                        node.tokens.extend(tokenize(mbody));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             let mut tracker_pushed_this_line = false;
             if let Some(key) = declared.clone() {
@@ -1360,6 +1425,15 @@ pub(crate) fn ingest_rust_files_with_deps(
                             node.complexity = tracker.finish();
                         }
                     }
+                    if let Some(body_start) = trimmed.find('{') {
+                        let body = &trimmed[body_start + 1..];
+                        for call in extract_rust_calls(body) {
+                            pending_calls.push((key.clone(), call));
+                        }
+                        if let Some(node) = raw.get_mut(&key) {
+                            node.tokens.extend(tokenize(body));
+                        }
+                    }
                     pending_fn = None;
                 } else if key.1 == NodeKind::Function && !trimmed.contains(';') {
                     // Multi-line signature: body brace arrives on a later
@@ -1385,6 +1459,15 @@ pub(crate) fn ingest_rust_files_with_deps(
                         if let Some(node) = raw.get_mut(&key) {
                             if node.complexity.loc == 0 {
                                 node.complexity = tracker.finish();
+                            }
+                        }
+                        if let Some(body_start) = trimmed.find('{') {
+                            let body = &trimmed[body_start + 1..];
+                            for call in extract_rust_calls(body) {
+                                pending_calls.push((key.clone(), call));
+                            }
+                            if let Some(node) = raw.get_mut(&key) {
+                                node.tokens.extend(tokenize(body));
                             }
                         }
                     } else if trimmed.ends_with(';') || trimmed.starts_with('}') {

@@ -151,6 +151,69 @@ deploy remains unverified (no account access authorised) — the
 hosting risk for path 1 Phase 2 is therefore *deployment*, not
 performance.
 
+## Part 4 — Sheets snapshot example (path 4, issue #85, 2026-12-18)
+
+Runnable example: `integrations/sheets-snapshot/` — a synthetic
+business-sheet-shaped table (2,400 rows, fixed-seed LCG, integer
+cents; no real business data) materialised into rulite and SQLite,
+with the sheet's 5 standard questions (revenue by channel, monthly
+trend, overdue pipeline by region, orders by region, pending due
+≤15 days by channel) answered on both engines.
+
+**Correctness gate:** 5/5 answers **exact-equal** (ordered
+comparison). Medians of 15 on the shared sandbox VM put rulite at
+0.24–0.43 ms vs SQLite 0.29–0.59 ms per question at this size —
+recorded in `integrations/sheets-snapshot/results_2026-12-18.json`
+with machine scope; the point of the example is the workflow
+(materialise once, answer by frame), not a speed claim at 2.4k rows.
+
+## Part 5 — CRM snapshot example (path 6, issue #86, 2026-12-18)
+
+Runnable example: `integrations/crm-snapshot/` — a synthetic
+nexus-crm-shaped reporting projection (3,000 deal rows, fixed-seed
+LCG, integer cents; no real CRM data) built from a source-shaped
+SQLite database and materialised into rulite. The source database
+is re-opened `SQLITE_OPEN_READ_ONLY` as the oracle, and the example
+asserts its file hash is unchanged after the run — the projection
+is provably read-only. The 6 standard reporting questions (won
+revenue by segment/region, open pipeline by stage, monthly won
+trend, deal volume by segment, overdue open deals by region) are
+answered on both engines.
+
+**Correctness gate:** 6/6 answers **exact-equal** (ordered
+comparison). One finding worth recording: the open-pipeline
+question is written `stage != 'won' AND stage != 'lost'` because
+the L3 subset composes WHERE with AND only (no OR). Medians of 15
+on the shared sandbox VM put rulite at 0.30–0.81 ms vs SQLite
+0.40–1.07 ms per question at this size — recorded in
+`integrations/crm-snapshot/results_2026-12-18.json` with machine
+scope; the point of the example is the read-only projection
+workflow, not a speed claim at 3k rows.
+
+## Part 6 — Fleet telemetry example (path 2, issue #84, 2026-12-18)
+
+Runnable example: `integrations/fleet-telemetry/` — the first
+integration example on **real** data: an anonymised extract of the
+759 completed GitHub Actions runs of this repo itself
+(2026-12-09 → 2026-12-18, via `gh run list`), keeping only
+workflow, event, conclusion, whole-second duration, start date and
+start hour; run id, actor, head SHA, branch and URL were stripped
+before commit (regenerate with the crate's `extract.sh`). The
+extract is materialised into rulite and a SQLite oracle, and the 6
+standard fleet questions (duration by workflow, runs by
+conclusion, failures by workflow, duration by event, runs by day,
+slow runs ≥ 300 s by workflow) are answered on both engines.
+
+**Correctness gate:** 6/6 answers **exact-equal** (ordered
+comparison). Medians of 15 on the shared sandbox VM put rulite at
+0.04–0.17 ms vs SQLite 0.05–0.20 ms per question — and SQLite won
+Q3 (failed runs by workflow, 0.051 vs 0.057 ms), recorded in
+`integrations/fleet-telemetry/results_2026-12-18.json` with
+machine scope. At 759 rows per-query setup dominates; the point
+of the example is that a real fleet extract now flows through the
+materialise-once/answer-by-frame workflow with an equality proof,
+not a speed claim.
+
 ## Recommended next integration step
 
 1. **Specify path 1 into lumilink-be #7950**: the

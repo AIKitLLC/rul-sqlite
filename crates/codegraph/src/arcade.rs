@@ -46,12 +46,34 @@ const KIND_ORDER: [EdgeKind; 4] = [
 ];
 
 /// The module a node belongs to, from its path (see module docs).
+///
+/// Recognises Cargo workspaces (`crates/<name>/…`), single-crate / DDD
+/// layouts (`src/modules/<name>/…` and `src/<subpkg>/…` when a child file
+/// exists under `<subpkg>`), and flat top-level directories.
 pub fn module_of_path(path: &str) -> String {
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    match parts.as_slice() {
-        ["crates", name, ..] => name.to_string(),
-        [first, ..] => first.to_string(),
-        [] => String::new(),
+    let mut parts = path.split(['/', '\\']).filter(|p| !p.is_empty());
+    let first = match parts.next() {
+        Some(s) => s,
+        None => return String::new(),
+    };
+    let second = match parts.next() {
+        Some(s) => s,
+        None => return first.to_string(),
+    };
+    match first {
+        "crates" => second.to_string(),
+        "src" => {
+            if let Some(third) = parts.next() {
+                if second == "modules" {
+                    third.to_string()
+                } else {
+                    second.to_string()
+                }
+            } else {
+                "src".to_string()
+            }
+        }
+        _ => first.to_string(),
     }
 }
 
@@ -148,7 +170,7 @@ pub struct Report {
 }
 
 /// Deterministic integer hotspot score matching `rul/perf_hotspot.rl` bit-for-bit.
-pub(crate) fn perf_hotspot_score(
+pub fn perf_hotspot_score(
     fan_in: usize,
     cyclomatic: u16,
     cognitive: u16,
@@ -698,11 +720,14 @@ pub fn call_into_aa() {
     /// INDEPENDENT reference coupling: restates the module
     /// definition and regroups edges from scratch.
     fn ref_module(path: &str) -> String {
-        let mut it = path.split('/');
-        match (it.next(), it.next()) {
-            (Some("crates"), Some(name)) => name.to_string(),
-            (Some(first), _) => first.to_string(),
-            _ => String::new(),
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        match parts.as_slice() {
+            ["crates", name, ..] => (*name).to_string(),
+            ["src", "modules", name, ..] => (*name).to_string(),
+            ["src", pkg, _, ..] => (*pkg).to_string(),
+            ["src", _] => "src".to_string(),
+            [first, ..] => (*first).to_string(),
+            [] => String::new(),
         }
     }
 
@@ -836,5 +861,105 @@ pub fn caller_b() { hot_nested(20); }
         );
         assert_eq!(r.perf_hotspots[0].max_loop_depth, 2);
         assert!(r.perf_hotspots[0].score > r.perf_hotspots[1].score);
+    }
+
+    #[test]
+    fn module_of_path_recognizes_src_subpackages_and_ddd_modules() {
+        assert_eq!(module_of_path("crates/engine/src/lib.rs"), "engine");
+        assert_eq!(module_of_path("src/auth/guard.rs"), "auth");
+        assert_eq!(module_of_path("/src/auth/guard.rs"), "auth");
+        assert_eq!(module_of_path("src/billing/invoice.rs"), "billing");
+        assert_eq!(module_of_path("src/modules/orders/service.ts"), "orders");
+        assert_eq!(
+            module_of_path("src/modules/orders/domain/entity.ts"),
+            "orders"
+        );
+        assert_eq!(module_of_path("src/lib.rs"), "src");
+        assert_eq!(module_of_path("src/main.rs"), "src");
+        assert_eq!(module_of_path("wasm/src/lib.rs"), "wasm");
+        assert_eq!(module_of_path("lib.rs"), "lib.rs");
+        assert_eq!(module_of_path(""), "");
+
+        let g = crate::ingest_rust_files(&[
+            ("src/lib.rs".into(), "pub mod auth;\npub mod billing;\n".into()),
+            ("src/auth/guard.rs".into(), "pub fn require_auth() -> bool { true }\n".into()),
+            (
+                "src/billing/pay.rs".into(),
+                "use crate::auth::guard::require_auth;\npub fn charge() -> bool { require_auth() }\n"
+                    .into(),
+            ),
+        ]);
+        let r = build_report(&g);
+        let mod_names: Vec<&str> = r.modules.iter().map(|m| m.module.as_str()).collect();
+        assert!(mod_names.contains(&"auth"), "modules: {mod_names:?}");
+        assert!(mod_names.contains(&"billing"), "modules: {mod_names:?}");
+        assert!(
+            r.coupling
+                .iter()
+                .any(|c| c.from == "billing" && c.to == "auth" && c.by_kind[0] >= 1),
+            "expected billing -> auth call coupling, got: {:?}",
+            r.coupling
+        );
+        // Verify Rul grouped report matches Rust oracle bit-for-bit on src/<subpkg> layout.
+        let mut host = crate::rul_host::RulHost::new();
+        let r_rul = crate::rul_host::build_report_rul_grouped(&mut host, &g).unwrap();
+        assert_eq!(r_rul.to_json(), r.to_json());
+    }
+
+    #[test]
+    fn single_line_rust_functions_capture_calls_tokens_and_scc_cycles() {
+        let g = crate::ingest_rust_files(&[
+            (
+                "src/cycle_x.rs".into(),
+                "use crate::cycle_y::step_y;\npub fn step_x(n: u32) -> u32 { if n == 0 { 0 } else { step_y(n - 1) } }\n"
+                    .into(),
+            ),
+            (
+                "src/cycle_y.rs".into(),
+                "use crate::cycle_x::step_x;\npub fn step_y(n: u32) -> u32 { if n == 0 { 0 } else { step_x(n - 1) } }\n"
+                    .into(),
+            ),
+            (
+                "src/multi_sig.rs".into(),
+                "use crate::cycle_x::step_x;\npub fn wrapper(\n    n: u32,\n) -> u32 { let _ = \"brace_token_unique\"; step_x(n) }\n"
+                    .into(),
+            ),
+        ]);
+        let r = build_report(&g);
+        assert_eq!(r.summary.scc_count, 1, "expected 1 SCC cycle: {:?}", r.sccs);
+        assert_eq!(r.summary.largest_scc_size, 2);
+        assert!(
+            r.self_loops.is_empty(),
+            "declaration line must not self-loop"
+        );
+        let wrapper_id = (0..g.node_count() as u32)
+            .find(|&id| g.name_of(id) == "wrapper")
+            .expect("wrapper node");
+        let step_x_id = (0..g.node_count() as u32)
+            .find(|&id| g.name_of(id) == "step_x")
+            .expect("step_x node");
+        assert!(
+            g.edges.iter().any(|e| e.src == wrapper_id
+                && e.dst == step_x_id
+                && e.kind == EdgeKind::Calls as u32),
+            "multiline-sig single-line body must record call edge"
+        );
+
+        // Verify body tokens from single-line functions are indexed into lexical embeddings.
+        let q = crate::CodeGraph::embed_text("step_y");
+        let hits = g
+            .nearest(&q, 3, Some(&[crate::NodeKind::Function]))
+            .expect("nearest");
+        assert!(
+            hits.iter().any(|h| g.name_of(h.row) == "step_x"),
+            "single-line body token `step_y` should surface caller `step_x`: {hits:?}"
+        );
+
+        // Verify Rul grouped AND ungrouped reports match Rust oracle bit-for-bit.
+        let mut host = crate::rul_host::RulHost::new();
+        let r_rul = crate::rul_host::build_report_rul_grouped(&mut host, &g).unwrap();
+        assert_eq!(r_rul.to_json(), r.to_json());
+        let r_rul_direct = crate::rul_host::build_report_rul(&mut host, &g).unwrap();
+        assert_eq!(r_rul_direct.to_json(), r.to_json());
     }
 }

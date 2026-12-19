@@ -1,0 +1,17 @@
+[package]
+name = "sheets-snapshot"
+version = "0.2.0"
+edition = "2021"
+description = "Integration example (#85): a business-sheet-shaped table materialised into rulite and answered by frame, exact-equal vs SQLite."
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone crate (detached from the root workspace, like magnet-iroh).
+[workspace]
+
+[dependencies]
+rulite-sql = { path = "../../crates/sql" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[profile.release]
+opt-level = 3

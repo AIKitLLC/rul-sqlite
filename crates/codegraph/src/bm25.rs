@@ -14,9 +14,8 @@ pub struct Bm25Index {
     program: VerifiedHandle,
 }
 
-fn words(s: &str) -> impl Iterator<Item = &str> + Clone {
-    s.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| w.len() >= 2)
+fn words(s: &str) -> Vec<String> {
+    crate::tokenize(s)
 }
 
 impl Bm25Index {
@@ -32,14 +31,13 @@ impl Bm25Index {
     /// Index one file, including its path, with the CodeGraph benchmark tokenizer.
     pub fn push(&mut self, path: &str, source: &str) -> Result<u32, String> {
         let id = u32::try_from(self.lengths.len()).map_err(|_| "too many documents")?;
-        let path = path.to_lowercase();
-        let source = source.to_lowercase();
-        let tokens = words(&path).chain(words(&source));
-        let len = u32::try_from(tokens.clone().count()).map_err(|_| "document too large")?;
+        let mut tokens = words(path);
+        tokens.extend(words(source));
+        let len = u32::try_from(tokens.len()).map_err(|_| "document too large")?;
         for w in tokens {
-            let list = match self.postings.get_mut(w) {
+            let list = match self.postings.get_mut(w.as_str()) {
                 Some(p) => p,
-                None => self.postings.entry(w.to_owned()).or_default(),
+                None => self.postings.entry(w).or_default(),
             };
             if let Some((last, tf)) = list.last_mut() {
                 if *last == id {
@@ -58,12 +56,11 @@ impl Bm25Index {
         if k == 0 || self.total == 0 {
             return Ok(vec![]);
         }
-        let query = query.to_lowercase();
         let mut scores = vec![0.; self.lengths.len()];
         let docs = [self.lengths.len() as f64; BLOCK];
         let total = [self.total as f64; BLOCK];
-        for term in words(&query).collect::<BTreeSet<_>>() {
-            let Some(list) = self.postings.get(term) else {
+        for term in words(query).into_iter().collect::<BTreeSet<_>>() {
+            let Some(list) = self.postings.get(term.as_str()) else {
                 continue;
             };
             let df = [list.len() as f64; BLOCK];
@@ -355,11 +352,11 @@ impl FrozenBm25 {
         if k == 0 {
             return Ok(vec![]);
         }
-        let query = query.to_lowercase();
-        let lists: Vec<_> = words(&query)
+        let lists: Vec<_> = words(query)
+            .into_iter()
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .filter_map(|term| self.terms.get(term))
+            .filter_map(|term| self.terms.get(term.as_str()))
             .collect();
         if lists.is_empty() {
             return Ok(vec![]);

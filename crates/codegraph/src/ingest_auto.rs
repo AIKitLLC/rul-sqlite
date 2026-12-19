@@ -36,6 +36,11 @@ struct LangFlags {
     php: bool,
 }
 
+fn is_ts_declaration_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts")
+}
+
 fn detect_languages(root: &Path) -> std::io::Result<LangFlags> {
     let mut flags = LangFlags::default();
     let mut stack = vec![root.to_path_buf()];
@@ -50,16 +55,21 @@ fn detect_languages(root: &Path) -> std::io::Result<LangFlags> {
                 {
                     stack.push(p);
                 }
-            } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                match ext {
-                    "rs" => flags.rust = true,
-                    "ts" | "tsx" | "js" | "jsx" => flags.ts = true,
-                    "kt" | "java" => flags.jvm = true,
-                    "py" => flags.py = true,
-                    "go" => flags.go = true,
-                    "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "cu" => flags.cpp = true,
-                    "php" => flags.php = true,
-                    _ => {}
+            } else if !is_ts_declaration_path(&name) {
+                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                    match ext.to_ascii_lowercase().as_str() {
+                        "rs" => flags.rust = true,
+                        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => {
+                            flags.ts = true;
+                        }
+                        "kt" | "java" => flags.jvm = true,
+                        "py" => flags.py = true,
+                        "go" => flags.go = true,
+                        "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++"
+                        | "cu" | "cuh" => flags.cpp = true,
+                        "php" => flags.php = true,
+                        _ => {}
+                    }
                 }
             }
         }
@@ -180,7 +190,8 @@ pub fn ingest_auto_dir(root: &Path) -> std::io::Result<CodeGraph> {
     let flags = detect_languages(root)?;
     let mut graphs = Vec::new();
     if flags.rust {
-        graphs.push(crate::ingest_dir(root)?);
+        graphs
+            .push(crate::ingest_dir_with_policy(root, crate::DecodePolicy::SkipInvalidUtf8)?.graph);
     }
     if flags.ts {
         graphs.push(crate::ingest_ts::ingest_ts_dir(root)?);
@@ -224,7 +235,7 @@ pub fn ingest_auto_files(files: &[(String, String)]) -> CodeGraph {
 
     for (raw_path, content) in files {
         let norm = raw_path.replace('\\', "/");
-        if norm.ends_with(".d.ts") {
+        if is_ts_declaration_path(&norm) {
             continue;
         }
         let ext = Path::new(&norm)

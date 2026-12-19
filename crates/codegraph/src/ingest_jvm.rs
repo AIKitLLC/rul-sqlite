@@ -53,7 +53,8 @@ fn collect_jvm_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-const NOT_CALLS: &[&str] = &[
+/// Kotlin/Java keywords & constructors that are never user calls even after `.`.
+const JVM_KEYWORDS: &[&str] = &[
     "if",
     "when",
     "for",
@@ -74,6 +75,13 @@ const NOT_CALLS: &[&str] = &[
     "new",
     "throw",
     "assert",
+    "synchronized",
+];
+
+/// Common bare stdlib / Kotlin top-level helpers and primitive type names.
+/// Filtered for unqualified `name(` calls, but allowed as receiver-qualified
+/// method calls like `auth.check(token)` or `svc.apply(x)`.
+const BARE_STDLIB_CALLS: &[&str] = &[
     "require",
     "check",
     "error",
@@ -98,7 +106,6 @@ const NOT_CALLS: &[&str] = &[
     "run",
     "takeIf",
     "takeUnless",
-    "synchronized",
     "String",
     "Int",
     "Long",
@@ -112,6 +119,72 @@ const NOT_CALLS: &[&str] = &[
     "Path",
     "Files",
 ];
+
+fn strip_jvm_strings_and_comments(line: &str, in_block_comment: &mut bool) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if *in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                out.push(' ');
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_dq || in_sq {
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if (in_dq && b == b'"') || (in_sq && b == b'\'') {
+                in_dq = false;
+                in_sq = false;
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            *in_block_comment = true;
+            out.push(' ');
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = true;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_sq = true;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
 
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
@@ -128,7 +201,7 @@ fn is_valid_ident(s: &str) -> bool {
 }
 
 /// Identifiers used as calls on a line: `name(` or `.name(`,
-/// excluding Kotlin/Java keywords and common stdlib helpers.
+/// excluding Kotlin/Java keywords and unqualified stdlib helpers.
 fn jvm_call_names(line: &str) -> Vec<String> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
@@ -136,6 +209,7 @@ fn jvm_call_names(line: &str) -> Vec<String> {
     while i < bytes.len() {
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
+            let qualified = start > 0 && bytes[start - 1] == b'.';
             while i < bytes.len() && is_ident_char(bytes[i]) {
                 i += 1;
             }
@@ -144,7 +218,11 @@ fn jvm_call_names(line: &str) -> Vec<String> {
             while j < bytes.len() && bytes[j] == b' ' {
                 j += 1;
             }
-            if j < bytes.len() && bytes[j] == b'(' && !NOT_CALLS.contains(&word) {
+            if j < bytes.len()
+                && bytes[j] == b'('
+                && !JVM_KEYWORDS.contains(&word)
+                && (qualified || !BARE_STDLIB_CALLS.contains(&word))
+            {
                 out.push(word.to_string());
             }
         } else {
@@ -239,30 +317,31 @@ fn kotlin_fun_name(trimmed: &str) -> Option<String> {
 
 /// Heuristic for Java method declarations inside a `.java` class/interface body.
 fn java_method_name(trimmed: &str) -> Option<String> {
-    if !trimmed.ends_with('{') && !trimmed.ends_with(';') {
+    if !trimmed.ends_with('{') && !trimmed.ends_with(';') && !trimmed.ends_with('}') {
         return None;
     }
-    if trimmed.contains('=')
-        || trimmed.starts_with("if")
-        || trimmed.starts_with("for")
-        || trimmed.starts_with("while")
-        || trimmed.starts_with("switch")
-        || trimmed.starts_with("catch")
-        || trimmed.starts_with("return ")
-        || trimmed.starts_with("throw ")
-        || trimmed.starts_with("new ")
-        || trimmed.starts_with("else ")
-        || trimmed.starts_with("try ")
-        || trimmed.starts_with("try(")
-        || trimmed.starts_with("case ")
-        || trimmed.starts_with("assert ")
-        || trimmed.starts_with("yield ")
-        || trimmed.starts_with('@')
+    let header = trimmed.split('{').next().unwrap_or(trimmed).trim();
+    if header.contains('=')
+        || header.starts_with("if")
+        || header.starts_with("for")
+        || header.starts_with("while")
+        || header.starts_with("switch")
+        || header.starts_with("catch")
+        || header.starts_with("return ")
+        || header.starts_with("throw ")
+        || header.starts_with("new ")
+        || header.starts_with("else ")
+        || header.starts_with("try ")
+        || header.starts_with("try(")
+        || header.starts_with("case ")
+        || header.starts_with("assert ")
+        || header.starts_with("yield ")
+        || header.starts_with('@')
     {
         return None;
     }
-    let open_paren = trimmed.find('(')?;
-    let prefix = trimmed[..open_paren].trim();
+    let open_paren = header.find('(')?;
+    let prefix = header[..open_paren].trim();
     if prefix.contains('.') || prefix.contains('=') {
         return None;
     }
@@ -474,22 +553,23 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
         let mut depth: i64 = 0;
         let mut stack: Vec<(NodeKey, i64)> = Vec::new();
         let mut fn_trackers: Vec<(NodeKey, CStyleFnTracker)> = Vec::new();
+        let mut pending_fn: Option<(NodeKey, u32)> = None;
         let mut pending_doc: Vec<String> = Vec::new();
         let mut in_block_comment = false;
 
         for (line_idx, line) in text.lines().enumerate() {
             let line_no = (line_idx + 1) as u32;
-            let trimmed = line.trim();
+            let trimmed_raw = line.trim();
             if in_block_comment {
-                if let Some(end) = trimmed.find("*/") {
-                    pending_doc.extend(tokenize(&trimmed[..end]));
+                if let Some(end) = trimmed_raw.find("*/") {
+                    pending_doc.extend(tokenize(&trimmed_raw[..end]));
                     in_block_comment = false;
                 } else {
-                    pending_doc.extend(tokenize(trimmed));
+                    pending_doc.extend(tokenize(trimmed_raw));
                 }
                 continue;
             }
-            if let Some(rest) = trimmed.strip_prefix("/*") {
+            if let Some(rest) = trimmed_raw.strip_prefix("/*") {
                 if let Some(end) = rest.find("*/") {
                     pending_doc.extend(tokenize(&rest[..end]));
                 } else {
@@ -498,13 +578,19 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                 }
                 continue;
             }
-            if let Some(doc) = trimmed.strip_prefix("//") {
+            if let Some(doc) = trimmed_raw.strip_prefix("//") {
                 pending_doc.extend(tokenize(doc));
                 continue;
             }
 
-            let opens = line.matches('{').count() as i64;
-            let closes = line.matches('}').count() as i64;
+            let sanitized_line = strip_jvm_strings_and_comments(line, &mut in_block_comment);
+            let trimmed = sanitized_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let opens = sanitized_line.matches('{').count() as i64;
+            let closes = sanitized_line.matches('}').count() as i64;
 
             if trimmed.starts_with("import ") {
                 if let Some(sym) = import_symbol(trimmed) {
@@ -577,6 +663,7 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                         tracker_pushed_this_line = true;
                     }
                     stack.push((src, close_depth));
+                    pending_fn = None;
                 } else if src.1 == NodeKind::Function && opens > 0 && opens == closes {
                     let mut tracker = CStyleFnTracker::new(line_no, depth);
                     tracker.scan_line(line, line_no, LangFlavor::Jvm { is_kotlin }, false);
@@ -585,9 +672,70 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                             node.complexity = tracker.finish();
                         }
                     }
+                    if let Some(body_off) = trimmed.find('{') {
+                        let body = &trimmed[body_off + 1..];
+                        for callee in jvm_call_names(body) {
+                            pending_calls.push((src.clone(), callee));
+                        }
+                        if let Some(node) = raw.get_mut(&src) {
+                            node.tokens.extend(tokenize(body));
+                        }
+                    }
+                    pending_fn = None;
+                } else if src.1 == NodeKind::Function && is_kotlin && trimmed.contains('=') {
+                    if let Some(eq_off) = trimmed.find('=') {
+                        let expr = &trimmed[eq_off + 1..];
+                        for callee in jvm_call_names(expr) {
+                            pending_calls.push((src.clone(), callee));
+                        }
+                        if let Some(node) = raw.get_mut(&src) {
+                            node.tokens.extend(tokenize(expr));
+                        }
+                    }
+                    pending_fn = None;
+                } else if src.1 == NodeKind::Function && !trimmed.contains(';') {
+                    pending_fn = Some((src, line_no));
+                } else {
+                    pending_fn = None;
                 }
             } else {
                 pending_doc.clear();
+                if let Some((key, decl_line)) = pending_fn.take() {
+                    if opens > closes {
+                        let close_depth = depth + opens - closes;
+                        let mut tracker = CStyleFnTracker::new(decl_line, depth);
+                        tracker.scan_line(line, line_no, LangFlavor::Jvm { is_kotlin }, false);
+                        fn_trackers.push((key.clone(), tracker));
+                        tracker_pushed_this_line = true;
+                        stack.push((key, close_depth));
+                    } else if opens > 0 && opens == closes {
+                        let mut tracker = CStyleFnTracker::new(decl_line, depth);
+                        tracker.scan_line(line, line_no, LangFlavor::Jvm { is_kotlin }, false);
+                        if let Some(node) = raw.get_mut(&key) {
+                            if node.complexity.loc == 0 {
+                                node.complexity = tracker.finish();
+                            }
+                        }
+                        if let Some(body_off) = trimmed.find('{') {
+                            let body = &trimmed[body_off + 1..];
+                            for callee in jvm_call_names(body) {
+                                pending_calls.push((key.clone(), callee));
+                            }
+                            if let Some(node) = raw.get_mut(&key) {
+                                node.tokens.extend(tokenize(body));
+                            }
+                        }
+                    } else if is_kotlin && trimmed.contains('=') {
+                        if let Some(eq_off) = trimmed.find('=') {
+                            let expr = &trimmed[eq_off + 1..];
+                            for callee in jvm_call_names(expr) {
+                                pending_calls.push((key.clone(), callee));
+                            }
+                        }
+                    } else if !trimmed.ends_with(';') && !trimmed.starts_with('}') {
+                        pending_fn = Some((key, decl_line));
+                    }
+                }
             }
 
             if !tracker_pushed_this_line {
@@ -602,8 +750,10 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                 .find(|(k, _)| k.1 == NodeKind::Function)
                 .map(|(k, _)| k.clone());
             if let Some(caller) = current_fn {
-                for callee in jvm_call_names(trimmed) {
-                    pending_calls.push((caller.clone(), callee));
+                if declared.as_ref() != Some(&caller) {
+                    for callee in jvm_call_names(trimmed) {
+                        pending_calls.push((caller.clone(), callee));
+                    }
                 }
                 if let Some(node) = raw.get_mut(&caller) {
                     node.tokens.extend(tokenize(trimmed));
@@ -853,5 +1003,62 @@ public class JavaEdge {
         assert!(!fns.contains(&"Runnable"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jvm_qualified_method_calls_not_dropped_by_bare_stdlib_filter() {
+        let g = ingest_jvm_files(&[
+            (
+                "src/auth/Auth.kt".into(),
+                r#"
+package app.auth
+interface Authenticator {
+    fun check(token: String): Boolean
+}
+class JwtAuth : Authenticator {
+    override fun check(token: String): Boolean = token.isNotEmpty()
+    fun apply(token: String): Boolean = check(token)
+}
+"#
+                .into(),
+            ),
+            (
+                "src/billing/Billing.java".into(),
+                r#"
+package app.billing;
+import app.auth.JwtAuth;
+public class Billing {
+    private final JwtAuth auth = new JwtAuth();
+    public int charge(String token, int amount) {
+        require(amount > 0);
+        if (!auth.check(token)) return 0;
+        if (!auth.apply(token)) return 0;
+        return amount;
+    }
+}
+"#
+                .into(),
+            ),
+        ]);
+        assert!(
+            has_edge(&g, "charge", EdgeKind::Calls, "check"),
+            "receiver-qualified auth.check(token) must be captured"
+        );
+        assert!(
+            has_edge(&g, "charge", EdgeKind::Calls, "apply"),
+            "receiver-qualified auth.apply(token) must be captured"
+        );
+        assert!(
+            !jvm_call_names("require(amount > 0);").contains(&"require".to_string()),
+            "bare stdlib require(...) must remain filtered"
+        );
+        assert!(
+            !jvm_call_names("if (x) { return(y); }").contains(&"if".to_string()),
+            "keywords must remain filtered"
+        );
+        assert!(
+            !jvm_call_names("obj.class()").contains(&"class".to_string()),
+            "keywords must remain filtered even when dot-qualified"
+        );
     }
 }

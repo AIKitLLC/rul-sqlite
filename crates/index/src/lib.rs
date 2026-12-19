@@ -49,6 +49,114 @@ pub struct PkIndex {
     pub build_time: Duration,
 }
 
+/// Map an `f64` to a `u64` key whose unsigned order matches `f64::partial_cmp`,
+/// mapping both `-0.0` and `+0.0` to the same key so stable sorting preserves
+/// input order across signed zeros. Panics on NaN, matching `.partial_cmp().unwrap()`.
+#[inline]
+fn f64_order_key(v: f64) -> u64 {
+    assert!(!v.is_nan(), "NaN key is not supported in index build");
+    if v == 0.0 {
+        return 0x8000_0000_0000_0000;
+    }
+    let bits = v.to_bits();
+    if bits >> 63 != 0 {
+        !bits
+    } else {
+        bits | 0x8000_0000_0000_0000
+    }
+}
+
+/// Stable LSD radix sort (8-bit passes, single-pass multi-byte histogram,
+/// skipping constant passes) returning the permutation of `0..col.len()`.
+/// Falls back to `sort_by` for small inputs where histogram setup dominates.
+fn stable_argsort_f64(col: &[f64]) -> Vec<usize> {
+    let n = col.len();
+    if n < 1024 {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| col[a].partial_cmp(&col[b]).unwrap());
+        return order;
+    }
+    // Check if already non-decreasing in one linear scan (also validates no NaN
+    // and keeps monotone inputs zero-sort).
+    let mut keys = Vec::with_capacity(n);
+    let mut sorted = true;
+    let mut prev_key = 0u64;
+    let mut hist = [[0usize; 256]; 8];
+    for (i, &v) in col.iter().enumerate() {
+        let k = f64_order_key(v);
+        if i > 0 && k < prev_key {
+            sorted = false;
+        }
+        prev_key = k;
+        keys.push(k);
+        for (p, h) in hist.iter_mut().enumerate() {
+            h[((k >> (p * 8)) & 0xFF) as usize] += 1;
+        }
+    }
+    if sorted {
+        return (0..n).collect();
+    }
+
+    // Use u32 row indices whenever n fits (cuts index bandwidth in half on 64-bit).
+    if let Ok(n32) = u32::try_from(n) {
+        let mut rows: Vec<u32> = (0..n32).collect();
+        let mut tmp_keys = vec![0u64; n];
+        let mut tmp_rows = vec![0u32; n];
+        for (p, counts) in hist.iter().enumerate() {
+            let first_byte = ((keys[0] >> (p * 8)) & 0xFF) as usize;
+            if counts[first_byte] == n {
+                continue; // Constant byte pass; skip completely.
+            }
+            let mut offsets = [0usize; 256];
+            let mut sum = 0usize;
+            for b in 0..256 {
+                offsets[b] = sum;
+                sum += counts[b];
+            }
+            let shift = p * 8;
+            for i in 0..n {
+                let k = keys[i];
+                let bucket = ((k >> shift) & 0xFF) as usize;
+                let dst = offsets[bucket];
+                offsets[bucket] = dst + 1;
+                tmp_keys[dst] = k;
+                tmp_rows[dst] = rows[i];
+            }
+            std::mem::swap(&mut keys, &mut tmp_keys);
+            std::mem::swap(&mut rows, &mut tmp_rows);
+        }
+        rows.into_iter().map(|r| r as usize).collect()
+    } else {
+        let mut rows: Vec<usize> = (0..n).collect();
+        let mut tmp_keys = vec![0u64; n];
+        let mut tmp_rows = vec![0usize; n];
+        for (p, counts) in hist.iter().enumerate() {
+            let first_byte = ((keys[0] >> (p * 8)) & 0xFF) as usize;
+            if counts[first_byte] == n {
+                continue;
+            }
+            let mut offsets = [0usize; 256];
+            let mut sum = 0usize;
+            for b in 0..256 {
+                offsets[b] = sum;
+                sum += counts[b];
+            }
+            let shift = p * 8;
+            for i in 0..n {
+                let k = keys[i];
+                let bucket = ((k >> shift) & 0xFF) as usize;
+                let dst = offsets[bucket];
+                offsets[bucket] = dst + 1;
+                tmp_keys[dst] = k;
+                tmp_rows[dst] = rows[i];
+            }
+            std::mem::swap(&mut keys, &mut tmp_keys);
+            std::mem::swap(&mut rows, &mut tmp_rows);
+        }
+        rows
+    }
+}
+
 pub fn build_pk_index(ds: &Dataset) -> PkIndex {
     let t = std::time::Instant::now();
     // A monotone input already has stable key order. Avoid the row permutation
@@ -63,10 +171,13 @@ pub fn build_pk_index(ds: &Dataset) -> PkIndex {
             build_time: t.elapsed(),
         };
     }
-    let mut order: Vec<usize> = (0..ds.n).collect();
-    order.sort_by(|&a, &b| ds.id[a].partial_cmp(&ds.id[b]).unwrap());
-    let ids: Vec<f64> = order.iter().map(|&i| ds.id[i]).collect();
-    let amounts: Vec<f64> = order.iter().map(|&i| ds.amount[i]).collect();
+    let order = stable_argsort_f64(&ds.id[..ds.n]);
+    let mut ids = Vec::with_capacity(ds.n);
+    let mut amounts = Vec::with_capacity(ds.n);
+    for i in order {
+        ids.push(ds.id[i]);
+        amounts.push(ds.amount[i]);
+    }
     PkIndex {
         ids,
         amounts,
@@ -81,8 +192,8 @@ pub fn build_pk_index(ds: &Dataset) -> PkIndex {
 //
 // Rows are stored sorted by (code, row): all rows carrying one code
 // form a contiguous run, found with two partition_points — the text
-// point lookup never scans the column. Build is a one-time
-// O(n log n) sort, like the PK index.
+// point lookup never scans the column. Build is a stable radix sort
+// (O(n), falling back to O(n log n) for tiny inputs).
 // ---------------------------------------------------------------------------
 
 pub struct CodeIndex {
@@ -96,13 +207,7 @@ pub struct CodeIndex {
 
 pub fn build_code_index(code_col: &[f64]) -> CodeIndex {
     let t = std::time::Instant::now();
-    let mut order: Vec<usize> = (0..code_col.len()).collect();
-    order.sort_by(|&a, &b| {
-        code_col[a]
-            .partial_cmp(&code_col[b])
-            .unwrap()
-            .then(a.cmp(&b))
-    });
+    let order = stable_argsort_f64(code_col);
     let codes: Vec<f64> = order.iter().map(|&i| code_col[i]).collect();
     CodeIndex {
         codes,

@@ -548,22 +548,47 @@ fn build_graph_from_indices(
     let mut extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)> = Vec::new();
 
     // 2a. Relationships (is_implementation / is_type_definition -> Inherits).
+    // Materialize targets that were declared in `external_symbols` (not defined in a
+    // local document) when referenced by a relationship.
+    let mut external_keys: Vec<(String, NodeKey)> = Vec::new();
     for (sym, info) in &symbol_info {
         let Some(src_key) = symbol_to_key.get(sym) else {
             continue;
         };
         for rel in &info.relationships {
-            if let Some(dst_key) = symbol_to_key.get(&rel.symbol) {
-                if dst_key == src_key {
-                    continue;
+            let dst_key = if let Some(k) = symbol_to_key.get(&rel.symbol) {
+                k.clone()
+            } else if let Some(ext_info) = symbol_info.get(&rel.symbol) {
+                let kind = infer_node_kind(ext_info.kind, &rel.symbol);
+                let name = scip_node_name(&rel.symbol, ext_info.display_name.as_str());
+                let path = format!("external/{name}");
+                let k: NodeKey = (path, kind, name.clone());
+                let entry = raw.entry(k.clone()).or_insert_with(|| RawNode {
+                    tokens: Vec::new(),
+                    line: 0,
+                    complexity: FnComplexity::default(),
+                });
+                entry.tokens.extend(tokenize(&name));
+                for d in &ext_info.documentation {
+                    entry.tokens.extend(tokenize(d));
                 }
-                if rel.is_implementation || rel.is_type_definition {
-                    extra_edges.push((src_key.clone(), EdgeKind::Inherits, dst_key.clone()));
-                } else if rel.is_reference {
-                    extra_edges.push((src_key.clone(), EdgeKind::Uses, dst_key.clone()));
-                }
+                external_keys.push((rel.symbol.clone(), k.clone()));
+                k
+            } else {
+                continue;
+            };
+            if dst_key == *src_key {
+                continue;
+            }
+            if rel.is_implementation || rel.is_type_definition {
+                extra_edges.push((src_key.clone(), EdgeKind::Inherits, dst_key));
+            } else if rel.is_reference {
+                extra_edges.push((src_key.clone(), EdgeKind::Uses, dst_key));
             }
         }
+    }
+    for (sym, k) in external_keys {
+        symbol_to_key.entry(sym).or_insert(k);
     }
 
     // 2b. Occurrences (Imports + enclosing-definition Calls / Uses).

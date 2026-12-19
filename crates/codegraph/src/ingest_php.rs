@@ -317,6 +317,28 @@ fn extract_php_supers(trimmed: &str) -> Vec<String> {
     out
 }
 
+fn detect_php_heredoc_start(trimmed: &str) -> Option<String> {
+    let pos = trimmed.find("<<<")?;
+    let rest = trimmed[pos + 3..].trim_start();
+    if let Some(q) = rest.strip_prefix('\'').or_else(|| rest.strip_prefix('"')) {
+        let end = q.find(['\'', '"'])?;
+        let label = &q[..end];
+        if is_valid_ident(label) {
+            return Some(label.to_string());
+        }
+        return None;
+    }
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let label = &rest[..end];
+    if is_valid_ident(label) {
+        Some(label.to_string())
+    } else {
+        None
+    }
+}
+
 fn extract_php_function(trimmed: &str) -> Option<String> {
     let bytes = trimmed.as_bytes();
     let mut i = 0;
@@ -435,11 +457,24 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
         let mut depth: i64 = 0;
         let mut stack: Vec<(NodeKey, i64)> = Vec::new();
         let mut fn_trackers: Vec<(NodeKey, CStyleFnTracker)> = Vec::new();
+        let mut pending_decl: Option<(NodeKey, u32)> = None;
+        let mut heredoc_label: Option<String> = None;
         let mut pending_doc: Vec<String> = Vec::new();
         let mut in_block_comment = false;
 
         for (idx, line) in text.lines().enumerate() {
             let line_no = (idx + 1) as u32;
+            if let Some(ref label) = heredoc_label {
+                let t = line.trim();
+                if t == label.as_str()
+                    || t.strip_prefix(label.as_str()).is_some_and(|r| {
+                        r.starts_with(';') || r.starts_with(',') || r.starts_with(')')
+                    })
+                {
+                    heredoc_label = None;
+                }
+                continue;
+            }
             let (clean, doc, req_path) = strip_php_line(line, &mut in_block_comment);
             if let Some(rp) = req_path {
                 pending_requires.push((file_key.clone(), rel.clone(), rp));
@@ -447,6 +482,10 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
             let trimmed = clean.trim();
             if trimmed.is_empty() || trimmed == "<?php" || trimmed == "?>" {
                 pending_doc.extend(doc);
+                continue;
+            }
+            if let Some(label) = detect_php_heredoc_start(trimmed) {
+                heredoc_label = Some(label);
                 continue;
             }
 
@@ -508,6 +547,34 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                     for parent in extract_php_supers(trimmed) {
                         pending_inherits.push((src.clone(), parent));
                     }
+                    // Inline method on the same line as a single-line trait/class/interface:
+                    // e.g. `trait Auditable { public function audit() {} }`
+                    if let Some(brace_off) = trimmed.find('{') {
+                        let inner = trimmed[brace_off + 1..].trim();
+                        if let Some(mname) = extract_php_function(inner) {
+                            let mkey: NodeKey = (rel.clone(), NodeKind::Function, mname);
+                            ensure(&mut raw, mkey.clone());
+                            if let Some(mnode) = raw.get_mut(&mkey) {
+                                if mnode.line == 0 {
+                                    mnode.line = line_no;
+                                }
+                                mnode.tokens.extend(tokenize(&mkey.2));
+                            }
+                            if let Some(mb_off) = inner.find('{') {
+                                let mbody = &inner[mb_off + 1..];
+                                let (mcalls, muses) = extract_php_calls_and_news(mbody);
+                                for c in mcalls {
+                                    pending_calls.push((mkey.clone(), c));
+                                }
+                                for u in muses {
+                                    pending_uses.push((mkey.clone(), u));
+                                }
+                                if let Some(mnode) = raw.get_mut(&mkey) {
+                                    mnode.tokens.extend(tokenize(mbody));
+                                }
+                            }
+                        }
+                    }
                 }
                 ensure(&mut raw, src.clone());
                 if let Some(node) = raw.get_mut(&src) {
@@ -526,6 +593,7 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                         tracker_pushed_this_line = true;
                     }
                     stack.push((src, close_depth));
+                    pending_decl = None;
                 } else if src.1 == NodeKind::Function && opens > 0 && opens == closes {
                     let mut tracker = CStyleFnTracker::new(line_no, depth);
                     tracker.scan_line(trimmed, line_no, LangFlavor::Php, true);
@@ -534,19 +602,60 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                             node.complexity = tracker.finish();
                         }
                     }
-                } else if opens == 0 && !trimmed.ends_with(';') && src.1 != NodeKind::Module {
-                    // Allman brace style (standard PSR-12: `{` on next line)
-                    let close_depth = depth + 1;
-                    if src.1 == NodeKind::Function {
-                        let mut tracker = CStyleFnTracker::new(line_no, depth);
-                        tracker.scan_line(trimmed, line_no, LangFlavor::Php, true);
-                        fn_trackers.push((src.clone(), tracker));
-                        tracker_pushed_this_line = true;
+                    if let Some(body_off) = trimmed.find('{') {
+                        let body = &trimmed[body_off + 1..];
+                        let (bcalls, buses) = extract_php_calls_and_news(body);
+                        for c in bcalls {
+                            pending_calls.push((src.clone(), c));
+                        }
+                        for u in buses {
+                            pending_uses.push((src.clone(), u));
+                        }
+                        if let Some(node) = raw.get_mut(&src) {
+                            node.tokens.extend(tokenize(body));
+                        }
                     }
-                    stack.push((src, close_depth));
+                    pending_decl = None;
+                } else if opens == 0 && !trimmed.ends_with(';') && src.1 != NodeKind::Module {
+                    // Allman brace or multi-line signature: wait for `{` on a later line.
+                    pending_decl = Some((src, line_no));
+                } else {
+                    pending_decl = None;
                 }
             } else {
                 pending_doc.clear();
+                if let Some((src, decl_line)) = pending_decl.take() {
+                    if opens > closes {
+                        let close_depth = depth + opens - closes;
+                        if src.1 == NodeKind::Function {
+                            let mut tracker = CStyleFnTracker::new(decl_line, depth);
+                            tracker.scan_line(trimmed, line_no, LangFlavor::Php, true);
+                            fn_trackers.push((src.clone(), tracker));
+                            tracker_pushed_this_line = true;
+                        }
+                        stack.push((src, close_depth));
+                    } else if src.1 == NodeKind::Function && opens > 0 && opens == closes {
+                        let mut tracker = CStyleFnTracker::new(decl_line, depth);
+                        tracker.scan_line(trimmed, line_no, LangFlavor::Php, true);
+                        if let Some(node) = raw.get_mut(&src) {
+                            if node.complexity.loc == 0 {
+                                node.complexity = tracker.finish();
+                            }
+                        }
+                        if let Some(body_off) = trimmed.find('{') {
+                            let body = &trimmed[body_off + 1..];
+                            let (bcalls, buses) = extract_php_calls_and_news(body);
+                            for c in bcalls {
+                                pending_calls.push((src.clone(), c));
+                            }
+                            for u in buses {
+                                pending_uses.push((src.clone(), u));
+                            }
+                        }
+                    } else if !trimmed.ends_with(';') && !trimmed.starts_with('}') {
+                        pending_decl = Some((src, decl_line));
+                    }
+                }
             }
 
             if !tracker_pushed_this_line {
@@ -587,22 +696,19 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
             }
 
             depth += opens - closes;
-            let just_opened_allman = declared.is_some() && opens == 0 && !trimmed.ends_with(';');
-            if !just_opened_allman {
-                while let Some((_, close_depth)) = stack.last() {
-                    if depth < *close_depth {
-                        let (popped_key, _) = stack.pop().expect("non-empty stack");
-                        if fn_trackers.last().is_some_and(|(k, _)| k == &popped_key) {
-                            let (fkey, tracker) = fn_trackers.pop().expect("non-empty fn_trackers");
-                            if let Some(node) = raw.get_mut(&fkey) {
-                                if node.complexity.loc == 0 {
-                                    node.complexity = tracker.finish();
-                                }
+            while let Some((_, close_depth)) = stack.last() {
+                if depth < *close_depth {
+                    let (popped_key, _) = stack.pop().expect("non-empty stack");
+                    if fn_trackers.last().is_some_and(|(k, _)| k == &popped_key) {
+                        let (fkey, tracker) = fn_trackers.pop().expect("non-empty fn_trackers");
+                        if let Some(node) = raw.get_mut(&fkey) {
+                            if node.complexity.loc == 0 {
+                                node.complexity = tracker.finish();
                             }
                         }
-                    } else {
-                        break;
                     }
+                } else {
+                    break;
                 }
             }
         }

@@ -228,6 +228,40 @@ pub fn catalog() -> Vec<OpDef> {
             required: &["path"],
         },
         OpDef {
+            name: "graph_save",
+            channel: "graph",
+            description: "Graph channel: persist an ingested code graph to a rulite-store directory (atomic manifest + checksummed columns, including line numbers, complexity, embeddings, and dictionaries) for zero-cold-start reload via graph_load.",
+            properties: vec![
+                ("handle", str_prop("graph handle from graph_ingest or graph_load")),
+                ("store_path", str_prop("target rulite-store directory path")),
+            ],
+            required: &["handle", "store_path"],
+        },
+        OpDef {
+            name: "graph_load",
+            channel: "graph",
+            description: "Graph channel: load a persisted code graph from a rulite-store directory (zero re-parsing, exact structural equality) and register it under a fresh handle.",
+            properties: vec![
+                ("store_path", str_prop("existing rulite-store directory containing a saved code graph")),
+            ],
+            required: &["store_path"],
+        },
+        OpDef {
+            name: "graph_hotspots",
+            channel: "graph",
+            description: "Graph channel: filterable performance & structural risk hotspots ranked by the deterministic rul/perf_hotspot.rl score (fan_in + 1) * (cyclomatic + cognitive + 8 * max_loop_depth^2), enriched with declaration line, fan_out, and SCC membership.",
+            properties: vec![
+                ("handle", str_prop("graph handle from graph_ingest or graph_load")),
+                ("min_cyclomatic", num_prop("minimum cyclomatic complexity (default 1)")),
+                ("min_loop_depth", num_prop("minimum nested loop depth (default 0)")),
+                ("min_fan_in", num_prop("minimum fan-in caller count (default 0)")),
+                ("path_prefix", str_prop("optional file path prefix filter")),
+                ("in_scc_only", bool_prop("true = only functions in a dependency cycle / self-loop (default false)")),
+                ("limit", num_prop("max hotspots returned (default 20, cap 100)")),
+            ],
+            required: &["handle"],
+        },
+        OpDef {
             name: "graph_lookup",
             channel: "graph",
             description: "Graph channel: find nodes by id, exact name, or partial name (case-insensitive substring; exact:true for exact name match). Each match carries kind, path, fan_in, fan_out, and (for function nodes) cyclomatic, cognitive, max_loop_depth, loc. At most 100 matches.",
@@ -745,6 +779,35 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
             let lang = args.get("lang").and_then(Value::as_str).unwrap_or("rust");
             payload(server.graph_ingest(path, lang)?)
         }
+        "graph_save" => {
+            let handle = channels::arg_str(args, "handle")?;
+            let store_path = channels::arg_str(args, "store_path")?;
+            payload(server.graph_save(handle, store_path)?)
+        }
+        "graph_load" => {
+            let store_path = channels::arg_str(args, "store_path")?;
+            payload(server.graph_load(store_path)?)
+        }
+        "graph_hotspots" => {
+            let handle = channels::arg_str(args, "handle")?;
+            let min_cyclomatic =
+                channels::arg_usize(args, "min_cyclomatic", 1, u16::MAX as usize)? as u16;
+            let min_loop_depth =
+                channels::arg_usize(args, "min_loop_depth", 0, u8::MAX as usize)? as u8;
+            let min_fan_in = channels::arg_usize(args, "min_fan_in", 0, usize::MAX)?;
+            let path_prefix = args.get("path_prefix").and_then(Value::as_str);
+            let in_scc_only = matches!(args.get("in_scc_only"), Some(Value::Bool(true)));
+            let limit = channels::arg_usize(args, "limit", 20, channels::MAX_K)?;
+            payload(server.graph_hotspots(
+                handle,
+                min_cyclomatic,
+                min_loop_depth,
+                min_fan_in,
+                path_prefix,
+                in_scc_only,
+                limit,
+            )?)
+        }
         "vector_search" => {
             let handle = channels::arg_str(args, "handle")?;
             let k = channels::arg_usize(args, "k", 5, channels::MAX_K)?;
@@ -1017,8 +1080,11 @@ mod tests {
                 "graph_blast_radius",
                 "graph_dep_impact",
                 "graph_expand",
+                "graph_hotspots",
                 "graph_ingest",
+                "graph_load",
                 "graph_lookup",
+                "graph_save",
                 "arcade_delta",
                 "arcade_report",
                 "vector_search"
@@ -1047,7 +1113,7 @@ mod tests {
         assert!(r
             .iter()
             .all(|e| { e.get("channel").and_then(Value::as_str) == Some("graph") }));
-        assert_eq!(r.len(), 11);
+        assert_eq!(r.len(), 14);
         let r = search("", Some("core"), MAX_SEARCH_RESULTS).unwrap();
         assert_eq!(r.len(), 4);
         // unknown channel is a clean error

@@ -131,11 +131,12 @@ fn collect_files(root: &Path, exts: &[&str]) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Strip comments and string/char literals while preserving exact line count
+/// Strip comments and string/char/raw-string literals while preserving exact line count
 /// and leaving `#include` directives intact on their lines.
 fn strip_line_comments_and_strings(
     line: &str,
     in_block_comment: &mut bool,
+    raw_string_end: &mut Option<String>,
 ) -> (String, Vec<String>) {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
@@ -144,7 +145,7 @@ fn strip_line_comments_and_strings(
     let mut in_str: Option<u8> = None;
 
     // Preserve `#include` lines verbatim before stripping quotes so include paths remain readable.
-    if !*in_block_comment {
+    if !*in_block_comment && raw_string_end.is_none() {
         let trimmed = line.trim_start();
         if trimmed.starts_with('#') && trimmed[1..].trim_start().starts_with("include") {
             let code_part = trimmed.split("//").next().unwrap_or(trimmed);
@@ -153,6 +154,16 @@ fn strip_line_comments_and_strings(
     }
 
     while i < bytes.len() {
+        if let Some(ref end_pat) = *raw_string_end {
+            if let Some(pos) = line[i..].find(end_pat.as_str()) {
+                i += pos + end_pat.len();
+                *raw_string_end = None;
+                out.push(' ');
+                continue;
+            } else {
+                break;
+            }
+        }
         if *in_block_comment {
             if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
                 *in_block_comment = false;
@@ -193,6 +204,30 @@ fn strip_line_comments_and_strings(
             out.push(' ');
             i += 2;
             continue;
+        }
+        // C++ raw string literal: `R"delim(...)delim"`
+        if bytes[i] == b'R'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'"'
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+        {
+            if let Some(open_paren) = line[i + 2..].find('(') {
+                let delim = &line[i + 2..i + 2 + open_paren];
+                if delim.len() <= 16
+                    && !delim.contains(|c: char| c.is_whitespace() || c == ')' || c == '\\')
+                {
+                    let end_pat = format!("){delim}\"");
+                    i += 2 + open_paren + 1;
+                    out.push(' ');
+                    if let Some(pos) = line[i..].find(end_pat.as_str()) {
+                        i += pos + end_pat.len();
+                    } else {
+                        *raw_string_end = Some(end_pat);
+                        break;
+                    }
+                    continue;
+                }
+            }
         }
         if bytes[i] == b'"' || bytes[i] == b'\'' {
             in_str = Some(bytes[i]);
@@ -399,9 +434,12 @@ fn extract_cpp_bases(trimmed: &str) -> Vec<String> {
     out
 }
 
-/// Detect a C/C++ function or method definition on a line ending with `{` (or a
-/// clean signature followed by `{` on the next line).
-fn extract_fn_name(trimmed: &str, next_starts_with_brace: bool) -> Option<String> {
+/// Detect a C/C++ function, method, or inline constructor definition.
+fn extract_fn_name(
+    trimmed: &str,
+    next_starts_with_brace: bool,
+    in_type_scope: bool,
+) -> Option<String> {
     if trimmed.starts_with('#')
         || trimmed.starts_with("typedef ")
         || trimmed.starts_with("return ")
@@ -411,18 +449,26 @@ fn extract_fn_name(trimmed: &str, next_starts_with_brace: bool) -> Option<String
         || trimmed.starts_with("switch")
         || trimmed.starts_with("catch")
         || trimmed.starts_with("else")
-        || trimmed.contains('=')
         || trimmed.ends_with(';')
     {
         return None;
     }
-    let has_body = trimmed.ends_with('{') || (next_starts_with_brace && trimmed.ends_with(')'));
-    if !has_body {
-        return None;
-    }
     let open_paren = trimmed.find('(')?;
     let before = trimmed[..open_paren].trim_end();
-    if before.is_empty() {
+    if before.is_empty() || before.contains('=') {
+        return None;
+    }
+    let after_open = &trimmed[open_paren + 1..];
+    let close_paren_rel = after_open.find(')')?;
+    let after_params = after_open[close_paren_rel + 1..].trim();
+    let has_body = after_params.contains('{')
+        || (next_starts_with_brace
+            && (after_params.is_empty()
+                || after_params.starts_with("const")
+                || after_params.starts_with("noexcept")
+                || after_params.starts_with("override")
+                || after_params.starts_with("final")));
+    if !has_body {
         return None;
     }
     // Extract final identifier (supports `Class::method` and pointer/ref prefixes `*foo`, `&foo`).
@@ -432,10 +478,10 @@ fn extract_fn_name(trimmed: &str, next_starts_with_brace: bool) -> Option<String
     if !is_valid_ident(candidate) || NOT_CALLS.contains(&candidate) {
         return None;
     }
-    // Require a return type or qualifier token before the function name (or `Class::method`)
-    // unless inside a class body (constructors still have `(`).
+    // Require a return type or qualifier token before the function name (or `Class::method`),
+    // EXCEPT inside a class/struct body where constructors (`Widget() { ... }`) have no return type.
     let has_prefix = before.len() > candidate.len();
-    if !has_prefix {
+    if !has_prefix && !in_type_scope {
         return None;
     }
     Some(candidate.to_string())
@@ -521,10 +567,13 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
         let mut fn_trackers: Vec<(NodeKey, CStyleFnTracker)> = Vec::new();
         let mut pending_doc: Vec<String> = Vec::new();
         let mut in_block_comment = false;
+        let mut raw_string_end: Option<String> = None;
+        let mut pending_typedef_depth: Option<i64> = None;
 
         for (idx, line) in lines.iter().enumerate() {
             let line_no = (idx + 1) as u32;
-            let (clean, doc) = strip_line_comments_and_strings(line, &mut in_block_comment);
+            let (clean, doc) =
+                strip_line_comments_and_strings(line, &mut in_block_comment, &mut raw_string_end);
             let trimmed = clean.trim();
             if trimmed.is_empty() {
                 pending_doc.extend(doc);
@@ -542,11 +591,36 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
                 .get(idx + 1)
                 .is_some_and(|nl| nl.trim_start().starts_with('{'));
 
+            // Track multiline `typedef struct { ... } AliasName;`
+            if trimmed.starts_with("typedef ") && opens > closes && !trimmed.ends_with(';') {
+                pending_typedef_depth = Some(depth);
+            }
+
+            let in_type_scope = stack.last().is_some_and(|(k, _)| k.1 == NodeKind::Type);
+
             let mut declared: Option<NodeKey> = None;
-            if let Some((kind, name)) = extract_type_decl(trimmed) {
-                declared = Some((rel.clone(), kind, name));
-            } else if let Some(name) = extract_fn_name(trimmed, next_starts_with_brace) {
-                declared = Some((rel.clone(), NodeKind::Function, name));
+            if let Some(td_depth) = pending_typedef_depth {
+                if depth + opens - closes == td_depth
+                    && trimmed.contains('}')
+                    && trimmed.ends_with(';')
+                {
+                    if let Some(after_brace) = trimmed.rsplit('}').next() {
+                        let alias = after_brace.trim().trim_end_matches(';').trim();
+                        if is_valid_ident(alias) && !NOT_CALLS.contains(&alias) {
+                            declared = Some((rel.clone(), NodeKind::Type, alias.to_string()));
+                        }
+                    }
+                    pending_typedef_depth = None;
+                }
+            }
+            if declared.is_none() {
+                if let Some((kind, name)) = extract_type_decl(trimmed) {
+                    declared = Some((rel.clone(), kind, name));
+                } else if let Some(name) =
+                    extract_fn_name(trimmed, next_starts_with_brace, in_type_scope)
+                {
+                    declared = Some((rel.clone(), NodeKind::Function, name));
+                }
             }
 
             let mut tracker_pushed_this_line = false;
@@ -579,6 +653,15 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
                     if let Some(node) = raw.get_mut(&src) {
                         if node.complexity.loc == 0 {
                             node.complexity = tracker.finish();
+                        }
+                    }
+                    if let Some(body_off) = trimmed.find('{') {
+                        let body = &trimmed[body_off + 1..];
+                        for callee in extract_calls(body) {
+                            pending_calls.push((src.clone(), callee));
+                        }
+                        if let Some(node) = raw.get_mut(&src) {
+                            node.tokens.extend(tokenize(body));
                         }
                     }
                 } else if next_starts_with_brace {

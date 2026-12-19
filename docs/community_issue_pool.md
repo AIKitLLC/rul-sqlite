@@ -24,14 +24,14 @@ issue number.** Related existing issues are noted per line.
 
 ## Ecosystem examples
 
-9. sqlite-vec comparison example: same embedding workload, sqlite-vec vs rulite exact NearestK, both configured per their docs — relates #9. *(batch 1)*
-10. DuckDB VSS comparison example: same workload vs DuckDB + VSS extension — relates #9. *(batch 1)*
+9. ~~sqlite-vec comparison example: same embedding workload, sqlite-vec vs rulite exact NearestK, both configured per their docs — relates #9. *(batch 1)*~~ — DONE: `examples/sqlite-vec-compare/` (#39).
+10. ~~DuckDB VSS comparison example: same workload vs DuckDB + VSS extension — relates #9. *(batch 1)*~~ — DONE: `examples/duckdb-vss-compare/` (#40).
 11. “rulite as an MCP aggregate tool” runnable example from `integrations/booking-pilot` — relates integrations doc. *(batch 1)*
-12. LanceDB comparison example: embedded vector search + filter, same dataset — relates #9. *(batch 2, #53)*
-13. Turso/libSQL example: run the Q1–Q5 shapes against libSQL and print the same table — new. *(batch 2, #54)*
+12. ~~LanceDB comparison example: embedded vector search + filter, same dataset — relates #9. *(batch 2, #53)*~~ — DONE: `examples/lancedb-compare/` (#53).
+13. ~~Turso/libSQL example: run the Q1–Q5 shapes against libSQL and print the same table — new. *(batch 2, #54)*~~ — DONE: `examples/libsql-compare/` (#54).
 14. DuckDB full-shape example: the SQL subset's 228 statements against DuckDB, parity + timing — relates #3 (closed, L3). *(batch 3, #59)*
 15. Polars streaming example: Q5 group-by at 10M rows via Polars streaming vs rulite glue — new. *(batch 3, #60)*
-16. “SQLite is enough” example: a workload where SQLite plainly wins (mixed OLTP writes) documented as an example with numbers — honesty series, new. *(batch 3, #61)*
+16. ~~“SQLite is enough” example: a workload where SQLite plainly wins (mixed OLTP writes) documented as an example with numbers — honesty series, new. *(batch 3, #61)*~~ — DONE: `examples/sqlite-oltp/` (#61).
 
 ## Benchmarks
 

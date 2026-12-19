@@ -577,6 +577,31 @@ fn recover_arc(g: &CodeGraph, target_k: Option<usize>) -> Architecture {
         }
     }
 
+    // If Lloyd assignment collapsed multiple identical/zero embeddings into fewer
+    // than `k` non-empty clusters, split the largest cluster deterministically until
+    // `k` non-empty clusters exist so `target_k` is honored whenever `m >= k`.
+    let mut counts = vec![0usize; k];
+    for &ci in &assign {
+        counts[ci] += 1;
+    }
+    for empty_ci in 0..k {
+        if counts[empty_ci] > 0 {
+            continue;
+        }
+        if let Some((donor_ci, _)) = counts
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| c > 1)
+            .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+        {
+            if let Some(u) = assign.iter().rposition(|&c| c == donor_ci) {
+                assign[u] = empty_ci;
+                counts[donor_ci] -= 1;
+                counts[empty_ci] += 1;
+            }
+        }
+    }
+
     let mut grouped: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
     for (u, &ci) in assign.iter().enumerate() {
         grouped

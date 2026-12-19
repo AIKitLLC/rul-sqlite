@@ -1,0 +1,17 @@
+[package]
+name = "sqlite-vec-compare"
+version = "0.2.0"
+edition = "2021"
+description = "Ecosystem example (#39): sqlite-vec vs rulite exact NearestK on one deterministic embedding dataset — agreement vs an independent brute-force reference, median timings, wins printed for both sides."
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone crate (detached from the root workspace, like integrations/*).
+[workspace]
+
+[dependencies]
+rulite-columns = { path = "../../crates/columns" }
+rulite-index = { path = "../../crates/index" }
+
+[profile.release]
+opt-level = 3

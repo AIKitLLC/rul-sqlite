@@ -1,0 +1,17 @@
+[package]
+name = "lancedb-compare"
+version = "0.2.0"
+edition = "2021"
+description = "Ecosystem example (#53): LanceDB embedded vector search + metadata filter vs rulite exact NearestK + frame filter on one deterministic embedding dataset — filtered results cross-checked for equality, recall@10 where the LanceDB side is approximate, median timings, trade-off printed as measured."
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone crate (detached from the root workspace, like integrations/*).
+[workspace]
+
+[dependencies]
+rulite-columns = { path = "../../crates/columns" }
+rulite-index = { path = "../../crates/index" }
+
+[profile.release]
+opt-level = 3

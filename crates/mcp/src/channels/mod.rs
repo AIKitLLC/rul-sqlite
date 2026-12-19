@@ -1028,3 +1028,151 @@ fn lookup_report_and_delta_expose_complexity_and_hotspots() {
     let _ = std::fs::remove_dir_all(&base_dir);
     let _ = std::fs::remove_dir_all(&head_dir);
 }
+
+#[test]
+fn graph_save_load_roundtrip_and_hotspots_filter() {
+    let srv = crate::McpServer::new(16);
+    let base = std::env::temp_dir().join(format!("rulite_mcp_persist_{}", std::process::id()));
+    let src_dir = base.join("src");
+    let store_dir = base.join("graph_store");
+    let missing_dir = base.join("does_not_exist");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(
+        src_dir.join("hot.ts"),
+        "export function coldLeaf(x: number) { return x + 1; }\n\
+         export function hotLoop(n: number) {\n\
+           let s = 0;\n\
+           for (let i = 0; i < n; i++) {\n\
+             for (let j = 0; j < n; j++) {\n\
+               if (i > j) { s += coldLeaf(i); }\n\
+             }\n\
+           }\n\
+           return s;\n\
+         }\n",
+    )
+    .unwrap();
+
+    let call_exec = |op: &str, args: Value| -> Value {
+        let req = json::obj(vec![
+            ("jsonrpc", Value::Str("2.0".into())),
+            ("id", json::num(1.0)),
+            ("method", Value::Str("tools/call".into())),
+            (
+                "params",
+                json::obj(vec![
+                    ("name", Value::Str("rulite.execute".into())),
+                    (
+                        "arguments",
+                        json::obj(vec![("op", Value::Str(op.into())), ("arguments", args)]),
+                    ),
+                ]),
+            ),
+        ]);
+        let resp = srv.handle(&json::stringify(&req)).unwrap();
+        let v = json::parse(&resp).unwrap();
+        v.get("result").cloned().unwrap()
+    };
+
+    let ing = call_exec(
+        "graph_ingest",
+        json::obj(vec![
+            ("path", Value::Str(src_dir.to_string_lossy().into_owned())),
+            ("lang", Value::Str("ts".into())),
+        ]),
+    );
+    let h1 = ing
+        .get("structuredContent")
+        .unwrap()
+        .get("handle")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r1 = call_exec(
+        "arcade_report",
+        json::obj(vec![("handle", Value::Str(h1.clone()))]),
+    );
+    let r1_text = r1.get("content").unwrap().as_arr().unwrap()[0]
+        .get("text")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Save to rulite-store
+    let saved = call_exec(
+        "graph_save",
+        json::obj(vec![
+            ("handle", Value::Str(h1.clone())),
+            (
+                "store_path",
+                Value::Str(store_dir.to_string_lossy().into_owned()),
+            ),
+        ]),
+    );
+    let saved_sc = saved.get("structuredContent").unwrap();
+    assert_eq!(saved_sc.get("saved"), Some(&Value::Bool(true)));
+
+    // Reload from rulite-store (zero re-parsing)
+    let loaded = call_exec(
+        "graph_load",
+        json::obj(vec![(
+            "store_path",
+            Value::Str(store_dir.to_string_lossy().into_owned()),
+        )]),
+    );
+    let loaded_sc = loaded.get("structuredContent").unwrap();
+    assert_eq!(loaded_sc.get("loaded_from_store"), Some(&Value::Bool(true)));
+    let h2 = loaded_sc
+        .get("handle")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(h1, h2);
+
+    // Byte-identical ARCADE report after save -> load round-trip
+    let r2 = call_exec(
+        "arcade_report",
+        json::obj(vec![("handle", Value::Str(h2.clone()))]),
+    );
+    let r2_text = r2.get("content").unwrap().as_arr().unwrap()[0]
+        .get("text")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(r1_text, r2_text);
+
+    // Missing store directory must error and never create an empty directory
+    let bad = call_exec(
+        "graph_load",
+        json::obj(vec![(
+            "store_path",
+            Value::Str(missing_dir.to_string_lossy().into_owned()),
+        )]),
+    );
+    assert_eq!(bad.get("isError"), Some(&Value::Bool(true)));
+    assert!(!missing_dir.exists());
+
+    // graph_hotspots filters by min_loop_depth and returns exact score + line
+    let hs = call_exec(
+        "graph_hotspots",
+        json::obj(vec![
+            ("handle", Value::Str(h2)),
+            ("min_loop_depth", json::num(2.0)),
+            ("limit", json::num(10.0)),
+        ]),
+    );
+    let hs_sc = hs.get("structuredContent").unwrap();
+    let arr = hs_sc.get("hotspots").unwrap().as_arr().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0].get("name").and_then(Value::as_str), Some("hotLoop"));
+    assert_eq!(
+        arr[0].get("max_loop_depth").and_then(Value::as_f64),
+        Some(2.0)
+    );
+    assert!(arr[0].get("score").and_then(Value::as_f64).unwrap() > 30.0);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

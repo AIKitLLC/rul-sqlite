@@ -92,12 +92,12 @@
 //! scanning rows.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
-use rulite_columns::codec::{try_decode_tile, CodecId, CompressedColumn, TILE};
+use rulite_columns::codec::{compress_tile, try_decode_tile, CodecId, TILE};
 use rulite_columns::{Dictionary, TextColumn, VectorColumn};
 use rulite_frames::Pred;
 use rulite_kernels::HyperLogLog;
@@ -298,6 +298,7 @@ impl AggState {
     /// GroupBy: u64 group count + per group (sorted by key bits for
     /// determinism) u64 key bits + i64 count + f64 sum bits;
     /// ApproxDistinct: the raw HLL register bytes.
+    #[allow(dead_code)]
     fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         match self {
@@ -326,6 +327,114 @@ impl AggState {
         buf
     }
 
+    fn write_to(&self, mut w: impl Write) -> Result<u64> {
+        let mut h = Fnv::new();
+        {
+            let mut hw = HashingWriter {
+                inner: BufWriter::with_capacity(64 * 1024, &mut w),
+                hasher: &mut h,
+            };
+            match self {
+                AggState::CountSum { count, sum } => {
+                    hw.write_all(&[0u8])?;
+                    hw.write_all(&count.to_le_bytes())?;
+                    hw.write_all(&sum.to_bits().to_le_bytes())?;
+                }
+                AggState::GroupBy(groups) => {
+                    hw.write_all(&[1u8])?;
+                    hw.write_all(&(groups.len() as u64).to_le_bytes())?;
+                    let mut keys: Vec<u64> = groups.keys().copied().collect();
+                    keys.sort_unstable();
+                    for k in keys {
+                        let (c, s) = groups[&k];
+                        hw.write_all(&k.to_le_bytes())?;
+                        hw.write_all(&c.to_le_bytes())?;
+                        hw.write_all(&s.to_bits().to_le_bytes())?;
+                    }
+                }
+                AggState::ApproxDistinct(hll) => {
+                    hw.write_all(&[2u8])?;
+                    hw.write_all(hll.to_bytes())?;
+                }
+            }
+            hw.inner.flush()?;
+        }
+        Ok(h.0)
+    }
+
+    fn read_checked(path: &Path, spec: &AggSpec, expected_checksum: u64) -> Result<AggState> {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Err(StoreError::Corrupt("agg state: empty file".into()));
+        }
+        let mut h = Fnv::new();
+        let mut hr = HashingReader {
+            inner: BufReader::with_capacity(64 * 1024, file),
+            hasher: &mut h,
+        };
+        let corrupt = |m: &str| StoreError::Corrupt(format!("agg state: {m}"));
+        let mut kind = [0u8; 1];
+        hr.read_exact(&mut kind)?;
+        let state = match (spec, kind[0]) {
+            (AggSpec::CountSum { .. }, 0) => {
+                if len != 17 {
+                    return Err(corrupt("countsum length"));
+                }
+                let mut buf = [0u8; 16];
+                hr.read_exact(&mut buf)?;
+                AggState::CountSum {
+                    count: i64::from_le_bytes(buf[0..8].try_into().unwrap()),
+                    sum: f64::from_bits(u64::from_le_bytes(buf[8..16].try_into().unwrap())),
+                }
+            }
+            (AggSpec::GroupBy { .. }, 1) => {
+                if len < 9 {
+                    return Err(corrupt("groupby length"));
+                }
+                let mut nbuf = [0u8; 8];
+                hr.read_exact(&mut nbuf)?;
+                let declared = u64::from_le_bytes(nbuf);
+                let payload = len - 9;
+                if payload % 24 != 0 || declared != payload / 24 {
+                    return Err(corrupt("groupby length"));
+                }
+                let n = usize::try_from(declared).map_err(|_| corrupt("groupby count overflow"))?;
+                let mut groups = HashMap::new();
+                groups.try_reserve(n).map_err(std::io::Error::other)?;
+                let mut entry = [0u8; 24];
+                for _ in 0..n {
+                    hr.read_exact(&mut entry)?;
+                    let k = u64::from_le_bytes(entry[0..8].try_into().unwrap());
+                    let c = i64::from_le_bytes(entry[8..16].try_into().unwrap());
+                    let s = f64::from_bits(u64::from_le_bytes(entry[16..24].try_into().unwrap()));
+                    groups.insert(k, (c, s));
+                }
+                AggState::GroupBy(groups)
+            }
+            (AggSpec::ApproxDistinct { .. }, 2) => {
+                let hll_len = usize::try_from(len - 1).map_err(|_| corrupt("hll length"))?;
+                if hll_len != rulite_kernels::HLL_STATE_BYTES {
+                    return Err(corrupt("hll length"));
+                }
+                let mut buf = vec![0u8; hll_len];
+                hr.read_exact(&mut buf)?;
+                let hll = HyperLogLog::from_bytes(&buf).ok_or_else(|| corrupt("hll length"))?;
+                AggState::ApproxDistinct(hll)
+            }
+            _ => return Err(corrupt("kind byte does not match spec")),
+        };
+        let mut extra = [0u8; 1];
+        if hr.read(&mut extra)? != 0 {
+            return Err(corrupt("trailing bytes"));
+        }
+        if h.0 != expected_checksum {
+            return Err(corrupt("checksum mismatch"));
+        }
+        Ok(state)
+    }
+
+    #[allow(dead_code)]
     fn from_bytes(spec: &AggSpec, bytes: &[u8]) -> Result<AggState> {
         let corrupt = |m: &str| StoreError::Corrupt(format!("agg state: {m}"));
         match (spec, bytes.first()) {
@@ -453,6 +562,46 @@ impl Fnv {
             self.0 = self.0.wrapping_mul(0x100000001b3);
         }
     }
+    fn write_f64s(&mut self, values: &[f64]) {
+        #[cfg(target_endian = "little")]
+        {
+            use zerocopy::IntoBytes;
+            self.write(values.as_bytes());
+        }
+        #[cfg(target_endian = "big")]
+        for x in values {
+            self.write(&x.to_bits().to_le_bytes());
+        }
+    }
+}
+
+struct HashingWriter<'a, W> {
+    inner: W,
+    hasher: &'a mut Fnv,
+}
+
+impl<W: Write> Write for HashingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.write(&buf[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct HashingReader<'a, R> {
+    inner: R,
+    hasher: &'a mut Fnv,
+}
+
+impl<R: Read> Read for HashingReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.write(&buf[..n]);
+        Ok(n)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -551,14 +700,14 @@ struct Manifest {
     tables: Vec<TableMeta>,
 }
 
+#[allow(dead_code)]
 fn numeric_checksum(values: &[f64]) -> u64 {
     let mut h = Fnv::new();
-    for x in values {
-        h.write(&x.to_bits().to_le_bytes());
-    }
+    h.write_f64s(values);
     h.0
 }
 
+#[allow(dead_code)]
 fn col_checksum(col: &Column) -> u64 {
     let mut h = Fnv::new();
     match col {
@@ -637,70 +786,154 @@ fn write_fsynced(path: &Path, bytes: &[u8]) -> Result<()> {
 /// `"RULC1"` magic (5 B) + u64 LE row count + u32 LE tile size +
 /// u32 LE tile count, then per tile: u8 codec id + u32 LE payload
 /// length + payload bytes (payload formats: `rulite_columns::codec`).
-/// Written with the same temp→fsync→rename ordering as raw columns.
-fn ccol_bytes(col: &[f64]) -> Vec<u8> {
-    let cc = CompressedColumn::compress(col);
-    let mut buf = Vec::with_capacity(cc.framed_bytes());
-    buf.extend_from_slice(b"RULC1");
-    buf.extend_from_slice(&(col.len() as u64).to_le_bytes());
-    buf.extend_from_slice(&(TILE as u32).to_le_bytes());
-    buf.extend_from_slice(&(cc.tiles.len() as u32).to_le_bytes());
-    for t in &cc.tiles {
-        buf.push(t.codec as u8);
-        buf.extend_from_slice(&(t.data.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&t.data);
+/// Streams one 1,024-row tile at a time through a 64 KiB `BufWriter`
+/// and returns the FNV-1a checksum over the decoded values, keeping
+/// extra RAM O(1 tile) instead of O(column).
+fn write_ccol(writer: impl Write, col: &[f64]) -> Result<u64> {
+    let n_tiles = u32::try_from(col.len().div_ceil(TILE))
+        .map_err(|_| StoreError::Schema("ccol tile count exceeds u32".into()))?;
+    let mut bw = BufWriter::with_capacity(64 * 1024, writer);
+    let mut header = [0u8; 21];
+    header[0..5].copy_from_slice(b"RULC1");
+    header[5..13].copy_from_slice(&(col.len() as u64).to_le_bytes());
+    header[13..17].copy_from_slice(&(TILE as u32).to_le_bytes());
+    header[17..21].copy_from_slice(&n_tiles.to_le_bytes());
+    bw.write_all(&header)?;
+    let mut h = Fnv::new();
+    for chunk in col.chunks(TILE) {
+        h.write_f64s(chunk);
+        let t = compress_tile(chunk);
+        let plen = u32::try_from(t.data.len())
+            .map_err(|_| StoreError::Schema("ccol tile payload exceeds u32".into()))?;
+        let mut th = [0u8; 5];
+        th[0] = t.codec as u8;
+        th[1..5].copy_from_slice(&plen.to_le_bytes());
+        bw.write_all(&th)?;
+        bw.write_all(&t.data)?;
     }
+    bw.flush()?;
+    Ok(h.0)
+}
+
+#[cfg(test)]
+fn ccol_bytes(col: &[f64]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_ccol(&mut buf, col).expect("in-memory ccol write");
     buf
 }
 
-fn read_ccol(bytes: &[u8]) -> Result<Vec<f64>> {
-    if bytes.len() < 21 || &bytes[0..5] != b"RULC1" {
+fn read_ccol_from_reader(
+    reader: impl Read,
+    file_len: u64,
+    expected_rows: Option<usize>,
+) -> Result<(Vec<f64>, Fnv)> {
+    if file_len < 21 {
         return Err(StoreError::Corrupt("bad ccol header".into()));
     }
-    let rows = usize::try_from(u64::from_le_bytes(bytes[5..13].try_into().unwrap()))
+    let mut br = BufReader::with_capacity(64 * 1024, reader);
+    let mut header = [0u8; 21];
+    br.read_exact(&mut header)?;
+    if &header[0..5] != b"RULC1" {
+        return Err(StoreError::Corrupt("bad ccol header".into()));
+    }
+    let rows = usize::try_from(u64::from_le_bytes(header[5..13].try_into().unwrap()))
         .map_err(|_| StoreError::Corrupt("row count overflow".into()))?;
-    let tile_size = u32::from_le_bytes(bytes[13..17].try_into().unwrap()) as usize;
-    let n_tiles = u32::from_le_bytes(bytes[17..21].try_into().unwrap()) as usize;
+    if expected_rows.is_some_and(|exp| exp != rows) {
+        return Err(StoreError::Corrupt("compressed row count mismatch".into()));
+    }
+    let tile_size = u32::from_le_bytes(header[13..17].try_into().unwrap()) as usize;
+    let n_tiles = u32::from_le_bytes(header[17..21].try_into().unwrap()) as usize;
+    let mut remaining_bytes = file_len - 21;
     if tile_size == 0
         || tile_size > TILE
         || n_tiles != rows.div_ceil(tile_size)
-        || n_tiles > (bytes.len() - 21) / 5
+        || (n_tiles as u64) > remaining_bytes / 5
     {
         return Err(StoreError::Corrupt("ccol tile count mismatch".into()));
     }
-    let mut values = Vec::new();
-    let mut scratch = Vec::new();
-    let mut off = 21;
-    let mut remaining = rows;
+    let mut values = Vec::<f64>::new();
+    values
+        .try_reserve_exact(rows)
+        .map_err(std::io::Error::other)?;
+    let mut raw_tile = Vec::<u8>::new();
+    let mut scratch = Vec::<f64>::with_capacity(tile_size);
+    let mut h = Fnv::new();
+    let mut remaining_rows = rows;
+    let mut th = [0u8; 5];
     for _ in 0..n_tiles {
-        if off + 5 > bytes.len() {
+        if remaining_bytes < 5 {
             return Err(StoreError::Corrupt("ccol truncated tile header".into()));
         }
-        let codec = CodecId::from_u8(bytes[off])
+        br.read_exact(&mut th)?;
+        remaining_bytes -= 5;
+        let codec = CodecId::from_u8(th[0])
             .ok_or_else(|| StoreError::Corrupt("ccol bad codec id".into()))?;
-        let plen = u32::from_le_bytes(bytes[off + 1..off + 5].try_into().unwrap()) as usize;
-        off += 5;
-        if plen > bytes.len() - off {
+        let plen_u64 = u32::from_le_bytes(th[1..5].try_into().unwrap()) as u64;
+        if plen_u64 > remaining_bytes {
             return Err(StoreError::Corrupt("ccol truncated tile payload".into()));
         }
-        let len = remaining.min(tile_size);
-        try_decode_tile(codec, &bytes[off..off + plen], len, &mut scratch)
+        let plen = usize::try_from(plen_u64)
+            .map_err(|_| StoreError::Corrupt("ccol tile payload overflow".into()))?;
+        if raw_tile.len() < plen {
+            raw_tile
+                .try_reserve(plen - raw_tile.len())
+                .map_err(std::io::Error::other)?;
+        }
+        raw_tile.resize(plen, 0);
+        br.read_exact(&mut raw_tile)?;
+        remaining_bytes -= plen_u64;
+        let len = remaining_rows.min(tile_size);
+        try_decode_tile(codec, &raw_tile, len, &mut scratch)
             .ok_or_else(|| StoreError::Corrupt("invalid ccol tile".into()))?;
+        h.write_f64s(&scratch);
         values.extend_from_slice(&scratch);
-        off += plen;
-        remaining -= len;
+        remaining_rows -= len;
     }
-    if off != bytes.len() {
+    if remaining_bytes != 0 || remaining_rows != 0 {
         return Err(StoreError::Corrupt("trailing ccol bytes".into()));
     }
-    Ok(values)
+    let mut extra = [0u8; 1];
+    if br.read(&mut extra)? != 0 {
+        return Err(StoreError::Corrupt("trailing ccol bytes".into()));
+    }
+    Ok((values, h))
+}
+
+#[cfg(test)]
+fn read_ccol(bytes: &[u8]) -> Result<Vec<f64>> {
+    read_ccol_from_reader(std::io::Cursor::new(bytes), bytes.len() as u64, None).map(|(v, _)| v)
 }
 
 /// F2 vector-column file format (`.vec`): `"RULV1"` magic (5 B) +
 /// u64 LE row count + u32 LE dimension + rows*dim f32 LE values,
 /// row-major. Written with the same temp→fsync→rename ordering as
 /// raw columns; never F1-compressed in v1.
-fn write_vec(mut writer: impl Write, col: &VectorColumn) -> Result<()> {
+fn write_raw_and_checksum(mut writer: impl Write, col: &[f64]) -> Result<u64> {
+    writer.write_all(&(col.len() as u64).to_le_bytes())?;
+    let mut h = Fnv::new();
+    #[cfg(target_endian = "little")]
+    {
+        use zerocopy::IntoBytes;
+        const CHUNK_BYTES: usize = 64 * 1024;
+        for chunk in col.as_bytes().chunks(CHUNK_BYTES) {
+            writer.write_all(chunk)?;
+            h.write(chunk);
+        }
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let mut bw = BufWriter::with_capacity(64 * 1024, writer);
+        for value in col {
+            let le = value.to_le_bytes();
+            bw.write_all(&le)?;
+            h.write(&le);
+        }
+        bw.flush()?;
+    }
+    Ok(h.0)
+}
+
+fn write_vec(mut writer: impl Write, col: &VectorColumn) -> Result<u64> {
     let dim = u32::try_from(col.dim())
         .map_err(|_| StoreError::Schema("vector dimension exceeds u32".into()))?;
     let mut header = [0; 17];
@@ -708,24 +941,35 @@ fn write_vec(mut writer: impl Write, col: &VectorColumn) -> Result<()> {
     header[5..13].copy_from_slice(&(col.len() as u64).to_le_bytes());
     header[13..].copy_from_slice(&dim.to_le_bytes());
     writer.write_all(&header)?;
+    let mut h = Fnv::new();
+    h.write(&(dim as u64).to_le_bytes());
     #[cfg(target_endian = "little")]
     {
         use zerocopy::IntoBytes;
-        writer.write_all(col.as_slice().as_bytes())?;
+        for chunk in col.as_slice().as_bytes().chunks(1024 * 1024) {
+            writer.write_all(chunk)?;
+            h.write(chunk);
+        }
     }
     #[cfg(target_endian = "big")]
     {
-        let mut buffer = std::io::BufWriter::new(writer);
+        let mut buffer = BufWriter::with_capacity(64 * 1024, writer);
         for value in col.as_slice() {
-            buffer.write_all(&value.to_le_bytes())?;
+            let le = value.to_le_bytes();
+            buffer.write_all(&le)?;
+            h.write(&le);
         }
         buffer.flush()?;
     }
-    Ok(())
+    Ok(h.0)
 }
 
-fn read_vec(path: &Path, rows: usize, dim: u32) -> Result<VectorColumn> {
-    use std::io::Read;
+fn read_vec(
+    path: &Path,
+    rows: usize,
+    dim: u32,
+    expected_checksum: Option<u64>,
+) -> Result<VectorColumn> {
     use zerocopy::IntoBytes;
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -749,58 +993,126 @@ fn read_vec(path: &Path, rows: usize, dim: u32) -> Result<VectorColumn> {
     if (count as u64).checked_mul(4) != Some(len - header.len() as u64) {
         return Err(StoreError::Corrupt("vec file length mismatch".into()));
     }
-    // Read directly into the final, initialized allocation. Every f32 bit
-    // pattern is valid in memory. from_flat rejects non-finite values.
+    // Read directly into the final, initialized allocation in cache-hot
+    // 64 KiB chunks so FNV-1a verification does not re-sweep multi-GB RAM.
     let mut data = Vec::<f32>::new();
     data.try_reserve_exact(count)
         .map_err(std::io::Error::other)?;
     data.resize(count, 0.);
-    file.read_exact(data.as_mut_bytes())?;
+    let mut h = Fnv::new();
+    h.write(&(dim as u64).to_le_bytes());
+    const CHUNK_BYTES: usize = 1024 * 1024;
+    let raw = data.as_mut_bytes();
+    let mut off = 0usize;
+    while off < raw.len() {
+        let end = (off + CHUNK_BYTES).min(raw.len());
+        file.read_exact(&mut raw[off..end])?;
+        #[cfg(target_endian = "little")]
+        h.write(&raw[off..end]);
+        off = end;
+    }
     #[cfg(target_endian = "big")]
     for value in &mut data {
         *value = f32::from_le_bytes(value.to_ne_bytes());
+        h.write(&value.to_bits().to_le_bytes());
+    }
+    if let Some(expected) = expected_checksum {
+        if h.0 != expected {
+            return Err(StoreError::Corrupt("vec checksum mismatch".into()));
+        }
     }
     VectorColumn::from_flat(dim as usize, data)
         .map_err(|e| StoreError::Corrupt(format!("vec data: {e}")))
 }
 
+fn write_dict(writer: impl Write, d: &Dictionary) -> Result<()> {
+    let n = u32::try_from(d.len())
+        .map_err(|_| StoreError::Schema("dict entry count exceeds u32".into()))?;
+    let mut bw = BufWriter::with_capacity(64 * 1024, writer);
+    bw.write_all(&n.to_le_bytes())?;
+    for s in d.values() {
+        let len = u32::try_from(s.len())
+            .map_err(|_| StoreError::Schema("dict string length exceeds u32".into()))?;
+        bw.write_all(&len.to_le_bytes())?;
+        bw.write_all(s.as_bytes())?;
+    }
+    bw.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
 fn dict_bytes(d: &Dictionary) -> Vec<u8> {
     let mut buf = Vec::new();
-    buf.extend_from_slice(&(d.len() as u32).to_le_bytes());
-    for s in d.values() {
-        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        buf.extend_from_slice(s.as_bytes());
-    }
+    write_dict(&mut buf, d).expect("in-memory dict write");
     buf
 }
 
-fn read_dict(bytes: &[u8]) -> Result<Dictionary> {
-    let mut d = Dictionary::new();
-    if bytes.len() < 4 {
+fn read_dict_from_reader(reader: impl Read, file_len: u64) -> Result<Dictionary> {
+    if file_len < 4 {
         return Err(StoreError::Corrupt("dict too short".into()));
     }
-    let n = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-    let mut off = 4;
-    for _ in 0..n {
-        if off + 4 > bytes.len() {
+    let mut br = BufReader::with_capacity(64 * 1024, reader);
+    let mut nbuf = [0u8; 4];
+    br.read_exact(&mut nbuf)?;
+    let n = u32::from_le_bytes(nbuf) as usize;
+    let mut remaining = file_len - 4;
+    if (n as u64) > remaining / 4 {
+        return Err(StoreError::Corrupt("dict truncated".into()));
+    }
+    let mut d = Dictionary::new();
+    let mut buf = Vec::<u8>::new();
+    let mut lbuf = [0u8; 4];
+    for i in 0..n {
+        if remaining < 4 {
             return Err(StoreError::Corrupt("dict truncated".into()));
         }
-        let len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
-        off += 4;
-        if len > bytes.len() - off {
+        br.read_exact(&mut lbuf)?;
+        remaining -= 4;
+        let len_u64 = u32::from_le_bytes(lbuf) as u64;
+        if len_u64 > remaining {
             return Err(StoreError::Corrupt("dict string truncated".into()));
         }
-        let s = std::str::from_utf8(&bytes[off..off + len])
-            .map_err(|_| StoreError::Corrupt("dict not utf8".into()))?;
+        let len = usize::try_from(len_u64)
+            .map_err(|_| StoreError::Corrupt("dict string length overflow".into()))?;
+        if buf.len() < len {
+            buf.try_reserve(len - buf.len())
+                .map_err(std::io::Error::other)?;
+        }
+        buf.resize(len, 0);
+        br.read_exact(&mut buf)?;
+        remaining -= len_u64;
+        let s =
+            std::str::from_utf8(&buf).map_err(|_| StoreError::Corrupt("dict not utf8".into()))?;
         d.intern(s);
-        off += len;
+        if d.len() != i + 1 {
+            return Err(StoreError::Corrupt(
+                "duplicate entry or trailing dict bytes".into(),
+            ));
+        }
     }
-    if off != bytes.len() || d.len() != n {
+    if remaining != 0 {
+        return Err(StoreError::Corrupt(
+            "duplicate entry or trailing dict bytes".into(),
+        ));
+    }
+    let mut extra = [0u8; 1];
+    if br.read(&mut extra)? != 0 {
         return Err(StoreError::Corrupt(
             "duplicate entry or trailing dict bytes".into(),
         ));
     }
     Ok(d)
+}
+
+fn read_dict_stream(path: &Path) -> Result<Dictionary> {
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    read_dict_from_reader(file, len)
+}
+
+#[cfg(test)]
+fn read_dict(bytes: &[u8]) -> Result<Dictionary> {
+    read_dict_from_reader(std::io::Cursor::new(bytes), bytes.len() as u64)
 }
 
 /// Read-only numeric frame inputs from one manifest epoch.
@@ -815,28 +1127,47 @@ pub struct NumericProjection {
     pub column_bytes: u64,
 }
 
-fn read_values(dir: &Path, cm: &ColMeta) -> Result<(Vec<f64>, u64)> {
+fn read_values(dir: &Path, cm: &ColMeta) -> Result<(Vec<f64>, u64, Fnv)> {
     let path = dir.join(&cm.file);
     match cm.enc {
         0 => {
-            let values =
-                rulite_columns::try_read_col(&path, Some(cm.rows)).map_err(|e| match e.kind() {
-                    std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof => {
-                        StoreError::Corrupt(e.to_string())
+            use zerocopy::IntoBytes;
+            let (mut file, n) =
+                rulite_columns::open_raw_column(&path, Some(cm.rows)).map_err(|e| {
+                    match e.kind() {
+                        std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof => {
+                            StoreError::Corrupt(e.to_string())
+                        }
+                        _ => StoreError::Io(e),
                     }
-                    _ => StoreError::Io(e),
                 })?;
-            // try_read_col checked the file length and read exactly this payload.
+            let mut values = Vec::<f64>::new();
+            values.try_reserve_exact(n).map_err(std::io::Error::other)?;
+            values.resize(n, 0.);
+            let mut h = Fnv::new();
+            const CHUNK_BYTES: usize = 1024 * 1024;
+            let raw = values.as_mut_bytes();
+            let mut off = 0usize;
+            while off < raw.len() {
+                let end = (off + CHUNK_BYTES).min(raw.len());
+                file.read_exact(&mut raw[off..end])?;
+                #[cfg(target_endian = "little")]
+                h.write(&raw[off..end]);
+                off = end;
+            }
+            #[cfg(target_endian = "big")]
+            for v in &mut values {
+                *v = f64::from_le_bytes(v.to_ne_bytes());
+                h.write(&v.to_bits().to_le_bytes());
+            }
             let bytes = 8 + std::mem::size_of_val(values.as_slice()) as u64;
-            Ok((values, bytes))
+            Ok((values, bytes, h))
         }
         1 => {
-            let bytes = std::fs::read(path)?;
-            let values = read_ccol(&bytes)?;
-            if values.len() != cm.rows {
-                return Err(StoreError::Corrupt("compressed row count mismatch".into()));
-            }
-            Ok((values, bytes.len() as u64))
+            let file = std::fs::File::open(&path)?;
+            let file_len = file.metadata()?.len();
+            let (values, h) = read_ccol_from_reader(file, file_len, Some(cm.rows))?;
+            Ok((values, file_len, h))
         }
         _ => Err(StoreError::Corrupt("unknown column encoding".into())),
     }
@@ -947,8 +1278,8 @@ impl Store {
             if cm.kind != ColKind::F64 {
                 return Err(StoreError::Schema(format!("column {ci} is not numeric")));
             }
-            let (values, bytes) = read_values(dir, cm)?;
-            if numeric_checksum(&values) != cm.checksum {
+            let (values, bytes, h) = read_values(dir, cm)?;
+            if h.0 != cm.checksum {
                 return Err(StoreError::Corrupt(format!(
                     "table {table} col {ci}: checksum mismatch"
                 )));
@@ -1005,24 +1336,34 @@ impl Store {
             for tm in &m.tables {
                 let mut columns = Vec::new();
                 for (ci, cm) in tm.cols.iter().enumerate() {
-                    let col = match cm.kind {
+                    let (col, checksum) = match cm.kind {
                         ColKind::Vector(dim) => {
                             if cm.enc != 0 {
                                 return Err(StoreError::Corrupt(
                                     "vector column with compressed enc".into(),
                                 ));
                             }
-                            Column::Vector(read_vec(&dir.join(&cm.file), cm.rows, dim)?)
+                            let vc = read_vec(&dir.join(&cm.file), cm.rows, dim, Some(cm.checksum))
+                                .map_err(|e| match e {
+                                    StoreError::Corrupt(ref m) if m == "vec checksum mismatch" => {
+                                        StoreError::Corrupt(format!(
+                                            "table {} col {ci}: checksum mismatch",
+                                            tm.id
+                                        ))
+                                    }
+                                    other => other,
+                                })?;
+                            (Column::Vector(vc), cm.checksum)
                         }
                         _ => {
-                            let (vals, _) = read_values(dir, cm)?;
+                            let (vals, _, mut h) = read_values(dir, cm)?;
                             match cm.kind {
-                                ColKind::F64 => Column::F64(vals),
+                                ColKind::F64 => (Column::F64(vals), h.0),
                                 ColKind::Text => {
                                     let df = cm.dict_file.as_ref().ok_or_else(|| {
                                         StoreError::Corrupt("text col without dict".into())
                                     })?;
-                                    let dict = read_dict(&std::fs::read(dir.join(df))?)?;
+                                    let dict = read_dict_stream(&dir.join(df))?;
                                     if vals.iter().any(|&v| {
                                         v < 0. || v.fract() != 0. || v >= dict.len() as f64
                                     }) {
@@ -1030,13 +1371,17 @@ impl Store {
                                             "invalid dictionary code".into(),
                                         ));
                                     }
-                                    Column::Text(TextColumn { dict, codes: vals })
+                                    for s in dict.values() {
+                                        h.write(s.as_bytes());
+                                        h.write(&[0xff]);
+                                    }
+                                    (Column::Text(TextColumn { dict, codes: vals }), h.0)
                                 }
                                 ColKind::Vector(_) => unreachable!("vector handled above"),
                             }
                         }
                     };
-                    if col_checksum(&col) != cm.checksum {
+                    if checksum != cm.checksum {
                         return Err(StoreError::Corrupt(format!(
                             "table {} col {ci}: checksum mismatch",
                             tm.id
@@ -1046,19 +1391,20 @@ impl Store {
                 }
                 let mut aggs = Vec::new();
                 for am in &tm.aggs {
-                    let bytes = std::fs::read(dir.join(&am.file))?;
-                    let mut h = Fnv::new();
-                    h.write(&bytes);
-                    if h.0 != am.checksum {
-                        return Err(StoreError::Corrupt(format!(
-                            "table {} agg {}: checksum mismatch",
-                            tm.id, am.name
-                        )));
-                    }
+                    let state = AggState::read_checked(&dir.join(&am.file), &am.spec, am.checksum)
+                        .map_err(|e| match e {
+                            StoreError::Corrupt(ref m) if m == "agg state: checksum mismatch" => {
+                                StoreError::Corrupt(format!(
+                                    "table {} agg {}: checksum mismatch",
+                                    tm.id, am.name
+                                ))
+                            }
+                            other => other,
+                        })?;
                     aggs.push(MaintainedAgg {
                         name: am.name.clone(),
                         spec: am.spec,
-                        state: AggState::from_bytes(&am.spec, &bytes)?,
+                        state,
                     });
                 }
                 let td = TableData {
@@ -1405,15 +1751,40 @@ impl Store {
                     std::process::id(),
                     new_epoch
                 ));
-                {
+                let checksum = {
                     let mut f = std::fs::File::create(&tmp)?;
-                    match col {
+                    let csum = match col {
                         Column::Vector(vc) => write_vec(&mut f, vc)?,
-                        _ if self.compress => f.write_all(&ccol_bytes(col.as_f64()))?,
-                        _ => rulite_columns::write_raw(&mut f, col.as_f64())?,
-                    }
+                        _ if self.compress => {
+                            let csum = write_ccol(&mut f, col.as_f64())?;
+                            if let Column::Text(tc) = col {
+                                let mut h = Fnv(csum);
+                                for s in tc.dict.values() {
+                                    h.write(s.as_bytes());
+                                    h.write(&[0xff]);
+                                }
+                                h.0
+                            } else {
+                                csum
+                            }
+                        }
+                        _ => {
+                            let csum = write_raw_and_checksum(&mut f, col.as_f64())?;
+                            if let Column::Text(tc) = col {
+                                let mut h = Fnv(csum);
+                                for s in tc.dict.values() {
+                                    h.write(s.as_bytes());
+                                    h.write(&[0xff]);
+                                }
+                                h.0
+                            } else {
+                                csum
+                            }
+                        }
+                    };
                     f.sync_all()?;
-                }
+                    csum
+                };
                 std::fs::rename(&tmp, self.dir.join(&fname))?;
                 let dict_file = match col {
                     Column::Text(tc) => {
@@ -1424,7 +1795,10 @@ impl Store {
                             std::process::id(),
                             new_epoch
                         ));
-                        write_fsynced(&dtmp, &dict_bytes(&tc.dict))?;
+                        let mut df_file = std::fs::File::create(&dtmp)?;
+                        write_dict(&mut df_file, &tc.dict)?;
+                        df_file.sync_all()?;
+                        drop(df_file);
                         std::fs::rename(&dtmp, self.dir.join(&df))?;
                         Some(df)
                     }
@@ -1435,7 +1809,7 @@ impl Store {
                     file: fname,
                     dict_file,
                     rows: col.len(),
-                    checksum: col_checksum(col),
+                    checksum,
                     enc,
                 });
             }
@@ -1447,7 +1821,6 @@ impl Store {
             // new data with a stale aggregate (or vice versa).
             let mut agg_metas = Vec::new();
             for (ai, agg) in t.aggs.iter().enumerate() {
-                let bytes = agg.state.to_bytes();
                 let fname = format!("t{}_a{}_e{}.agg", t.id, ai, new_epoch);
                 let tmp = self.dir.join(format!(
                     "{}.tmp-{}-{}",
@@ -1455,15 +1828,16 @@ impl Store {
                     std::process::id(),
                     new_epoch
                 ));
-                write_fsynced(&tmp, &bytes)?;
+                let mut af = std::fs::File::create(&tmp)?;
+                let checksum = agg.state.write_to(&mut af)?;
+                af.sync_all()?;
+                drop(af);
                 std::fs::rename(&tmp, self.dir.join(&fname))?;
-                let mut h = Fnv::new();
-                h.write(&bytes);
                 agg_metas.push(AggMeta {
                     name: agg.name.clone(),
                     spec: agg.spec,
                     file: fname,
-                    checksum: h.0,
+                    checksum,
                 });
             }
             metas.insert(
@@ -1606,22 +1980,54 @@ fn build_append(cur: &TableData, batch: Vec<ColumnBatch>) -> Result<TableData> {
         }
         nrows = Some(blen);
         columns.push(match (col, b) {
-            (Column::F64(old), ColumnBatch::F64(mut v)) => {
-                let mut nv = old.clone();
-                nv.append(&mut v);
-                Column::F64(nv)
+            (Column::F64(old), ColumnBatch::F64(v)) => {
+                if old.is_empty() {
+                    Column::F64(v)
+                } else {
+                    let total = old
+                        .len()
+                        .checked_add(v.len())
+                        .ok_or_else(|| StoreError::Schema("column length overflow".into()))?;
+                    let mut nv = Vec::<f64>::new();
+                    nv.try_reserve_exact(total).map_err(std::io::Error::other)?;
+                    nv.extend_from_slice(old);
+                    nv.extend_from_slice(&v);
+                    Column::F64(nv)
+                }
             }
             (Column::Text(old), ColumnBatch::Text(vals)) => {
-                let mut tc = old.clone();
+                let total = old
+                    .codes
+                    .len()
+                    .checked_add(vals.len())
+                    .ok_or_else(|| StoreError::Schema("text column length overflow".into()))?;
+                let mut dict = old.dict.clone();
+                let mut codes = Vec::<f64>::new();
+                codes
+                    .try_reserve_exact(total)
+                    .map_err(std::io::Error::other)?;
+                codes.extend_from_slice(&old.codes);
                 for s in &vals {
-                    let c = tc.dict.intern(s);
-                    tc.codes.push(c as f64);
+                    let c = dict.intern(s);
+                    codes.push(c as f64);
                 }
-                Column::Text(tc)
+                Column::Text(TextColumn { dict, codes })
             }
             (Column::Vector(old), ColumnBatch::Vector(v)) => {
-                let mut nv = old.clone();
-                nv.extend_flat(&v)
+                let data = if old.is_empty() {
+                    v
+                } else {
+                    let total = old.as_slice().len().checked_add(v.len()).ok_or_else(|| {
+                        StoreError::Schema("vector column length overflow".into())
+                    })?;
+                    let mut buf = Vec::<f32>::new();
+                    buf.try_reserve_exact(total)
+                        .map_err(std::io::Error::other)?;
+                    buf.extend_from_slice(old.as_slice());
+                    buf.extend_from_slice(&v);
+                    buf
+                };
+                let nv = VectorColumn::from_flat(old.dim(), data)
                     .map_err(|e| StoreError::Schema(e.to_string()))?;
                 Column::Vector(nv)
             }
