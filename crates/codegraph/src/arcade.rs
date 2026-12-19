@@ -51,7 +51,7 @@ const KIND_ORDER: [EdgeKind; 4] = [
 /// layouts (`src/modules/<name>/…` and `src/<subpkg>/…` when a child file
 /// exists under `<subpkg>`), and flat top-level directories.
 pub fn module_of_path(path: &str) -> String {
-    let mut parts = path.split('/').filter(|p| !p.is_empty());
+    let mut parts = path.split(['/', '\\']).filter(|p| !p.is_empty());
     let first = match parts.next() {
         Some(s) => s,
         None => return String::new(),

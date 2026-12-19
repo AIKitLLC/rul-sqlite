@@ -285,6 +285,44 @@ fn parse_py_class(trimmed: &str) -> Option<(String, Vec<String>)> {
     Some((name.to_string(), bases))
 }
 
+fn unclosed_triple_quote(trimmed: &str) -> Option<&'static str> {
+    for delim in ["\"\"\"", "'''"] {
+        let count = trimmed.matches(delim).count();
+        if count % 2 == 1 {
+            return Some(delim);
+        }
+    }
+    None
+}
+
+/// For a single-line Python `def foo(...): <stmt>`, return `Some(<stmt>)`.
+fn py_single_line_def_body(trimmed: &str) -> Option<&str> {
+    let bytes = trimmed.as_bytes();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut seen_paren = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => {
+                paren += 1;
+                seen_paren = true;
+            }
+            b')' => paren -= 1,
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b':' if seen_paren && paren <= 0 && bracket <= 0 => {
+                let after = trimmed[i + 1..].trim();
+                if !after.is_empty() {
+                    return Some(after);
+                }
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn parse_py_def(trimmed: &str) -> Option<String> {
     let rest = trimmed
         .strip_prefix("async def ")
@@ -336,7 +374,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
         let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
         raw.entry(file_key.clone()).or_insert_with(|| RawNode {
             tokens: tokenize(&rel),
-            line: 1,
+            line: 0,
             complexity: FnComplexity::default(),
         });
 
@@ -362,6 +400,9 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
         let mut scope_stack: Vec<(NodeKey, usize)> = Vec::new();
         let mut fn_trackers: Vec<(NodeKey, PyFnTracker)> = Vec::new();
         let mut in_triple: Option<&'static str> = None;
+        let mut in_def_sig = false;
+        let mut import_buf = String::new();
+        let mut import_paren_depth: i32 = 0;
 
         for (line_idx, raw_line) in src.lines().enumerate() {
             let line_no = (line_idx + 1) as u32;
@@ -380,15 +421,38 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some(after) = trimmed.strip_prefix("\"\"\"") {
-                if after.is_empty() || !after.contains("\"\"\"") {
-                    in_triple = Some("\"\"\"");
+            // Detect triple-quoted strings both standalone (`"""...`) and assigned/raw (`DOC = """`, `RAW = r"""`).
+            if let Some(delim) = unclosed_triple_quote(trimmed) {
+                in_triple = Some(delim);
+                continue;
+            }
+            if trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
+                continue;
+            }
+
+            // Continue multi-line parenthesized `from ... import (\n ... \n)`
+            if !import_buf.is_empty() {
+                import_buf.push(' ');
+                import_buf.push_str(trimmed);
+                import_paren_depth +=
+                    trimmed.matches('(').count() as i32 - trimmed.matches(')').count() as i32;
+                if import_paren_depth <= 0 {
+                    let mut syms = Vec::new();
+                    parse_py_imports(&import_buf, &mut syms);
+                    for sym in syms {
+                        pending_imports.push((file_key.clone(), sym));
+                    }
+                    import_buf.clear();
+                    import_paren_depth = 0;
                 }
                 continue;
             }
-            if let Some(after) = trimmed.strip_prefix("'''") {
-                if after.is_empty() || !after.contains("'''") {
-                    in_triple = Some("'''");
+
+            // Skip continuation lines of a multi-line `def foo(\n a,\n b,\n):` signature
+            // without popping `foo` off `scope_stack` when `):` is at column 0.
+            if in_def_sig {
+                if trimmed.ends_with(':') {
+                    in_def_sig = false;
                 }
                 continue;
             }
@@ -411,10 +475,17 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
             }
 
             if trimmed.starts_with("import ") || trimmed.starts_with("from ") {
-                let mut syms = Vec::new();
-                parse_py_imports(trimmed, &mut syms);
-                for sym in syms {
-                    pending_imports.push((file_key.clone(), sym));
+                let p_delta =
+                    trimmed.matches('(').count() as i32 - trimmed.matches(')').count() as i32;
+                if p_delta > 0 {
+                    import_buf.push_str(trimmed);
+                    import_paren_depth = p_delta;
+                } else {
+                    let mut syms = Vec::new();
+                    parse_py_imports(trimmed, &mut syms);
+                    for sym in syms {
+                        pending_imports.push((file_key.clone(), sym));
+                    }
                 }
                 continue;
             }
@@ -440,8 +511,25 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                     line: line_no,
                     complexity: FnComplexity::default(),
                 });
-                fn_trackers.push((key.clone(), PyFnTracker::new(line_no)));
-                scope_stack.push((key, indent));
+                if let Some(body) = py_single_line_def_body(trimmed) {
+                    let mut tracker = PyFnTracker::new(line_no);
+                    tracker.scan_line(body, indent + 4, line_no);
+                    if let Some(node) = raw.get_mut(&key) {
+                        if node.complexity.loc == 0 {
+                            node.complexity = tracker.finish();
+                        }
+                        node.tokens.extend(tokenize(body));
+                    }
+                    for callee in py_call_names(body) {
+                        pending_calls.push((key.clone(), callee));
+                    }
+                } else {
+                    if !trimmed.ends_with(':') {
+                        in_def_sig = true;
+                    }
+                    fn_trackers.push((key.clone(), PyFnTracker::new(line_no)));
+                    scope_stack.push((key, indent));
+                }
                 continue;
             }
 

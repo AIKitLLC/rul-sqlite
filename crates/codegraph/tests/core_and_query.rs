@@ -500,16 +500,17 @@ fn bm25_unicode_and_crlf_in_path_and_source() {
     let d1 = idx
         .push("src/other.rs", "verify_session\nother_value")
         .unwrap();
-    let hits = idx.search("camelcasetoken", 5).unwrap();
+    let hits = idx.search("camelCaseToken", 5).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].0, d0);
     let session_hits = idx.search("session", 5).unwrap();
     assert_eq!(session_hits.len(), 2);
     assert!(session_hits.iter().any(|h| h.0 == d1));
-    // `bm25` splits on `!c.is_ascii_alphanumeric()`, so `"chào"` yields the ASCII prefix `"ch"`.
+    // Unicode word boundaries stay intact: `"chào"` matches `"chào"`, not `"ch"`.
     assert_eq!(idx.search("chào", 5).unwrap().len(), 1);
     assert_eq!(idx.search("chào", 5).unwrap()[0].0, d0);
-    // Pure non-ASCII tokens with no >=2-byte ASCII run yield zero hits.
+    assert!(idx.search("ch", 5).unwrap().is_empty());
+    // Unindexed Unicode tokens yield zero hits.
     assert!(idx.search("àèì òù", 5).unwrap().is_empty());
 }
 

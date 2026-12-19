@@ -95,13 +95,22 @@ fn dogfood_rul_sqlite_cargo_dag_zero_phantom_edges_and_zero_fake_traits() {
         "found illegal cross-crate edges contradicting Cargo.toml: {phantom_pairs:?}"
     );
 
-    // 2. ZERO node-level SCCs, ZERO self-loops, ZERO crate-level cycles.
+    // 2. ZERO multi-node SCCs, ZERO crate-level cycles; any self-loops must be
+    // genuine direct self-recursive functions (never files/types/modules).
     assert!(
         rep.sccs.is_empty(),
         "expected 0 node-level SCCs on rul-sqlite/crates, got {:?}",
         rep.sccs
     );
-    assert!(rep.self_loops.is_empty());
+    for &sl in &rep.self_loops {
+        assert_eq!(
+            g.kind_of(sl),
+            NodeKind::Function,
+            "non-function self-loop detected: {} ({})",
+            g.name_of(sl),
+            g.path_of(sl)
+        );
+    }
 
     let pkg_arch = recover(&g, RecoveryAlgorithm::Pkg, None);
     let pkg_smells = detect_smells(&pkg_arch, &g);

@@ -150,12 +150,7 @@ fn recover_arc_wca_limbo_handle_zero_embeddings_and_disconnected_files() {
         RecoveryAlgorithm::Limbo,
     ] {
         let arch = recover(&g, alg, Some(2));
-        if alg == RecoveryAlgorithm::Arc {
-            // Identical file tokens yield identical embeddings, so k-means keeps all units in centroid 0.
-            assert_eq!(arch.components.len(), 1, "alg={alg:?}");
-        } else {
-            assert_eq!(arch.components.len(), 2, "alg={alg:?}");
-        }
+        assert_eq!(arch.components.len(), 2, "alg={alg:?}");
         let (intra, inter) = arch.edge_counts(&g);
         let covered_edges: usize = intra.iter().sum::<usize>() + inter.values().sum::<usize>();
         assert_eq!(covered_edges, g.edge_count());
