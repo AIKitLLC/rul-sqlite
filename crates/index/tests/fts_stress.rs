@@ -193,7 +193,7 @@ fn fts_tile_boundary_and_skewed_skip_exact_vs_oracle() {
 
 #[test]
 fn fts_randomized_differential_fuzz_across_modes() {
-    let mut rng = SplitMix64(0x52_F75_0001);
+    let mut rng = SplitMix64(0x0005_2F75_0001);
     let vocab = [
         "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "rare1", "rare2", "rare3",
         "são", "paulo", "zürich", "東京", "alpha",

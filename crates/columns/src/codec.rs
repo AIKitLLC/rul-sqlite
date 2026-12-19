@@ -607,16 +607,16 @@ pub fn decode_delta_prefix_u32_scratch(
                     }
                 }
                 4 => {
-                    for c in body.chunks_exact(4).take(count) {
-                        let u = u32::from_le_bytes(c.try_into().unwrap()) as u64;
+                    for c in body.as_chunks::<4>().0.iter().take(count) {
+                        let u = u32::from_le_bytes(*c) as u64;
                         prev = prev.wrapping_add(min.wrapping_add(u as i64));
                         acc = acc.wrapping_add(prev);
                         out.push(acc as u32);
                     }
                 }
                 _ => {
-                    for c in body.chunks_exact(8).take(count) {
-                        let u = u64::from_le_bytes(c.try_into().unwrap());
+                    for c in body.as_chunks::<8>().0.iter().take(count) {
+                        let u = u64::from_le_bytes(*c);
                         prev = prev.wrapping_add(min.wrapping_add(u as i64));
                         acc = acc.wrapping_add(prev);
                         out.push(acc as u32);
