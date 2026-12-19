@@ -1,0 +1,17 @@
+[package]
+name = "sqlite-oltp"
+version = "0.2.0"
+edition = "2021"
+description = "Ecosystem example (#61): mixed single-row OLTP writes (insert/update/point-read interleaved) against SQLite and rulite's L4 store — the honesty example where SQLite plainly wins, numbers printed unchanged."
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone crate (detached from the root workspace, like integrations/*).
+[workspace]
+
+[dependencies]
+rulite-store = { path = "../../crates/store" }
+rulite-frames = { path = "../../crates/frames" }
+
+[profile.release]
+opt-level = 3

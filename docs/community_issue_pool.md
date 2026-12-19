@@ -31,7 +31,7 @@ issue number.** Related existing issues are noted per line.
 13. ~~Turso/libSQL example: run the Q1–Q5 shapes against libSQL and print the same table — new. *(batch 2, #54)*~~ — DONE: `examples/libsql-compare/` (#54).
 14. DuckDB full-shape example: the SQL subset's 228 statements against DuckDB, parity + timing — relates #3 (closed, L3). *(batch 3, #59)*
 15. Polars streaming example: Q5 group-by at 10M rows via Polars streaming vs rulite glue — new. *(batch 3, #60)*
-16. “SQLite is enough” example: a workload where SQLite plainly wins (mixed OLTP writes) documented as an example with numbers — honesty series, new. *(batch 3, #61)*
+16. ~~“SQLite is enough” example: a workload where SQLite plainly wins (mixed OLTP writes) documented as an example with numbers — honesty series, new. *(batch 3, #61)*~~ — DONE: `examples/sqlite-oltp/` (#61).
 
 ## Benchmarks
 
