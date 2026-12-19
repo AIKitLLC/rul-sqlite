@@ -53,7 +53,8 @@ fn collect_jvm_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-const NOT_CALLS: &[&str] = &[
+/// Kotlin/Java keywords & constructors that are never user calls even after `.`.
+const JVM_KEYWORDS: &[&str] = &[
     "if",
     "when",
     "for",
@@ -74,6 +75,13 @@ const NOT_CALLS: &[&str] = &[
     "new",
     "throw",
     "assert",
+    "synchronized",
+];
+
+/// Common bare stdlib / Kotlin top-level helpers and primitive type names.
+/// Filtered for unqualified `name(` calls, but allowed as receiver-qualified
+/// method calls like `auth.check(token)` or `svc.apply(x)`.
+const BARE_STDLIB_CALLS: &[&str] = &[
     "require",
     "check",
     "error",
@@ -98,7 +106,6 @@ const NOT_CALLS: &[&str] = &[
     "run",
     "takeIf",
     "takeUnless",
-    "synchronized",
     "String",
     "Int",
     "Long",
@@ -128,7 +135,7 @@ fn is_valid_ident(s: &str) -> bool {
 }
 
 /// Identifiers used as calls on a line: `name(` or `.name(`,
-/// excluding Kotlin/Java keywords and common stdlib helpers.
+/// excluding Kotlin/Java keywords and unqualified stdlib helpers.
 fn jvm_call_names(line: &str) -> Vec<String> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
@@ -136,6 +143,7 @@ fn jvm_call_names(line: &str) -> Vec<String> {
     while i < bytes.len() {
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
+            let qualified = start > 0 && bytes[start - 1] == b'.';
             while i < bytes.len() && is_ident_char(bytes[i]) {
                 i += 1;
             }
@@ -144,7 +152,11 @@ fn jvm_call_names(line: &str) -> Vec<String> {
             while j < bytes.len() && bytes[j] == b' ' {
                 j += 1;
             }
-            if j < bytes.len() && bytes[j] == b'(' && !NOT_CALLS.contains(&word) {
+            if j < bytes.len()
+                && bytes[j] == b'('
+                && !JVM_KEYWORDS.contains(&word)
+                && (qualified || !BARE_STDLIB_CALLS.contains(&word))
+            {
                 out.push(word.to_string());
             }
         } else {
@@ -853,5 +865,62 @@ public class JavaEdge {
         assert!(!fns.contains(&"Runnable"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jvm_qualified_method_calls_not_dropped_by_bare_stdlib_filter() {
+        let g = ingest_jvm_files(&[
+            (
+                "src/auth/Auth.kt".into(),
+                r#"
+package app.auth
+interface Authenticator {
+    fun check(token: String): Boolean
+}
+class JwtAuth : Authenticator {
+    override fun check(token: String): Boolean = token.isNotEmpty()
+    fun apply(token: String): Boolean = check(token)
+}
+"#
+                .into(),
+            ),
+            (
+                "src/billing/Billing.java".into(),
+                r#"
+package app.billing;
+import app.auth.JwtAuth;
+public class Billing {
+    private final JwtAuth auth = new JwtAuth();
+    public int charge(String token, int amount) {
+        require(amount > 0);
+        if (!auth.check(token)) return 0;
+        if (!auth.apply(token)) return 0;
+        return amount;
+    }
+}
+"#
+                .into(),
+            ),
+        ]);
+        assert!(
+            has_edge(&g, "charge", EdgeKind::Calls, "check"),
+            "receiver-qualified auth.check(token) must be captured"
+        );
+        assert!(
+            has_edge(&g, "charge", EdgeKind::Calls, "apply"),
+            "receiver-qualified auth.apply(token) must be captured"
+        );
+        assert!(
+            !jvm_call_names("require(amount > 0);").contains(&"require".to_string()),
+            "bare stdlib require(...) must remain filtered"
+        );
+        assert!(
+            !jvm_call_names("if (x) { return(y); }").contains(&"if".to_string()),
+            "keywords must remain filtered"
+        );
+        assert!(
+            !jvm_call_names("obj.class()").contains(&"class".to_string()),
+            "keywords must remain filtered even when dot-qualified"
+        );
     }
 }

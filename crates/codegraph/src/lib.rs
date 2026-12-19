@@ -53,7 +53,7 @@
 //! kNN + BFS written from the definitions, sharing no code with
 //! the production path).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use rulite_columns::{Dictionary, VectorColumn, VectorError};
@@ -708,14 +708,14 @@ fn is_rust_leaf_target(path: &str) -> bool {
     if !path.ends_with(".rs") {
         return false;
     }
-    let segs: Vec<&str> = path.split('/').collect();
-    if segs
-        .iter()
-        .any(|&s| matches!(s, "tests" | "examples" | "benches"))
-    {
-        return true;
+    let mut prev = "";
+    for seg in path.split('/') {
+        if matches!(seg, "tests" | "examples" | "benches") || (prev == "src" && seg == "bin") {
+            return true;
+        }
+        prev = seg;
     }
-    segs.windows(2).any(|w| w[0] == "src" && w[1] == "bin")
+    false
 }
 
 /// Shared graph assembly for all ingest frontends (Rust, TypeScript, Python,
@@ -805,10 +805,12 @@ pub(crate) fn assemble_graph_with_resolution(
     // - `fns_by_name`: function node ids with that symbol name
     // - `type_or_mod_files`: paths that declare a Type or Module with a given name
     // - `node_modules`: cached `module_of_path` per node id
-    let mut by_name: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
-    let mut fns_by_name: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
-    let mut type_or_mod_files: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    // - `node_is_leaf`: cached `is_rust_leaf_target` per node id
+    let mut by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len());
+    let mut fns_by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len() / 2);
+    let mut type_or_mod_files: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut node_modules: Vec<String> = Vec::with_capacity(keys.len());
+    let mut node_is_leaf: Vec<bool> = Vec::with_capacity(keys.len());
     for (i, key) in keys.iter().enumerate() {
         let id = i as u32;
         by_name.entry(key.2.as_str()).or_default().push(id);
@@ -825,16 +827,17 @@ pub(crate) fn assemble_graph_with_resolution(
             NodeKind::File => {}
         }
         node_modules.push(module_of_path(&key.0));
+        node_is_leaf.push(is_rust_leaf_target(&key.0));
     }
 
-    let is_target_callable = |src_path: &str, dst_path: &str| -> bool {
-        if src_path == dst_path {
+    let is_target_callable = |src_path: &str, dst: u32| -> bool {
+        if src_path == keys[dst as usize].0.as_str() {
             return true;
         }
         // Rust leaf targets (`tests/`, `examples/`, `benches/`, `src/bin/`)
         // are standalone compilation roots: library code and other leaf targets
         // cannot call into them.
-        !is_rust_leaf_target(dst_path)
+        !node_is_leaf[dst as usize]
     };
 
     let is_module_allowed = |src_mod: &str, dst_mod: &str| -> bool {
@@ -866,7 +869,7 @@ pub(crate) fn assemble_graph_with_resolution(
     }
 
     // imports: resolve first so call resolution can use imported-file affinity.
-    let mut imported_files_by_src: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut imported_files_by_src: HashMap<&str, HashSet<&str>> = HashMap::new();
     for (file_key, name) in &pending_imports {
         let Some(&src) = id_of.get(file_key) else {
             continue;
@@ -883,14 +886,14 @@ pub(crate) fn assemble_graph_with_resolution(
             .find(|&c| {
                 c != src
                     && keys[c as usize].0 != src_path
-                    && is_target_callable(src_path, &keys[c as usize].0)
+                    && is_target_callable(src_path, c)
                     && node_modules[c as usize] == src_mod
             })
             .or_else(|| {
                 let mut legal = cands.iter().copied().filter(|&c| {
                     c != src
                         && keys[c as usize].0 != src_path
-                        && is_target_callable(src_path, &keys[c as usize].0)
+                        && is_target_callable(src_path, c)
                         && is_module_allowed(src_mod, &node_modules[c as usize])
                 });
                 let first = legal.next()?;
@@ -930,7 +933,7 @@ pub(crate) fn assemble_graph_with_resolution(
 
         let is_legal = |c: u32| -> bool {
             c != src
-                && is_target_callable(src_path, &keys[c as usize].0)
+                && is_target_callable(src_path, c)
                 && is_module_allowed(src_mod, &node_modules[c as usize])
         };
 
@@ -1425,5 +1428,48 @@ pub fn real_caller(
             .unwrap();
         assert_eq!(blast.seeds.len(), 5);
         assert!(blast.nodes.len() >= blast.seeds.len());
+    }
+
+    #[test]
+    fn is_rust_leaf_target_boundary_cases() {
+        assert!(is_rust_leaf_target("crates/foo/tests/integration.rs"));
+        assert!(is_rust_leaf_target("crates/foo/examples/demo.rs"));
+        assert!(is_rust_leaf_target("crates/foo/benches/perf.rs"));
+        assert!(is_rust_leaf_target("crates/foo/src/bin/cli.rs"));
+        assert!(is_rust_leaf_target("src/bin/main.rs"));
+        assert!(!is_rust_leaf_target("crates/foo/src/lib.rs"));
+        assert!(!is_rust_leaf_target("crates/foo/src/binary.rs"));
+        assert!(!is_rust_leaf_target("crates/foo/src/bin_utils/mod.rs"));
+        assert!(!is_rust_leaf_target("crates/foo/tests/fixture.ts"));
+        assert!(!is_rust_leaf_target("src/tests_helper.rs"));
+    }
+
+    #[test]
+    fn assemble_graph_determinism_across_repeated_runs_and_input_order() {
+        let f_a = (
+            "src/auth/guard.rs".to_string(),
+            "pub fn require_auth() -> bool { true }\n".to_string(),
+        );
+        let f_b = (
+            "src/billing/pay.rs".to_string(),
+            "use crate::auth::guard::require_auth;\npub fn charge() -> bool { require_auth() }\n"
+                .to_string(),
+        );
+        let f_c = (
+            "src/api/checkout.rs".to_string(),
+            "use crate::billing::pay::charge;\npub fn checkout() -> bool { charge() }\n"
+                .to_string(),
+        );
+        let g1 = ingest_rust_files(&[f_a.clone(), f_b.clone(), f_c.clone()]);
+        let g2 = ingest_rust_files(&[f_c, f_a, f_b]);
+        assert_eq!(
+            g1, g2,
+            "HashMap resolution must remain order-independent and deterministic"
+        );
+        assert_eq!(
+            build_report(&g1).to_json(),
+            build_report(&g2).to_json(),
+            "ARCADE report JSON must be byte-identical regardless of input order"
+        );
     }
 }
