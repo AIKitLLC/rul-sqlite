@@ -1063,10 +1063,7 @@ fn graph_save_load_roundtrip_and_hotspots_filter() {
                     ("name", Value::Str("rulite.execute".into())),
                     (
                         "arguments",
-                        json::obj(vec![
-                            ("op", Value::Str(op.into())),
-                            ("arguments", args),
-                        ]),
+                        json::obj(vec![("op", Value::Str(op.into())), ("arguments", args)]),
                     ),
                 ]),
             ),
@@ -1107,7 +1104,10 @@ fn graph_save_load_roundtrip_and_hotspots_filter() {
         "graph_save",
         json::obj(vec![
             ("handle", Value::Str(h1.clone())),
-            ("store_path", Value::Str(store_dir.to_string_lossy().into_owned())),
+            (
+                "store_path",
+                Value::Str(store_dir.to_string_lossy().into_owned()),
+            ),
         ]),
     );
     let saved_sc = saved.get("structuredContent").unwrap();
@@ -1122,11 +1122,13 @@ fn graph_save_load_roundtrip_and_hotspots_filter() {
         )]),
     );
     let loaded_sc = loaded.get("structuredContent").unwrap();
-    assert_eq!(
-        loaded_sc.get("loaded_from_store"),
-        Some(&Value::Bool(true))
-    );
-    let h2 = loaded_sc.get("handle").unwrap().as_str().unwrap().to_string();
+    assert_eq!(loaded_sc.get("loaded_from_store"), Some(&Value::Bool(true)));
+    let h2 = loaded_sc
+        .get("handle")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_ne!(h1, h2);
 
     // Byte-identical ARCADE report after save -> load round-trip
@@ -1165,7 +1167,10 @@ fn graph_save_load_roundtrip_and_hotspots_filter() {
     let arr = hs_sc.get("hotspots").unwrap().as_arr().unwrap();
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0].get("name").and_then(Value::as_str), Some("hotLoop"));
-    assert_eq!(arr[0].get("max_loop_depth").and_then(Value::as_f64), Some(2.0));
+    assert_eq!(
+        arr[0].get("max_loop_depth").and_then(Value::as_f64),
+        Some(2.0)
+    );
     assert!(arr[0].get("score").and_then(Value::as_f64).unwrap() > 30.0);
 
     let _ = std::fs::remove_dir_all(&base);

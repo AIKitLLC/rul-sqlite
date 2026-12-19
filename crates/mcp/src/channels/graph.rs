@@ -507,8 +507,7 @@ impl McpServer {
                 "graph_load: store directory {store_path:?} does not contain a MANIFEST"
             ));
         }
-        let store =
-            Store::open(dir).map_err(|err| format!("open store {store_path:?}: {err}"))?;
+        let store = Store::open(dir).map_err(|err| format!("open store {store_path:?}: {err}"))?;
         let graph = load_graph(&store)
             .map_err(|err| format!("load_graph {store_path:?}: {err}"))?
             .ok_or_else(|| {
@@ -605,12 +604,8 @@ impl McpServer {
                     if in_scc_only && !in_scc {
                         return None;
                     }
-                    let score = perf_hotspot_score(
-                        f.fan_in,
-                        f.cyclomatic,
-                        f.cognitive,
-                        f.max_loop_depth,
-                    );
+                    let score =
+                        perf_hotspot_score(f.fan_in, f.cyclomatic, f.cognitive, f.max_loop_depth);
                     Some((score, f, in_scc))
                 })
                 .collect();
