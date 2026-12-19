@@ -483,4 +483,311 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn empty_graph_save_loads_none_and_allows_resave() {
+        let dir = tmp("empty_save_resave");
+        let store = Store::open(&dir).unwrap();
+        let empty = crate::ingest_rust_files(&[]);
+        assert_eq!(empty.node_count(), 0);
+        let e1 = save_graph(&store, &empty).unwrap();
+        assert!(e1 > 0);
+        assert!(load_graph(&store).unwrap().is_none());
+
+        let populated = crate::ingest_rust_files(&[
+            ("src/a.rs".into(), "pub fn alpha() {}\n".into()),
+            (
+                "src/b.rs".into(),
+                "use crate::a::alpha;\npub fn beta() { alpha(); }\n".into(),
+            ),
+        ]);
+        let e2 = save_graph(&store, &populated).unwrap();
+        assert!(e2 > e1);
+        let loaded = load_graph(&store).unwrap().expect("populated graph loads");
+        assert_eq!(loaded, populated);
+    }
+
+    #[test]
+    fn legacy_4col_nodes_defaults_line_and_complexity_to_zero() {
+        let dir = tmp("legacy4");
+        let store = Store::open(&dir).unwrap();
+        store
+            .create_table(
+                T_NODES,
+                "cg_nodes",
+                vec![
+                    f64_col("kind"),
+                    f64_col("name"),
+                    f64_col("path"),
+                    ColumnDef {
+                        name: "embedding".to_string(),
+                        kind: ColKind::Vector(EMBED_DIM as u32),
+                    },
+                ],
+                vec![],
+            )
+            .unwrap();
+        store
+            .create_table(
+                T_EDGES,
+                "cg_edges",
+                vec![f64_col("src"), f64_col("kind"), f64_col("dst")],
+                vec![],
+            )
+            .unwrap();
+        for (id, name) in [
+            (T_DICT_KIND, "cg_dict_kind"),
+            (T_DICT_NAME, "cg_dict_name"),
+            (T_DICT_PATH, "cg_dict_path"),
+            (T_DICT_EDGE_KIND, "cg_dict_edge_kind"),
+        ] {
+            store
+                .create_table(id, name, vec![text_col("value")], vec![])
+                .unwrap();
+        }
+        store
+            .append_multi(vec![
+                (
+                    T_NODES,
+                    vec![
+                        ColumnBatch::F64(vec![2.0]),
+                        ColumnBatch::F64(vec![0.0]),
+                        ColumnBatch::F64(vec![0.0]),
+                        ColumnBatch::Vector(vec![0.0; EMBED_DIM]),
+                    ],
+                ),
+                (
+                    T_EDGES,
+                    vec![
+                        ColumnBatch::F64(vec![]),
+                        ColumnBatch::F64(vec![]),
+                        ColumnBatch::F64(vec![]),
+                    ],
+                ),
+                (
+                    T_DICT_KIND,
+                    vec![ColumnBatch::Text(vec![
+                        "file".into(),
+                        "module".into(),
+                        "function".into(),
+                        "type".into(),
+                        "trait".into(),
+                    ])],
+                ),
+                (
+                    T_DICT_NAME,
+                    vec![ColumnBatch::Text(vec!["v1_legacy_fn".into()])],
+                ),
+                (
+                    T_DICT_PATH,
+                    vec![ColumnBatch::Text(vec!["src/v1.rs".into()])],
+                ),
+                (
+                    T_DICT_EDGE_KIND,
+                    vec![ColumnBatch::Text(vec![
+                        "calls".into(),
+                        "imports".into(),
+                        "uses".into(),
+                        "inherits".into(),
+                    ])],
+                ),
+            ])
+            .unwrap();
+
+        let loaded = load_graph(&store).unwrap().expect("v1 legacy graph loads");
+        assert_eq!(loaded.name_of(0), "v1_legacy_fn");
+        assert_eq!(loaded.path_of(0), "src/v1.rs");
+        assert_eq!(loaded.line_of(0), 0);
+        assert_eq!(loaded.cyclomatic_of(0), 0);
+        assert_eq!(loaded.cognitive_of(0), 0);
+        assert_eq!(loaded.max_loop_depth_of(0), 0);
+        assert_eq!(loaded.loc_of(0), 0);
+    }
+
+    #[test]
+    fn load_graph_rejects_missing_edges_and_corrupt_dict_or_embedding_schema() {
+        let s1 = Store::open(&tmp("schema_missing_edges")).unwrap();
+        s1.create_table(
+            T_NODES,
+            "cg_nodes",
+            vec![
+                f64_col("kind"),
+                f64_col("name"),
+                f64_col("path"),
+                ColumnDef {
+                    name: "embedding".to_string(),
+                    kind: ColKind::Vector(EMBED_DIM as u32),
+                },
+            ],
+            vec![],
+        )
+        .unwrap();
+        s1.append_multi(vec![(
+            T_NODES,
+            vec![
+                ColumnBatch::F64(vec![0.0]),
+                ColumnBatch::F64(vec![0.0]),
+                ColumnBatch::F64(vec![0.0]),
+                ColumnBatch::Vector(vec![0.0; EMBED_DIM]),
+            ],
+        )])
+        .unwrap();
+        assert!(matches!(load_graph(&s1), Err(StoreError::Schema(_))));
+
+        let s2 = Store::open(&tmp("schema_missing_dict")).unwrap();
+        s2.create_table(
+            T_NODES,
+            "cg_nodes",
+            vec![
+                f64_col("kind"),
+                f64_col("name"),
+                f64_col("path"),
+                ColumnDef {
+                    name: "embedding".to_string(),
+                    kind: ColKind::Vector(EMBED_DIM as u32),
+                },
+            ],
+            vec![],
+        )
+        .unwrap();
+        s2.create_table(
+            T_EDGES,
+            "cg_edges",
+            vec![f64_col("src"), f64_col("kind"), f64_col("dst")],
+            vec![],
+        )
+        .unwrap();
+        s2.append_multi(vec![(
+            T_NODES,
+            vec![
+                ColumnBatch::F64(vec![0.0]),
+                ColumnBatch::F64(vec![0.0]),
+                ColumnBatch::F64(vec![0.0]),
+                ColumnBatch::Vector(vec![0.0; EMBED_DIM]),
+            ],
+        )])
+        .unwrap();
+        assert!(matches!(load_graph(&s2), Err(StoreError::Schema(_))));
+
+        let s3 = Store::open(&tmp("schema_bad_dict_type")).unwrap();
+        s3.create_table(
+            T_NODES,
+            "cg_nodes",
+            vec![
+                f64_col("kind"),
+                f64_col("name"),
+                f64_col("path"),
+                ColumnDef {
+                    name: "embedding".to_string(),
+                    kind: ColKind::Vector(EMBED_DIM as u32),
+                },
+            ],
+            vec![],
+        )
+        .unwrap();
+        s3.create_table(
+            T_EDGES,
+            "cg_edges",
+            vec![f64_col("src"), f64_col("kind"), f64_col("dst")],
+            vec![],
+        )
+        .unwrap();
+        s3.create_table(T_DICT_KIND, "cg_dict_kind", vec![f64_col("value")], vec![])
+            .unwrap();
+        s3.append_multi(vec![(
+            T_NODES,
+            vec![
+                ColumnBatch::F64(vec![0.0]),
+                ColumnBatch::F64(vec![0.0]),
+                ColumnBatch::F64(vec![0.0]),
+                ColumnBatch::Vector(vec![0.0; EMBED_DIM]),
+            ],
+        )])
+        .unwrap();
+        assert!(matches!(load_graph(&s3), Err(StoreError::Schema(_))));
+
+        let s4 = Store::open(&tmp("schema_bad_embed_type")).unwrap();
+        s4.create_table(
+            T_NODES,
+            "cg_nodes",
+            vec![
+                f64_col("kind"),
+                f64_col("name"),
+                f64_col("path"),
+                f64_col("embedding"),
+            ],
+            vec![],
+        )
+        .unwrap();
+        s4.create_table(
+            T_EDGES,
+            "cg_edges",
+            vec![f64_col("src"), f64_col("kind"), f64_col("dst")],
+            vec![],
+        )
+        .unwrap();
+        for (id, name) in [
+            (T_DICT_KIND, "cg_dict_kind"),
+            (T_DICT_NAME, "cg_dict_name"),
+            (T_DICT_PATH, "cg_dict_path"),
+            (T_DICT_EDGE_KIND, "cg_dict_edge_kind"),
+        ] {
+            s4.create_table(id, name, vec![text_col("value")], vec![])
+                .unwrap();
+        }
+        s4.append_multi(vec![(
+            T_NODES,
+            vec![
+                ColumnBatch::F64(vec![0.0]),
+                ColumnBatch::F64(vec![0.0]),
+                ColumnBatch::F64(vec![0.0]),
+                ColumnBatch::F64(vec![0.0]),
+            ],
+        )])
+        .unwrap();
+        assert!(matches!(load_graph(&s4), Err(StoreError::Schema(_))));
+    }
+
+    #[test]
+    fn roundtrip_preserves_unicode_expand_nearest_and_degrees() {
+        let g = crate::ingest_rust_files(&[
+            (
+                "src/mô_đun/auth.rs".into(),
+                "pub fn verify_token(x: u32) -> u32 {\n    if x > 0 { x } else { 0 }\n}\n".into(),
+            ),
+            (
+                "src/mô_đun/api.rs".into(),
+                "use crate::verify_token;\npub fn endpoint(x: u32) -> u32 {\n    for _ in 0..2 { let _ = verify_token(x); }\n    verify_token(x)\n}\n".into(),
+            ),
+        ]);
+        let dir = tmp("unicode_roundtrip");
+        let store = Store::open(&dir).unwrap();
+        save_graph(&store, &g).unwrap();
+        let reloaded = load_graph(&store).unwrap().expect("reloaded graph");
+        assert_eq!(reloaded, g);
+
+        for id in 0..g.node_count() as u32 {
+            assert_eq!(reloaded.fan_in(id), g.fan_in(id));
+            assert_eq!(reloaded.fan_out(id), g.fan_out(id));
+            assert_eq!(reloaded.complexity_of(id), g.complexity_of(id));
+            assert_eq!(reloaded.path_of(id), g.path_of(id));
+            assert_eq!(reloaded.name_of(id), g.name_of(id));
+        }
+
+        let q = crate::CodeGraph::embed_text("verify token endpoint");
+        assert_eq!(
+            reloaded.nearest(&q, 5, None).unwrap(),
+            g.nearest(&q, 5, None).unwrap()
+        );
+        let seeds: Vec<u32> = (0..g.node_count() as u32)
+            .filter(|&id| g.name_of(id) == "endpoint")
+            .collect();
+        assert!(!seeds.is_empty());
+        assert_eq!(reloaded.expand(&seeds, 2, None), g.expand(&seeds, 2, None));
+        assert!(reloaded
+            .path_dict
+            .values()
+            .iter()
+            .any(|p| p.contains("mô_đun")));
+    }
 }
