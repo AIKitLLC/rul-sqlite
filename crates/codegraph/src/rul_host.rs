@@ -179,17 +179,25 @@ struct Columns {
 }
 
 fn columns_of(g: &CodeGraph) -> Columns {
-    let names: BTreeSet<String> = (0..g.node_count() as u32)
-        .map(|n| module_of_path(g.path_of(n)))
-        .collect();
+    let path_count = g.path_dict.len();
+    let mut path_mod_names: Vec<String> = Vec::with_capacity(path_count);
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for pid in 0..path_count as u32 {
+        let m = module_of_path(g.path_dict.value(pid).unwrap_or(""));
+        names.insert(m.clone());
+        path_mod_names.push(m);
+    }
     let module_names: Vec<String> = names.into_iter().collect();
     let mid: HashMap<&str, usize> = module_names
         .iter()
         .enumerate()
         .map(|(i, n)| (n.as_str(), i))
         .collect();
-    let node_module: Vec<f64> = (0..g.node_count() as u32)
-        .map(|n| mid[module_of_path(g.path_of(n)).as_str()] as f64)
+    let path_to_mod: Vec<usize> = path_mod_names.iter().map(|m| mid[m.as_str()]).collect();
+    let node_module: Vec<f64> = g
+        .nodes
+        .iter()
+        .map(|node| path_to_mod[node.path as usize] as f64)
         .collect();
     let mut c = Columns {
         module_names,

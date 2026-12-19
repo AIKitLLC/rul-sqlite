@@ -1360,6 +1360,15 @@ pub(crate) fn ingest_rust_files_with_deps(
                             node.complexity = tracker.finish();
                         }
                     }
+                    if let Some(body_start) = trimmed.find('{') {
+                        let body = &trimmed[body_start + 1..];
+                        for call in extract_rust_calls(body) {
+                            pending_calls.push((key.clone(), call));
+                        }
+                        if let Some(node) = raw.get_mut(&key) {
+                            node.tokens.extend(tokenize(body));
+                        }
+                    }
                     pending_fn = None;
                 } else if key.1 == NodeKind::Function && !trimmed.contains(';') {
                     // Multi-line signature: body brace arrives on a later
@@ -1385,6 +1394,15 @@ pub(crate) fn ingest_rust_files_with_deps(
                         if let Some(node) = raw.get_mut(&key) {
                             if node.complexity.loc == 0 {
                                 node.complexity = tracker.finish();
+                            }
+                        }
+                        if let Some(body_start) = trimmed.find('{') {
+                            let body = &trimmed[body_start + 1..];
+                            for call in extract_rust_calls(body) {
+                                pending_calls.push((key.clone(), call));
+                            }
+                            if let Some(node) = raw.get_mut(&key) {
+                                node.tokens.extend(tokenize(body));
                             }
                         }
                     } else if trimmed.ends_with(';') || trimmed.starts_with('}') {
