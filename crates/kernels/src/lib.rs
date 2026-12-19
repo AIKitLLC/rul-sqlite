@@ -39,6 +39,22 @@ pub fn group_by_parallel(cat_u8: &[u8], amount: &[f64], threads: usize) -> ([i64
     groups::reduce(cat_u8, amount, threads.max(1))
 }
 
+/// Single scan of 16 groups directly over `i32` category keys in `0..16`,
+/// matching [`group_by_single_pass`] bit-for-bit without allocating a `Vec<u8>`.
+pub fn group_by_i32_single_pass(cat_i32: &[i32], amount: &[f64]) -> ([i64; 16], [f64; 16]) {
+    groups::reduce_i32(cat_i32, amount, 1)
+}
+
+/// Parallel 16-group reduction directly over `i32` category keys in `0..16`,
+/// matching [`group_by_parallel`] bit-for-bit.
+pub fn group_by_i32_parallel(
+    cat_i32: &[i32],
+    amount: &[f64],
+    threads: usize,
+) -> ([i64; 16], [f64; 16]) {
+    groups::reduce_i32(cat_i32, amount, threads.max(1))
+}
+
 // ---------------------------------------------------------------------------
 // Phase 1 kernels (glue — rul's columnar DAG has no distinct, no
 // multi-column group-by, and returns one scalar per program).
