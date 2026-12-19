@@ -12,6 +12,8 @@ use crate::McpServer;
 
 /// Cap on returned direct lines (the counts stay exact).
 pub const MAX_DEP_LINES: usize = 500;
+/// Cap on returned dependents, nearest first (the count stays exact).
+pub const MAX_DEP_DEPENDENTS: usize = 500;
 
 impl McpServer {
     pub fn graph_dep_impact(&self, handle: &str, name: &str, hops: usize) -> Result<Value, String> {
@@ -20,6 +22,10 @@ impl McpServer {
         }
         self.with_graph(handle, |e| {
             let r = dep_impact(&e.graph, Path::new(&e.root), name, hops as u32);
+            // Nearest dependents first, then path: deterministic, and a
+            // truncated list keeps the most relevant files.
+            let mut deps: Vec<_> = r.dependents.iter().collect();
+            deps.sort_by(|a, b| (a.hops, &a.path).cmp(&(b.hops, &b.path)));
             let s = |v: &str| Value::Str(v.to_string());
             let n = |v: usize| json::num(v as f64);
             Ok(json::obj(vec![
@@ -54,11 +60,16 @@ impl McpServer {
                     "direct_files",
                     Value::Arr(r.direct_files.iter().map(|f| s(f)).collect()),
                 ),
+                ("dependent_count", n(deps.len())),
+                (
+                    "dependents_truncated",
+                    Value::Bool(deps.len() > MAX_DEP_DEPENDENTS),
+                ),
                 (
                     "dependents",
                     Value::Arr(
-                        r.dependents
-                            .iter()
+                        deps.iter()
+                            .take(MAX_DEP_DEPENDENTS)
                             .map(|d| {
                                 json::obj(vec![
                                     ("path", s(&d.path)),

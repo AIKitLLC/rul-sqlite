@@ -68,8 +68,11 @@ measurement**; a prototype is the next step.
 ## Context: why a columnar engine cares
 
 rul-sqlite uses SQLite as its correctness oracle and comparison target.
-Its Q5 (same query shape) runs a single-pass grouped scan over columns
-in 0.66 ms (same A/B run). Compared with SQLite's **best** plan here
-((d), covering index, 35.1 ms) that is ~53x, not the ~330x the sorter
-path suggests — the honest comparison is against the best plan, and
+Its Q5 (same query shape, 1M rows, 16 groups) runs a single-pass grouped
+scan over columns in 0.66 ms in the bench harness. Set against SQLite's
+**best** plan here ((d), covering index, 35.1 ms) that is roughly 50x,
+not the ~330x the sorter path suggests. **Indicative only:** the two
+numbers come from different generator runs (harness: REAL amounts;
+this example: INTEGER amounts) and the harness has no covering-index
+SQLite row yet. The honest comparison is against the best plan, and
 closing the sorter gap upstream helps every SQLite user.
