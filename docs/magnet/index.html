@@ -230,7 +230,7 @@
 <script src="./blake3.umd.min.js"></script>
 <script type="module">
 import init, { Engine } from "../wasm/rul_sqlite_wasm.js";
-import { resolveDeepLink, magnetXt } from "./deeplink.mjs";
+import { resolveDeepLink, magnetXt, parseMagnet } from "./deeplink.mjs";
 
 const $ = id => document.getElementById(id);
 const blake3hex = async (u8) => await window.hashwasm.blake3(u8, 256);
@@ -283,26 +283,6 @@ const REFERENCE = {
 };
 
 function status(msg) { $("status").textContent = msg; }
-function pctDecode(s) {
-  const out = [];
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] === "%" && i + 2 < s.length) { out.push(parseInt(s.slice(i + 1, i + 3), 16)); i += 2; }
-    else out.push(s.charCodeAt(i));
-  }
-  return new TextDecoder().decode(new Uint8Array(out));
-}
-function parseMagnet(link) {
-  const q = link.trim().replace(/^magnet:\?/, "");
-  const p = {};
-  for (const pair of q.split("&")) {
-    const i = pair.indexOf("=");
-    if (i < 0) continue;
-    p[pair.slice(0, i)] = pctDecode(pair.slice(i + 1));
-  }
-  if (!p.xt || !p.xt.startsWith("urn:blake3:")) throw new Error("link has no xt=urn:blake3: parameter");
-  return { hash: p.xt.slice("urn:blake3:".length), dn: p.dn || "", epoch: p.epoch || "?",
-           rows: p.rows || "?", bytes: p.bytes || "?", ticket: p.ticket || null };
-}
 
 // ---------------- check table -------------------------------------------------
 function resetChecks() { $("checks").innerHTML = ""; }
@@ -595,7 +575,8 @@ async function loadSnapshot() {
     status(`done in ${elapsed.toLocaleString()} ms${fromCache ? " (from local cache)" : ` (seed source: ${servedBy})`}. epoch and rows are in the manifest; queries ran in the WASM engine on this machine.`);
   } catch (e) {
     status("ERROR: " + e.message);
-    $("verdict").innerHTML = '<span class="fail">LOAD FAILED</span> — ' + e.message;
+    $("verdict").innerHTML = '<span class="fail">LOAD FAILED</span> — ';
+    $("verdict").append(e.message); // text, never HTML: may quote the link or a peer's reply
   } finally {
     btn.disabled = false;
   }

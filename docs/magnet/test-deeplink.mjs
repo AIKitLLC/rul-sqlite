@@ -2,7 +2,7 @@
 // page uses on load. Run: node docs/magnet/test-deeplink.mjs
 // Exits non-zero on the first failed case.
 
-import { resolveDeepLink, isValidMagnetLink } from "./deeplink.mjs";
+import { resolveDeepLink, isValidMagnetLink, parseMagnet } from "./deeplink.mjs";
 
 const EVENTS_LINK =
   "magnet:?xt=urn:blake3:57c3ad1d80a7cd59603164605fd5cebb7dab837034bd2738f8d229b4a61e9d42&dn=rulite-events-e2&epoch=2&rows=100000&bytes=2400293&ticket=blobaa55gvbe7w7ekia3m2wadp5xokqc3vvwliszylzveryja3nmfljwwaiwnb2hi4b2f4xtcmrxfyyc4mboge5dgmzugaxqcaggcmaafvwramafpq5ndwakptkzmaywiyc72xhlw7nlqnydjpjhhd4neknuuypj2qq";
@@ -93,6 +93,26 @@ eq("empty query",
 check("isValidMagnetLink accepts flywire link", isValidMagnetLink(FLYWIRE_LINK));
 check("isValidMagnetLink rejects missing xt", !isValidMagnetLink("magnet:?dn=x"));
 check("isValidMagnetLink rejects non-magnet", !isValidMagnetLink("https://example.com"));
+
+// 9. the page opens the link with parseMagnet, so it must agree with the
+// validator on every link.
+{
+  const bad = "urn:blake3:not-a-hash";
+  const xt = FLYWIRE_LINK.match(/xt=([^&]+)/)[1];
+  const hash = xt.slice("urn:blake3:".length);
+  for (const key of ["xt", "%78t"]) {
+    const link = `magnet:?xt=${xt}&${key}=${enc(bad)}`;
+    eq(`first xt wins (second as ${key})`, parseMagnet(link).hash, hash);
+  }
+  for (const link of [`magnet:?xt=${enc(bad)}`, `magnet:?xt=${enc(bad)}&xt=${xt}`, "magnet:?dn=x", "", null]) {
+    let threw = false;
+    try { parseMagnet(link); } catch { threw = true; }
+    check(`parseMagnet and validator both reject ${link}`, threw && !isValidMagnetLink(link));
+  }
+  const p = parseMagnet(EVENTS_LINK);
+  eq("parseMagnet fields", [p.dn, p.epoch, p.rows, p.bytes, p.ticket.slice(0, 5)],
+    ["rulite-events-e2", "2", "100000", "2400293", "blob"+"a"]);
+}
 
 if (failures) {
   console.log(`\n${failures} check(s) FAILED`);

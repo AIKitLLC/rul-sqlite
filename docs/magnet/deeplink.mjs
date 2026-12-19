@@ -40,20 +40,24 @@ function parseQuery(search) {
   return out;
 }
 
-// Same acceptance rule as the page's parseMagnet(): a magnet link must
-// carry xt=urn:blake3:<64 hex>. Anything else is malformed for our purposes.
-export function isValidMagnetLink(link) {
-  if (typeof link !== "string") return false;
-  const s = link.trim();
-  if (!s.startsWith("magnet:?")) return false;
-  const p = parseQuery(s.slice("magnet:?".length));
-  const xt = p.xt || "";
-  return /^urn:blake3:[0-9a-f]{64}$/.test(xt);
+// The one magnet-link parser: the page opens exactly what this accepts, so
+// what was validated and what is used cannot differ. The first xt wins and
+// must be urn:blake3:<64 hex>; anything else throws.
+export function parseMagnet(link) {
+  const s = String(link).trim();
+  const p = s.startsWith("magnet:?") ? parseQuery(s.slice("magnet:?".length)) : {};
+  const m = /^urn:blake3:([0-9a-f]{64})$/.exec(p.xt || "");
+  if (!m) throw new Error("not a magnet link with xt=urn:blake3:<64 hex>");
+  return { hash: m[1], dn: p.dn || "", epoch: p.epoch || "?",
+           rows: p.rows || "?", bytes: p.bytes || "?", ticket: p.ticket || null };
 }
 
 export function magnetXt(link) {
-  if (!isValidMagnetLink(link)) return null;
-  return parseQuery(link.trim().slice("magnet:?".length)).xt.slice("urn:blake3:".length);
+  try { return parseMagnet(link).hash; } catch { return null; }
+}
+
+export function isValidMagnetLink(link) {
+  return magnetXt(link) !== null;
 }
 
 // Resolve a player URL query string into what the page should do on load.
