@@ -66,6 +66,7 @@ pub mod complexity;
 pub mod conformance;
 pub mod context;
 pub mod delta;
+pub mod dep_impact;
 pub mod ingest_auto;
 pub mod ingest_c_cpp;
 pub mod ingest_go;

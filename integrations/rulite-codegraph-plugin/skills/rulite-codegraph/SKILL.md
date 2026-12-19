@@ -10,7 +10,7 @@ This skill drives the persistent `rulite-codegraph-mcp` sidecar server (backed b
 ## Optimal Coding & Architecture Workflow
 
 1. **Discover available operations (if needed):**
-   - Call `rulite.search` with `{"query": ""}` to list all 14 operations across `core`, `sql`, `vector`, `graph`, and `doc` channels.
+   - Call `rulite.search` with `{"query": ""}` to list every operation across the `core`, `sql`, `vector`, `graph`, and `doc` channels.
 2. **Ingest once, query many times (`graph` channel):**
    - Call `rulite.execute` with `op: "graph_ingest"` and `arguments: {"path": "<abs-path-to-src>", "lang": "rust" | "ts" | "jvm" | "c" | "cpp" | "php" | "scip"}`.
    - `ts` uses pure-Rust WASM-safe `oxc_parser` AST; `scip` ingests compiler-exact `.scip` indexes; all frontends emit 1-based declaration `line` numbers in `node_json`.
@@ -20,6 +20,7 @@ This skill drives the persistent `rulite-codegraph-mcp` sidecar server (backed b
 4. **Impact / Blast Radius Before Editing:**
    - `op: "graph_blast_radius"`, `arguments: {"handle": "g1", "query_text": "<symbol or concept>", "k": 5, "hops": 2}` — returns semantic `seeds` and BFS-reached `nodes`.
    - Resolve node IDs via `op: "graph_lookup"`, `arguments: {"handle": "g1", "id": <number>}` (read `nodes[0]`).
+   - **Dependency bump / removal / replacement:** `op: "graph_dep_impact"`, `arguments: {"handle": "g1", "name": "<package>", "hops": 2}` — exact `direct` lines (`path`, `line`, `text`) plus `dependents` (upstream files reaching them, with `hops`) and a per-`modules` rollup. Use this, not `graph_blast_radius`, for external packages: they are not graph nodes, so semantic seeds miss them.
 5. **Base..Head Architecture Delta:**
    - Ingest both `base` and `head` directories (`handle` `"g1"`, `"g2"`), then call `op: "arcade_delta"`, `arguments: {"base": "g1", "head": "g2"}` to inspect added/removed SCC cycles, fan movers, and coupling shifts.
 6. **Hybrid Rules / Docs Search (`doc` channel):**

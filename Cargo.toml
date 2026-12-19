@@ -16,7 +16,7 @@ rust-version = "1.97.0"
 
 [workspace.dependencies]
 rul = { git = "https://github.com/AIKitLLC/rul", rev = "39bc11d810b2571eebbb9ecf8a80c6cbd6900691" }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [profile.release]
 opt-level = 3

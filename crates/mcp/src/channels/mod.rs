@@ -39,6 +39,7 @@
 // clearly bounded): one submodule per channel; channels never
 // import each other; everything shared lives here or in the
 // core crates.
+pub mod dep;
 pub mod docs;
 pub mod graph;
 pub mod sql;
