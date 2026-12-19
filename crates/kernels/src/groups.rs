@@ -10,17 +10,114 @@ fn join(mut a: Groups, b: Groups) -> Groups {
 }
 
 // Keep the hot loop independent of the scoped-thread machinery.
+// Unroll 4-way with four independent integer count tables to break store-to-load
+// forwarding stalls on skewed/repeated keys, while updating `sums` in strict
+// row order so non-integer floating-point results remain bit-identical (#271).
 #[inline(never)]
 fn scan<K: Copy + Into<u32>>(keys: &[K], values: &[f64]) -> Groups {
-    let mut counts = [0i64; 16];
+    let mut c0 = [0i64; 16];
+    let mut c1 = [0i64; 16];
+    let mut c2 = [0i64; 16];
+    let mut c3 = [0i64; 16];
     let mut sums = [0.; 16];
-    let keys = &keys[..values.len()];
-    for (&key, &value) in keys.iter().zip(values) {
-        let k = key.into() as usize;
-        counts[k] += 1;
-        sums[k] += value;
+    let n = values.len();
+    let keys = &keys[..n];
+    let chunks = n / 4;
+    for i in 0..chunks {
+        let base = i * 4;
+        let k0 = keys[base].into() as usize;
+        let k1 = keys[base + 1].into() as usize;
+        let k2 = keys[base + 2].into() as usize;
+        let k3 = keys[base + 3].into() as usize;
+        let v0 = values[base];
+        let v1 = values[base + 1];
+        let v2 = values[base + 2];
+        let v3 = values[base + 3];
+        c0[k0] += 1;
+        c1[k1] += 1;
+        c2[k2] += 1;
+        c3[k3] += 1;
+        sums[k0] += v0;
+        sums[k1] += v1;
+        sums[k2] += v2;
+        sums[k3] += v3;
+    }
+    for i in (chunks * 4)..n {
+        let k = keys[i].into() as usize;
+        c0[k] += 1;
+        sums[k] += values[i];
+    }
+    let mut counts = [0i64; 16];
+    for g in 0..16 {
+        counts[g] = c0[g] + c1[g] + c2[g] + c3[g];
     }
     (counts, sums)
+}
+
+#[inline(never)]
+fn scan_i32(keys: &[i32], values: &[f64]) -> Groups {
+    let mut c0 = [0i64; 16];
+    let mut c1 = [0i64; 16];
+    let mut c2 = [0i64; 16];
+    let mut c3 = [0i64; 16];
+    let mut sums = [0.; 16];
+    let n = values.len();
+    let keys = &keys[..n];
+    let check = |k: i32| -> usize {
+        assert!((0..16).contains(&k), "category key {k} out of range 0..16");
+        k as usize
+    };
+    let chunks = n / 4;
+    for i in 0..chunks {
+        let base = i * 4;
+        let k0 = check(keys[base]);
+        let k1 = check(keys[base + 1]);
+        let k2 = check(keys[base + 2]);
+        let k3 = check(keys[base + 3]);
+        let v0 = values[base];
+        let v1 = values[base + 1];
+        let v2 = values[base + 2];
+        let v3 = values[base + 3];
+        c0[k0] += 1;
+        c1[k1] += 1;
+        c2[k2] += 1;
+        c3[k3] += 1;
+        sums[k0] += v0;
+        sums[k1] += v1;
+        sums[k2] += v2;
+        sums[k3] += v3;
+    }
+    for i in (chunks * 4)..n {
+        let k = check(keys[i]);
+        c0[k] += 1;
+        sums[k] += values[i];
+    }
+    let mut counts = [0i64; 16];
+    for g in 0..16 {
+        counts[g] = c0[g] + c1[g] + c2[g] + c3[g];
+    }
+    (counts, sums)
+}
+
+#[allow(dead_code)]
+pub fn reduce_i32(keys: &[i32], values: &[f64], workers: usize) -> Groups {
+    const BLOCK: usize = 65536;
+    let n = values.len();
+    if n <= BLOCK {
+        return scan_i32(keys, values);
+    }
+    let (kl, kr) = keys.split_at(n / 2);
+    let (vl, vr) = values.split_at(n / 2);
+    #[cfg(not(target_arch = "wasm32"))]
+    if workers > 1 {
+        return std::thread::scope(|scope| {
+            let left = scope.spawn(|| reduce_i32(kl, vl, workers / 2));
+            let right = reduce_i32(kr, vr, workers - workers / 2);
+            join(left.join().unwrap(), right)
+        });
+    }
+    let _ = workers;
+    join(reduce_i32(kl, vl, 1), reduce_i32(kr, vr, 1))
 }
 
 /// Canonical balanced-tree reduction for an arbitrary number of groups.
