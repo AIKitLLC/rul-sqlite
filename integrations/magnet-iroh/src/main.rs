@@ -25,7 +25,7 @@
 //!    printed results are bit-exact equal.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -108,6 +108,17 @@ pub fn validate_webseed_url(url: &str) -> Result<()> {
         bail!("webseed url missing host: {url}");
     }
     Ok(())
+}
+
+/// Snapshot files live flat in the store directory, and their names come from
+/// the peer that built the manifest. Hashes prove the manifest is the one the
+/// link names, not that it is benign, so accept a bare file name only.
+fn validate_file_name(name: &str) -> Result<()> {
+    let mut parts = Path::new(name).components();
+    match (parts.next(), parts.next()) {
+        (Some(Component::Normal(only)), None) if only == name => Ok(()),
+        _ => bail!("manifest file name is not a bare file name: {name:?}"),
+    }
 }
 
 fn blake3_hex(bytes: &[u8]) -> String {
@@ -592,13 +603,16 @@ async fn cmd_fetch(args: &[String]) -> Result<()> {
     let m: MagnetManifest = serde_json::from_slice(&mbytes)?;
     println!("FETCH manifest ok: epoch={} rows={} files={} bytes={}",
         m.snapshot_epoch, m.rows, m.files.len(), mbytes.len());
+    for f in &m.files {
+        validate_file_name(&f.name)?;
+    }
 
     // 2) tiles
     let mut tile_count = 0usize;
     let mut tile_bytes: u64 = 0;
     std::fs::create_dir_all(&out)?;
     for f in &m.files {
-        let mut data = Vec::with_capacity(f.size as usize);
+        let mut data = Vec::new(); // f.size is the peer's claim; checked below
         for t in &f.tiles {
             let hash: Hash = t.hash.parse().context("parse tile hash")?;
             get(hash).await.with_context(|| format!("download tile {}", t.hash))?;
@@ -730,5 +744,15 @@ mod tests {
         assert!(validate_webseed_url("https://").is_err());
         assert!(parse_magnet("magnet:?xt=urn:blake3:abcd&ws=file%3A%2F%2F%2Fetc%2Fpasswd").is_err());
         assert!(parse_magnet("magnet:?xt=urn:blake3:abcd&dn=no-transport").is_err());
+    }
+
+    #[test]
+    fn manifest_file_names_cannot_leave_the_output_directory() {
+        for ok in ["MANIFEST", "t1_c0_e2.col", "..hidden", "a b"] {
+            assert!(validate_file_name(ok).is_ok(), "{ok:?}");
+        }
+        for bad in ["", ".", "..", "../x", "/etc/x", "a/b", "a/../../x", "./x", "x/", "x/."] {
+            assert!(validate_file_name(bad).is_err(), "{bad:?}");
+        }
     }
 }
