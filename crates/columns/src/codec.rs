@@ -490,6 +490,159 @@ pub fn decode_tile(codec: CodecId, data: &[u8], len: usize, out: &mut Vec<f64>) 
     try_decode_tile(codec, data, len, out).expect("invalid internal tile");
 }
 
+/// Decode a delta-encoded tile and prefix-sum its values into `u32` posting
+/// row ids starting from `*acc`, avoiding any intermediate `Vec<f64>` allocation.
+/// Updates `*acc` to the last emitted row id. Falls back to `decode_tile` for
+/// non-Delta codecs.
+pub fn decode_delta_prefix_u32(
+    codec: CodecId,
+    data: &[u8],
+    len: usize,
+    acc: &mut i64,
+    out: &mut Vec<u32>,
+) {
+    if len == 0 {
+        return;
+    }
+    if codec == CodecId::Delta || codec == CodecId::DoubleDelta {
+        let mut ibuf = Vec::with_capacity(len);
+        decode_delta_i64s(data, len, codec == CodecId::DoubleDelta, &mut ibuf);
+        let mut cur = *acc;
+        for d in ibuf {
+            cur += d;
+            out.push(cur as u32);
+        }
+        *acc = cur;
+    } else {
+        let mut fbuf = Vec::with_capacity(len);
+        decode_tile(codec, data, len, &mut fbuf);
+        let mut cur = *acc;
+        for d in fbuf {
+            cur += d as i64;
+            out.push(cur as u32);
+        }
+        *acc = cur;
+    }
+}
+
+/// Same as [`decode_delta_prefix_u32`] using caller-owned scratch buffers so
+/// repeated per-tile seeks in FTS intersection perform zero heap allocations.
+/// Fuses plain `Delta` lane extraction directly into the `u32` prefix sum.
+pub fn decode_delta_prefix_u32_scratch(
+    codec: CodecId,
+    data: &[u8],
+    len: usize,
+    mut acc: i64,
+    ibuf: &mut Vec<i64>,
+    fbuf: &mut Vec<f64>,
+    out: &mut Vec<u32>,
+) -> i64 {
+    out.clear();
+    if len == 0 {
+        return acc;
+    }
+    if codec == CodecId::Delta {
+        out.reserve(len);
+        let first = i64::from_le_bytes(data[0..8].try_into().unwrap());
+        acc = acc.wrapping_add(first);
+        out.push(acc as u32);
+        if len == 1 {
+            return acc;
+        }
+        let min = i64::from_le_bytes(data[8..16].try_into().unwrap());
+        let lane = data[16];
+        let body = &data[17..];
+        let count = len - 1;
+        let mut prev = first;
+        if lane == 1 {
+            let mut i = 0;
+            for w in body.as_chunks::<8>().0 {
+                let word = u64::from_le_bytes(*w);
+                for j in 0..8 {
+                    if i + j >= count {
+                        break;
+                    }
+                    prev = prev.wrapping_add(min.wrapping_add(((word >> (8 * j)) & 0xFF) as i64));
+                    acc = acc.wrapping_add(prev);
+                    out.push(acc as u32);
+                }
+                i += 8;
+            }
+            for &b in &body[(count / 8) * 8..count] {
+                prev = prev.wrapping_add(min.wrapping_add(b as i64));
+                acc = acc.wrapping_add(prev);
+                out.push(acc as u32);
+            }
+        } else if lane == 2 {
+            let mut i = 0;
+            for w in body.as_chunks::<8>().0 {
+                let word = u64::from_le_bytes(*w);
+                for j in 0..4 {
+                    if i + j >= count {
+                        break;
+                    }
+                    prev =
+                        prev.wrapping_add(min.wrapping_add(((word >> (16 * j)) & 0xFFFF) as i64));
+                    acc = acc.wrapping_add(prev);
+                    out.push(acc as u32);
+                }
+                i += 4;
+            }
+            for c in body[(count / 4) * 8..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .take(count % 4)
+            {
+                prev = prev.wrapping_add(min.wrapping_add(u16::from_le_bytes(*c) as i64));
+                acc = acc.wrapping_add(prev);
+                out.push(acc as u32);
+            }
+        } else {
+            match lane {
+                0 => {
+                    for _ in 0..count {
+                        prev = prev.wrapping_add(min);
+                        acc = acc.wrapping_add(prev);
+                        out.push(acc as u32);
+                    }
+                }
+                4 => {
+                    for c in body.as_chunks::<4>().0.iter().take(count) {
+                        let u = u32::from_le_bytes(*c) as u64;
+                        prev = prev.wrapping_add(min.wrapping_add(u as i64));
+                        acc = acc.wrapping_add(prev);
+                        out.push(acc as u32);
+                    }
+                }
+                _ => {
+                    for c in body.as_chunks::<8>().0.iter().take(count) {
+                        let u = u64::from_le_bytes(*c);
+                        prev = prev.wrapping_add(min.wrapping_add(u as i64));
+                        acc = acc.wrapping_add(prev);
+                        out.push(acc as u32);
+                    }
+                }
+            }
+        }
+        return acc;
+    }
+    if codec == CodecId::DoubleDelta {
+        decode_delta_i64s(data, len, true, ibuf);
+        for &d in ibuf.iter() {
+            acc += d;
+            out.push(acc as u32);
+        }
+    } else {
+        decode_tile(codec, data, len, fbuf);
+        for &d in fbuf.iter() {
+            acc += d as i64;
+            out.push(acc as u32);
+        }
+    }
+    acc
+}
+
 /// Decode a serialized tile, checking framing before reading fixed-width lanes.
 /// Discard the scratch buffer on failure. The caller bounds the row count.
 pub fn try_decode_tile(codec: CodecId, data: &[u8], len: usize, out: &mut Vec<f64>) -> Option<()> {

@@ -61,7 +61,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use rulite_columns::codec::CompressedColumn;
+use rulite_columns::codec::{decode_delta_prefix_u32_scratch, CompressedColumn, TILE};
 use rulite_columns::TextColumn;
 
 /// Tokenise `text` per the rules in this module's docs.
@@ -111,22 +111,218 @@ pub struct TextMatch {
 struct Posting {
     /// F1-compressed delta series of the sorted posting list.
     deltas: CompressedColumn,
+    /// Last row id stored in each tile (`tile_ends.len() == deltas.tiles.len()`).
+    /// Enables O(log tiles) skipping and independent per-tile decoding because
+    /// tile `t`'s starting accumulator is `if t == 0 { 0 } else { tile_ends[t - 1] }`.
+    tile_ends: Box<[u32]>,
     /// Posting-list length (row count), so lookups can pre-size.
     len: usize,
 }
 
 impl Posting {
+    fn from_sorted_rows(rows: &[u32]) -> Self {
+        let mut series = Vec::with_capacity(rows.len());
+        let mut prev: i64 = 0;
+        for (i, &r) in rows.iter().enumerate() {
+            if i == 0 {
+                series.push(r as f64);
+            } else {
+                series.push((r as i64 - prev) as f64);
+            }
+            prev = r as i64;
+        }
+        let tile_ends: Box<[u32]> = rows
+            .chunks(TILE)
+            .map(|c| *c.last().expect("non-empty chunk"))
+            .collect();
+        Posting {
+            deltas: CompressedColumn::compress(&series),
+            tile_ends,
+            len: rows.len(),
+        }
+    }
+
     fn decode(&self) -> Vec<u32> {
-        let series = self.deltas.decode_all();
         let mut out = Vec::with_capacity(self.len);
+        let mut ibuf = Vec::with_capacity(TILE);
+        let mut fbuf = Vec::new();
+        let mut tile_buf = Vec::with_capacity(TILE);
         let mut acc: i64 = 0;
-        for d in series {
-            acc += d as i64;
-            out.push(acc as u32);
+        for t in &self.deltas.tiles {
+            acc = decode_delta_prefix_u32_scratch(
+                t.codec,
+                &t.data,
+                t.len,
+                acc,
+                &mut ibuf,
+                &mut fbuf,
+                &mut tile_buf,
+            );
+            out.extend_from_slice(&tile_buf);
         }
         debug_assert_eq!(out.len(), self.len);
         out
     }
+
+    /// Filter strictly-ascending `cand` in place to rows also present in `self`,
+    /// decoding only the tiles that overlap surviving candidates.
+    fn intersect_sorted(&self, cand: &mut Vec<u32>) {
+        if cand.is_empty() || self.tile_ends.is_empty() {
+            cand.clear();
+            return;
+        }
+        let max_doc = *self.tile_ends.last().unwrap();
+        let mut tile_buf = Vec::new();
+        let mut ibuf = Vec::new();
+        let mut fbuf = Vec::new();
+
+        // When candidate density is high (e.g. two high-df terms), a sequential
+        // two-pointer merge across tiles avoids log2(TILE) binary searches per doc.
+        if cand.len().saturating_mul(8) >= self.len {
+            let mut acc = 0i64;
+            let mut read = 0usize;
+            let mut write = 0usize;
+            for (ti, t) in self.deltas.tiles.iter().enumerate() {
+                if read >= cand.len() {
+                    break;
+                }
+                let tile_end = self.tile_ends[ti];
+                if cand[read] > tile_end {
+                    acc = tile_end as i64;
+                    continue;
+                }
+                acc = decode_delta_prefix_u32_scratch(
+                    t.codec,
+                    &t.data,
+                    t.len,
+                    acc,
+                    &mut ibuf,
+                    &mut fbuf,
+                    &mut tile_buf,
+                );
+                let mut p = 0usize;
+                while read < cand.len() && p < tile_buf.len() {
+                    let c = cand[read];
+                    if c > tile_end {
+                        break;
+                    }
+                    let d = tile_buf[p];
+                    match c.cmp(&d) {
+                        std::cmp::Ordering::Less => read += 1,
+                        std::cmp::Ordering::Greater => p += 1,
+                        std::cmp::Ordering::Equal => {
+                            cand[write] = c;
+                            write += 1;
+                            read += 1;
+                            p += 1;
+                        }
+                    }
+                }
+                while read < cand.len() && cand[read] <= tile_end {
+                    read += 1;
+                }
+            }
+            cand.truncate(write);
+            return;
+        }
+
+        let mut tile_idx = 0usize;
+        let mut loaded_tile: Option<usize> = None;
+        let mut tile_cursor = 0usize;
+        let mut write = 0usize;
+        for read in 0..cand.len() {
+            let target = cand[read];
+            if target > max_doc {
+                break;
+            }
+            // Advance to the first tile whose last doc >= target using
+            // exponential search when jumping over multiple tiles.
+            if self.tile_ends[tile_idx] < target {
+                let mut step = 1usize;
+                let mut lo = tile_idx + 1;
+                while lo + step < self.tile_ends.len() && self.tile_ends[lo + step] < target {
+                    lo += step;
+                    step <<= 1;
+                }
+                let hi = (lo + step).min(self.tile_ends.len());
+                tile_idx = lo + self.tile_ends[lo..hi].partition_point(|&end| end < target);
+                if tile_idx >= self.tile_ends.len() {
+                    break;
+                }
+            }
+            if loaded_tile != Some(tile_idx) {
+                let t = &self.deltas.tiles[tile_idx];
+                let prev_acc = if tile_idx == 0 {
+                    0i64
+                } else {
+                    self.tile_ends[tile_idx - 1] as i64
+                };
+                decode_delta_prefix_u32_scratch(
+                    t.codec,
+                    &t.data,
+                    t.len,
+                    prev_acc,
+                    &mut ibuf,
+                    &mut fbuf,
+                    &mut tile_buf,
+                );
+                loaded_tile = Some(tile_idx);
+                tile_cursor = 0;
+            }
+            // Locate target inside the decoded tile slice starting at tile_cursor.
+            let slice = &tile_buf[tile_cursor..];
+            if slice.is_empty() {
+                continue;
+            }
+            let found = if slice[0] == target {
+                Ok(0)
+            } else if slice.len() > 1 && slice[1] == target {
+                Ok(1)
+            } else {
+                slice.binary_search(&target)
+            };
+            match found {
+                Ok(rel) => {
+                    cand[write] = target;
+                    write += 1;
+                    tile_cursor += rel + 1;
+                }
+                Err(rel) => {
+                    tile_cursor += rel;
+                }
+            }
+        }
+        cand.truncate(write);
+    }
+
+    fn skip_bytes(&self) -> usize {
+        self.tile_ends.len() * std::mem::size_of::<u32>()
+    }
+}
+
+fn merge_union(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
 }
 
 /// Inverted index over one TEXT column. Immutable after build.
@@ -196,25 +392,11 @@ impl FtsIndex {
         }
 
         // Rows were visited in ascending order, so every posting list
-        // is already sorted. Compress each as its delta series (F1).
+        // is already sorted. Compress each as its delta series (F1)
+        // with compact per-tile skip metadata.
         let postings: Vec<Posting> = raw_postings
             .iter()
-            .map(|rows| {
-                let mut series = Vec::with_capacity(rows.len());
-                let mut prev: i64 = 0;
-                for (i, &r) in rows.iter().enumerate() {
-                    if i == 0 {
-                        series.push(r as f64);
-                    } else {
-                        series.push((r as i64 - prev) as f64);
-                    }
-                    prev = r as i64;
-                }
-                Posting {
-                    deltas: CompressedColumn::compress(&series),
-                    len: rows.len(),
-                }
-            })
+            .map(|rows| Posting::from_sorted_rows(rows))
             .collect();
 
         FtsIndex {
@@ -255,7 +437,11 @@ impl FtsIndex {
     /// dictionary strings + hash-map allowance, and the per-document
     /// token-id sequences (4 bytes per token occurrence).
     pub fn index_bytes(&self) -> usize {
-        let postings: usize = self.postings.iter().map(|p| p.deltas.framed_bytes()).sum();
+        let postings: usize = self
+            .postings
+            .iter()
+            .map(|p| p.deltas.framed_bytes() + p.skip_bytes())
+            .sum();
         let dict: usize =
             self.vocab.iter().map(|v| v.len() + 32).sum::<usize>() + self.token_id.len() * 16;
         let docs: usize = self.doc_tokens.len() * 4 + self.doc_offsets.len() * 4;
@@ -303,15 +489,18 @@ impl FtsIndex {
         let ids: Vec<Option<u32>> = toks.iter().map(|t| self.token_id.get(t).copied()).collect();
         match m.mode {
             MatchMode::Any => {
-                let mut out: Vec<u32> = Vec::new();
                 let mut unique: Vec<_> = ids.into_iter().flatten().collect();
                 unique.sort_unstable();
                 unique.dedup();
+                let mut out: Vec<u32> = Vec::new();
                 for id in unique {
-                    out.extend_from_slice(&self.postings[id as usize].decode());
+                    let list = self.postings[id as usize].decode();
+                    if out.is_empty() {
+                        out = list;
+                    } else {
+                        out = merge_union(&out, &list);
+                    }
                 }
-                out.sort_unstable();
-                out.dedup();
                 out
             }
             MatchMode::All | MatchMode::Phrase => {
@@ -320,7 +509,8 @@ impl FtsIndex {
                     return Vec::new();
                 }
                 let ids: Vec<u32> = ids.into_iter().map(Option::unwrap).collect();
-                // Decode each list once, shortest first. Preserve ids for phrase order.
+                // Intersect shortest first, decoding only tiles that overlap
+                // surviving candidates. Preserve `ids` for phrase order.
                 let mut unique = ids.clone();
                 unique.sort_unstable();
                 unique.dedup();
@@ -330,8 +520,7 @@ impl FtsIndex {
                     if cand.is_empty() {
                         return cand;
                     }
-                    let other = self.postings[id as usize].decode();
-                    cand.retain(|r| other.binary_search(r).is_ok());
+                    self.postings[id as usize].intersect_sorted(&mut cand);
                 }
                 if m.mode == MatchMode::All {
                     return cand;
