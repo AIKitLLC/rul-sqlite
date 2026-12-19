@@ -172,6 +172,32 @@ pub(crate) fn validate(col: &VectorColumn, q: &NearestK) -> Result<(), VectorErr
     Ok(())
 }
 
+/// Exact squared-L2 distance in dimension order with monotone early-out.
+/// Because every `(a_d - b_d)²` is finite and non-negative, once `acc > cutoff`
+/// strictly, the final distance is guaranteed to exceed `cutoff`, so the row
+/// can never enter or tie in the current top-k heap.
+#[inline]
+fn distance_l2_cutoff(row: &[f32], query: &[f32], cutoff: f64) -> Option<f64> {
+    let mut acc = 0.0f64;
+    let mut i = 0usize;
+    let n = row.len();
+    while i + 64 <= n {
+        for d in i..i + 64 {
+            let diff = row[d] as f64 - query[d] as f64;
+            acc += diff * diff;
+        }
+        if acc > cutoff {
+            return None;
+        }
+        i += 64;
+    }
+    for d in i..n {
+        let diff = row[d] as f64 - query[d] as f64;
+        acc += diff * diff;
+    }
+    Some(acc)
+}
+
 /// Top-k over an explicit candidate row iterator (single pass,
 /// bounded heap). The shared core of the unfiltered, filtered and
 /// chunked paths.
@@ -188,7 +214,15 @@ pub(crate) fn topk(
     let mut heap: BinaryHeap<Cand> =
         BinaryHeap::with_capacity(k.min(rows.size_hint().1.unwrap_or(col.len())));
     for r in rows {
-        let d = distance(metric, col.row(r as usize), query);
+        let d = if metric == Metric::L2Squared && heap.len() == k {
+            let cutoff = heap.peek().expect("heap non-empty when full").dist;
+            match distance_l2_cutoff(col.row(r as usize), query, cutoff) {
+                Some(d) => d,
+                None => continue,
+            }
+        } else {
+            distance(metric, col.row(r as usize), query)
+        };
         let cand = Cand { dist: d, row: r };
         if heap.len() < k {
             heap.push(cand);
@@ -232,38 +266,92 @@ fn merge_topk(parts: Vec<Vec<Neighbor>>, k: usize) -> Vec<Neighbor> {
 /// is identical to the single-pass result (see module docs). The
 /// filtered path is single-pass (selections are usually small and
 /// always irregular).
-pub fn nearest_k(col: &VectorColumn, q: &NearestK) -> Result<Vec<Neighbor>, VectorError> {
+/// Tunable parallel exact search used by [`nearest_k`] and the chunk-size sweep
+/// benchmark (#51). Always produces results bit-identical to single-pass search.
+pub fn nearest_k_with_schedule(
+    col: &VectorColumn,
+    q: &NearestK,
+    max_threads: usize,
+    target_chunk: usize,
+) -> Result<Vec<Neighbor>, VectorError> {
     validate(col, q)?;
     if q.k == 0 || col.is_empty() {
         return Ok(Vec::new());
     }
+    let avail = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1);
+    let threads = avail.min(max_threads.max(1));
+    let chunk_cap = target_chunk.max(1);
     if let Some(f) = &q.filter {
         let mut rows: Vec<u32> = f.clone();
         rows.sort_unstable();
         rows.dedup();
-        return Ok(topk(col, &q.query, q.metric, q.k, rows.into_iter()));
+        if threads <= 1 || rows.len().saturating_mul(col.dim()) < 2_000_000 {
+            return Ok(topk(col, &q.query, q.metric, q.k, rows.into_iter()));
+        }
+        let chunk = rows.len().div_ceil(threads).min(chunk_cap).max(4_096);
+        let n_chunks = rows.len().div_ceil(chunk);
+        let workers = threads.min(n_chunks);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let parts: Vec<Vec<Neighbor>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let (c, query, metric, k, r, nx) = (col, &q.query, q.metric, q.k, &rows, &next);
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let ci = nx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if ci >= n_chunks {
+                            break;
+                        }
+                        let lo = ci * chunk;
+                        let hi = (lo + chunk).min(r.len());
+                        local.push(topk(c, query, metric, k, r[lo..hi].iter().copied()));
+                    }
+                    merge_topk(local, k)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        return Ok(merge_topk(parts, q.k));
     }
     let n = col.len();
-    let threads = std::thread::available_parallelism()
-        .map(|v| v.get())
-        .unwrap_or(1)
-        .min(4);
-    if threads <= 1 || n < 16_384 {
+    if threads <= 1 || n.saturating_mul(col.dim()) < 2_000_000 {
         return Ok(topk(col, &q.query, q.metric, q.k, 0..n as u32));
     }
-    let chunk = n.div_ceil(threads);
+    let chunk = n.div_ceil(threads).min(chunk_cap).max(4_096);
+    let n_chunks = n.div_ceil(chunk);
+    let workers = threads.min(n_chunks);
+    let next = std::sync::atomic::AtomicUsize::new(0);
     let parts: Vec<Vec<Neighbor>> = std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        let mut lo = 0usize;
-        while lo < n {
-            let hi = (lo + chunk).min(n);
-            let (c, query, metric, k) = (col, &q.query, q.metric, q.k);
-            handles.push(s.spawn(move || topk(c, query, metric, k, lo as u32..hi as u32)));
-            lo = hi;
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (c, query, metric, k, nx) = (col, &q.query, q.metric, q.k, &next);
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let ci = nx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if ci >= n_chunks {
+                        break;
+                    }
+                    let lo = ci * chunk;
+                    let hi = (lo + chunk).min(n);
+                    local.push(topk(c, query, metric, k, lo as u32..hi as u32));
+                }
+                merge_topk(local, k)
+            }));
         }
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
     Ok(merge_topk(parts, q.k))
+}
+
+pub fn nearest_k(col: &VectorColumn, q: &NearestK) -> Result<Vec<Neighbor>, VectorError> {
+    // Work-stealing 16k-row chunks across up to 6 threads avoids both static
+    // tail stragglers on heterogeneous cores (4P+4E) and scheduler thrashing
+    // (measured in the #51 sweep at 1M×128 and 200k×768).
+    nearest_k_with_schedule(col, q, 6, 16_384)
 }
 
 #[cfg(test)]
