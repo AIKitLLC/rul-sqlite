@@ -951,8 +951,8 @@ const NOT_CALLS: &[&str] = &[
     "extern",
 ];
 
-/// Extract scope-aware call sites from one sanitized Rust line.
-fn extract_rust_calls(line: &str) -> Vec<ResolvedCall> {
+/// Extract scope-aware call sites plus optional method-receiver identifier from one sanitized Rust line.
+fn extract_rust_calls(line: &str) -> Vec<(Option<String>, ResolvedCall)> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -1018,11 +1018,14 @@ fn extract_rust_calls(line: &str) -> Vec<ResolvedCall> {
                 if !is_self && RUST_STDLIB_METHODS.contains(&word) {
                     continue;
                 }
-                out.push(ResolvedCall {
-                    name: word.to_string(),
-                    qualifier: None,
-                    same_file_only: is_self && RUST_STDLIB_METHODS.contains(&word),
-                });
+                out.push((
+                    Some(recv.to_string()),
+                    ResolvedCall {
+                        name: word.to_string(),
+                        qualifier: None,
+                        same_file_only: is_self && RUST_STDLIB_METHODS.contains(&word),
+                    },
+                ));
             } else if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
                 // Path-qualified call: walk back to collect full `a::b::Type` prefix.
                 let mut q = p - 2;
@@ -1070,22 +1073,28 @@ fn extract_rust_calls(line: &str) -> Vec<ResolvedCall> {
                 } else {
                     None
                 };
-                out.push(ResolvedCall {
-                    name: word.to_string(),
-                    qualifier,
-                    same_file_only,
-                });
+                out.push((
+                    None,
+                    ResolvedCall {
+                        name: word.to_string(),
+                        qualifier,
+                        same_file_only,
+                    },
+                ));
             } else {
                 // Bare function call `foo(...)`.
                 if word.chars().next().is_some_and(|c| c.is_uppercase()) {
                     // Tuple struct / enum variant constructor like `Foo(x)` — not a function call.
                     continue;
                 }
-                out.push(ResolvedCall {
-                    name: word.to_string(),
-                    qualifier: None,
-                    same_file_only: false,
-                });
+                out.push((
+                    None,
+                    ResolvedCall {
+                        name: word.to_string(),
+                        qualifier: None,
+                        same_file_only: false,
+                    },
+                ));
             }
         } else {
             i += 1;
@@ -1101,7 +1110,8 @@ pub(crate) fn ingest_rust_files_with_deps(
     workspace_deps: Option<&CargoWorkspaceDeps>,
 ) -> CodeGraph {
     let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
-    let mut pending_calls: Vec<(NodeKey, ResolvedCall)> = Vec::new();
+    let mut pending_calls: Vec<(NodeKey, Option<String>, ResolvedCall)> = Vec::new();
+    let mut fn_param_types: BTreeMap<NodeKey, BTreeMap<String, String>> = BTreeMap::new();
     let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
     let mut pending_inherits_named: Vec<(String, String, String)> = Vec::new(); // (file, type, trait)
     let mut extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)> = Vec::new();
@@ -1132,7 +1142,7 @@ pub(crate) fn ingest_rust_files_with_deps(
         // Function declared on a line whose body brace opens on a LATER line
         // (multi-line signature, #246): remember `(key, decl_line)` so the
         // opening-brace line can push it onto the scope & complexity stacks.
-        let mut pending_fn: Option<(NodeKey, u32)> = None;
+        let mut pending_fn: Option<(NodeKey, u32, String)> = None;
         let mut pending_doc: Vec<String> = Vec::new();
         let mut pending_cfg_test = false;
         let mut test_skip_depth: Option<i64> = None;
@@ -1363,9 +1373,17 @@ pub(crate) fn ingest_rust_files_with_deps(
                                     node.tokens.extend(tokenize(&mkey.2));
                                 }
                                 if let Some(mbody_off) = after_impl_brace.find('{') {
+                                    let msig = &after_impl_brace[..mbody_off];
+                                    let mparams = extract_fn_param_types(msig);
+                                    if !mparams.is_empty() {
+                                        fn_param_types
+                                            .entry(mkey.clone())
+                                            .or_default()
+                                            .extend(mparams);
+                                    }
                                     let mbody = &after_impl_brace[mbody_off + 1..];
-                                    for call in extract_rust_calls(mbody) {
-                                        pending_calls.push((mkey.clone(), call));
+                                    for (recv, call) in extract_rust_calls(mbody) {
+                                        pending_calls.push((mkey.clone(), recv, call));
                                     }
                                     if let Some(node) = raw.get_mut(&mkey) {
                                         node.tokens.extend(tokenize(mbody));
@@ -1390,6 +1408,14 @@ pub(crate) fn ingest_rust_files_with_deps(
                 if opens > closes {
                     let close_depth = depth + opens - closes;
                     let tracker_opt = if key.1 == NodeKind::Function {
+                        let sig = trimmed.split('{').next().unwrap_or(trimmed);
+                        let params = extract_fn_param_types(sig);
+                        if !params.is_empty() {
+                            fn_param_types
+                                .entry(key.clone())
+                                .or_default()
+                                .extend(params);
+                        }
                         let mut tracker = CStyleFnTracker::new(line_no, depth);
                         tracker.scan_line(trimmed, line_no, LangFlavor::Rust, true);
                         tracker_pushed_this_line = true;
@@ -1409,9 +1435,16 @@ pub(crate) fn ingest_rust_files_with_deps(
                         }
                     }
                     if let Some(body_start) = trimmed.find('{') {
+                        let params = extract_fn_param_types(&trimmed[..body_start]);
+                        if !params.is_empty() {
+                            fn_param_types
+                                .entry(key.clone())
+                                .or_default()
+                                .extend(params);
+                        }
                         let body = &trimmed[body_start + 1..];
-                        for call in extract_rust_calls(body) {
-                            pending_calls.push((key.clone(), call));
+                        for (recv, call) in extract_rust_calls(body) {
+                            pending_calls.push((key.clone(), recv, call));
                         }
                         if let Some(node) = raw.get_mut(&key) {
                             node.tokens.extend(tokenize(body));
@@ -1422,14 +1455,24 @@ pub(crate) fn ingest_rust_files_with_deps(
                     // Multi-line signature: body brace arrives on a later
                     // line (#246). A `;` means a body-less prototype
                     // (trait/impl declaration) — nothing to push.
-                    pending_fn = Some((key, line_no));
+                    pending_fn = Some((key, line_no, trimmed.to_string()));
                 } else {
                     pending_fn = None;
                 }
             } else {
                 pending_doc.clear();
-                if let Some((key, decl_line)) = pending_fn.take() {
+                if let Some((key, decl_line, mut sig_buf)) = pending_fn.take() {
                     if opens > closes {
+                        let sig_tail = trimmed.split('{').next().unwrap_or(trimmed);
+                        sig_buf.push(' ');
+                        sig_buf.push_str(sig_tail);
+                        let params = extract_fn_param_types(&sig_buf);
+                        if !params.is_empty() {
+                            fn_param_types
+                                .entry(key.clone())
+                                .or_default()
+                                .extend(params);
+                        }
                         let close_depth = depth + opens - closes;
                         let mut tracker = CStyleFnTracker::new(decl_line, depth);
                         tracker.scan_line(trimmed, line_no, LangFlavor::Rust, true);
@@ -1445,9 +1488,18 @@ pub(crate) fn ingest_rust_files_with_deps(
                             }
                         }
                         if let Some(body_start) = trimmed.find('{') {
+                            sig_buf.push(' ');
+                            sig_buf.push_str(&trimmed[..body_start]);
+                            let params = extract_fn_param_types(&sig_buf);
+                            if !params.is_empty() {
+                                fn_param_types
+                                    .entry(key.clone())
+                                    .or_default()
+                                    .extend(params);
+                            }
                             let body = &trimmed[body_start + 1..];
-                            for call in extract_rust_calls(body) {
-                                pending_calls.push((key.clone(), call));
+                            for (recv, call) in extract_rust_calls(body) {
+                                pending_calls.push((key.clone(), recv, call));
                             }
                             if let Some(node) = raw.get_mut(&key) {
                                 node.tokens.extend(tokenize(body));
@@ -1458,7 +1510,11 @@ pub(crate) fn ingest_rust_files_with_deps(
                         // enclosing scope closed first — drop it.
                     } else {
                         // Still inside the multi-line signature.
-                        pending_fn = Some((key, decl_line));
+                        if sig_buf.len() < 4096 {
+                            sig_buf.push(' ');
+                            sig_buf.push_str(trimmed);
+                        }
+                        pending_fn = Some((key, decl_line, sig_buf));
                     }
                 }
             }
@@ -1482,8 +1538,8 @@ pub(crate) fn ingest_rust_files_with_deps(
             if let Some(caller) = current_fn {
                 // Do not treat the function's own declaration line as a self-call.
                 if declared.as_ref() != Some(&caller) {
-                    for call in extract_rust_calls(trimmed) {
-                        pending_calls.push((caller.clone(), call));
+                    for (recv, call) in extract_rust_calls(trimmed) {
+                        pending_calls.push((caller.clone(), recv, call));
                     }
                 }
                 if let Some(node) = raw.get_mut(&caller) {
@@ -1567,7 +1623,35 @@ pub(crate) fn ingest_rust_files_with_deps(
         }),
         crate_ident_to_module: workspace_deps.map(|d| &d.crate_ident_to_module),
     };
-    assemble_graph_with_resolution(raw, pending_calls, pending_imports, extra_edges, Some(&ctx))
+    // Drop `param.method()` calls whose parameter has a declared type that is NOT defined
+    // anywhere in the ingested repository (#311), preventing cross-type bare-name SCCs.
+    let filtered_calls: Vec<(NodeKey, ResolvedCall)> = pending_calls
+        .into_iter()
+        .filter(|(caller, recv_opt, _)| {
+            let Some(recv) = recv_opt.as_deref() else {
+                return true;
+            };
+            if recv == "self" {
+                return true;
+            }
+            let Some(params) = fn_param_types.get(caller) else {
+                return true;
+            };
+            let Some(ty_name) = params.get(recv) else {
+                return true;
+            };
+            types_by_name.contains_key(ty_name) || traits_by_name.contains_key(ty_name)
+        })
+        .map(|(caller, _, call)| (caller, call))
+        .collect();
+
+    assemble_graph_with_resolution(
+        raw,
+        filtered_calls,
+        pending_imports,
+        extra_edges,
+        Some(&ctx),
+    )
 }
 
 fn resolve_named_node(
@@ -1649,4 +1733,123 @@ fn is_trait_declaration_line(trimmed: &str) -> bool {
 
 fn is_mod_declaration_line(trimmed: &str) -> bool {
     strip_vis_prefix(trimmed).starts_with("mod ")
+}
+
+fn extract_fn_param_types(sig: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(open) = sig.find('(') else {
+        return out;
+    };
+    let mut p_depth = 0usize;
+    let mut a_depth = 0usize;
+    let mut close = None;
+    for (off, ch) in sig[open..].char_indices() {
+        match ch {
+            '(' => p_depth += 1,
+            ')' => {
+                p_depth = p_depth.saturating_sub(1);
+                if p_depth == 0 {
+                    close = Some(open + off);
+                    break;
+                }
+            }
+            '<' => a_depth += 1,
+            '>' => a_depth = a_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let Some(close_idx) = close else {
+        return out;
+    };
+    let params_str = &sig[open + 1..close_idx];
+    p_depth = 0;
+    a_depth = 0;
+    let mut start = 0usize;
+    let mut segments = Vec::new();
+    for (off, ch) in params_str.char_indices() {
+        match ch {
+            '(' | '[' => p_depth += 1,
+            ')' | ']' => p_depth = p_depth.saturating_sub(1),
+            '<' => a_depth += 1,
+            '>' => a_depth = a_depth.saturating_sub(1),
+            ',' if p_depth == 0 && a_depth == 0 => {
+                segments.push(&params_str[start..off]);
+                start = off + 1;
+            }
+            _ => {}
+        }
+    }
+    segments.push(&params_str[start..]);
+
+    for seg in segments {
+        let Some((lhs, rhs)) = seg.split_once(':') else {
+            continue;
+        };
+        let mut pat = lhs.trim();
+        if let Some(rest) = pat.strip_prefix("mut ") {
+            pat = rest.trim();
+        }
+        if pat.is_empty()
+            || pat == "self"
+            || !pat.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        if let Some(ty) = extract_base_type_name(rhs) {
+            out.insert(pat.to_string(), ty);
+        }
+    }
+    out
+}
+
+fn extract_base_type_name(raw_ty: &str) -> Option<String> {
+    let mut s = raw_ty.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix('&') {
+            s = rest.trim_start();
+            if s.starts_with('\'') {
+                let end = s.find(|c: char| c.is_whitespace()).unwrap_or(s.len());
+                s = s[end..].trim_start();
+            }
+        } else if let Some(rest) = s.strip_prefix("mut ") {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix("dyn ") {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix("impl ") {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix('(') {
+            s = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    let path_end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+        .unwrap_or(s.len());
+    let path = &s[..path_end];
+    let last = path.rsplit("::").next()?;
+    if matches!(
+        last,
+        "Box"
+            | "Arc"
+            | "Rc"
+            | "Ref"
+            | "RefMut"
+            | "MutexGuard"
+            | "RwLockReadGuard"
+            | "RwLockWriteGuard"
+            | "Option"
+    ) {
+        if let Some(lt) = s[path_end..].find('<') {
+            let inner = &s[path_end + lt + 1..];
+            if let Some(inner_ty) = extract_base_type_name(inner) {
+                return Some(inner_ty);
+            }
+        }
+    }
+    if last.starts_with(|c: char| c.is_ascii_uppercase()) {
+        Some(last.to_string())
+    } else {
+        None
+    }
 }

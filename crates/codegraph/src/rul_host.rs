@@ -346,6 +346,10 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
         largest_scc_size as f64 * 100.0 / v as f64
     };
     let perf_hotspots = compute_perf_hotspots_rul(host, &node_fans)?;
+    let (module_scc_count, module_bi_coupling_count) =
+        crate::arcade::compute_module_cycle_stats(&coupling);
+    let (function_scc_count, function_self_loop_count) =
+        crate::arcade::compute_function_cycle_stats(&node_fans, &sccs, &self_loops);
     Ok(Report {
         summary: Summary {
             nodes: v,
@@ -357,6 +361,10 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
             largest_scc_size,
             largest_scc_pct,
             self_loop_count: self_loops.len(),
+            module_scc_count,
+            module_bi_coupling_count,
+            function_scc_count,
+            function_self_loop_count,
         },
         node_fans,
         modules,
@@ -521,6 +529,10 @@ pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Rep
         largest_scc_size as f64 * 100.0 / v as f64
     };
     let perf_hotspots = compute_perf_hotspots_rul(host, &node_fans)?;
+    let (module_scc_count, module_bi_coupling_count) =
+        crate::arcade::compute_module_cycle_stats(&coupling);
+    let (function_scc_count, function_self_loop_count) =
+        crate::arcade::compute_function_cycle_stats(&node_fans, &sccs, &self_loops);
     Ok(Report {
         summary: Summary {
             nodes: v,
@@ -531,6 +543,10 @@ pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Rep
             largest_scc_size,
             largest_scc_pct,
             self_loop_count: self_loops.len(),
+            module_scc_count,
+            module_bi_coupling_count,
+            function_scc_count,
+            function_self_loop_count,
         },
         node_fans,
         modules,
@@ -721,8 +737,16 @@ pub fn report_summary_json_from_report(report: &Report) -> String {
     ));
     by_kind_json(&sm.edges_by_kind, &mut out);
     out.push_str(&format!(
-        ",\"modules\":{},\"scc_count\":{},\"largest_scc_size\":{},\"largest_scc_pct\":{:.2},\"self_loop_count\":{}}}",
-        sm.modules, sm.scc_count, sm.largest_scc_size, sm.largest_scc_pct, sm.self_loop_count
+        ",\"modules\":{},\"scc_count\":{},\"largest_scc_size\":{},\"largest_scc_pct\":{:.2},\"self_loop_count\":{},\"module_scc_count\":{},\"module_bi_coupling_count\":{},\"function_scc_count\":{},\"function_self_loop_count\":{}}}",
+        sm.modules,
+        sm.scc_count,
+        sm.largest_scc_size,
+        sm.largest_scc_pct,
+        sm.self_loop_count,
+        sm.module_scc_count,
+        sm.module_bi_coupling_count,
+        sm.function_scc_count,
+        sm.function_self_loop_count
     ));
     out.push_str(",\n\"modules\":[");
     for (i, m) in report.modules.iter().enumerate() {
