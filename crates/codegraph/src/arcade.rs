@@ -148,6 +148,122 @@ pub struct Summary {
     /// Largest SCC as a percentage of all nodes (0 when no SCC).
     pub largest_scc_pct: f64,
     pub self_loop_count: usize,
+    /// Number of strongly connected components (size > 1) in the module-level `coupling` graph (#312).
+    pub module_scc_count: usize,
+    /// Number of unordered module pairs `{a, b}` with edges in both directions (#312).
+    pub module_bi_coupling_count: usize,
+    /// Number of SCCs whose nodes are all `function` nodes (#312).
+    pub function_scc_count: usize,
+    /// Number of self-loops on `function` nodes (#312).
+    pub function_self_loop_count: usize,
+}
+
+/// Computes `(module_scc_count, module_bi_coupling_count)` from cross-module `coupling` entries.
+pub fn compute_module_cycle_stats(coupling: &[CouplingEntry]) -> (usize, usize) {
+    use std::collections::BTreeSet;
+    let mut pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut mod_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    for entry in coupling {
+        if entry.from == entry.to {
+            continue;
+        }
+        pairs.insert((entry.from.as_str(), entry.to.as_str()));
+        let len = mod_idx.len();
+        mod_idx.entry(entry.from.as_str()).or_insert(len);
+        let len = mod_idx.len();
+        mod_idx.entry(entry.to.as_str()).or_insert(len);
+    }
+    let mut bi_count = 0usize;
+    for &(a, b) in &pairs {
+        if a < b && pairs.contains(&(b, a)) {
+            bi_count += 1;
+        }
+    }
+    let m = mod_idx.len();
+    if m < 2 {
+        return (0, bi_count);
+    }
+    let mut fwd = vec![Vec::new(); m];
+    let mut rev = vec![Vec::new(); m];
+    for &(a, b) in &pairs {
+        let u = mod_idx[a];
+        let v = mod_idx[b];
+        fwd[u].push(v);
+        rev[v].push(u);
+    }
+    let mut visited = vec![false; m];
+    let mut order = Vec::with_capacity(m);
+    for start in 0..m {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut stack = vec![(start, 0usize)];
+        while let Some((u, idx)) = stack.last_mut() {
+            let u_val = *u;
+            if *idx < fwd[u_val].len() {
+                let v = fwd[u_val][*idx];
+                *idx += 1;
+                if !visited[v] {
+                    visited[v] = true;
+                    stack.push((v, 0));
+                }
+            } else {
+                stack.pop();
+                order.push(u_val);
+            }
+        }
+    }
+    let mut assigned = vec![false; m];
+    let mut scc_count = 0usize;
+    for &start in order.iter().rev() {
+        if assigned[start] {
+            continue;
+        }
+        assigned[start] = true;
+        let mut size = 0usize;
+        let mut stack = vec![start];
+        while let Some(u) = stack.pop() {
+            size += 1;
+            for &v in &rev[u] {
+                if !assigned[v] {
+                    assigned[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        if size > 1 {
+            scc_count += 1;
+        }
+    }
+    (scc_count, bi_count)
+}
+
+/// Counts `(function_scc_count, function_self_loop_count)` using `node_fans` kinds.
+pub fn compute_function_cycle_stats(
+    node_fans: &[NodeFan],
+    sccs: &[Scc],
+    self_loops: &[u32],
+) -> (usize, usize) {
+    let fn_sccs = sccs
+        .iter()
+        .filter(|s| {
+            s.nodes.iter().all(|&id| {
+                node_fans
+                    .get(id as usize)
+                    .is_some_and(|nf| nf.kind == "function")
+            })
+        })
+        .count();
+    let fn_self_loops = self_loops
+        .iter()
+        .filter(|&&id| {
+            node_fans
+                .get(id as usize)
+                .is_some_and(|nf| nf.kind == "function")
+        })
+        .count();
+    (fn_sccs, fn_self_loops)
 }
 
 /// The full machine-readable ARCADE report.
@@ -467,6 +583,9 @@ pub fn build_report(g: &CodeGraph) -> Report {
     };
 
     let perf_hotspots = rank_perf_hotspots(&node_fans, PERF_HOTSPOTS_TOP_N);
+    let (module_scc_count, module_bi_coupling_count) = compute_module_cycle_stats(&coupling);
+    let (function_scc_count, function_self_loop_count) =
+        compute_function_cycle_stats(&node_fans, &sccs, &self_loops);
 
     Report {
         summary: Summary {
@@ -478,6 +597,10 @@ pub fn build_report(g: &CodeGraph) -> Report {
             largest_scc_size,
             largest_scc_pct,
             self_loop_count: self_loops.len(),
+            module_scc_count,
+            module_bi_coupling_count,
+            function_scc_count,
+            function_self_loop_count,
         },
         node_fans,
         modules,
@@ -540,12 +663,16 @@ impl Report {
         ));
         by_kind_json(&self.summary.edges_by_kind, &mut s);
         s.push_str(&format!(
-            ",\"modules\":{},\"scc_count\":{},\"largest_scc_size\":{},\"largest_scc_pct\":{:.2},\"self_loop_count\":{}}}",
+            ",\"modules\":{},\"scc_count\":{},\"largest_scc_size\":{},\"largest_scc_pct\":{:.2},\"self_loop_count\":{},\"module_scc_count\":{},\"module_bi_coupling_count\":{},\"function_scc_count\":{},\"function_self_loop_count\":{}}}",
             self.summary.modules,
             self.summary.scc_count,
             self.summary.largest_scc_size,
             self.summary.largest_scc_pct,
-            self.summary.self_loop_count
+            self.summary.self_loop_count,
+            self.summary.module_scc_count,
+            self.summary.module_bi_coupling_count,
+            self.summary.function_scc_count,
+            self.summary.function_self_loop_count
         ));
         s.push_str(",\n\"modules\":[");
         for (i, m) in self.modules.iter().enumerate() {
@@ -961,5 +1088,101 @@ pub fn caller_b() { hot_nested(20); }
         assert_eq!(r_rul.to_json(), r.to_json());
         let r_rul_direct = crate::rul_host::build_report_rul(&mut host, &g).unwrap();
         assert_eq!(r_rul_direct.to_json(), r.to_json());
+    }
+
+    #[test]
+    fn issue312_module_vs_function_cycle_stats_breakdown() {
+        let acyclic = vec![
+            CouplingEntry {
+                from: "app".into(),
+                to: "core".into(),
+                by_kind: [1, 1, 0, 0],
+                total: 2,
+            },
+            CouplingEntry {
+                from: "cli".into(),
+                to: "core".into(),
+                by_kind: [0, 1, 0, 0],
+                total: 1,
+            },
+        ];
+        assert_eq!(compute_module_cycle_stats(&acyclic), (0, 0));
+
+        let mutual = vec![
+            CouplingEntry {
+                from: "a".into(),
+                to: "b".into(),
+                by_kind: [1, 0, 0, 0],
+                total: 1,
+            },
+            CouplingEntry {
+                from: "b".into(),
+                to: "a".into(),
+                by_kind: [0, 1, 0, 0],
+                total: 1,
+            },
+        ];
+        assert_eq!(compute_module_cycle_stats(&mutual), (1, 1));
+
+        let ring3 = vec![
+            CouplingEntry {
+                from: "a".into(),
+                to: "b".into(),
+                by_kind: [0, 1, 0, 0],
+                total: 1,
+            },
+            CouplingEntry {
+                from: "b".into(),
+                to: "c".into(),
+                by_kind: [0, 1, 0, 0],
+                total: 1,
+            },
+            CouplingEntry {
+                from: "c".into(),
+                to: "a".into(),
+                by_kind: [0, 1, 0, 0],
+                total: 1,
+            },
+        ];
+        assert_eq!(compute_module_cycle_stats(&ring3), (1, 0));
+    }
+
+    #[test]
+    fn issue311_external_receiver_method_collision_does_not_create_false_scc() {
+        let g = crate::ingest_rust_files(&[(
+            "src/wrapper.rs".into(),
+            "use external_crate::OtherSampler;\n\
+             pub struct Wrapper;\n\
+             impl Wrapper {\n\
+                 pub fn sample_with_other(&self, other: &mut OtherSampler) -> u32 {\n\
+                     other.sample()\n\
+                 }\n\
+                 pub fn sample(&self, other: &mut OtherSampler) -> u32 {\n\
+                     self.sample_with_other(other)\n\
+                 }\n\
+             }\n"
+            .into(),
+        )]);
+        let r = build_report(&g);
+        assert_eq!(
+            r.summary.function_scc_count, 0,
+            "external receiver method sharing local name must not form SCC: {:?}",
+            r.sccs
+        );
+        assert_eq!(r.summary.module_scc_count, 0);
+        assert_eq!(r.summary.module_bi_coupling_count, 0);
+
+        // Genuine `self.a() -> self.b() -> self.a()` cycle MUST still be detected.
+        let g_real = crate::ingest_rust_files(&[(
+            "src/real_cycle.rs".into(),
+            "pub struct Rec;\n\
+             impl Rec {\n\
+                 pub fn ping(&self) -> u32 { self.pong() }\n\
+                 pub fn pong(&self) -> u32 { self.ping() }\n\
+             }\n"
+            .into(),
+        )]);
+        let r_real = build_report(&g_real);
+        assert_eq!(r_real.summary.function_scc_count, 1);
     }
 }
