@@ -1,5 +1,7 @@
 """Unit tests for isolated resource measurement and validation in snapshot.py."""
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -83,6 +85,83 @@ class SnapshotResourceTests(unittest.TestCase):
         )
         self.assertEqual(out, str(4 * 1024 * 1024))
         snapshot.validate_resources({"probe": res}, ["probe"])
+
+    def _init_temp_git_repo(self, directory: Path):
+        def git(*args):
+            return subprocess.check_output(
+                ["git", *args], cwd=directory, text=True
+            ).strip()
+
+        git("init", "-q")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "Test")
+        (directory / "a.txt").write_text("one\n")
+        git("add", "a.txt")
+        git("commit", "-q", "-m", "first")
+        first = git("rev-parse", "HEAD")
+
+        git("checkout", "-q", "-b", "side")
+        (directory / "side.txt").write_text("side\n")
+        git("add", "side.txt")
+        git("commit", "-q", "-m", "side")
+        side = git("rev-parse", "HEAD")
+
+        git("checkout", "-q", "-")
+        (directory / "b.txt").write_text("two\n")
+        git("add", "b.txt")
+        git("commit", "-q", "-m", "second")
+        head = git("rev-parse", "HEAD")
+        return first, head, side
+
+    def test_resolve_snapshot_revision_defaults_to_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _, head, _ = self._init_temp_git_repo(repo)
+            self.assertEqual(snapshot.resolve_snapshot_revision(env={}, cwd=repo), head)
+            self.assertEqual(
+                snapshot.resolve_snapshot_revision(
+                    env={"RUL_SNAPSHOT_REVISION": "   "}, cwd=repo
+                ),
+                head,
+            )
+
+    def test_resolve_snapshot_revision_accepts_ancestor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            first, head, _ = self._init_temp_git_repo(repo)
+            self.assertEqual(
+                snapshot.resolve_snapshot_revision(
+                    env={"RUL_SNAPSHOT_REVISION": first}, cwd=repo
+                ),
+                first,
+            )
+            self.assertEqual(
+                snapshot.resolve_snapshot_revision(
+                    env={"RUL_SNAPSHOT_REVISION": head[:12]}, cwd=repo
+                ),
+                head,
+            )
+
+    def test_resolve_snapshot_revision_rejects_foreign_or_invalid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _, _, side = self._init_temp_git_repo(repo)
+            with self.assertRaises(ValueError):
+                snapshot.resolve_snapshot_revision(
+                    env={"RUL_SNAPSHOT_REVISION": side}, cwd=repo
+                )
+            with self.assertRaises(ValueError):
+                snapshot.resolve_snapshot_revision(
+                    env={"RUL_SNAPSHOT_REVISION": "0" * 40}, cwd=repo
+                )
+            with self.assertRaises(ValueError):
+                snapshot.resolve_snapshot_revision(
+                    env={"RUL_SNAPSHOT_REVISION": "HEAD"}, cwd=repo
+                )
+            with self.assertRaises(ValueError):
+                snapshot.resolve_snapshot_revision(
+                    env={"RUL_SNAPSHOT_REVISION": "--all"}, cwd=repo
+                )
 
 
 if __name__ == "__main__":
