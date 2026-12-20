@@ -577,11 +577,13 @@ pub(crate) fn walk_files(
     Ok(files)
 }
 
-/// Collect `.rs` files under `root`. `target/` is skipped.
+/// Collect `.rs` files under `root`. `target/` and `vendor/` are skipped
+/// (matching `ingest_auto::SKIP_DIRS` so vendored third-party trees never
+/// drown out project hotspots or inflate graph size).
 fn collect_rs_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     walk_files(
         root,
-        |d| d == "target",
+        |d| d == "target" || d == "vendor",
         |p| p.extension().is_some_and(|e| e == "rs"),
     )
 }

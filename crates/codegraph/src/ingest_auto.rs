@@ -527,6 +527,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn rust_and_auto_ingest_skip_vendor_directory() {
+        let dir =
+            std::env::temp_dir().join(format!("rulite-vendor-skip-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("vendor/third_party/src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn owned_fn() -> i32 { 1 }\n").unwrap();
+        fs::write(
+            dir.join("vendor/third_party/src/lib.rs"),
+            "pub fn vendored_noise_fn() -> i32 { 2 }\n",
+        )
+        .unwrap();
+
+        let g_rust = crate::ingest_dir(&dir).unwrap();
+        let g_auto = ingest_auto_dir(&dir).unwrap();
+        for g in [&g_rust, &g_auto] {
+            let names: Vec<&str> = (0..g.node_count() as u32).map(|id| g.name_of(id)).collect();
+            assert!(names.contains(&"owned_fn"), "missing owned_fn: {names:?}");
+            assert!(
+                !names.contains(&"vendored_noise_fn"),
+                "vendor/ must be skipped: {names:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn push_varint(buf: &mut Vec<u8>, mut v: u64) {
         loop {
             let mut b = (v & 0x7f) as u8;
