@@ -730,6 +730,17 @@ fn encode_lz4(chunk: &[f64]) -> Vec<u8> {
     lz4_flex::block::compress(&raw_bytes(chunk))
 }
 
+/// Compress arbitrary bytes with an LZ4 block (used by `rulite-store` `.cvec`
+/// compressed vector columns, issue #304).
+pub fn lz4_compress_bytes(src: &[u8]) -> Vec<u8> {
+    lz4_flex::block::compress(src)
+}
+
+/// Decompress an LZ4 block with an exact known uncompressed byte length.
+pub fn lz4_decompress_bytes(src: &[u8], uncompressed_len: usize) -> Option<Vec<u8>> {
+    lz4_flex::block::decompress(src, uncompressed_len).ok()
+}
+
 // ---------------------------------------------------------------------------
 // Delta / DoubleDelta (zigzag varint)
 // ---------------------------------------------------------------------------

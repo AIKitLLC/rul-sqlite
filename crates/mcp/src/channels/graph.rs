@@ -11,7 +11,7 @@ use rulite_codegraph::rul_host::{
     expand_rul, report_json_from_report, report_summary_json_from_report,
     semantic_blast_radius_rul, RulHost,
 };
-use rulite_codegraph::store_bridge::{load_graph, save_graph};
+use rulite_codegraph::store_bridge::{load_graph, save_graph_replace};
 use rulite_codegraph::{ingest_dir, CodeGraph, EdgeKind, NodeKind};
 use rulite_store::Store;
 
@@ -477,15 +477,15 @@ impl McpServer {
         ))
     }
 
-    /// `graph_save` — persist an ingested code graph to a `rulite-store`
-    /// directory (atomic manifest + checksummed columns, including line
-    /// numbers, complexity metrics, embeddings, and dictionaries) for
-    /// zero-cold-start reload via `graph_load`.
+    /// `graph_save` — persist an ingested code graph to a compressed
+    /// `rulite-store` directory (`.cvec` LZ4 vectors + `.ccol` columns,
+    /// issue #304) using ONE atomic multi-generation swap (`save_graph_replace`)
+    /// so live readers never observe mixed generations.
     pub fn graph_save(&self, handle: &str, store_path: &str) -> Result<Value, String> {
         self.with_graph(handle, |e| {
-            let store = Store::open(Path::new(store_path))
+            let store = Store::open_compressed(Path::new(store_path))
                 .map_err(|err| format!("open store {store_path:?}: {err}"))?;
-            let store_epoch = save_graph(&store, &e.graph)
+            let store_epoch = save_graph_replace(&store, &e.graph)
                 .map_err(|err| format!("save_graph {store_path:?}: {err}"))?;
             Ok(json::obj(vec![
                 ("handle", Value::Str(handle.to_string())),
@@ -493,9 +493,68 @@ impl McpServer {
                 ("store_epoch", json::num(store_epoch as f64)),
                 ("nodes", json::num(e.graph.node_count() as f64)),
                 ("edges", json::num(e.graph.edge_count() as f64)),
+                ("compressed", Value::Bool(true)),
                 ("saved", Value::Bool(true)),
             ]))
         })
+    }
+
+    /// `graph_federate` — load a `rulite-codegraph.json` cross-repo federation
+    /// manifest (issue #305), verifying optional SHA-256 store pins, linking
+    /// cross-repo symbols, and registering one unified immutable handle for
+    /// `graph_explore` / `graph_expand` / `arcade_report`.
+    pub fn graph_federate(&self, manifest_path: &str) -> Result<Value, String> {
+        let fed = rulite_codegraph::federate::load_federated_manifest(Path::new(manifest_path))?;
+        let nodes = fed.graph.node_count();
+        let edges = fed.graph.edge_count();
+        let cross_repo_edges = fed.cross_repo_edges;
+        let repos_json: Vec<Value> = fed
+            .repos
+            .iter()
+            .map(|r| {
+                let mut fields = vec![
+                    ("name", Value::Str(r.name.clone())),
+                    ("source", Value::Str(r.source_kind.to_string())),
+                    ("nodes", json::num(r.nodes as f64)),
+                    ("edges", json::num(r.edges as f64)),
+                    ("sha256_verified", Value::Bool(r.sha256_verified)),
+                ];
+                if let Some(ref c) = r.commit {
+                    fields.push(("commit", Value::Str(c.clone())));
+                }
+                json::obj(fields)
+            })
+            .collect();
+        let mut reg = self.graphs.borrow_mut();
+        reg.next_id += 1;
+        reg.epoch += 1;
+        let handle = format!("g{}", reg.next_id);
+        let epoch = reg.epoch;
+        reg.entries.insert(
+            handle.clone(),
+            GraphEntry {
+                graph: fed.graph,
+                host: RulHost::new(),
+                root: manifest_path.to_string(),
+                epoch,
+                cached_report: None,
+                cached_report_json: None,
+                cached_summary_json: None,
+                name_index: None,
+                cached_scc: None,
+            },
+        );
+        Ok(json::obj(vec![
+            ("handle", Value::Str(handle)),
+            ("workspace", Value::Str(fed.workspace)),
+            ("manifest_path", Value::Str(manifest_path.to_string())),
+            ("graph_epoch", json::num(epoch as f64)),
+            ("repo_count", json::num(repos_json.len() as f64)),
+            ("nodes", json::num(nodes as f64)),
+            ("edges", json::num(edges as f64)),
+            ("cross_repo_edges", json::num(cross_repo_edges as f64)),
+            ("repos", Value::Arr(repos_json)),
+        ]))
     }
 
     /// `graph_load` — load a previously persisted code graph from a
