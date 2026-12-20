@@ -262,6 +262,21 @@ pub fn catalog() -> Vec<OpDef> {
             required: &["handle"],
         },
         OpDef {
+            name: "graph_explore",
+            channel: "graph",
+            description: "Graph channel: unified compact single-call exploration (exact/prefix/path/substring + semantic fallback, direct callers & callees with edge kinds, optional 2-3 hop blast preview, complexity, and SCC risk) strictly bounded by budget_bytes.",
+            properties: vec![
+                ("handle", str_prop("graph handle from graph_ingest or graph_load")),
+                ("query", str_prop("symbol name, file path suffix, or natural-language query")),
+                ("depth", num_prop("neighborhood depth: 1 = direct callers/callees (default), 2..=3 adds blast preview")),
+                ("max_matches", num_prop("max ranked matches returned (default 5, cap 25)")),
+                ("max_neighbors", num_prop("max callers/callees per match (default 8, cap 50)")),
+                ("budget_bytes", num_prop("hard JSON wire-byte cap (default 8192, range 512..=65536)")),
+                ("kind", str_arr_prop("optional node kinds filter: file|module|function|type|trait")),
+            ],
+            required: &["handle", "query"],
+        },
+        OpDef {
             name: "graph_lookup",
             channel: "graph",
             description: "Graph channel: find nodes by id, exact name, or partial name (case-insensitive substring; exact:true for exact name match). Each match carries kind, path, fan_in, fan_out, and (for function nodes) cyclomatic, cognitive, max_loop_depth, loc. At most 100 matches.",
@@ -819,6 +834,52 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
             };
             payload(server.vector_search(handle, &query, k, kinds.as_deref(), metric)?)
         }
+        "graph_explore" => {
+            let handle = channels::arg_str(args, "handle")?;
+            let query = channels::arg_str(args, "query")?;
+            let depth = channels::arg_usize(
+                args,
+                "depth",
+                1,
+                rulite_codegraph::explore::MAX_EXPLORE_DEPTH,
+            )?;
+            let max_matches = channels::arg_usize(
+                args,
+                "max_matches",
+                5,
+                rulite_codegraph::explore::MAX_EXPLORE_MATCHES,
+            )?;
+            let max_neighbors = channels::arg_usize(
+                args,
+                "max_neighbors",
+                8,
+                rulite_codegraph::explore::MAX_EXPLORE_NEIGHBORS,
+            )?;
+            let budget_bytes = channels::arg_usize(
+                args,
+                "budget_bytes",
+                rulite_codegraph::explore::DEFAULT_BUDGET_BYTES,
+                rulite_codegraph::explore::MAX_BUDGET_BYTES,
+            )?;
+            if budget_bytes < rulite_codegraph::explore::MIN_BUDGET_BYTES {
+                return Err(format!(
+                    "argument budget_bytes must be an integer in {}..={}",
+                    rulite_codegraph::explore::MIN_BUDGET_BYTES,
+                    rulite_codegraph::explore::MAX_BUDGET_BYTES
+                ));
+            }
+            let kinds = channels::arg_node_kinds(args, "kind")?;
+            let (text, structured) = server.graph_explore(
+                handle,
+                query,
+                depth,
+                max_matches,
+                max_neighbors,
+                budget_bytes,
+                kinds.as_deref(),
+            )?;
+            Dispatch::Verbatim { structured, text }
+        }
         "graph_lookup" => {
             let handle = channels::arg_str(args, "handle")?;
             let name = args.get("name").and_then(Value::as_str);
@@ -1062,6 +1123,7 @@ mod tests {
             [
                 "graph_blast_radius",
                 "graph_expand",
+                "graph_explore",
                 "graph_hotspots",
                 "graph_ingest",
                 "graph_load",
@@ -1095,7 +1157,7 @@ mod tests {
         assert!(r
             .iter()
             .all(|e| { e.get("channel").and_then(Value::as_str) == Some("graph") }));
-        assert_eq!(r.len(), 13);
+        assert_eq!(r.len(), 14);
         let r = search("", Some("core"), MAX_SEARCH_RESULTS).unwrap();
         assert_eq!(r.len(), 4);
         // unknown channel is a clean error

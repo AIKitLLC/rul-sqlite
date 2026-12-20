@@ -67,6 +67,7 @@ pub struct GraphEntry {
     pub(crate) cached_report_json: Option<String>,
     pub(crate) cached_summary_json: Option<String>,
     pub(crate) name_index: Option<HashMap<u32, Vec<u32>>>,
+    pub(crate) cached_scc: Option<Vec<bool>>,
 }
 
 impl GraphEntry {
@@ -87,6 +88,14 @@ impl GraphEntry {
             }
             idx
         })
+    }
+
+    pub(crate) fn ensure_scc_membership(&mut self) -> &[bool] {
+        if self.cached_scc.is_none() {
+            let scc = rulite_codegraph::explore::compute_scc_membership(&self.graph);
+            self.cached_scc = Some(scc);
+        }
+        self.cached_scc.as_deref().expect("populated above")
     }
 }
 

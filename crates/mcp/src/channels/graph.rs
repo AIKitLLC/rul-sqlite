@@ -82,6 +82,7 @@ impl McpServer {
                 cached_report_json: None,
                 cached_summary_json: None,
                 name_index: None,
+                cached_scc: None,
             },
         );
         Ok(json::obj(vec![
@@ -546,6 +547,7 @@ impl McpServer {
                 cached_report_json: None,
                 cached_summary_json: None,
                 name_index: None,
+                cached_scc: None,
             },
         );
         Ok(json::obj(vec![
@@ -651,6 +653,49 @@ impl McpServer {
                 ("returned", json::num(items.len() as f64)),
                 ("hotspots", Value::Arr(items)),
             ]))
+        })
+    }
+
+    /// `graph_explore` — unified compact single-call exploration (issue #302):
+    /// multi-signal symbol/path/semantic search + direct callers/callees +
+    /// optional multi-hop blast preview + SCC cycle flag, strictly capped by
+    /// `budget_bytes` with order-invariant deterministic JSON output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn graph_explore(
+        &self,
+        handle: &str,
+        query: &str,
+        depth: usize,
+        max_matches: usize,
+        max_neighbors: usize,
+        budget_bytes: usize,
+        kinds: Option<&[NodeKind]>,
+    ) -> Result<(String, Value), String> {
+        self.with_graph(handle, |e| {
+            let epoch = e.epoch;
+            let _ = e.ensure_scc_membership();
+            let scc = e.cached_scc.as_deref();
+            let opts = rulite_codegraph::explore::ExploreOptions {
+                query,
+                depth,
+                max_matches,
+                max_neighbors,
+                budget_bytes,
+                kind_filter: kinds,
+            };
+            let res = rulite_codegraph::explore::explore_graph(&e.graph, &opts, scc);
+            let structured = json::obj(vec![
+                ("handle", Value::Str(handle.to_string())),
+                ("graph_epoch", json::num(epoch as f64)),
+                ("query", Value::Str(res.query.clone())),
+                ("depth", json::num(res.depth as f64)),
+                ("total_candidates", json::num(res.total_candidates as f64)),
+                ("returned", json::num(res.matches.len() as f64)),
+                ("budget_bytes", json::num(res.budget_bytes as f64)),
+                ("wire_bytes", json::num(res.wire_bytes as f64)),
+                ("budget_truncated", Value::Bool(res.budget_truncated)),
+            ]);
+            Ok((res.json, structured))
         })
     }
 }

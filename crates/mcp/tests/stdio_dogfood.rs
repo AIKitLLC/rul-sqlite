@@ -191,7 +191,7 @@ fn full_mcp_flow_on_this_repo() {
         .iter()
         .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
         .collect();
-    assert_eq!(ops.len(), 21, "full catalog: {ops:?}");
+    assert_eq!(ops.len(), 22, "full catalog: {ops:?}");
     for op in [
         "context",
         "describe",
@@ -203,6 +203,7 @@ fn full_mcp_flow_on_this_repo() {
         "graph_save",
         "graph_load",
         "graph_hotspots",
+        "graph_explore",
         "graph_lookup",
         "graph_expand",
         "graph_blast_radius",
