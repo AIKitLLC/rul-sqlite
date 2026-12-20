@@ -169,9 +169,27 @@ def worker_ingest_persistence(bin_str: str, repo_str: str) -> dict:
         rep1, rep1_us, rep1_bytes = c1.execute("arcade_report", {"handle": h1, "mode": "full"})
         rep1_sha = _sha256(rep1["content"][0]["text"])
         _, save_us, _ = c1.execute("graph_save", {"handle": h1, "store_path": str(store_dir)})
+        # Verify atomic multi-generation swap (#304): second save advances epoch cleanly.
+        save2_res, save2_us, _ = c1.execute("graph_save", {"handle": h1, "store_path": str(store_dir)})
+        save2_epoch = int(save2_res["structuredContent"]["store_epoch"])
         r1 = c1.close()
 
-        disk_bytes = _dir_size_bytes(store_dir)
+        # Measure ONLY active generation files referenced by MANIFEST + MANIFEST itself
+        # Format: `col <tid> <ci> <kind> <file> <dict_or_dash> <rows> <checksum> <enc>`
+        manifest_text = (store_dir / "MANIFEST").read_text(encoding="utf-8")
+        active_files = {"MANIFEST"}
+        for line in manifest_text.splitlines():
+            parts = line.split()
+            if len(parts) >= 6 and parts[0] == "col":
+                active_files.add(parts[4])
+                if parts[5] != "-":
+                    active_files.add(parts[5])
+            elif len(parts) >= 5 and parts[0] == "agg":
+                active_files.add(parts[3])
+        active_disk_bytes = sum(
+            (store_dir / f).stat().st_size for f in active_files if (store_dir / f).is_file()
+        )
+        total_disk_bytes = _dir_size_bytes(store_dir)
 
         c2 = MeteredMcpClient(bin_path)
         load_res, load_us, _ = c2.execute("graph_load", {"store_path": str(store_dir)})
@@ -189,17 +207,21 @@ def worker_ingest_persistence(bin_str: str, repo_str: str) -> dict:
             "ingest_ms": ingest_ms,
             "nodes_per_sec": int(nodes / max(ingest_us / 1_000_000.0, 1e-6)),
             "save_ms": round(save_us / 1000.0, 3),
+            "atomic_replace_ms": round(save2_us / 1000.0, 3),
+            "atomic_replace_epoch": save2_epoch,
             "cold_load_ms": load_ms,
             "reload_speedup_x": round(ingest_ms / max(load_ms, 1e-6), 2),
             "report_ms": round(rep1_us / 1000.0, 3),
             "report_after_load_ms": round(rep2_us / 1000.0, 3),
             "report_wire_bytes": rep1_bytes,
-            "store_disk_kib": round(disk_bytes / 1024.0, 2),
-            "store_bytes_per_node": round(disk_bytes / max(nodes, 1), 1),
+            "store_disk_kib": round(active_disk_bytes / 1024.0, 2),
+            "store_total_with_history_kib": round(total_disk_bytes / 1024.0, 2),
+            "store_bytes_per_node": round(active_disk_bytes / max(nodes, 1), 1),
             "parity_sha256_exact": (
                 rep1_sha == rep2_sha
                 and nodes == int(sc2["nodes"])
                 and edges == int(sc2["edges"])
+                and save2_epoch >= 2
             ),
             "ingest_worker_rusage": r1,
             "reload_worker_rusage": r2,
@@ -544,6 +566,93 @@ def worker_scip_precision_gate(bin_str: str) -> dict:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ---------------------------------------------------------------------------
+# Worker 5: Cross-Repo Federation Gate (#305)
+# ---------------------------------------------------------------------------
+
+def worker_federation_gate(bin_str: str) -> dict:
+    bin_path = Path(bin_str)
+    tmp = Path(tempfile.mkdtemp(prefix="rulite-gate-fed-"))
+    try:
+        r_auth = tmp / "repos" / "core-auth" / "src"
+        r_api = tmp / "repos" / "api-gateway" / "src"
+        r_auth.mkdir(parents=True)
+        r_api.mkdir(parents=True)
+        (r_auth / "token.rs").write_text(
+            "pub fn verify_session_token(x: u64) -> u64 {\n    if x > 0 { x ^ 0x55 } else { 0 }\n}\n"
+        )
+        (r_api / "login.rs").write_text(
+            "pub fn verify_session_token(x: u64) -> u64 { x }\n"
+            "pub fn handle_login(v: u64) -> u64 { verify_session_token(v) }\n"
+        )
+
+        # Persist each repo into a compressed store v3 first
+        c_build = MeteredMcpClient(bin_path)
+        s_auth = tmp / "stores" / "core-auth"
+        s_api = tmp / "stores" / "api-gateway"
+        h_a = c_build.execute("graph_ingest", {"path": str(tmp / "repos" / "core-auth"), "lang": "rust"})[0]["structuredContent"]["handle"]
+        c_build.execute("graph_save", {"handle": h_a, "store_path": str(s_auth)})
+        h_b = c_build.execute("graph_ingest", {"path": str(tmp / "repos" / "api-gateway"), "lang": "rust"})[0]["structuredContent"]["handle"]
+        c_build.execute("graph_save", {"handle": h_b, "store_path": str(s_api)})
+        c_build.close()
+
+        auth_sha = hashlib.sha256((s_auth / "MANIFEST").read_bytes()).hexdigest()
+        manifest_path = tmp / "rulite-codegraph.json"
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "workspace": "aikit-federated",
+                    "repos": [
+                        {
+                            "name": "core-auth",
+                            "store_path": "stores/core-auth",
+                            "commit": "aaa1111",
+                            "manifest_sha256": auth_sha,
+                        },
+                        {
+                            "name": "api-gateway",
+                            "store_path": "stores/api-gateway",
+                            "commit": "bbb2222",
+                        },
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        c_fed = MeteredMcpClient(bin_path)
+        fed_res, fed_us, _ = c_fed.execute("graph_federate", {"manifest_path": str(manifest_path)})
+        sc = fed_res["structuredContent"]
+        hf = sc["handle"]
+        ex_res, ex_us, _ = c_fed.execute(
+            "graph_explore", {"handle": hf, "query": "verify_session_token", "depth": 2}
+        )
+        ex_matches = json.loads(ex_res["content"][0]["text"])["matches"]
+        ru = c_fed.close()
+
+        paths_seen = {m["path"] for m in ex_matches}
+        both_repos_navigable = any(p.startswith("core-auth/") for p in paths_seen) and any(
+            p.startswith("api-gateway/") for p in paths_seen
+        )
+        sha_verified = any(
+            r["name"] == "core-auth" and r["sha256_verified"] for r in sc.get("repos", [])
+        )
+        return {
+            "federate_ms": round(fed_us / 1000.0, 3),
+            "explore_cross_repo_us": round(ex_us, 3),
+            "repo_count": int(sc["repo_count"]),
+            "nodes": int(sc["nodes"]),
+            "cross_repo_edges": int(sc["cross_repo_edges"]),
+            "sha256_verified": sha_verified,
+            "both_repos_navigable": both_repos_navigable,
+            "rusage": ru,
+        }
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def evaluate_gates(
     report: dict,
     max_reload_rss_mib: float,
@@ -555,9 +664,14 @@ def evaluate_gates(
     sw = report["speed_and_wire_efficiency"]
     qd = report["quality_and_determinism"]
     sc = report["scip_hybrid_precision"]
+    fd = report["cross_repo_federation"]
 
     if not ip["parity_sha256_exact"]:
-        failures.append("persistence SHA-256 parity failed")
+        failures.append("persistence SHA-256 parity or atomic replace failed")
+    if ip["store_bytes_per_node"] > 300.0:
+        failures.append(
+            f"store_bytes_per_node {ip['store_bytes_per_node']} > compressed v3 gate 300.0 B/node"
+        )
 
     if ip["reload_worker_rusage"]["peak_rss_mib"] > max_reload_rss_mib:
         failures.append(
@@ -590,6 +704,13 @@ def evaluate_gates(
     if not sc["uncovered_polyglot_retained"]:
         failures.append("SCIP hybrid overlay dropped uncovered polyglot file")
 
+    if fd["cross_repo_edges"] < 1 or not fd["sha256_verified"] or not fd["both_repos_navigable"]:
+        failures.append(f"cross-repo federation gate failed: {fd}")
+    if fd["rusage"]["peak_rss_mib"] > max_reload_rss_mib:
+        failures.append(
+            f"federation_worker peak RSS {fd['rusage']['peak_rss_mib']} MiB > gate {max_reload_rss_mib} MiB"
+        )
+
     return failures
 
 
@@ -598,6 +719,7 @@ def format_markdown(report: dict, failures: list[str]) -> str:
     sw = report["speed_and_wire_efficiency"]
     qd = report["quality_and_determinism"]
     sc = report["scip_hybrid_precision"]
+    fd = report["cross_repo_federation"]
     verdict = "PASS" if not failures else f"FAIL ({len(failures)} failures)"
     lines = [
         f"# rulite-codegraph Multi-Axis Benchmark & Gate ({verdict})",
@@ -605,13 +727,14 @@ def format_markdown(report: dict, failures: list[str]) -> str:
         f"- **Timestamp (UTC):** `{report['timestamp_utc']}`",
         f"- **Host:** `{report['machine']}`",
         f"- **Target Repo:** `{report['repo']}` (`{ip['nodes']}` nodes, `{ip['edges']}` edges)",
-        f"- **Parallel Wall Time:** `{report['parallel_wall_ms']} ms` (4 isolated workers)",
+        f"- **Parallel Wall Time:** `{report['parallel_wall_ms']} ms` (5 isolated workers)",
         "",
-        "## 1. Speed, CPU Time, Peak RSS & Disk Size",
+        "## 1. Speed, CPU Time, Peak RSS & Compact Store v3 (#304)",
         "| Metric | Value |",
         "|---|---:|",
         f"| Cold `graph_ingest(auto)` | {ip['ingest_ms']} ms ({ip['nodes_per_sec']:,} nodes/s) |",
-        f"| `graph_save` -> disk size | {ip['save_ms']} ms ({ip['store_disk_kib']} KiB, {ip['store_bytes_per_node']} B/node) |",
+        f"| `graph_save` (compressed v3) -> active disk | {ip['save_ms']} ms (**{ip['store_disk_kib']} KiB**, **{ip['store_bytes_per_node']} B/node**) |",
+        f"| Atomic replace `graph_save` (gen 2) | {ip['atomic_replace_ms']} ms (epoch=`{ip['atomic_replace_epoch']}`) |",
         f"| Cold `graph_load` (fresh proc) | {ip['cold_load_ms']} ms (**{ip['reload_speedup_x']}x** faster than ingest) |",
         f"| Ingest worker CPU (user+sys) / Peak RSS | {ip['ingest_worker_rusage']['cpu_total_ms']} ms / **{ip['ingest_worker_rusage']['peak_rss_mib']} MiB** |",
         f"| Reload worker CPU (user+sys) / Peak RSS | {ip['reload_worker_rusage']['cpu_total_ms']} ms / **{ip['reload_worker_rusage']['peak_rss_mib']} MiB** |",
@@ -636,6 +759,7 @@ def format_markdown(report: dict, failures: list[str]) -> str:
         "",
         f"- **Order-invariance SHA-256 (forward vs reversed):** `{qd['order_invariance_exact']}`",
         f"- **SCIP hybrid overlay precision (#301):** `{sc['heuristic_precision']:.4f}` (heuristic) -> **`{sc['scip_overlay_precision']:.4f}`** (SCIP overlay, phantom edges=`{sc['scip_phantom_edges']}`, polyglot retained=`{sc['uncovered_polyglot_retained']}`)",
+        f"- **Cross-repo federation (#305):** `{fd['repo_count']}` repos loaded in `{fd['federate_ms']} ms`, `graph_explore` across repos in `{fd['explore_cross_repo_us']} us`, cross-repo edges=`{fd['cross_repo_edges']}`, SHA-256 pin verified=`{fd['sha256_verified']}`, Peak RSS=`{fd['rusage']['peak_rss_mib']} MiB`",
     ]
     if failures:
         lines.append("\n## Gate Failures")
@@ -663,11 +787,12 @@ def main() -> int:
         return 2
 
     t0 = time.perf_counter()
-    with ProcessPoolExecutor(max_workers=4) as ex:
+    with ProcessPoolExecutor(max_workers=5) as ex:
         f_ip = ex.submit(worker_ingest_persistence, str(bin_path), str(repo_path))
         f_sw = ex.submit(worker_speed_and_wire_efficiency, str(bin_path), str(repo_path), args.rounds)
         f_qd = ex.submit(worker_quality_and_determinism, str(bin_path), str(repo_path))
         f_sc = ex.submit(worker_scip_precision_gate, str(bin_path))
+        f_fd = ex.submit(worker_federation_gate, str(bin_path))
 
         report = {
             "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -678,6 +803,7 @@ def main() -> int:
             "speed_and_wire_efficiency": f_sw.result(),
             "quality_and_determinism": f_qd.result(),
             "scip_hybrid_precision": f_sc.result(),
+            "cross_repo_federation": f_fd.result(),
         }
     report["parallel_wall_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
