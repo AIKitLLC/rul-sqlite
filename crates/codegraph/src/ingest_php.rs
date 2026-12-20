@@ -414,7 +414,7 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
 
     for (rel, _) in &sorted_files {
         let norm = normalize_rel_path(&rel.replace('\\', "/"));
-        let fk: NodeKey = (norm.clone(), NodeKind::File, norm.clone());
+        let fk: NodeKey = (norm.clone(), NodeKind::File, norm.clone(), String::new());
         file_set.insert(norm.clone(), fk.clone());
         let parts: Vec<&str> = norm.split('/').collect();
         for start in 0..parts.len() {
@@ -432,7 +432,7 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
 
     for (raw_rel, text) in &sorted_files {
         let rel = normalize_rel_path(&raw_rel.replace('\\', "/"));
-        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
+        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone(), String::new());
         ensure(&mut raw, file_key.clone());
 
         let mut depth: i64 = 0;
@@ -500,26 +500,32 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                 let ns = rest.trim_end_matches(';').trim_end_matches('{').trim();
                 let leaf = ns.rsplit('\\').next().unwrap_or(ns).trim();
                 if is_valid_ident(leaf) {
-                    declared = Some((rel.clone(), NodeKind::Module, ns.to_string()));
+                    declared = Some((rel.clone(), NodeKind::Module, ns.to_string(), String::new()));
                 }
             } else if trimmed.starts_with("interface ") || trimmed.contains(" interface ") {
                 if let Some(name) = ident_after_kw(trimmed, "interface") {
-                    declared = Some((rel.clone(), NodeKind::Trait, name));
+                    declared = Some((rel.clone(), NodeKind::Trait, name, String::new()));
                 }
             } else if trimmed.starts_with("trait ") || trimmed.contains(" trait ") {
                 if let Some(name) = ident_after_kw(trimmed, "trait") {
-                    declared = Some((rel.clone(), NodeKind::Trait, name));
+                    declared = Some((rel.clone(), NodeKind::Trait, name, String::new()));
                 }
             } else if trimmed.starts_with("class ") || trimmed.contains(" class ") {
                 if let Some(name) = ident_after_kw(trimmed, "class") {
-                    declared = Some((rel.clone(), NodeKind::Type, name));
+                    declared = Some((rel.clone(), NodeKind::Type, name, String::new()));
                 }
             } else if trimmed.starts_with("enum ") || trimmed.contains(" enum ") {
                 if let Some(name) = ident_after_kw(trimmed, "enum") {
-                    declared = Some((rel.clone(), NodeKind::Type, name));
+                    declared = Some((rel.clone(), NodeKind::Type, name, String::new()));
                 }
             } else if let Some(name) = extract_php_function(trimmed) {
-                declared = Some((rel.clone(), NodeKind::Function, name));
+                let scope = stack
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.1 == NodeKind::Type || k.1 == NodeKind::Trait)
+                    .map(|(k, _)| k.2.clone())
+                    .unwrap_or_default();
+                declared = Some((rel.clone(), NodeKind::Function, name, scope));
             }
 
             let mut tracker_pushed_this_line = false;
@@ -533,7 +539,8 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                     if let Some(brace_off) = trimmed.find('{') {
                         let inner = trimmed[brace_off + 1..].trim();
                         if let Some(mname) = extract_php_function(inner) {
-                            let mkey: NodeKey = (rel.clone(), NodeKind::Function, mname);
+                            let mkey: NodeKey =
+                                (rel.clone(), NodeKind::Function, mname, src.2.clone());
                             ensure(&mut raw, mkey.clone());
                             if let Some(mnode) = raw.get_mut(&mkey) {
                                 if mnode.line == 0 {

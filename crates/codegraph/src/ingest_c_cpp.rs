@@ -523,7 +523,7 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
 
     for (rel, _) in &sorted_files {
         let norm = normalize_rel_path(&rel.replace('\\', "/"));
-        let fk: NodeKey = (norm.clone(), NodeKind::File, norm.clone());
+        let fk: NodeKey = (norm.clone(), NodeKind::File, norm.clone(), String::new());
         file_set.insert(norm.clone(), fk.clone());
         // Register unambiguous basename & tail suffixes for `#include` resolution
         let parts: Vec<&str> = norm.split('/').collect();
@@ -542,7 +542,7 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
 
     for (raw_rel, text) in &sorted_files {
         let rel = normalize_rel_path(&raw_rel.replace('\\', "/"));
-        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
+        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone(), String::new());
         ensure(&mut raw, file_key.clone());
 
         let lines: Vec<&str> = text.lines().collect();
@@ -591,7 +591,12 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
                     if let Some(after_brace) = trimmed.rsplit('}').next() {
                         let alias = after_brace.trim().trim_end_matches(';').trim();
                         if is_valid_ident(alias) && !NOT_CALLS.contains(&alias) {
-                            declared = Some((rel.clone(), NodeKind::Type, alias.to_string()));
+                            declared = Some((
+                                rel.clone(),
+                                NodeKind::Type,
+                                alias.to_string(),
+                                String::new(),
+                            ));
                         }
                     }
                     pending_typedef_depth = None;
@@ -599,11 +604,22 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
             }
             if declared.is_none() {
                 if let Some((kind, name)) = extract_type_decl(trimmed) {
-                    declared = Some((rel.clone(), kind, name));
+                    declared = Some((rel.clone(), kind, name, String::new()));
                 } else if let Some(name) =
                     extract_fn_name(trimmed, next_starts_with_brace, in_type_scope)
                 {
-                    declared = Some((rel.clone(), NodeKind::Function, name));
+                    let (scope, bare_name) = if let Some((s, m)) = name.rsplit_once("::") {
+                        (s.to_string(), m.to_string())
+                    } else {
+                        let s = stack
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| k.1 == NodeKind::Type)
+                            .map(|(k, _)| k.2.clone())
+                            .unwrap_or_default();
+                        (s, name)
+                    };
+                    declared = Some((rel.clone(), NodeKind::Function, bare_name, scope));
                 }
             }
 

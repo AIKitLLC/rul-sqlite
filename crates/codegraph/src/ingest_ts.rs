@@ -218,7 +218,7 @@ fn recover_declarations_on_panicked_file(
                     .map(|name| (NodeKind::Type, name))
             });
         if let Some((kind, name)) = decl {
-            let key = (rel.to_string(), kind, name.clone());
+            let key = (rel.to_string(), kind, name.clone(), String::new());
             let entry = raw.entry(key).or_insert_with(|| RawNode {
                 tokens: Vec::new(),
                 line: 0,
@@ -257,6 +257,8 @@ struct TsFileVisitor<'s, 'g> {
     outer_stmt_start: Option<u32>,
     /// Active enclosing function stack (innermost last).
     fn_stack: Vec<NodeKey>,
+    /// Active enclosing class/object scope stack (innermost last).
+    scope_stack: Vec<String>,
     /// Active function complexity stack (innermost last).
     complexity_stack: Vec<TsFnTracker>,
     raw: &'g mut BTreeMap<NodeKey, RawNode>,
@@ -391,6 +393,7 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                     self.rel.to_string(),
                     NodeKind::Function,
                     "default".to_string(),
+                    String::new(),
                 );
                 self.register_node(key.clone(), f.span.start, f.span);
                 self.fn_stack.push(key.clone());
@@ -406,7 +409,12 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                 return;
             }
             ExportDefaultDeclarationKind::ClassDeclaration(c) if c.id.is_none() => {
-                let key = (self.rel.to_string(), NodeKind::Type, "default".to_string());
+                let key = (
+                    self.rel.to_string(),
+                    NodeKind::Type,
+                    "default".to_string(),
+                    String::new(),
+                );
                 self.register_node(key.clone(), c.span.start, c.span);
                 if let Some(heritage) = &c.heritage {
                     if let Some(parent) = callee_name(&heritage.expression) {
@@ -418,7 +426,9 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                         self.pending_extends.push((key.clone(), parent));
                     }
                 }
+                self.scope_stack.push("default".to_string());
                 walk::walk_class_body(self, &c.body);
+                self.scope_stack.pop();
                 self.outer_stmt_start = prev;
                 return;
             }
@@ -431,6 +441,7 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                                 self.rel.to_string(),
                                 NodeKind::Function,
                                 "default".to_string(),
+                                String::new(),
                             );
                             self.register_node(key.clone(), arrow.span.start, it.span);
                             self.fn_stack.push(key.clone());
@@ -446,6 +457,7 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                                 self.rel.to_string(),
                                 NodeKind::Function,
                                 "default".to_string(),
+                                String::new(),
                             );
                             self.register_node(key.clone(), f.span.start, it.span);
                             self.fn_stack.push(key.clone());
@@ -523,6 +535,7 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                             self.rel.to_string(),
                             NodeKind::Function,
                             ident.name.to_string(),
+                            String::new(),
                         );
                         self.register_node(key.clone(), ident.span.start, it.span);
                         self.fn_stack.push(key.clone());
@@ -537,6 +550,7 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                             self.rel.to_string(),
                             NodeKind::Function,
                             ident.name.to_string(),
+                            String::new(),
                         );
                         self.register_node(key.clone(), ident.span.start, it.span);
                         self.fn_stack.push(key.clone());
@@ -551,7 +565,12 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                         return;
                     }
                     Expression::ClassExpression(c) if c.id.is_none() => {
-                        let key = (self.rel.to_string(), NodeKind::Type, ident.name.to_string());
+                        let key = (
+                            self.rel.to_string(),
+                            NodeKind::Type,
+                            ident.name.to_string(),
+                            String::new(),
+                        );
                         self.register_node(key.clone(), ident.span.start, it.span);
                         if let Some(heritage) = &c.heritage {
                             if let Some(parent) = callee_name(&heritage.expression) {
@@ -563,7 +582,9 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                                 self.pending_extends.push((key.clone(), parent));
                             }
                         }
+                        self.scope_stack.push(ident.name.to_string());
                         walk::walk_class_body(self, &c.body);
+                        self.scope_stack.pop();
                         return;
                     }
                     Expression::ObjectExpression(obj) => {
@@ -581,8 +602,12 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                                         .and_then(|n| n.as_str().map(str::to_string))
                                     {
                                         if !mname.is_empty() {
-                                            let key =
-                                                (self.rel.to_string(), NodeKind::Function, mname);
+                                            let key = (
+                                                self.rel.to_string(),
+                                                NodeKind::Function,
+                                                mname,
+                                                ident.name.to_string(),
+                                            );
                                             self.register_node(
                                                 key.clone(),
                                                 p.key.span().start,
@@ -618,6 +643,7 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                 self.rel.to_string(),
                 NodeKind::Function,
                 ident.name.to_string(),
+                self.scope_stack.last().cloned().unwrap_or_default(),
             );
             self.register_node(key.clone(), ident.span.start, it.span);
             self.fn_stack.push(key.clone());
@@ -810,8 +836,13 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
     }
 
     fn visit_class(&mut self, it: &Class<'a>) {
-        if let Some(ident) = &it.id {
-            let key = (self.rel.to_string(), NodeKind::Type, ident.name.to_string());
+        let pushed_scope = if let Some(ident) = &it.id {
+            let key = (
+                self.rel.to_string(),
+                NodeKind::Type,
+                ident.name.to_string(),
+                String::new(),
+            );
             self.register_node(key.clone(), ident.span.start, it.span);
             if let Some(heritage) = &it.heritage {
                 if let Some(parent) = callee_name(&heritage.expression) {
@@ -823,8 +854,15 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                     self.pending_extends.push((key.clone(), parent));
                 }
             }
-        }
+            self.scope_stack.push(ident.name.to_string());
+            true
+        } else {
+            false
+        };
         walk::walk_class(self, it);
+        if pushed_scope {
+            self.scope_stack.pop();
+        }
     }
 
     fn visit_method_definition(&mut self, it: &MethodDefinition<'a>) {
@@ -833,7 +871,8 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
             .static_name()
             .and_then(|n| n.as_str().map(str::to_string));
         if let Some(name) = name.filter(|n| !n.is_empty() && n != "constructor") {
-            let key = (self.rel.to_string(), NodeKind::Function, name);
+            let scope = self.scope_stack.last().cloned().unwrap_or_default();
+            let key = (self.rel.to_string(), NodeKind::Function, name, scope);
             self.register_node(key.clone(), it.key.span().start, it.span);
             self.fn_stack.push(key.clone());
             if let Some(body) = &it.value.body {
@@ -860,7 +899,8 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                     .and_then(|n| n.as_str().map(str::to_string))
                 {
                     if !name.is_empty() {
-                        let key = (self.rel.to_string(), NodeKind::Function, name);
+                        let scope = self.scope_stack.last().cloned().unwrap_or_default();
+                        let key = (self.rel.to_string(), NodeKind::Function, name, scope);
                         self.register_node(key.clone(), it.key.span().start, it.span);
                         self.fn_stack.push(key.clone());
                         self.push_fn_complexity(
@@ -881,7 +921,12 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
     }
 
     fn visit_ts_interface_declaration(&mut self, it: &TSInterfaceDeclaration<'a>) {
-        let key = (self.rel.to_string(), NodeKind::Type, it.id.name.to_string());
+        let key = (
+            self.rel.to_string(),
+            NodeKind::Type,
+            it.id.name.to_string(),
+            String::new(),
+        );
         self.register_node(key.clone(), it.id.span.start, it.span);
         for ext in &it.extends {
             if let Some(parent) = ts_type_name_leaf(&ext.type_name) {
@@ -891,12 +936,22 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
     }
 
     fn visit_ts_type_alias_declaration(&mut self, it: &TSTypeAliasDeclaration<'a>) {
-        let key = (self.rel.to_string(), NodeKind::Type, it.id.name.to_string());
+        let key = (
+            self.rel.to_string(),
+            NodeKind::Type,
+            it.id.name.to_string(),
+            String::new(),
+        );
         self.register_node(key, it.id.span.start, it.span);
     }
 
     fn visit_ts_enum_declaration(&mut self, it: &TSEnumDeclaration<'a>) {
-        let key = (self.rel.to_string(), NodeKind::Type, it.id.name.to_string());
+        let key = (
+            self.rel.to_string(),
+            NodeKind::Type,
+            it.id.name.to_string(),
+            String::new(),
+        );
         self.register_node(key, it.id.span.start, it.span);
     }
 
@@ -1034,7 +1089,7 @@ pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
     ordered.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (rel, source) in ordered {
-        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
+        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone(), String::new());
         let file_entry = raw.entry(file_key.clone()).or_insert_with(|| RawNode {
             tokens: Vec::new(),
             line: 0,
@@ -1078,6 +1133,7 @@ pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
             leading_comments,
             outer_stmt_start: None,
             fn_stack: Vec::new(),
+            scope_stack: Vec::new(),
             complexity_stack: Vec::new(),
             raw: &mut raw,
             pending_calls: &mut pending_calls,

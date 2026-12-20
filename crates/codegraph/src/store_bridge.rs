@@ -31,6 +31,7 @@ pub const T_DICT_KIND: u64 = 3;
 pub const T_DICT_NAME: u64 = 4;
 pub const T_DICT_PATH: u64 = 5;
 pub const T_DICT_EDGE_KIND: u64 = 6;
+pub const T_DICT_SCOPE: u64 = 7;
 
 fn f64_col(name: &str) -> ColumnDef {
     ColumnDef {
@@ -83,6 +84,7 @@ fn build_graph_tables(g: &CodeGraph) -> Vec<TableData> {
             f64_col("cognitive"),
             f64_col("max_loop_depth"),
             f64_col("loc"),
+            f64_col("scope"),
         ],
         fks: vec![],
         columns: vec![
@@ -95,6 +97,7 @@ fn build_graph_tables(g: &CodeGraph) -> Vec<TableData> {
             Column::F64(codes(&g.nodes, |n| u32::from(n.cognitive))),
             Column::F64(codes(&g.nodes, |n| u32::from(n.max_loop_depth))),
             Column::F64(codes(&g.nodes, |n| n.loc)),
+            Column::F64(codes(&g.nodes, |n| n.scope)),
         ],
         aggs: vec![],
     };
@@ -117,6 +120,7 @@ fn build_graph_tables(g: &CodeGraph) -> Vec<TableData> {
         dict_table(T_DICT_NAME, "cg_dict_name", &g.name_dict),
         dict_table(T_DICT_PATH, "cg_dict_path", &g.path_dict),
         dict_table(T_DICT_EDGE_KIND, "cg_dict_edge_kind", &g.edge_kind_dict),
+        dict_table(T_DICT_SCOPE, "cg_dict_scope", &g.scope_dict),
     ]
 }
 
@@ -189,6 +193,14 @@ pub fn load_graph_from_reader(r: &rulite_store::Reader) -> Result<Option<CodeGra
     let name_dict = load_dict(r, T_DICT_NAME)?;
     let path_dict = load_dict(r, T_DICT_PATH)?;
     let edge_kind_dict = load_dict(r, T_DICT_EDGE_KIND)?;
+    let (scope_dict, scope_col) = if nodes_t.columns.len() >= 10 && r.table(T_DICT_SCOPE).is_some()
+    {
+        (load_dict(r, T_DICT_SCOPE)?, Some(f64s(&nodes_t, 9)))
+    } else {
+        let mut d = Dictionary::new();
+        d.intern("");
+        (d, None)
+    };
 
     let kinds = f64s(&nodes_t, 0);
     let names = f64s(&nodes_t, 1);
@@ -214,6 +226,7 @@ pub fn load_graph_from_reader(r: &rulite_store::Reader) -> Result<Option<CodeGra
             kind: kinds[i] as u32,
             name: names[i] as u32,
             path: paths[i] as u32,
+            scope: scope_col.as_ref().map_or(0, |s| s[i] as u32),
             line: lines.as_ref().map_or(0, |l| l[i] as u32),
             cyclomatic: complexity_cols
                 .as_ref()
@@ -260,6 +273,7 @@ pub fn load_graph_from_reader(r: &rulite_store::Reader) -> Result<Option<CodeGra
         kind_dict,
         name_dict,
         path_dict,
+        scope_dict,
         edge_kind_dict,
         nodes,
         edges,

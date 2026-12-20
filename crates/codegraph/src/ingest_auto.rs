@@ -70,7 +70,7 @@ pub fn merge_graphs(graphs: Vec<CodeGraph>) -> CodeGraph {
         return graphs.into_iter().next().expect("len == 1");
     }
 
-    // Collect unique nodes by canonical NodeKey = (path, kind, name).
+    // Collect unique nodes by canonical NodeKey = (path, kind, name, scope).
     let mut node_meta: BTreeMap<NodeKey, (u32, FnComplexity, Vec<f32>)> = BTreeMap::new();
     for g in &graphs {
         for id in 0..g.node_count() as u32 {
@@ -78,6 +78,7 @@ pub fn merge_graphs(graphs: Vec<CodeGraph>) -> CodeGraph {
                 g.path_of(id).to_string(),
                 g.kind_of(id),
                 g.name_of(id).to_string(),
+                g.scope_of(id).to_string(),
             );
             let comp = g.complexity_of(id);
             node_meta
@@ -98,6 +99,8 @@ pub fn merge_graphs(graphs: Vec<CodeGraph>) -> CodeGraph {
     let mut key_to_id: BTreeMap<NodeKey, u32> = BTreeMap::new();
     let mut name_dict = Dictionary::new();
     let mut path_dict = Dictionary::new();
+    let mut scope_dict = Dictionary::new();
+    scope_dict.intern("");
     let mut kind_dict = Dictionary::new();
     for k in ["file", "module", "function", "type", "trait"] {
         kind_dict.intern(k);
@@ -114,10 +117,12 @@ pub fn merge_graphs(graphs: Vec<CodeGraph>) -> CodeGraph {
         let (line, comp, emb) = &node_meta[key];
         let name = name_dict.intern(&key.2);
         let path = path_dict.intern(&key.0);
+        let scope = scope_dict.intern(&key.3);
         nodes.push(Node {
             kind: key.1 as u32,
             name,
             path,
+            scope,
             line: *line,
             cyclomatic: comp.cyclomatic,
             cognitive: comp.cognitive,
@@ -137,6 +142,7 @@ pub fn merge_graphs(graphs: Vec<CodeGraph>) -> CodeGraph {
                 g.path_of(id).to_string(),
                 g.kind_of(id),
                 g.name_of(id).to_string(),
+                g.scope_of(id).to_string(),
             );
             remap.push(key_to_id[&key]);
         }
@@ -163,6 +169,7 @@ pub fn merge_graphs(graphs: Vec<CodeGraph>) -> CodeGraph {
         kind_dict,
         name_dict,
         path_dict,
+        scope_dict,
         edge_kind_dict,
         nodes,
         edges,
@@ -231,6 +238,7 @@ pub fn overlay_scip(base: CodeGraph, scip: CodeGraph) -> CodeGraph {
             scip.path_of(id).to_string(),
             scip.kind_of(id),
             scip.name_of(id).to_string(),
+            scip.scope_of(id).to_string(),
         );
         node_meta.insert(
             key,
@@ -250,6 +258,7 @@ pub fn overlay_scip(base: CodeGraph, scip: CodeGraph) -> CodeGraph {
             path.to_string(),
             base.kind_of(id),
             base.name_of(id).to_string(),
+            base.scope_of(id).to_string(),
         );
         if scip_paths.contains(path) {
             if let Some((line, existing_comp, _)) = node_meta.get_mut(&key) {
@@ -276,6 +285,8 @@ pub fn overlay_scip(base: CodeGraph, scip: CodeGraph) -> CodeGraph {
     let mut key_to_id: BTreeMap<NodeKey, u32> = BTreeMap::new();
     let mut name_dict = Dictionary::new();
     let mut path_dict = Dictionary::new();
+    let mut scope_dict = Dictionary::new();
+    scope_dict.intern("");
     let mut kind_dict = Dictionary::new();
     for k in ["file", "module", "function", "type", "trait"] {
         kind_dict.intern(k);
@@ -292,10 +303,12 @@ pub fn overlay_scip(base: CodeGraph, scip: CodeGraph) -> CodeGraph {
         let (line, comp, emb) = &node_meta[key];
         let name = name_dict.intern(&key.2);
         let path = path_dict.intern(&key.0);
+        let scope = scope_dict.intern(&key.3);
         nodes.push(Node {
             kind: key.1 as u32,
             name,
             path,
+            scope,
             line: *line,
             cyclomatic: comp.cyclomatic,
             cognitive: comp.cognitive,
@@ -316,6 +329,7 @@ pub fn overlay_scip(base: CodeGraph, scip: CodeGraph) -> CodeGraph {
                 scip.path_of(id).to_string(),
                 scip.kind_of(id),
                 scip.name_of(id).to_string(),
+                scip.scope_of(id).to_string(),
             );
             key_to_id[&key]
         })
@@ -336,6 +350,7 @@ pub fn overlay_scip(base: CodeGraph, scip: CodeGraph) -> CodeGraph {
                 base.path_of(id).to_string(),
                 base.kind_of(id),
                 base.name_of(id).to_string(),
+                base.scope_of(id).to_string(),
             );
             key_to_id.get(&key).copied()
         })
@@ -366,6 +381,7 @@ pub fn overlay_scip(base: CodeGraph, scip: CodeGraph) -> CodeGraph {
         kind_dict,
         name_dict,
         path_dict,
+        scope_dict,
         edge_kind_dict,
         nodes,
         edges,

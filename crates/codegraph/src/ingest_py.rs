@@ -356,7 +356,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
     ordered.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (rel, src) in ordered {
-        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
+        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone(), String::new());
         raw.entry(file_key.clone()).or_insert_with(|| RawNode {
             tokens: tokenize(&rel),
             line: 0,
@@ -371,7 +371,8 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                 .map(|s| s.to_string_lossy().to_string())
             {
                 if is_valid_ident(&pkg) {
-                    let mod_key: NodeKey = (rel.clone(), NodeKind::Module, pkg.clone());
+                    let mod_key: NodeKey =
+                        (rel.clone(), NodeKind::Module, pkg.clone(), String::new());
                     raw.entry(mod_key).or_insert_with(|| RawNode {
                         tokens: tokenize(&pkg),
                         line: 1,
@@ -476,7 +477,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
             }
 
             if let Some((cls_name, bases)) = parse_py_class(trimmed) {
-                let key: NodeKey = (rel.clone(), NodeKind::Type, cls_name.clone());
+                let key: NodeKey = (rel.clone(), NodeKind::Type, cls_name.clone(), String::new());
                 raw.entry(key.clone()).or_insert_with(|| RawNode {
                     tokens: tokenize(&cls_name),
                     line: line_no,
@@ -490,7 +491,13 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
             }
 
             if let Some(fn_name) = parse_py_def(trimmed) {
-                let key: NodeKey = (rel.clone(), NodeKind::Function, fn_name.clone());
+                let scope = scope_stack
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.1 == NodeKind::Type)
+                    .map(|(k, _)| k.2.clone())
+                    .unwrap_or_default();
+                let key: NodeKey = (rel.clone(), NodeKind::Function, fn_name.clone(), scope);
                 raw.entry(key.clone()).or_insert_with(|| RawNode {
                     tokens: tokenize(&fn_name),
                     line: line_no,

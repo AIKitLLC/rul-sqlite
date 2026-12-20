@@ -117,6 +117,27 @@ pub fn canonical_fqn(module: &str, path: &str, kind: crate::NodeKind, name: &str
     }
 }
 
+/// Scope-aware canonical FQN (#314 Phase 2): inserts `::<scope>` before `::<name>`
+/// for methods/members declared inside an `impl`, `class`, `struct`, `interface`, or `trait`.
+/// Delegates to [`canonical_fqn`] when `scope` is empty or for `File`/`Module` nodes.
+pub fn canonical_fqn_scoped(
+    module: &str,
+    path: &str,
+    kind: crate::NodeKind,
+    scope: &str,
+    name: &str,
+) -> String {
+    if scope.is_empty() || matches!(kind, crate::NodeKind::File | crate::NodeKind::Module) {
+        return canonical_fqn(module, path, kind, name);
+    }
+    let base = canonical_fqn(module, path, kind, name);
+    if let Some((prefix, leaf)) = base.rsplit_once("::") {
+        format!("{prefix}::{scope}::{leaf}")
+    } else {
+        format!("{module}::{scope}::{name}")
+    }
+}
+
 /// Fan-in / fan-out (and complexity for function nodes) for one node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeFan {
@@ -549,10 +570,11 @@ pub fn build_report(g: &CodeGraph) -> Report {
             kind: g.kind_of(id).as_str().to_string(),
             path: g.path_of(id).to_string(),
             module: module_names[mid].clone(),
-            fqn: canonical_fqn(
+            fqn: canonical_fqn_scoped(
                 &module_names[mid],
                 g.path_of(id),
                 g.kind_of(id),
+                g.scope_of(id),
                 g.name_of(id),
             ),
             fan_in: 0,
@@ -1323,5 +1345,78 @@ pub fn caller_b() { hot_nested(20); }
         let mut host = crate::rul_host::RulHost::new();
         let r_rul = crate::rul_host::build_report_rul_grouped(&mut host, &g).unwrap();
         assert_eq!(r_rul.to_json(), json);
+    }
+
+    #[test]
+    fn issue314_phase2_same_file_methods_on_distinct_types_keep_distinct_fqn() {
+        // Rust inherent impls + trait impls in one file.
+        let g_rs = crate::ingest_rust_files(&[(
+            "crates/alpha/src/svc.rs".into(),
+            "pub struct A;\npub struct B;\npub trait T { fn fmt(&self); }\n\
+             impl A {\n    pub fn sample(&self) {}\n}\n\
+             impl B {\n    pub fn sample(&self) {}\n}\n\
+             impl T for A {\n    fn fmt(&self) {}\n}\n"
+                .into(),
+        )]);
+        let rs_samples: Vec<String> = (0..g_rs.node_count() as u32)
+            .filter(|&id| g_rs.name_of(id) == "sample")
+            .map(|id| g_rs.fqn_of(id))
+            .collect();
+        assert_eq!(
+            rs_samples,
+            vec!["alpha::svc::A::sample", "alpha::svc::B::sample"],
+            "same-file Rust methods must stay distinct"
+        );
+        let rs_fmt: Vec<String> = (0..g_rs.node_count() as u32)
+            .filter(|&id| g_rs.name_of(id) == "fmt")
+            .map(|id| g_rs.fqn_of(id))
+            .collect();
+        assert_eq!(rs_fmt, vec!["alpha::svc::A::T::fmt"]);
+
+        // TypeScript classes in one file.
+        let g_ts = crate::ingest_ts::ingest_ts_files(&[(
+            "src/svc.ts".into(),
+            "class Alpha { run() { return 1; } }\nclass Beta { run() { return 2; } }\n".into(),
+        )]);
+        let ts_runs: Vec<String> = (0..g_ts.node_count() as u32)
+            .filter(|&id| g_ts.name_of(id) == "run")
+            .map(|id| g_ts.fqn_of(id))
+            .collect();
+        assert_eq!(ts_runs, vec!["src::svc::Alpha::run", "src::svc::Beta::run"]);
+
+        // Python classes in one file.
+        let g_py = crate::ingest_py::ingest_py_files(&[(
+            "pkg/svc.py".into(),
+            "class Alpha:\n    def run(self):\n        return 1\n\
+             class Beta:\n    def run(self):\n        return 2\n"
+                .into(),
+        )]);
+        let py_runs: Vec<String> = (0..g_py.node_count() as u32)
+            .filter(|&id| g_py.name_of(id) == "run")
+            .map(|id| g_py.fqn_of(id))
+            .collect();
+        assert_eq!(py_runs, vec!["pkg::svc::Alpha::run", "pkg::svc::Beta::run"]);
+
+        // Go receiver methods in one file.
+        let g_go = crate::ingest_go::ingest_go_files(&[(
+            "pkg/svc.go".into(),
+            "package pkg\ntype Alpha struct{}\ntype Beta struct{}\n\
+             func (a *Alpha) Run() {}\nfunc (b *Beta) Run() {}\n"
+                .into(),
+        )]);
+        let go_runs: Vec<String> = (0..g_go.node_count() as u32)
+            .filter(|&id| g_go.name_of(id) == "Run")
+            .map(|id| g_go.fqn_of(id))
+            .collect();
+        assert_eq!(go_runs, vec!["pkg::svc::Alpha::Run", "pkg::svc::Beta::Run"]);
+
+        // Store persistence round-trip preserves `scope` and `fqn` bit-for-bit.
+        let dir = std::env::temp_dir().join(format!("rulite-fqn-p2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = rulite_store::Store::open(&dir).unwrap();
+        crate::store_bridge::save_graph(&store, &g_rs).unwrap();
+        let reloaded = crate::store_bridge::load_graph(&store).unwrap().unwrap();
+        assert_eq!(reloaded, g_rs);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

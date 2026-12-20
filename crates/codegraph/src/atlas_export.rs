@@ -718,7 +718,7 @@ mod tests {
         let mut raw = BTreeMap::new();
         let rel = "src/repo.rs".to_string();
         raw.insert(
-            (rel.clone(), NodeKind::File, rel.clone()),
+            (rel.clone(), NodeKind::File, rel.clone(), String::new()),
             crate::RawNode {
                 tokens: vec![],
                 line: 0,
@@ -726,7 +726,12 @@ mod tests {
             },
         );
         raw.insert(
-            (rel.clone(), NodeKind::Type, "Alpha".to_string()),
+            (
+                rel.clone(),
+                NodeKind::Type,
+                "Alpha".to_string(),
+                String::new(),
+            ),
             crate::RawNode {
                 tokens: vec!["alpha".to_string()],
                 line: 2,
@@ -734,7 +739,12 @@ mod tests {
             },
         );
         raw.insert(
-            (rel.clone(), NodeKind::Type, "Beta".to_string()),
+            (
+                rel.clone(),
+                NodeKind::Type,
+                "Beta".to_string(),
+                String::new(),
+            ),
             crate::RawNode {
                 tokens: vec!["beta".to_string()],
                 line: 5,
@@ -742,7 +752,12 @@ mod tests {
             },
         );
         raw.insert(
-            (rel.clone(), NodeKind::Function, "Alpha::save".to_string()),
+            (
+                rel.clone(),
+                NodeKind::Function,
+                "Alpha::save".to_string(),
+                String::new(),
+            ),
             crate::RawNode {
                 tokens: vec!["alpha".to_string(), "save".to_string()],
                 line: 10,
@@ -750,7 +765,12 @@ mod tests {
             },
         );
         raw.insert(
-            (rel.clone(), NodeKind::Function, "Alpha.load".to_string()),
+            (
+                rel.clone(),
+                NodeKind::Function,
+                "Alpha.load".to_string(),
+                String::new(),
+            ),
             crate::RawNode {
                 tokens: vec!["alpha".to_string(), "load".to_string()],
                 line: 12,

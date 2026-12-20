@@ -453,7 +453,7 @@ fn build_graph_from_indices(
     for doc in &docs {
         let rel = doc.relative_path.replace('\\', "/");
         if !rel.is_empty() {
-            let file_key = (rel.clone(), NodeKind::File, rel.clone());
+            let file_key = (rel.clone(), NodeKind::File, rel.clone(), String::new());
             let entry = raw.entry(file_key).or_insert_with(|| RawNode {
                 tokens: Vec::new(),
                 line: 0,
@@ -506,7 +506,11 @@ fn build_graph_from_indices(
             let info = symbol_info.get(&occ.symbol);
             let kind = infer_node_kind(info.map_or(0, |i| i.kind), &occ.symbol);
             let name = scip_node_name(&occ.symbol, info.map_or("", |i| i.display_name.as_str()));
-            let key: NodeKey = (rel.clone(), kind, name.clone());
+            let scope = name
+                .rsplit_once('.')
+                .map(|(c, _)| c.to_string())
+                .unwrap_or_default();
+            let key: NodeKey = (rel.clone(), kind, name.clone(), scope);
             let start_0 = range_start_line_0(&occ.range).unwrap_or(0);
             let line_1 = start_0.saturating_add(1);
             let enc_end = range_end_line_0(&occ.enclosing_range);
@@ -561,8 +565,12 @@ fn build_graph_from_indices(
             } else if let Some(ext_info) = symbol_info.get(&rel.symbol) {
                 let kind = infer_node_kind(ext_info.kind, &rel.symbol);
                 let name = scip_node_name(&rel.symbol, ext_info.display_name.as_str());
+                let scope = name
+                    .rsplit_once('.')
+                    .map(|(c, _)| c.to_string())
+                    .unwrap_or_default();
                 let path = format!("external/{name}");
-                let k: NodeKey = (path, kind, name.clone());
+                let k: NodeKey = (path, kind, name.clone(), scope);
                 let entry = raw.entry(k.clone()).or_insert_with(|| RawNode {
                     tokens: Vec::new(),
                     line: 0,
@@ -594,7 +602,7 @@ fn build_graph_from_indices(
     // 2b. Occurrences (Imports + enclosing-definition Calls / Uses).
     for (doc, defs) in docs.iter().zip(doc_defs.iter()) {
         let rel = doc.relative_path.replace('\\', "/");
-        let file_key = (rel.clone(), NodeKind::File, rel.clone());
+        let file_key = (rel.clone(), NodeKind::File, rel.clone(), String::new());
 
         for occ in &doc.occurrences {
             if is_local_symbol(&occ.symbol) || (occ.symbol_roles & ROLE_DEFINITION) != 0 {

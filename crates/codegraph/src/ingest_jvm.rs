@@ -527,7 +527,7 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
 
     for (rel, text) in ordered {
         let is_kotlin = Path::new(&rel).extension().is_some_and(|e| e == "kt");
-        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
+        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone(), String::new());
         ensure(&mut raw, file_key.clone());
 
         let mut depth: i64 = 0;
@@ -586,36 +586,43 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                 || trimmed.contains(" fun interface ");
             if is_interface_decl {
                 if let Some(name) = ident_after_kw(trimmed, "interface") {
-                    declared = Some((rel.clone(), NodeKind::Trait, name));
+                    declared = Some((rel.clone(), NodeKind::Trait, name, String::new()));
                 }
             } else if is_kotlin {
                 if let Some(name) = kotlin_fun_name(trimmed) {
-                    declared = Some((rel.clone(), NodeKind::Function, name));
+                    let scope = stack
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k.1 == NodeKind::Type || k.1 == NodeKind::Trait)
+                        .map(|(k, _)| k.2.clone())
+                        .unwrap_or_default();
+                    declared = Some((rel.clone(), NodeKind::Function, name, scope));
                 } else if trimmed.starts_with("class ") || trimmed.contains(" class ") {
                     if let Some(name) = ident_after_kw(trimmed, "class") {
-                        declared = Some((rel.clone(), NodeKind::Type, name));
+                        declared = Some((rel.clone(), NodeKind::Type, name, String::new()));
                     }
                 } else if let Some(name) = kotlin_named_object(trimmed) {
-                    declared = Some((rel.clone(), NodeKind::Type, name));
+                    declared = Some((rel.clone(), NodeKind::Type, name, String::new()));
                 }
             } else if trimmed.starts_with("class ") || trimmed.contains(" class ") {
                 if let Some(name) = ident_after_kw(trimmed, "class") {
-                    declared = Some((rel.clone(), NodeKind::Type, name));
+                    declared = Some((rel.clone(), NodeKind::Type, name, String::new()));
                 }
             } else if trimmed.starts_with("enum ") || trimmed.contains(" enum ") {
                 if let Some(name) = ident_after_kw(trimmed, "enum") {
-                    declared = Some((rel.clone(), NodeKind::Type, name));
+                    declared = Some((rel.clone(), NodeKind::Type, name, String::new()));
                 }
             } else if trimmed.starts_with("record ") || trimmed.contains(" record ") {
                 if let Some(name) = ident_after_kw(trimmed, "record") {
-                    declared = Some((rel.clone(), NodeKind::Type, name));
+                    declared = Some((rel.clone(), NodeKind::Type, name, String::new()));
                 }
-            } else if stack
-                .last()
-                .is_some_and(|(k, _)| k.1 == NodeKind::Type || k.1 == NodeKind::Trait)
+            } else if let Some((parent, _)) = stack
+                .iter()
+                .rev()
+                .find(|(k, _)| k.1 == NodeKind::Type || k.1 == NodeKind::Trait)
             {
                 if let Some(name) = java_method_name(trimmed) {
-                    declared = Some((rel.clone(), NodeKind::Function, name));
+                    declared = Some((rel.clone(), NodeKind::Function, name, parent.2.clone()));
                 }
             }
 
