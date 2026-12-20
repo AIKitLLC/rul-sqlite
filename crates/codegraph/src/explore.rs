@@ -59,6 +59,8 @@ pub struct ExploreEdge {
     pub name: String,
     pub kind: &'static str,
     pub path: String,
+    pub module: String,
+    pub fqn: String,
     pub line: u32,
     pub edge: String,
 }
@@ -70,6 +72,8 @@ pub struct BlastNode {
     pub name: String,
     pub kind: &'static str,
     pub path: String,
+    pub module: String,
+    pub fqn: String,
     pub hop: u8,
 }
 
@@ -80,6 +84,8 @@ pub struct ExploreMatch {
     pub name: String,
     pub kind: &'static str,
     pub path: String,
+    pub module: String,
+    pub fqn: String,
     pub line: u32,
     pub score: f64,
     pub match_reason: &'static str,
@@ -502,6 +508,8 @@ fn collect_neighbors(
             name: g.name_of(nid).to_string(),
             kind: g.kind_of(nid).as_str(),
             path: g.path_of(nid).to_string(),
+            module: g.module_of(nid),
+            fqn: g.fqn_of(nid),
             line: g.line_of(nid),
             edge: g.edge_kind_name(ek).to_string(),
         })
@@ -554,6 +562,8 @@ fn bounded_blast(
             name: g.name_of(id).to_string(),
             kind: g.kind_of(id).as_str(),
             path: g.path_of(id).to_string(),
+            module: g.module_of(id),
+            fqn: g.fqn_of(id),
             hop,
         })
         .collect();
@@ -590,6 +600,10 @@ fn serialize_edges(out: &mut String, edges: &[ExploreEdge]) {
         push_json_str(out, e.kind);
         out.push_str(",\"path\":");
         push_json_str(out, &e.path);
+        out.push_str(",\"module\":");
+        push_json_str(out, &e.module);
+        out.push_str(",\"fqn\":");
+        push_json_str(out, &e.fqn);
         if e.line > 0 {
             let _ = write!(out, ",\"line\":{}", e.line);
         }
@@ -608,6 +622,10 @@ fn serialize_match(m: &ExploreMatch) -> String {
     push_json_str(&mut out, m.kind);
     out.push_str(",\"path\":");
     push_json_str(&mut out, &m.path);
+    out.push_str(",\"module\":");
+    push_json_str(&mut out, &m.module);
+    out.push_str(",\"fqn\":");
+    push_json_str(&mut out, &m.fqn);
     if m.line > 0 {
         let _ = write!(out, ",\"line\":{}", m.line);
     }
@@ -645,6 +663,10 @@ fn serialize_match(m: &ExploreMatch) -> String {
             push_json_str(&mut out, bn.kind);
             out.push_str(",\"path\":");
             push_json_str(&mut out, &bn.path);
+            out.push_str(",\"module\":");
+            push_json_str(&mut out, &bn.module);
+            out.push_str(",\"fqn\":");
+            push_json_str(&mut out, &bn.fqn);
             let _ = write!(out, ",\"hop\":{}}}", bn.hop);
         }
         out.push(']');
@@ -696,6 +718,8 @@ pub fn explore_graph(
             name: g.name_of(id).to_string(),
             kind: g.kind_of(id).as_str(),
             path: g.path_of(id).to_string(),
+            module: g.module_of(id),
+            fqn: g.fqn_of(id),
             line: g.line_of(id),
             score,
             match_reason: reason,
@@ -813,11 +837,13 @@ mod tests {
 
         assert!(!res.matches.is_empty());
         assert_eq!(res.matches[0].name, "compute_hash");
+        assert_eq!(res.matches[0].module, "src");
+        assert_eq!(res.matches[0].fqn, "src::core::compute_hash");
         assert_eq!(res.matches[0].match_reason, "exact");
         assert!(res.matches[0]
             .callers
             .iter()
-            .any(|c| c.name == "process_batch"));
+            .any(|c| c.name == "process_batch" && c.fqn == "src::service::process_batch"));
         assert!(res.matches[0].blast_count >= 1);
         assert!(res.wire_bytes <= opts.budget_bytes);
 

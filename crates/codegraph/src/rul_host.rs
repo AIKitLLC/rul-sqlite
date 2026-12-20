@@ -250,6 +250,7 @@ pub fn build_report_rul(host: &mut RulHost, g: &CodeGraph) -> Result<Report, Str
             kind: g.kind_of(id).as_str().to_string(),
             path: g.path_of(id).to_string(),
             module: module_of_path(g.path_of(id)),
+            fqn: g.fqn_of(id),
             fan_in: 0,
             fan_out: 0,
             fan_in_by_kind: [0; 4],
@@ -441,6 +442,7 @@ pub fn build_report_rul_grouped(host: &mut RulHost, g: &CodeGraph) -> Result<Rep
             kind: g.kind_of(id as u32).as_str().to_string(),
             path: g.path_of(id as u32).to_string(),
             module: cols.module_names[cols.node_module[id] as usize].clone(),
+            fqn: g.fqn_of(id as u32),
             fan_in: fan_in_t[id] as usize,
             fan_out: fan_out_t[id] as usize,
             fan_in_by_kind: by_in,
@@ -601,6 +603,7 @@ fn compute_perf_hotspots_rul(
             name: f.name.clone(),
             path: f.path.clone(),
             module: f.module.clone(),
+            fqn: f.fqn.clone(),
             fan_in: f.fan_in,
             cyclomatic: f.cyclomatic,
             cognitive: f.cognitive,
@@ -798,6 +801,8 @@ pub fn report_summary_json_from_report(report: &Report) -> String {
         esc(&f.path, &mut out);
         out.push_str(",\"module\":");
         esc(&f.module, &mut out);
+        out.push_str(",\"fqn\":");
+        esc(&f.fqn, &mut out);
         out.push_str(&format!(
             ",\"fan_in\":{},\"fan_out\":{},\"fan_in_by_kind\":",
             f.fan_in, f.fan_out

@@ -77,6 +77,46 @@ pub fn module_of_path(path: &str) -> String {
     }
 }
 
+/// Derives a deterministic canonical FQN scoped by `module` and `path` (#314).
+///
+/// Format:
+/// - `File`: `<module>::<path>`
+/// - `Module`: `<module>::<name>`
+/// - Symbols (`Function` / `Type` / `Trait`): `<module>::<mod_stem>::<name>`
+///   (dropping redundant `crates/<module>/src/`, `<module>/src/`, `src/`, and `/mod`).
+pub fn canonical_fqn(module: &str, path: &str, kind: crate::NodeKind, name: &str) -> String {
+    if kind == crate::NodeKind::File {
+        return format!("{module}::{path}");
+    }
+    if kind == crate::NodeKind::Module {
+        return format!("{module}::{name}");
+    }
+    let norm = path.replace('\\', "/");
+    let crates_src = format!("crates/{module}/src/");
+    let mod_src = format!("{module}/src/");
+    let mod_root = format!("{module}/");
+    let stripped = norm
+        .strip_prefix(&crates_src)
+        .or_else(|| norm.strip_prefix(&mod_src))
+        .or_else(|| norm.strip_prefix("src/"))
+        .or_else(|| norm.strip_prefix(&mod_root))
+        .unwrap_or(norm.as_str());
+    let stem = stripped
+        .rsplit_once('.')
+        .map_or(stripped, |(base, _)| base)
+        .replace('/', "::");
+    let stem = if stem == "mod" {
+        ""
+    } else {
+        stem.strip_suffix("::mod").unwrap_or(&stem)
+    };
+    if stem.is_empty() || stem == name {
+        format!("{module}::{name}")
+    } else {
+        format!("{module}::{stem}::{name}")
+    }
+}
+
 /// Fan-in / fan-out (and complexity for function nodes) for one node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeFan {
@@ -85,6 +125,7 @@ pub struct NodeFan {
     pub kind: String,
     pub path: String,
     pub module: String,
+    pub fqn: String,
     pub fan_in: usize,
     pub fan_out: usize,
     /// Per edge kind, indexed by [`EdgeKind`] discriminant.
@@ -103,6 +144,7 @@ pub struct PerfHotspot {
     pub name: String,
     pub path: String,
     pub module: String,
+    pub fqn: String,
     pub fan_in: usize,
     pub cyclomatic: u16,
     pub cognitive: u16,
@@ -309,6 +351,7 @@ pub(crate) fn rank_perf_hotspots(node_fans: &[NodeFan], top_n: usize) -> Vec<Per
             name: f.name.clone(),
             path: f.path.clone(),
             module: f.module.clone(),
+            fqn: f.fqn.clone(),
             fan_in: f.fan_in,
             cyclomatic: f.cyclomatic,
             cognitive: f.cognitive,
@@ -506,6 +549,12 @@ pub fn build_report(g: &CodeGraph) -> Report {
             kind: g.kind_of(id).as_str().to_string(),
             path: g.path_of(id).to_string(),
             module: module_names[mid].clone(),
+            fqn: canonical_fqn(
+                &module_names[mid],
+                g.path_of(id),
+                g.kind_of(id),
+                g.name_of(id),
+            ),
             fan_in: 0,
             fan_out: 0,
             fan_in_by_kind: [0; 4],
@@ -712,6 +761,8 @@ impl Report {
             esc(&f.path, &mut s);
             s.push_str(",\"module\":");
             esc(&f.module, &mut s);
+            s.push_str(",\"fqn\":");
+            esc(&f.fqn, &mut s);
             s.push_str(&format!(
                 ",\"fan_in\":{},\"fan_out\":{},\"fan_in_by_kind\":",
                 f.fan_in, f.fan_out
@@ -739,6 +790,21 @@ impl Report {
                 }
                 s.push_str(&id.to_string());
             }
+            s.push_str("],\"members\":[");
+            for (j, id) in c.nodes.iter().enumerate() {
+                if j > 0 {
+                    s.push(',');
+                }
+                if let Some(nf) = self.node_fans.get(*id as usize) {
+                    s.push_str(&format!("{{\"node\":{},\"module\":", nf.node));
+                    esc(&nf.module, &mut s);
+                    s.push_str(",\"fqn\":");
+                    esc(&nf.fqn, &mut s);
+                    s.push('}');
+                } else {
+                    s.push_str(&format!("{{\"node\":{id}}}"));
+                }
+            }
             s.push_str("]}");
         }
         s.push_str("],\n\"self_loops\":[");
@@ -747,6 +813,21 @@ impl Report {
                 s.push(',');
             }
             s.push_str(&id.to_string());
+        }
+        s.push_str("],\n\"self_loop_symbols\":[");
+        for (i, id) in self.self_loops.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            if let Some(nf) = self.node_fans.get(*id as usize) {
+                s.push_str(&format!("{{\"node\":{},\"module\":", nf.node));
+                esc(&nf.module, &mut s);
+                s.push_str(",\"fqn\":");
+                esc(&nf.fqn, &mut s);
+                s.push('}');
+            } else {
+                s.push_str(&format!("{{\"node\":{id}}}"));
+            }
         }
         s.push_str("],\n\"perf_hotspots\":[");
         write_perf_hotspots_json(&self.perf_hotspots, &mut s);
@@ -766,6 +847,8 @@ pub(crate) fn write_perf_hotspots_json(hotspots: &[PerfHotspot], s: &mut String)
         esc(&h.path, s);
         s.push_str(",\"module\":");
         esc(&h.module, s);
+        s.push_str(",\"fqn\":");
+        esc(&h.fqn, s);
         s.push_str(&format!(
             ",\"fan_in\":{},\"cyclomatic\":{},\"cognitive\":{},\"max_loop_depth\":{},\"loc\":{},\"score\":{}}}",
             h.fan_in, h.cyclomatic, h.cognitive, h.max_loop_depth, h.loc, h.score
@@ -1184,5 +1267,61 @@ pub fn caller_b() { hot_nested(20); }
         )]);
         let r_real = build_report(&g_real);
         assert_eq!(r_real.summary.function_scc_count, 1);
+    }
+
+    #[test]
+    fn issue314_canonical_module_and_fqn_present_across_report() {
+        let g = crate::ingest_rust_files(&[
+            (
+                "crates/alpha/src/svc.rs".into(),
+                "pub fn run() -> u32 { run() }\n".into(),
+            ),
+            (
+                "crates/alpha/src/mod.rs".into(),
+                "pub fn init() {}\n".into(),
+            ),
+            (
+                "crates/beta/src/svc.rs".into(),
+                "pub fn run() -> u32 { 1 }\n".into(),
+            ),
+        ]);
+        assert_eq!(
+            canonical_fqn("alpha", "crates/alpha/src/svc.rs", NodeKind::File, "svc.rs"),
+            "alpha::crates/alpha/src/svc.rs"
+        );
+        assert_eq!(
+            canonical_fqn("alpha", "crates/alpha/src/svc.rs", NodeKind::Module, "svc"),
+            "alpha::svc"
+        );
+        let r = build_report(&g);
+        let alpha_run = r
+            .node_fans
+            .iter()
+            .find(|f| f.module == "alpha" && f.name == "run")
+            .expect("alpha::svc::run");
+        let alpha_init = r
+            .node_fans
+            .iter()
+            .find(|f| f.module == "alpha" && f.name == "init")
+            .expect("alpha::init");
+        let beta_run = r
+            .node_fans
+            .iter()
+            .find(|f| f.module == "beta" && f.name == "run")
+            .expect("beta::svc::run");
+        assert_eq!(alpha_run.fqn, "alpha::svc::run");
+        assert_eq!(alpha_init.fqn, "alpha::init");
+        assert_eq!(beta_run.fqn, "beta::svc::run");
+        assert_ne!(alpha_run.fqn, beta_run.fqn);
+        assert_eq!(g.module_of(alpha_run.node), "alpha");
+        assert_eq!(g.fqn_of(alpha_run.node), "alpha::svc::run");
+
+        let json = r.to_json();
+        assert!(json.contains("\"fqn\":\"alpha::svc::run\""));
+        assert!(json.contains("\"fqn\":\"beta::svc::run\""));
+        assert!(json.contains("\"self_loop_symbols\":[{\"node\":"));
+        let mut host = crate::rul_host::RulHost::new();
+        let r_rul = crate::rul_host::build_report_rul_grouped(&mut host, &g).unwrap();
+        assert_eq!(r_rul.to_json(), json);
     }
 }
