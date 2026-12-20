@@ -125,6 +125,8 @@ pub fn node_json(g: &CodeGraph, id: u32) -> Value {
         ("name", Value::Str(g.name_of(id).to_string())),
         ("kind", Value::Str(g.kind_of(id).as_str().to_string())),
         ("path", Value::Str(g.path_of(id).to_string())),
+        ("module", Value::Str(g.module_of(id))),
+        ("fqn", Value::Str(g.fqn_of(id))),
     ];
     let line = g.line_of(id);
     if line > 0 {
@@ -1177,6 +1179,9 @@ fn graph_save_load_roundtrip_and_hotspots_filter() {
     let arr = hs_sc.get("hotspots").unwrap().as_arr().unwrap();
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0].get("name").and_then(Value::as_str), Some("hotLoop"));
+    assert!(arr[0].get("module").and_then(Value::as_str).is_some());
+    let fqn = arr[0].get("fqn").and_then(Value::as_str).expect("fqn");
+    assert!(fqn.contains("hotLoop"), "expected fqn with hotLoop: {fqn}");
     assert_eq!(
         arr[0].get("max_loop_depth").and_then(Value::as_f64),
         Some(2.0)

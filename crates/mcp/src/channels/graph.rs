@@ -692,6 +692,7 @@ impl McpServer {
                         ("name", Value::Str(f.name.clone())),
                         ("path", Value::Str(f.path.clone())),
                         ("module", Value::Str(f.module.clone())),
+                        ("fqn", Value::Str(f.fqn.clone())),
                         ("line", json::num(line as f64)),
                         ("fan_in", json::num(f.fan_in as f64)),
                         ("fan_out", json::num(f.fan_out as f64)),

@@ -83,7 +83,7 @@ pub mod recover;
 pub mod rul_host;
 pub mod smells;
 pub mod store_bridge;
-pub use arcade::{build_report, module_of_path, Report};
+pub use arcade::{build_report, canonical_fqn, module_of_path, Report};
 pub use complexity::FnComplexity;
 
 /// Embedding dimension for v1 lexical embeddings.
@@ -219,6 +219,18 @@ impl CodeGraph {
         self.path_dict
             .value(self.nodes[node as usize].path)
             .expect("node path id in dictionary")
+    }
+
+    /// Canonical module name derived from `node`'s path.
+    pub fn module_of(&self, node: u32) -> String {
+        module_of_path(self.path_of(node))
+    }
+
+    /// Canonical `(module, fqn)` identifier for `node` (#314).
+    pub fn fqn_of(&self, node: u32) -> String {
+        let path = self.path_of(node);
+        let module = module_of_path(path);
+        canonical_fqn(&module, path, self.kind_of(node), self.name_of(node))
     }
 
     /// 1-based declaration line of `node` in its file, or `0` for file/synthetic nodes.
