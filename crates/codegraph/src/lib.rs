@@ -66,6 +66,7 @@ pub mod complexity;
 pub mod conformance;
 pub mod context;
 pub mod delta;
+pub mod explore;
 pub mod ingest_auto;
 pub mod ingest_c_cpp;
 pub mod ingest_go;
@@ -262,6 +263,21 @@ impl CodeGraph {
     /// Fan-out of a node: number of outgoing edges (all kinds).
     pub fn fan_out(&self, node: u32) -> usize {
         self.out_adj[node as usize].len()
+    }
+
+    /// Outgoing adjacency slice `(edge_kind_id, dst_node_id)` in canonical order.
+    pub fn outgoing(&self, node: u32) -> &[(u32, u32)] {
+        &self.out_adj[node as usize]
+    }
+
+    /// Incoming adjacency slice `(edge_kind_id, src_node_id)` in canonical order.
+    pub fn incoming(&self, node: u32) -> &[(u32, u32)] {
+        &self.in_adj[node as usize]
+    }
+
+    /// Resolve an interned edge kind id to its canonical label.
+    pub fn edge_kind_name(&self, kind_id: u32) -> &str {
+        self.edge_kind_dict.value(kind_id).unwrap_or("uses")
     }
 
     pub fn count_kind(&self, kind: NodeKind) -> usize {
