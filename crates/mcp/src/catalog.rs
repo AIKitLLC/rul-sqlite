@@ -329,6 +329,17 @@ pub fn catalog() -> Vec<OpDef> {
             required: &["handle", "query_text"],
         },
         OpDef {
+            name: "graph_dep_impact",
+            channel: "graph",
+            description: "Graph channel: impact of an external package (bump/remove/replace) — exact direct usage lines (path:line, per-language import rule: Rust X::, TS/JS from 'X', Python import X, Go import path, Java import X., C #include <X, PHP use X\\) plus every upstream file reaching them through incoming edges within hops, rolled up per module. Use before dependency upgrades.",
+            properties: vec![
+                ("handle", str_prop("graph handle from the graph_ingest operation")),
+                ("name", str_prop("package / crate / module name, e.g. rusqlite, zod, numpy")),
+                ("hops", num_prop("reverse dependent hops (default 2, cap 16)")),
+            ],
+            required: &["handle", "name"],
+        },
+        OpDef {
             name: "arcade_report",
             channel: "graph",
             description: "Graph channel: the ARCADE metrics report (fan-in/out, per-function complexity, perf_hotspots, module coupling, SCC, stats + complexity + provenance blocks) for an ingested graph, computed by the Rul port. mode=summary returns headline blocks + top-50 fans + perf_hotspots (compact). Text content is the byte-canonical report JSON.",
@@ -921,6 +932,12 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
             let hops = channels::arg_usize(args, "hops", 2, channels::MAX_HOPS)?;
             payload(server.graph_blast_radius(handle, text, k, hops)?)
         }
+        "graph_dep_impact" => {
+            let handle = channels::arg_str(args, "handle")?;
+            let name = channels::arg_str(args, "name")?;
+            let hops = channels::arg_usize(args, "hops", 2, channels::MAX_HOPS)?;
+            payload(server.graph_dep_impact(handle, name, hops)?)
+        }
         "arcade_report" => {
             let handle = channels::arg_str(args, "handle")?;
             let summary_mode = args.get("mode").and_then(Value::as_str) == Some("summary");
@@ -1136,6 +1153,7 @@ mod tests {
             ns,
             [
                 "graph_blast_radius",
+                "graph_dep_impact",
                 "graph_expand",
                 "graph_explore",
                 "graph_federate",
@@ -1172,7 +1190,7 @@ mod tests {
         assert!(r
             .iter()
             .all(|e| { e.get("channel").and_then(Value::as_str) == Some("graph") }));
-        assert_eq!(r.len(), 15);
+        assert_eq!(r.len(), 16);
         let r = search("", Some("core"), MAX_SEARCH_RESULTS).unwrap();
         assert_eq!(r.len(), 4);
         // unknown channel is a clean error

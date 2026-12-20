@@ -10,7 +10,7 @@ This skill drives the persistent `rulite-codegraph-mcp` sidecar server (backed b
 ## Optimal Coding & Architecture Workflow
 
 1. **Discover available operations (if needed):**
-   - Call `rulite.search` with `{"query": ""}` to list all operations across `core`, `sql`, `vector`, `graph`, and `doc` channels.
+   - Call `rulite.search` with `{"query": ""}` to list all operations across the `core`, `sql`, `vector`, `graph`, and `doc` channels.
 2. **Ingest once, query many times (`graph` channel):**
    - Single repo: `op: "graph_ingest"` with `{"path": "<abs-path-to-src>", "lang": "auto"}` (auto-detects Rust/TS/JVM/Python/Go/C/C++/PHP and automatically overlays top-level `index.scip` / `.scip/*.scip` compiler-verified edges when present).
    - Multi-repo workspace: `op: "graph_federate"` with `{"manifest_path": "<abs-path>/rulite-codegraph.json"}` to load persisted compressed stores / `.scip` indexes across repos into one handle with cross-repo symbol links (100% local/offline, `<30 MiB` RSS).
@@ -18,6 +18,7 @@ This skill drives the persistent `rulite-codegraph-mcp` sidecar server (backed b
    - Save the returned `handle` (e.g. `"g1"`). Reuse it across all subsequent calls in the same session.
 3. **Preferred Single-Call Exploration (`graph_explore`):**
    - **Default to `op: "graph_explore"`** (`{"handle": "g1", "query": "<symbol, path, or task>", "depth": 2, "budget_bytes": 8192}`) instead of chaining `graph_lookup` + `graph_expand` + `arcade_report`: returns ranked matches (exact/prefix/path/IDF+semantic), callers & callees with edge kinds, 2-hop blast preview, complexity, and SCC risk in **1 round-trip** (`~0.11 ms`, `-96.9%` wire tokens).
+   - **Dependency bump / removal / replacement:** `op: "graph_dep_impact"`, `arguments: {"handle": "g1", "name": "<package>", "hops": 2}` — exact `direct` lines (`path`, `line`, `text`) plus `dependents` (upstream files reaching them, with `hops`) and a per-`modules` rollup. Use this, not `graph_blast_radius`, for external packages: they are not graph nodes, so semantic seeds miss them.
 4. **Architecture, Coupling & Hotspot Audit:**
    - `op: "arcade_report"`, `arguments: {"handle": "g1", "mode": "summary"}` — **always pass `"mode": "summary"`** for routine audits. Returns `summary` (`nodes`, `edges`, `scc_count`, `largest_scc_size`), `modules`, `coupling`, `top_fans`, and `perf_hotspots`.
    - `op: "graph_hotspots"` filters functions by `min_cyclomatic`, `min_loop_depth`, `min_fan_in`, `in_scc_only`.

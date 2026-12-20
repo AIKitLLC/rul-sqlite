@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use rulite_codegraph::delta::delta_json;
+use rulite_codegraph::dep_impact::dep_impact;
 use rulite_codegraph::rul_host::{report_json_rul, semantic_blast_radius_rul, RulHost};
 use rulite_codegraph::{build_report, ingest_dir, CodeGraph};
 use rulite_mcp::json::{self, Value};
@@ -191,7 +192,7 @@ fn full_mcp_flow_on_this_repo() {
         .iter()
         .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
         .collect();
-    assert_eq!(ops.len(), 23, "full catalog: {ops:?}");
+    assert_eq!(ops.len(), 24, "full catalog: {ops:?}");
     for op in [
         "context",
         "describe",
@@ -208,6 +209,7 @@ fn full_mcp_flow_on_this_repo() {
         "graph_lookup",
         "graph_expand",
         "graph_blast_radius",
+        "graph_dep_impact",
         "arcade_report",
         "arcade_delta",
         "arcade_analyze",
@@ -287,6 +289,38 @@ fn full_mcp_flow_on_this_repo() {
     assert_eq!(
         got_nodes, want_br.nodes,
         "blast_radius nodes must equal the direct Rul path"
+    );
+
+    // dep_impact: exact-equal to the direct crate API, and it finds the
+    // real rusqlite users of this repo (ground truth: the bench harness).
+    let di = c.tool(
+        "graph_dep_impact",
+        json::obj(vec![
+            ("handle", Value::Str(handle.clone())),
+            ("name", Value::Str("rusqlite".into())),
+            ("hops", json::num(1.0)),
+        ]),
+    );
+    let want_di = dep_impact(&direct, &root, "rusqlite", 1);
+    let dsc = structured(&di);
+    let got_files: Vec<String> = dsc
+        .get("direct_files")
+        .and_then(|f| f.as_arr())
+        .expect("direct_files")
+        .iter()
+        .map(|f| f.as_str().expect("path").to_string())
+        .collect();
+    assert_eq!(
+        got_files, want_di.direct_files,
+        "dep_impact files == direct"
+    );
+    assert_eq!(
+        dsc.get("direct_line_count").and_then(Value::as_f64),
+        Some(want_di.direct.len() as f64)
+    );
+    assert!(
+        got_files.contains(&"crates/bench/src/bin/rul-sqlite.rs".to_string()),
+        "rusqlite user missing: {got_files:?}"
     );
 
     // arcade_report: byte-equal to the direct report
