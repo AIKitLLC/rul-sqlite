@@ -67,6 +67,7 @@ pub mod conformance;
 pub mod context;
 pub mod delta;
 pub mod explore;
+pub mod federate;
 pub mod ingest_auto;
 pub mod ingest_c_cpp;
 pub mod ingest_go;

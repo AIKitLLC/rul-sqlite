@@ -228,9 +228,19 @@ pub fn catalog() -> Vec<OpDef> {
             required: &["path"],
         },
         OpDef {
+            name: "graph_federate",
+            channel: "graph",
+            description: "Graph channel: load a rulite-codegraph.json cross-repo federation manifest (verifying optional SHA-256 store pins, namespacing per repo, and linking cross-repo symbols) into one local multi-repo handle.",
+            properties: vec![(
+                "manifest_path",
+                str_prop("path to a rulite-codegraph.json federation manifest"),
+            )],
+            required: &["manifest_path"],
+        },
+        OpDef {
             name: "graph_save",
             channel: "graph",
-            description: "Graph channel: persist an ingested code graph to a rulite-store directory (atomic manifest + checksummed columns, including line numbers, complexity, embeddings, and dictionaries) for zero-cold-start reload via graph_load.",
+            description: "Graph channel: persist an ingested code graph to a compressed rulite-store directory (atomic multi-generation swap, LZ4 .cvec/.ccol columns, line numbers, complexity, embeddings, and dictionaries) for zero-cold-start reload via graph_load.",
             properties: vec![
                 ("handle", str_prop("graph handle from graph_ingest or graph_load")),
                 ("store_path", str_prop("target rulite-store directory path")),
@@ -783,6 +793,10 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
             let lang = args.get("lang").and_then(Value::as_str).unwrap_or("rust");
             payload(server.graph_ingest(path, lang)?)
         }
+        "graph_federate" => {
+            let manifest_path = channels::arg_str(args, "manifest_path")?;
+            payload(server.graph_federate(manifest_path)?)
+        }
         "graph_save" => {
             let handle = channels::arg_str(args, "handle")?;
             let store_path = channels::arg_str(args, "store_path")?;
@@ -1124,6 +1138,7 @@ mod tests {
                 "graph_blast_radius",
                 "graph_expand",
                 "graph_explore",
+                "graph_federate",
                 "graph_hotspots",
                 "graph_ingest",
                 "graph_load",
@@ -1157,7 +1172,7 @@ mod tests {
         assert!(r
             .iter()
             .all(|e| { e.get("channel").and_then(Value::as_str) == Some("graph") }));
-        assert_eq!(r.len(), 14);
+        assert_eq!(r.len(), 15);
         let r = search("", Some("core"), MAX_SEARCH_RESULTS).unwrap();
         assert_eq!(r.len(), 4);
         // unknown channel is a clean error
