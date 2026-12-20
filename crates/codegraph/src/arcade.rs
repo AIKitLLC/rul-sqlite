@@ -1450,4 +1450,73 @@ pub fn caller_b() { hot_nested(20); }
             r.self_loops
         );
     }
+
+    #[test]
+    fn issue314_phase3b_imported_file_two_wrappers_no_false_same_file_scc() {
+        // Mirrors a real adapter file with `use` imports and two distinct wrapper structs
+        // forwarding `self.inner.register()` to two distinct imported types with `register()`.
+        // Previously `imp_files.is_some()` bypassed the empty-imports guard and Branch 3
+        // (`same_mod_iter`) paired the two same-file wrappers into a false 2-node SCC.
+        let g = crate::ingest_rust_files(&[
+            (
+                "crates/core/src/a.rs".into(),
+                "pub struct EngineA;\nimpl EngineA { pub fn register(&self) {} }\n".into(),
+            ),
+            (
+                "crates/core/src/b.rs".into(),
+                "pub struct EngineB;\nimpl EngineB { pub fn register(&self) {} }\n".into(),
+            ),
+            (
+                "crates/adapter/src/wrap.rs".into(),
+                "use core::{EngineA, EngineB};\n\
+                 pub struct Helper;\n\
+                 impl Helper { pub fn normalize(&self) {} }\n\
+                 pub struct WrapA { inner: EngineA, helper: Helper }\n\
+                 impl WrapA {\n\
+                     pub fn register(&self) { self.helper.normalize(); self.inner.register(); }\n\
+                 }\n\
+                 pub struct WrapB { inner: EngineB }\n\
+                 impl WrapB {\n\
+                     pub fn register(&self) { self.inner.register(); }\n\
+                 }\n"
+                .into(),
+            ),
+        ]);
+        let r = build_report(&g);
+        assert_eq!(
+            r.summary.function_scc_count, 0,
+            "two wrappers with imports must not form a false cross-type SCC: {:?}",
+            r.sccs
+        );
+        assert_eq!(
+            r.summary.function_self_loop_count, 0,
+            "two wrappers with imports must not form false self-loops: {:?}",
+            r.self_loops
+        );
+        // Distinct-name intra-file field delegation (`self.helper.normalize()`) must stay linked.
+        let norm_fan_in = r
+            .node_fans
+            .iter()
+            .find(|n| g.fqn_of(n.node) == "adapter::wrap::Helper::normalize")
+            .expect("Helper::normalize must exist")
+            .fan_in_by_kind[EdgeKind::Calls as usize];
+        assert_eq!(
+            norm_fan_in, 1,
+            "distinct-name intra-file field delegation must be preserved"
+        );
+        // Verify canonical (module, fqn) identities stay distinct.
+        let regs: Vec<(String, String)> = (0..g.node_count() as u32)
+            .filter(|&id| g.name_of(id) == "register")
+            .map(|id| (g.module_of(id).to_string(), g.fqn_of(id)))
+            .collect();
+        assert_eq!(
+            regs,
+            vec![
+                ("adapter".into(), "adapter::wrap::WrapA::register".into()),
+                ("adapter".into(), "adapter::wrap::WrapB::register".into()),
+                ("core".into(), "core::a::EngineA::register".into()),
+                ("core".into(), "core::b::EngineB::register".into()),
+            ]
+        );
+    }
 }
