@@ -7,7 +7,7 @@
 //! single-epoch [`CodeGraph`] in canonical `(path, kind, name)` order.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rulite_columns::{Dictionary, VectorColumn};
 
@@ -43,35 +43,22 @@ fn is_ts_declaration_path(path: &str) -> bool {
 
 fn detect_languages(root: &Path) -> std::io::Result<LangFlags> {
     let mut flags = LangFlags::default();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let p = entry?.path();
-            let name = p.file_name().unwrap_or_default().to_string_lossy();
-            if p.is_dir() {
-                if !SKIP_DIRS.contains(&name.as_ref())
-                    && !name.starts_with('.')
-                    && !name.starts_with("cmake-build-")
-                {
-                    stack.push(p);
-                }
-            } else if !is_ts_declaration_path(&name) {
-                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                    match ext.to_ascii_lowercase().as_str() {
-                        "rs" => flags.rust = true,
-                        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => {
-                            flags.ts = true;
-                        }
-                        "kt" | "java" => flags.jvm = true,
-                        "py" => flags.py = true,
-                        "go" => flags.go = true,
-                        "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++"
-                        | "cu" | "cuh" => flags.cpp = true,
-                        "php" => flags.php = true,
-                        _ => {}
-                    }
-                }
-            }
+    let files = crate::walk_files(
+        root,
+        |d| SKIP_DIRS.contains(&d) || d.starts_with("cmake-build-"),
+        |p| !is_ts_declaration_path(&p.to_string_lossy()),
+    )?;
+    for ext in files.iter().filter_map(|p| p.extension()?.to_str()) {
+        match ext.to_ascii_lowercase().as_str() {
+            "rs" => flags.rust = true,
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => flags.ts = true,
+            "kt" | "java" => flags.jvm = true,
+            "py" => flags.py = true,
+            "go" => flags.go = true,
+            "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "cu"
+            | "cuh" => flags.cpp = true,
+            "php" => flags.php = true,
+            _ => {}
         }
     }
     Ok(flags)
@@ -185,7 +172,213 @@ pub fn merge_graphs(graphs: Vec<CodeGraph>) -> CodeGraph {
     }
 }
 
+/// Discover top-level `.scip` compiler index files under `root` or `root/.scip/`
+/// in deterministic sorted order. Performs at most two shallow directory reads
+/// so repositories without `.scip` files pay negligible overhead.
+pub fn discover_scip_files(root: &Path) -> Vec<PathBuf> {
+    let mut found = BTreeSet::new();
+    for dir in [root.to_path_buf(), root.join(".scip")] {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("scip"))
+            {
+                found.insert(p);
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Overlay a compiler-verified SCIP [`CodeGraph`] onto a heuristic/AST `base`
+/// [`CodeGraph`] (issue #301).
+///
+/// For every file path covered by `scip`:
+/// - Compiler-verified nodes and outgoing edges from `scip` **supersede**
+///   heuristic nodes/edges from `base`, eliminating name-collision phantom
+///   edges (e.g. `UserRepo.save` vs `OrderRepo.save`).
+/// - Missing declaration lines (`line == 0`) and complexity metrics (`loc == 0`)
+///   on matching `(path, kind, name)` nodes are enriched from `base`.
+///
+/// For files NOT covered by `scip`:
+/// - All `base` nodes and edges are preserved, including cross-file edges into
+///   matching symbols defined in SCIP-covered files.
+pub fn overlay_scip(base: CodeGraph, scip: CodeGraph) -> CodeGraph {
+    if scip.node_count() == 0 {
+        return base;
+    }
+    if base.node_count() == 0 {
+        return scip;
+    }
+
+    let scip_paths: BTreeSet<String> = (0..scip.node_count() as u32)
+        .map(|id| scip.path_of(id).to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    let mut node_meta: BTreeMap<NodeKey, (u32, FnComplexity, Vec<f32>)> = BTreeMap::new();
+
+    // 1. Insert all compiler-verified SCIP nodes first.
+    for id in 0..scip.node_count() as u32 {
+        let key: NodeKey = (
+            scip.path_of(id).to_string(),
+            scip.kind_of(id),
+            scip.name_of(id).to_string(),
+        );
+        node_meta.insert(
+            key,
+            (
+                scip.line_of(id),
+                scip.complexity_of(id),
+                scip.embedding_of(id).to_vec(),
+            ),
+        );
+    }
+
+    // 2. Keep all base nodes from uncovered files; for SCIP-covered files,
+    //    only enrich missing line/complexity metadata on already-verified nodes.
+    for id in 0..base.node_count() as u32 {
+        let path = base.path_of(id);
+        let key: NodeKey = (
+            path.to_string(),
+            base.kind_of(id),
+            base.name_of(id).to_string(),
+        );
+        if scip_paths.contains(path) {
+            if let Some((line, existing_comp, _)) = node_meta.get_mut(&key) {
+                if *line == 0 && base.line_of(id) > 0 {
+                    *line = base.line_of(id);
+                }
+                let comp = base.complexity_of(id);
+                if existing_comp.loc == 0 && comp.loc > 0 {
+                    *existing_comp = comp;
+                }
+            }
+        } else {
+            node_meta.entry(key).or_insert_with(|| {
+                (
+                    base.line_of(id),
+                    base.complexity_of(id),
+                    base.embedding_of(id).to_vec(),
+                )
+            });
+        }
+    }
+
+    let keys: Vec<NodeKey> = node_meta.keys().cloned().collect();
+    let mut key_to_id: BTreeMap<NodeKey, u32> = BTreeMap::new();
+    let mut name_dict = Dictionary::new();
+    let mut path_dict = Dictionary::new();
+    let mut kind_dict = Dictionary::new();
+    for k in ["file", "module", "function", "type", "trait"] {
+        kind_dict.intern(k);
+    }
+    let mut edge_kind_dict = Dictionary::new();
+    for k in ["calls", "imports", "uses", "inherits"] {
+        edge_kind_dict.intern(k);
+    }
+
+    let mut nodes = Vec::with_capacity(keys.len());
+    let mut embeddings = VectorColumn::new(EMBED_DIM).expect("EMBED_DIM >= 1");
+    for (idx, key) in keys.iter().enumerate() {
+        key_to_id.insert(key.clone(), idx as u32);
+        let (line, comp, emb) = &node_meta[key];
+        let name = name_dict.intern(&key.2);
+        let path = path_dict.intern(&key.0);
+        nodes.push(Node {
+            kind: key.1 as u32,
+            name,
+            path,
+            line: *line,
+            cyclomatic: comp.cyclomatic,
+            cognitive: comp.cognitive,
+            max_loop_depth: comp.max_loop_depth,
+            loc: comp.loc,
+        });
+        embeddings
+            .push_row(emb)
+            .expect("overlaid embedding rows are finite and dim-aligned");
+    }
+
+    let mut edge_set: BTreeSet<Edge> = BTreeSet::new();
+
+    // 3. Emit all compiler-verified SCIP edges.
+    let scip_remap: Vec<u32> = (0..scip.node_count() as u32)
+        .map(|id| {
+            let key: NodeKey = (
+                scip.path_of(id).to_string(),
+                scip.kind_of(id),
+                scip.name_of(id).to_string(),
+            );
+            key_to_id[&key]
+        })
+        .collect();
+    for e in &scip.edges {
+        edge_set.insert(Edge {
+            src: scip_remap[e.src as usize],
+            kind: e.kind,
+            dst: scip_remap[e.dst as usize],
+        });
+    }
+
+    // 4. Emit base edges ONLY when their source file is NOT covered by SCIP,
+    //    and both endpoints resolve in the merged node table.
+    let base_remap: Vec<Option<u32>> = (0..base.node_count() as u32)
+        .map(|id| {
+            let key: NodeKey = (
+                base.path_of(id).to_string(),
+                base.kind_of(id),
+                base.name_of(id).to_string(),
+            );
+            key_to_id.get(&key).copied()
+        })
+        .collect();
+    for e in &base.edges {
+        let src_path = base.path_of(e.src);
+        if scip_paths.contains(src_path) {
+            continue;
+        }
+        if let (Some(src), Some(dst)) = (base_remap[e.src as usize], base_remap[e.dst as usize]) {
+            edge_set.insert(Edge {
+                src,
+                kind: e.kind,
+                dst,
+            });
+        }
+    }
+
+    let edges: Vec<Edge> = edge_set.into_iter().collect();
+    let mut out_adj = vec![Vec::new(); nodes.len()];
+    let mut in_adj = vec![Vec::new(); nodes.len()];
+    for e in &edges {
+        out_adj[e.src as usize].push((e.kind, e.dst));
+        in_adj[e.dst as usize].push((e.kind, e.src));
+    }
+
+    CodeGraph {
+        kind_dict,
+        name_dict,
+        path_dict,
+        edge_kind_dict,
+        nodes,
+        edges,
+        embeddings,
+        out_adj,
+        in_adj,
+    }
+}
+
 /// Auto-detect and ingest all supported languages under `root` into one [`CodeGraph`].
+/// If top-level `.scip` files exist (`root/*.scip` or `root/.scip/*.scip`),
+/// compiler-verified SCIP edges automatically overlay heuristic edges for
+/// SCIP-covered files (issue #301).
 pub fn ingest_auto_dir(root: &Path) -> std::io::Result<CodeGraph> {
     let flags = detect_languages(root)?;
     let mut graphs = Vec::new();
@@ -211,15 +404,22 @@ pub fn ingest_auto_dir(root: &Path) -> std::io::Result<CodeGraph> {
     if flags.php {
         graphs.push(crate::ingest_php::ingest_php_dir(root)?);
     }
-    if graphs.is_empty() {
-        return Ok(crate::assemble_graph(
-            BTreeMap::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ));
+    let base = if graphs.is_empty() {
+        crate::assemble_graph(BTreeMap::new(), Vec::new(), Vec::new(), Vec::new())
+    } else {
+        merge_graphs(graphs)
+    };
+
+    let scip_files = discover_scip_files(root);
+    if scip_files.is_empty() {
+        return Ok(base);
     }
-    Ok(merge_graphs(graphs))
+    let mut scip_graphs = Vec::with_capacity(scip_files.len());
+    for scip_path in scip_files {
+        scip_graphs.push(crate::ingest_scip::ingest_scip_path(&scip_path)?);
+    }
+    let scip_merged = merge_graphs(scip_graphs);
+    Ok(overlay_scip(base, scip_merged))
 }
 
 /// Pure in-memory, WASM-safe polyglot auto-detect ingest over
@@ -323,6 +523,143 @@ mod tests {
         for want in ["rust_fn", "py_fn", "go_fn", "cpp_fn", "php_fn"] {
             assert!(fn_names.contains(&want), "missing {want} in {fn_names:?}");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn push_varint(buf: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn encode_ld(field: u32, payload: &[u8], out: &mut Vec<u8>) {
+        push_varint(out, ((field as u64) << 3) | 2);
+        push_varint(out, payload.len() as u64);
+        out.extend_from_slice(payload);
+    }
+
+    fn encode_occ(symbol: &str, roles: i32, line: i32) -> Vec<u8> {
+        let mut occ = Vec::new();
+        let mut range = Vec::new();
+        for v in [line, 0, 10] {
+            push_varint(&mut range, v as u64);
+        }
+        encode_ld(1, &range, &mut occ);
+        encode_ld(2, symbol.as_bytes(), &mut occ);
+        if roles != 0 {
+            push_varint(&mut occ, 3 << 3);
+            push_varint(&mut occ, roles as u64);
+        }
+        occ
+    }
+
+    fn encode_doc(path: &str, occs: &[Vec<u8>]) -> Vec<u8> {
+        let mut doc = Vec::new();
+        encode_ld(1, path.as_bytes(), &mut doc);
+        for o in occs {
+            encode_ld(2, o, &mut doc);
+        }
+        doc
+    }
+
+    #[test]
+    fn scip_hybrid_overlay_eliminates_phantom_edges_and_preserves_polyglot_files() {
+        let dir =
+            std::env::temp_dir().join(format!("rulite-scip-overlay-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+
+        // Ambiguous method name `save` in two files + a caller in `app.rs`
+        // that calls `save()` only on `UserRepo`, plus an uncovered Python file.
+        fs::write(
+            dir.join("src/user_repo.rs"),
+            "pub fn save(id: u64) -> u64 {\n    if id > 0 { id } else { 0 }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/order_repo.rs"),
+            "pub fn save(id: u64) -> u64 {\n    id + 1\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/app.rs"),
+            "use crate::user_repo::save;\npub fn run_user(x: u64) -> u64 {\n    save(x)\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/worker.py"),
+            "def py_helper(x):\n    return x * 2\n",
+        )
+        .unwrap();
+
+        // Build a compiler-verified `.scip` index covering only the 3 Rust files,
+        // asserting `run_user` calls ONLY `user_repo::save` (NOT `order_repo::save`).
+        let sym_user = "rust-analyzer cargo app 0.1.0 src/`user_repo.rs`/save().";
+        let sym_order = "rust-analyzer cargo app 0.1.0 src/`order_repo.rs`/save().";
+        let sym_run = "rust-analyzer cargo app 0.1.0 src/`app.rs`/run_user().";
+
+        let doc_user = encode_doc("src/user_repo.rs", &[encode_occ(sym_user, 1, 0)]);
+        let doc_order = encode_doc("src/order_repo.rs", &[encode_occ(sym_order, 1, 0)]);
+        let doc_app = encode_doc(
+            "src/app.rs",
+            &[encode_occ(sym_run, 1, 1), encode_occ(sym_user, 0, 2)],
+        );
+
+        let mut scip_bytes = Vec::new();
+        encode_ld(2, &doc_user, &mut scip_bytes);
+        encode_ld(2, &doc_order, &mut scip_bytes);
+        encode_ld(2, &doc_app, &mut scip_bytes);
+        fs::write(dir.join("index.scip"), &scip_bytes).unwrap();
+
+        let g = ingest_auto_dir(&dir).unwrap();
+
+        // Uncovered Python file MUST survive the SCIP overlay.
+        assert!(
+            (0..g.node_count() as u32)
+                .any(|id| g.kind_of(id) == NodeKind::Function && g.name_of(id) == "py_helper"),
+            "uncovered polyglot Python function must be preserved"
+        );
+
+        // Locate `run_user` and verify it calls ONLY `src/user_repo.rs::save`,
+        // NEVER `src/order_repo.rs::save`.
+        let run_id = (0..g.node_count() as u32)
+            .find(|&id| g.kind_of(id) == NodeKind::Function && g.name_of(id) == "run_user")
+            .expect("run_user function present");
+        let callee_paths: Vec<(&str, &str)> = g
+            .outgoing(run_id)
+            .iter()
+            .map(|&(_, dst)| (g.path_of(dst), g.name_of(dst)))
+            .collect();
+        assert!(
+            callee_paths.contains(&("src/user_repo.rs", "save")),
+            "expected compiler-verified edge to user_repo.rs::save, got {callee_paths:?}"
+        );
+        assert!(
+            !callee_paths.contains(&("src/order_repo.rs", "save")),
+            "SCIP overlay must suppress phantom edge to order_repo.rs::save, got {callee_paths:?}"
+        );
+
+        // Enriched complexity from base Rust frontend should be retained on SCIP node.
+        let user_save_id = (0..g.node_count() as u32)
+            .find(|&id| {
+                g.kind_of(id) == NodeKind::Function
+                    && g.path_of(id) == "src/user_repo.rs"
+                    && g.name_of(id) == "save"
+            })
+            .expect("user_repo::save present");
+        assert!(
+            g.complexity_of(user_save_id).cyclomatic >= 2,
+            "SCIP node should retain cyclomatic complexity >= 2"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

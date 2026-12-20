@@ -67,6 +67,8 @@ pub mod conformance;
 pub mod context;
 pub mod delta;
 pub mod dep_impact;
+pub mod explore;
+pub mod federate;
 pub mod ingest_auto;
 pub mod ingest_c_cpp;
 pub mod ingest_go;
@@ -263,6 +265,21 @@ impl CodeGraph {
     /// Fan-out of a node: number of outgoing edges (all kinds).
     pub fn fan_out(&self, node: u32) -> usize {
         self.out_adj[node as usize].len()
+    }
+
+    /// Outgoing adjacency slice `(edge_kind_id, dst_node_id)` in canonical order.
+    pub fn outgoing(&self, node: u32) -> &[(u32, u32)] {
+        &self.out_adj[node as usize]
+    }
+
+    /// Incoming adjacency slice `(edge_kind_id, src_node_id)` in canonical order.
+    pub fn incoming(&self, node: u32) -> &[(u32, u32)] {
+        &self.in_adj[node as usize]
+    }
+
+    /// Resolve an interned edge kind id to its canonical label.
+    pub fn edge_kind_name(&self, kind_id: u32) -> &str {
+        self.edge_kind_dict.value(kind_id).unwrap_or("uses")
     }
 
     pub fn count_kind(&self, kind: NodeKind) -> usize {
@@ -528,29 +545,45 @@ pub(crate) struct RawNode {
     pub(crate) complexity: FnComplexity,
 }
 
-/// Collect `.rs` files under `root`, recursively, in sorted
-/// order. `target/` and hidden directories are skipped.
-fn collect_rs_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+/// Collect the files under `root` that `want` accepts, recursively, in sorted
+/// order. Hidden directories and those `skip_dir` names are not entered.
+///
+/// Symlinks are never followed: two links to a parent directory are enough to
+/// make the walk exponential, and a link can also lead outside `root`.
+pub(crate) fn walk_files(
+    root: &Path,
+    skip_dir: impl Fn(&str) -> bool,
+    want: impl Fn(&Path) -> bool,
+) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
-            .map(|e| e.map(|e| e.path()))
-            .collect::<Result<_, _>>()?;
-        entries.sort();
-        for p in entries {
-            let name = p.file_name().unwrap_or_default().to_string_lossy();
-            if p.is_dir() {
-                if name != "target" && !name.starts_with('.') {
-                    stack.push(p);
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if !name.starts_with('.') && !skip_dir(&name) {
+                    stack.push(path);
                 }
-            } else if p.extension().is_some_and(|e| e == "rs") {
-                files.push(p);
+            } else if kind.is_file() && want(&path) {
+                files.push(path);
             }
         }
     }
     files.sort();
     Ok(files)
+}
+
+/// Collect `.rs` files under `root`. `target/` is skipped.
+fn collect_rs_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    walk_files(
+        root,
+        |d| d == "target",
+        |p| p.extension().is_some_and(|e| e == "rs"),
+    )
 }
 
 /// One call site extracted by an ingest frontend.

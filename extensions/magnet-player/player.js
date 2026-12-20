@@ -257,7 +257,8 @@ async function loadSnapshot() {
     status(`done${fromCache ? " (from local cache)" : ""}. epoch and rows are in the manifest; queries ran in the WASM engine on this machine.`);
   } catch (e) {
     status("ERROR: " + e.message);
-    $("verdict").innerHTML = '<span class="fail">LOAD FAILED</span> — ' + e.message;
+    $("verdict").innerHTML = '<span class="fail">LOAD FAILED</span> — ';
+    $("verdict").append(e.message); // text, never HTML: may quote the link or a peer's reply
   } finally {
     btn.disabled = false;
   }

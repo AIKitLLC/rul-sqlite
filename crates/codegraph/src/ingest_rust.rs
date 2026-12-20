@@ -317,26 +317,13 @@ pub(crate) struct CargoWorkspaceDeps {
 
 /// Scan `Cargo.toml` files under `root` to build the workspace crate DAG.
 pub(crate) fn discover_cargo_workspace_deps(root: &Path) -> CargoWorkspaceDeps {
-    let mut manifests = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for p in entries {
-            let name = p.file_name().unwrap_or_default().to_string_lossy();
-            if p.is_dir() {
-                if name != "target" && name != "vendor" && !name.starts_with('.') {
-                    stack.push(p);
-                }
-            } else if name == "Cargo.toml" {
-                manifests.push(p);
-            }
-        }
-    }
-    manifests.sort();
+    // Best effort: the `.rs` walk over the same tree already reported any IO error.
+    let manifests = crate::walk_files(
+        root,
+        |d| d == "target" || d == "vendor",
+        |p| p.file_name().is_some_and(|n| n == "Cargo.toml"),
+    )
+    .unwrap_or_default();
 
     let mut result = CargoWorkspaceDeps::default();
     let mut raw_entries: Vec<(String, String, String)> = Vec::new();
@@ -462,20 +449,16 @@ fn is_cfg_test_attr(trimmed: &str) -> bool {
     compact.contains("cfg(test)") || compact.contains("cfg(all(test,")
 }
 
-/// Parse a `use ...;` statement (single-line or accumulated multi-line) into
-/// `(optional_crate_or_mod_prefix, imported_symbol_names)`.
+/// Parse `use ...;` (single-line or accumulated multi-line) into
+/// `(optional_crate_or_mod_prefix, imported_symbol_names)`. Several statements
+/// may share the line: `use a::{B, C}; use d::E;`.
 fn parse_use_statement(stmt: &str) -> Vec<(Option<String>, String)> {
-    let body = strip_vis_prefix(stmt.trim())
-        .strip_prefix("use")
-        .unwrap_or("")
-        .trim()
-        .trim_end_matches(';')
-        .trim();
-    if body.is_empty() {
-        return Vec::new();
-    }
     let mut out = Vec::new();
-    expand_use_tree("", body, &mut out);
+    for part in stmt.split(';') {
+        if let Some(tree) = strip_vis_prefix(part.trim()).strip_prefix("use ") {
+            expand_use_tree("", tree, &mut out);
+        }
+    }
     out
 }
 
@@ -485,7 +468,7 @@ fn expand_use_tree(prefix: &str, tree: &str, out: &mut Vec<(Option<String>, Stri
         return;
     }
     if let Some(open) = tree.find('{') {
-        if let Some(close) = tree.rfind('}') {
+        if let Some(close) = tree.rfind('}').filter(|&close| close > open) {
             let head = tree[..open].trim().trim_end_matches("::");
             let combined = if prefix.is_empty() {
                 head.to_string()

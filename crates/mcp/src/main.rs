@@ -205,6 +205,9 @@ fn main() {
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(l) => l,
+            // The bad line is already consumed. It cannot be JSON, so let
+            // `handle` answer with its parse error and keep serving.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => "\u{FFFD}".to_string(),
             Err(_) => break,
         };
         if line.trim().is_empty() {

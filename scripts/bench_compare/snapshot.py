@@ -6,6 +6,7 @@ import json
 import math
 import os
 import platform
+import re
 import statistics
 import subprocess
 import sys
@@ -39,6 +40,42 @@ DISK_KINDS = {
 
 def run(*args, **kwargs):
     return subprocess.check_output(args, cwd=ROOT, text=True, **kwargs).strip()
+
+
+def resolve_snapshot_revision(env=None, cwd=ROOT):
+    """Return the commit SHA to record for this snapshot.
+
+    On pull_request CI runs, GitHub checks out an ephemeral refs/pull/N/merge
+    commit that is never an ancestor of the PR branch (#270). Passing
+    RUL_SNAPSHOT_REVISION lets CI record the real PR head commit instead while
+    still verifying it resolves to a commit in HEAD's ancestry.
+    """
+    source = os.environ if env is None else env
+    override = (source.get("RUL_SNAPSHOT_REVISION") or "").strip()
+    if not override:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=cwd, text=True
+        ).strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{7,64}", override):
+        raise ValueError(f"invalid RUL_SNAPSHOT_REVISION {override!r}")
+    resolved = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{override}^{{commit}}"],
+        cwd=cwd,
+        text=True,
+        capture_output=True,
+    )
+    if resolved.returncode != 0:
+        raise ValueError(f"RUL_SNAPSHOT_REVISION {override} is not a valid commit")
+    commit = resolved.stdout.strip()
+    ancestor = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", commit, "HEAD"],
+        cwd=cwd,
+    ).returncode
+    if ancestor != 0:
+        raise ValueError(
+            f"RUL_SNAPSHOT_REVISION {commit} is not an ancestor of HEAD"
+        )
+    return commit
 
 
 def sha(path):
@@ -404,7 +441,7 @@ def build(work):
             Rust=run("rustc", "--version"),
             Python=platform.python_version(),
         ),
-        revision=run("git", "rev-parse", "HEAD"),
+        revision=resolve_snapshot_revision(),
         rows=ROWS,
         seed=hex(SEED),
         csvSHA256=sha(work / "events.csv"),

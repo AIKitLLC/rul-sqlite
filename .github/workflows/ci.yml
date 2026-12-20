@@ -68,9 +68,17 @@ jobs:
           shared-key: native-reference
       - name: Run assertions on a fresh million-row fixture
         shell: bash
+        env:
+          # Record the real PR head commit instead of the ephemeral merge ref
+          # so imported reference.log lines match candidate-benchmark.json (#270).
+          RUL_SNAPSHOT_REVISION: ${{ github.event.pull_request.head.sha }}
         run: |
           export RULITE_HOME="$(mktemp -d)" RULITE_N=1000000
-          git rev-parse HEAD > reference.log
+          if [ -n "$RUL_SNAPSHOT_REVISION" ]; then
+            printf '%s\n' "$RUL_SNAPSHOT_REVISION" > reference.log
+          else
+            git rev-parse HEAD > reference.log
+          fi
           rustc -Vv >> reference.log
           cargo run --locked --release --bin rul-sqlite -- --check-only 2>&1 | tee -a reference.log
       - name: Gate dense ranges, graph scale and full-probe IVF
@@ -216,6 +224,10 @@ jobs:
       - run: node --test scripts/bench_compare/batches.test.mjs scripts/bench_compare/vs-best.test.mjs
       - run: python scripts/bench_compare/test_snapshot_resources.py
       - run: python scripts/bench_compare/snapshot.py --verify
+        env:
+          # Record the real PR head commit instead of refs/pull/N/merge so a
+          # committed candidate snapshot remains an ancestor of the PR (#270).
+          RUL_SNAPSHOT_REVISION: ${{ github.event.pull_request.head.sha }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure() && hashFiles('target/candidate-benchmark.json') != ''
         with:

@@ -228,9 +228,19 @@ pub fn catalog() -> Vec<OpDef> {
             required: &["path"],
         },
         OpDef {
+            name: "graph_federate",
+            channel: "graph",
+            description: "Graph channel: load a rulite-codegraph.json cross-repo federation manifest (verifying optional SHA-256 store pins, namespacing per repo, and linking cross-repo symbols) into one local multi-repo handle.",
+            properties: vec![(
+                "manifest_path",
+                str_prop("path to a rulite-codegraph.json federation manifest"),
+            )],
+            required: &["manifest_path"],
+        },
+        OpDef {
             name: "graph_save",
             channel: "graph",
-            description: "Graph channel: persist an ingested code graph to a rulite-store directory (atomic manifest + checksummed columns, including line numbers, complexity, embeddings, and dictionaries) for zero-cold-start reload via graph_load.",
+            description: "Graph channel: persist an ingested code graph to a compressed rulite-store directory (atomic multi-generation swap, LZ4 .cvec/.ccol columns, line numbers, complexity, embeddings, and dictionaries) for zero-cold-start reload via graph_load.",
             properties: vec![
                 ("handle", str_prop("graph handle from graph_ingest or graph_load")),
                 ("store_path", str_prop("target rulite-store directory path")),
@@ -260,6 +270,21 @@ pub fn catalog() -> Vec<OpDef> {
                 ("limit", num_prop("max hotspots returned (default 20, cap 100)")),
             ],
             required: &["handle"],
+        },
+        OpDef {
+            name: "graph_explore",
+            channel: "graph",
+            description: "Graph channel: unified compact single-call exploration (exact/prefix/path/substring + semantic fallback, direct callers & callees with edge kinds, optional 2-3 hop blast preview, complexity, and SCC risk) strictly bounded by budget_bytes.",
+            properties: vec![
+                ("handle", str_prop("graph handle from graph_ingest or graph_load")),
+                ("query", str_prop("symbol name, file path suffix, or natural-language query")),
+                ("depth", num_prop("neighborhood depth: 1 = direct callers/callees (default), 2..=3 adds blast preview")),
+                ("max_matches", num_prop("max ranked matches returned (default 5, cap 25)")),
+                ("max_neighbors", num_prop("max callers/callees per match (default 8, cap 50)")),
+                ("budget_bytes", num_prop("hard JSON wire-byte cap (default 8192, range 512..=65536)")),
+                ("kind", str_arr_prop("optional node kinds filter: file|module|function|type|trait")),
+            ],
+            required: &["handle", "query"],
         },
         OpDef {
             name: "graph_lookup",
@@ -779,6 +804,10 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
             let lang = args.get("lang").and_then(Value::as_str).unwrap_or("rust");
             payload(server.graph_ingest(path, lang)?)
         }
+        "graph_federate" => {
+            let manifest_path = channels::arg_str(args, "manifest_path")?;
+            payload(server.graph_federate(manifest_path)?)
+        }
         "graph_save" => {
             let handle = channels::arg_str(args, "handle")?;
             let store_path = channels::arg_str(args, "store_path")?;
@@ -829,6 +858,52 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
                 (None, None) => return Err("missing query_text or query_vec argument".to_string()),
             };
             payload(server.vector_search(handle, &query, k, kinds.as_deref(), metric)?)
+        }
+        "graph_explore" => {
+            let handle = channels::arg_str(args, "handle")?;
+            let query = channels::arg_str(args, "query")?;
+            let depth = channels::arg_usize(
+                args,
+                "depth",
+                1,
+                rulite_codegraph::explore::MAX_EXPLORE_DEPTH,
+            )?;
+            let max_matches = channels::arg_usize(
+                args,
+                "max_matches",
+                5,
+                rulite_codegraph::explore::MAX_EXPLORE_MATCHES,
+            )?;
+            let max_neighbors = channels::arg_usize(
+                args,
+                "max_neighbors",
+                8,
+                rulite_codegraph::explore::MAX_EXPLORE_NEIGHBORS,
+            )?;
+            let budget_bytes = channels::arg_usize(
+                args,
+                "budget_bytes",
+                rulite_codegraph::explore::DEFAULT_BUDGET_BYTES,
+                rulite_codegraph::explore::MAX_BUDGET_BYTES,
+            )?;
+            if budget_bytes < rulite_codegraph::explore::MIN_BUDGET_BYTES {
+                return Err(format!(
+                    "argument budget_bytes must be an integer in {}..={}",
+                    rulite_codegraph::explore::MIN_BUDGET_BYTES,
+                    rulite_codegraph::explore::MAX_BUDGET_BYTES
+                ));
+            }
+            let kinds = channels::arg_node_kinds(args, "kind")?;
+            let (text, structured) = server.graph_explore(
+                handle,
+                query,
+                depth,
+                max_matches,
+                max_neighbors,
+                budget_bytes,
+                kinds.as_deref(),
+            )?;
+            Dispatch::Verbatim { structured, text }
         }
         "graph_lookup" => {
             let handle = channels::arg_str(args, "handle")?;
@@ -1080,6 +1155,8 @@ mod tests {
                 "graph_blast_radius",
                 "graph_dep_impact",
                 "graph_expand",
+                "graph_explore",
+                "graph_federate",
                 "graph_hotspots",
                 "graph_ingest",
                 "graph_load",
@@ -1113,7 +1190,7 @@ mod tests {
         assert!(r
             .iter()
             .all(|e| { e.get("channel").and_then(Value::as_str) == Some("graph") }));
-        assert_eq!(r.len(), 14);
+        assert_eq!(r.len(), 16);
         let r = search("", Some("core"), MAX_SEARCH_RESULTS).unwrap();
         assert_eq!(r.len(), 4);
         // unknown channel is a clean error

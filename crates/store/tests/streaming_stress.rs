@@ -389,20 +389,33 @@ fn streaming_open_rejects_adversarial_oom_headers() {
     assert!(Store::open_compressed(td.path()).is_err());
     fs::write(&agg, orig_agg).unwrap();
 
-    // Vector file with non-finite float and recomputed matching checksum:
-    // `from_flat` must still reject it even when checksum matches.
-    let vec_path = find_manifest_file_with_ext(td.path(), "vec");
-    let mut bad_vec = fs::read(&vec_path).unwrap();
-    bad_vec[17..21].copy_from_slice(&f32::NAN.to_le_bytes());
-    fs::write(&vec_path, &bad_vec).unwrap();
-    assert!(Store::open_compressed(td.path()).is_err());
+    // Compressed vector file (.cvec, RULV2) with non-finite float and recomputed
+    // matching checksum: `from_flat` must still reject it even when checksum matches,
+    // and adversarial headers (dim=0, comp_len=u64::MAX) must be rejected without OOM.
+    let cvec_path = find_manifest_file_with_ext(td.path(), "cvec");
+    let orig_cvec = fs::read(&cvec_path).unwrap();
     {
+        let mut raw_nan = vec![0u8; 8 * 4];
+        for i in 0..8 {
+            let v = if i == 0 { f32::NAN } else { 1.0f32 };
+            raw_nan[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let comp_nan = rulite_columns::codec::lz4_compress_bytes(&raw_nan);
+        let mut bad_cvec = Vec::with_capacity(25 + comp_nan.len());
+        bad_cvec.extend_from_slice(b"RULV2");
+        bad_cvec.extend_from_slice(&2u64.to_le_bytes());
+        bad_cvec.extend_from_slice(&4u32.to_le_bytes());
+        bad_cvec.extend_from_slice(&(comp_nan.len() as u64).to_le_bytes());
+        bad_cvec.extend_from_slice(&comp_nan);
+        fs::write(&cvec_path, &bad_cvec).unwrap();
+        assert!(Store::open_compressed(td.path()).is_err());
+
         let mut h: u64 = 0xcbf29ce484222325;
         for &b in &4u64.to_le_bytes() {
             h ^= b as u64;
             h = h.wrapping_mul(0x100000001b3);
         }
-        for &b in &bad_vec[17..] {
+        for &b in &raw_nan {
             h ^= b as u64;
             h = h.wrapping_mul(0x100000001b3);
         }
@@ -428,10 +441,18 @@ fn streaming_open_rejects_adversarial_oom_headers() {
         assert!(Store::open_compressed(td.path()).is_err());
         fs::write(&manifest_path, orig_m).unwrap();
     }
-    let mut bad_vec_dim0 = bad_vec.clone();
-    bad_vec_dim0[13..17].copy_from_slice(&0u32.to_le_bytes());
-    fs::write(&vec_path, &bad_vec_dim0).unwrap();
+    let mut bad_cvec_dim0 = orig_cvec.clone();
+    bad_cvec_dim0[13..17].copy_from_slice(&0u32.to_le_bytes());
+    fs::write(&cvec_path, &bad_cvec_dim0).unwrap();
     assert!(Store::open_compressed(td.path()).is_err());
+
+    let mut bad_cvec_oom = orig_cvec.clone();
+    bad_cvec_oom[17..25].copy_from_slice(&u64::MAX.to_le_bytes());
+    fs::write(&cvec_path, &bad_cvec_oom).unwrap();
+    assert!(Store::open_compressed(td.path()).is_err());
+
+    fs::write(&cvec_path, &orig_cvec).unwrap();
+    assert!(Store::open_compressed(td.path()).is_ok());
 }
 
 #[test]

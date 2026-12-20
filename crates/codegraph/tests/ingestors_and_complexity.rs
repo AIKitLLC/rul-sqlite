@@ -15,7 +15,7 @@ use rulite_codegraph::ingest_php::{ingest_php_dir, ingest_php_files};
 use rulite_codegraph::ingest_py::{ingest_py_dir, ingest_py_files};
 use rulite_codegraph::ingest_scip::{ingest_scip_bytes, ingest_scip_path};
 use rulite_codegraph::ingest_ts::{ingest_ts_dir, ingest_ts_files};
-use rulite_codegraph::{ingest_rust_files, CodeGraph, EdgeKind, NodeKind};
+use rulite_codegraph::{ingest_dir, ingest_rust_files, CodeGraph, EdgeKind, NodeKind};
 
 fn unique_tmp(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -1002,4 +1002,71 @@ fn ts_complexity_metrics_crlf_utf8_slicing_and_determinism() {
     rev.reverse();
     assert_eq!(ingest_ts_files(&files), ingest_ts_files(&rev));
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Two `use` statements on one line are valid Rust. Slicing from the first
+/// `{` to the last `}` used to panic and take the whole MCP server with it.
+#[test]
+fn rust_use_statements_sharing_a_line_are_parsed_separately() {
+    for line in [
+        "pub use a::{B, C}; pub use d::{E};",
+        "use a::{x::{B}, C}; use d::E;",
+        "use a::{B,\n    C}; use d::{E};",
+    ] {
+        let g = ingest_rust_files(&[
+            ("a.rs".into(), "pub struct B;\npub struct C;\n".into()),
+            ("d.rs".into(), "pub struct E;\n".into()),
+            ("lib.rs".into(), format!("{line}\n")),
+        ]);
+        for sym in ["B", "C", "E"] {
+            assert!(
+                has_edge(&g, "lib.rs", EdgeKind::Imports, sym),
+                "{line:?} must import {sym}"
+            );
+        }
+    }
+    // Unbalanced input must not panic either.
+    ingest_rust_files(&[("lib.rs".into(), "use a::}b{;\nuse a::{b;\n".into())]);
+}
+
+/// Two links back to their own directory double the visible paths at every
+/// level, so following them never finishes.
+#[cfg(unix)]
+#[test]
+fn directory_symlinks_are_not_followed_by_any_frontend() {
+    type Ingest = fn(&Path) -> std::io::Result<CodeGraph>;
+    let frontends: [(&str, Ingest, &str, &str); 9] = [
+        ("rust", ingest_dir, "f.rs", "pub fn f() {\n}\n"),
+        ("ts", ingest_ts_dir, "f.ts", "export function f() {\n}\n"),
+        ("jvm", ingest_jvm_dir, "f.kt", "fun f() {\n}\n"),
+        ("py", ingest_py_dir, "f.py", "def f():\n    pass\n"),
+        ("go", ingest_go_dir, "f.go", "package a\nfunc f() {\n}\n"),
+        ("c", ingest_c_dir, "f.c", "int f(void) {\n}\n"),
+        ("cpp", ingest_cpp_dir, "f.cpp", "int f() {\n}\n"),
+        ("php", ingest_php_dir, "f.php", "<?php\nfunction f() {\n}\n"),
+        ("auto", ingest_auto_dir, "f.rs", "pub fn f() {\n}\n"),
+    ];
+    for (lang, ingest, file, body) in frontends {
+        let dir = unique_tmp(&format!("symlink-{lang}"));
+        write_file(&dir, file, body);
+        for link in ["x", "y"] {
+            std::os::unix::fs::symlink(".", dir.join(link)).unwrap();
+        }
+        // A dangling link (editor lock files look like this) is not a source file.
+        let dangling = dir.join(format!("dangling-{file}"));
+        std::os::unix::fs::symlink("no-such-target", dangling).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = dir.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(ingest(&root));
+        });
+        let g = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("{lang}: ingest did not finish"))
+            .unwrap_or_else(|e| panic!("{lang}: {e}"));
+        assert_eq!(g.count_kind(NodeKind::File), 1, "{lang}");
+        find_fn(&g, "f");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

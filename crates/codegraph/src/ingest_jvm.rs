@@ -23,34 +23,14 @@ use crate::{
     assemble_graph, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode,
 };
 
-/// Collect `.kt` and `.java` files under `root`, recursively, in sorted order.
-/// `target`, `build`, `.gradle`, `node_modules`, and hidden directories are skipped.
+/// Collect `.kt` and `.java` files under `root`. `target`, `build`, and
+/// `node_modules` are skipped.
 fn collect_jvm_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
-            .map(|e| e.map(|e| e.path()))
-            .collect::<Result<_, _>>()?;
-        entries.sort();
-        for p in entries {
-            let name = p.file_name().unwrap_or_default().to_string_lossy();
-            if p.is_dir() {
-                if name != "target"
-                    && name != "build"
-                    && name != ".gradle"
-                    && name != "node_modules"
-                    && !name.starts_with('.')
-                {
-                    stack.push(p);
-                }
-            } else if p.extension().is_some_and(|e| e == "kt" || e == "java") {
-                files.push(p);
-            }
-        }
-    }
-    files.sort();
-    Ok(files)
+    crate::walk_files(
+        root,
+        |d| matches!(d, "target" | "build" | "node_modules"),
+        |p| p.extension().is_some_and(|e| e == "kt" || e == "java"),
+    )
 }
 
 /// Kotlin/Java keywords & constructors that are never user calls even after `.`.

@@ -964,6 +964,91 @@ fn write_vec(mut writer: impl Write, col: &VectorColumn) -> Result<u64> {
     Ok(h.0)
 }
 
+fn write_cvec(mut writer: impl Write, col: &VectorColumn) -> Result<u64> {
+    let dim = u32::try_from(col.dim())
+        .map_err(|_| StoreError::Schema("vector dimension exceeds u32".into()))?;
+    let mut h = Fnv::new();
+    h.write(&(dim as u64).to_le_bytes());
+    #[cfg(target_endian = "little")]
+    let compressed = {
+        use zerocopy::IntoBytes;
+        let raw = col.as_slice().as_bytes();
+        h.write(raw);
+        rulite_columns::codec::lz4_compress_bytes(raw)
+    };
+    #[cfg(target_endian = "big")]
+    let compressed = {
+        let mut raw = Vec::with_capacity(col.as_slice().len() * 4);
+        for &value in col.as_slice() {
+            raw.extend_from_slice(&value.to_le_bytes());
+        }
+        h.write(&raw);
+        rulite_columns::codec::lz4_compress_bytes(&raw)
+    };
+    let mut header = [0u8; 25];
+    header[..5].copy_from_slice(b"RULV2");
+    header[5..13].copy_from_slice(&(col.len() as u64).to_le_bytes());
+    header[13..17].copy_from_slice(&dim.to_le_bytes());
+    header[17..25].copy_from_slice(&(compressed.len() as u64).to_le_bytes());
+    writer.write_all(&header)?;
+    writer.write_all(&compressed)?;
+    Ok(h.0)
+}
+
+fn read_cvec(
+    path: &Path,
+    rows: usize,
+    dim: u32,
+    expected_checksum: Option<u64>,
+) -> Result<VectorColumn> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut header = [0u8; 25];
+    if len < header.len() as u64 {
+        return Err(StoreError::Corrupt("short cvec header".into()));
+    }
+    file.read_exact(&mut header)?;
+    if &header[..5] != b"RULV2"
+        || u64::from_le_bytes(header[5..13].try_into().unwrap()) != rows as u64
+        || u32::from_le_bytes(header[13..17].try_into().unwrap()) != dim
+        || dim == 0
+    {
+        return Err(StoreError::Corrupt(
+            "invalid cvec header or manifest mismatch".into(),
+        ));
+    }
+    let comp_len = u64::from_le_bytes(header[17..25].try_into().unwrap());
+    if comp_len != len - header.len() as u64 {
+        return Err(StoreError::Corrupt(
+            "cvec compressed length mismatch".into(),
+        ));
+    }
+    let count = rows
+        .checked_mul(dim as usize)
+        .ok_or_else(|| StoreError::Corrupt("cvec element count overflow".into()))?;
+    let raw_len = count
+        .checked_mul(4)
+        .ok_or_else(|| StoreError::Corrupt("cvec byte length overflow".into()))?;
+    let mut comp = vec![0u8; comp_len as usize];
+    file.read_exact(&mut comp)?;
+    let raw = rulite_columns::codec::lz4_decompress_bytes(&comp, raw_len)
+        .ok_or_else(|| StoreError::Corrupt("cvec lz4 decompression failed".into()))?;
+    let mut h = Fnv::new();
+    h.write(&(dim as u64).to_le_bytes());
+    h.write(&raw);
+    if let Some(expected) = expected_checksum {
+        if h.0 != expected {
+            return Err(StoreError::Corrupt("vec checksum mismatch".into()));
+        }
+    }
+    let mut data = Vec::with_capacity(count);
+    for &chunk in raw.as_chunks::<4>().0 {
+        data.push(f32::from_le_bytes(chunk));
+    }
+    VectorColumn::from_flat(dim as usize, data)
+        .map_err(|e| StoreError::Corrupt(format!("cvec data: {e}")))
+}
+
 fn read_vec(
     path: &Path,
     rows: usize,
@@ -1338,21 +1423,26 @@ impl Store {
                 for (ci, cm) in tm.cols.iter().enumerate() {
                     let (col, checksum) = match cm.kind {
                         ColKind::Vector(dim) => {
-                            if cm.enc != 0 {
-                                return Err(StoreError::Corrupt(
-                                    "vector column with compressed enc".into(),
-                                ));
+                            let vc = match cm.enc {
+                                0 => read_vec(&dir.join(&cm.file), cm.rows, dim, Some(cm.checksum)),
+                                1 => {
+                                    read_cvec(&dir.join(&cm.file), cm.rows, dim, Some(cm.checksum))
+                                }
+                                _ => {
+                                    return Err(StoreError::Corrupt(
+                                        "vector column with unsupported enc".into(),
+                                    ));
+                                }
                             }
-                            let vc = read_vec(&dir.join(&cm.file), cm.rows, dim, Some(cm.checksum))
-                                .map_err(|e| match e {
-                                    StoreError::Corrupt(ref m) if m == "vec checksum mismatch" => {
-                                        StoreError::Corrupt(format!(
-                                            "table {} col {ci}: checksum mismatch",
-                                            tm.id
-                                        ))
-                                    }
-                                    other => other,
-                                })?;
+                            .map_err(|e| match e {
+                                StoreError::Corrupt(ref m) if m == "vec checksum mismatch" => {
+                                    StoreError::Corrupt(format!(
+                                        "table {} col {ci}: checksum mismatch",
+                                        tm.id
+                                    ))
+                                }
+                                other => other,
+                            })?;
                             (Column::Vector(vc), cm.checksum)
                         }
                         _ => {
@@ -1740,6 +1830,7 @@ impl Store {
             let mut cols = Vec::new();
             for (ci, col) in t.columns.iter().enumerate() {
                 let (ext, enc) = match col {
+                    Column::Vector(_) if self.compress => ("cvec", 1),
                     Column::Vector(_) => ("vec", 0),
                     _ if self.compress => ("ccol", 1),
                     _ => ("col", 0),
@@ -1754,6 +1845,7 @@ impl Store {
                 let checksum = {
                     let mut f = std::fs::File::create(&tmp)?;
                     let csum = match col {
+                        Column::Vector(vc) if self.compress => write_cvec(&mut f, vc)?,
                         Column::Vector(vc) => write_vec(&mut f, vc)?,
                         _ if self.compress => {
                             let csum = write_ccol(&mut f, col.as_f64())?;
