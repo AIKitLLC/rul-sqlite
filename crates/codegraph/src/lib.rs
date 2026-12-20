@@ -1170,10 +1170,16 @@ pub(crate) fn assemble_graph_with_resolution(
                 Some(c)
             } else {
                 // 3. Unique same-module candidate.
+                //    Non-`self` receiver calls (`self.field.m()`, `other.m()`) must not fall
+                //    back to another same-file type's method when imported-file affinity does
+                //    not uniquely resolve (#314 Phase 3b).
+                let is_legal_fallback = |c: u32| -> bool {
+                    is_legal(c) && (!call.is_other_receiver || keys[c as usize].0 != src_path)
+                };
                 let mut same_mod_iter = fns
                     .iter()
                     .copied()
-                    .filter(|&c| is_legal(c) && node_modules[c as usize] == src_mod);
+                    .filter(|&c| is_legal_fallback(c) && node_modules[c as usize] == src_mod);
                 let first_same = same_mod_iter.next();
                 let second_same = same_mod_iter.next();
                 if let (Some(c), None) = (first_same, second_same) {
@@ -1184,7 +1190,7 @@ pub(crate) fn assemble_graph_with_resolution(
                     None
                 } else {
                     // 4. Globally unique legal cross-module candidate.
-                    let mut legal_iter = fns.iter().copied().filter(|&c| is_legal(c));
+                    let mut legal_iter = fns.iter().copied().filter(|&c| is_legal_fallback(c));
                     let first_legal = legal_iter.next();
                     let second_legal = legal_iter.next();
                     match (first_legal, second_legal) {
