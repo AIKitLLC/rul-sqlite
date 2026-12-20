@@ -179,7 +179,7 @@ fn vector_delete_rebuild_keeps_rows_aligned() {
 #[test]
 fn vector_file_matches_v1_bytes_and_rejects_bad_inputs() {
     let dir = tmpdir("rulv1");
-    let store = Store::open_compressed(&dir).unwrap();
+    let store = Store::open(&dir).unwrap();
     store
         .create_table(
             1,
@@ -230,6 +230,74 @@ fn vector_file_matches_v1_bytes_and_rejects_bad_inputs() {
         ));
     }
     std::fs::write(&path, legacy).unwrap();
+    let t = Store::open(&dir).unwrap().reader().table(1).unwrap();
+    let actual = t.columns[0].as_vector().unwrap().as_slice();
+    assert!(actual
+        .iter()
+        .zip(values)
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn vector_cvec_v2_matches_bytes_and_rejects_bad_inputs() {
+    let dir = tmpdir("rulv2");
+    let store = Store::open_compressed(&dir).unwrap();
+    store
+        .create_table(
+            1,
+            "vectors",
+            vec![ColumnDef {
+                name: "v".into(),
+                kind: ColKind::Vector(3),
+            }],
+            vec![],
+        )
+        .unwrap();
+    let values = [
+        0f32,
+        -0.,
+        f32::from_bits(1),
+        -1.5,
+        f32::MAX,
+        f32::MIN_POSITIVE,
+    ];
+    store
+        .append(1, vec![ColumnBatch::Vector(values.to_vec())])
+        .unwrap();
+    let path = dir.join("t1_c0_e2.cvec");
+    let on_disk = std::fs::read(&path).unwrap();
+    assert_eq!(&on_disk[..5], b"RULV2");
+    assert_eq!(u64::from_le_bytes(on_disk[5..13].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(on_disk[13..17].try_into().unwrap()), 3);
+
+    // Truncation, trailing byte, header corruption, and payload flip must all fail.
+    let mut bad = vec![
+        on_disk[..24].to_vec(),
+        on_disk[..on_disk.len() - 1].to_vec(),
+    ];
+    let mut trailing = on_disk.clone();
+    trailing.push(0);
+    bad.push(trailing);
+    for (offset, value) in [
+        (0, 0),
+        (5, 255),
+        (13, 0),
+        (17, 255),
+        (25, on_disk[25] ^ 0xFF),
+    ] {
+        let mut b = on_disk.clone();
+        b[offset] = value;
+        bad.push(b);
+    }
+    for b in bad {
+        std::fs::write(&path, b).unwrap();
+        assert!(matches!(
+            Store::open(&dir),
+            Err(rulite_store::StoreError::Corrupt(_))
+        ));
+    }
+    std::fs::write(&path, &on_disk).unwrap();
     let t = Store::open(&dir).unwrap().reader().table(1).unwrap();
     let actual = t.columns[0].as_vector().unwrap().as_slice();
     assert!(actual
