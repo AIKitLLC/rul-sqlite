@@ -587,3 +587,24 @@ fn polyglot_languages_and_full_arcade_suite_stdio_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// A line that is not UTF-8 gets a parse error; the server (and every graph
+/// handle it holds) stays up.
+#[test]
+fn invalid_utf8_line_is_a_parse_error_not_a_shutdown() {
+    let mut c = Client::spawn();
+    c.stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\xff\"}\n")
+        .expect("write");
+    let mut resp = String::new();
+    c.out.read_line(&mut resp).expect("read response");
+    let v = json::parse(&resp).unwrap_or_else(|e| panic!("no reply to bad line: {e}"));
+    assert_eq!(
+        v.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_f64),
+        Some(-32700.0),
+        "{resp}"
+    );
+    c.call("ping", json::obj(vec![]));
+}
