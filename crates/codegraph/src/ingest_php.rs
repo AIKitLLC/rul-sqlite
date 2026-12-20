@@ -101,30 +101,11 @@ fn is_valid_ident(s: &str) -> bool {
 }
 
 fn collect_php_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
-            .map(|e| e.map(|e| e.path()))
-            .collect::<Result<_, _>>()?;
-        entries.sort();
-        for p in entries {
-            let name = p.file_name().unwrap_or_default().to_string_lossy();
-            if p.is_dir() {
-                if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_ref()) {
-                    stack.push(p);
-                }
-            } else if p
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("php"))
-            {
-                files.push(p);
-            }
-        }
-    }
-    files.sort();
-    Ok(files)
+    crate::walk_files(
+        root,
+        |d| SKIP_DIRS.contains(&d),
+        |p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("php")),
+    )
 }
 
 fn normalize_rel_path(path: &str) -> String {

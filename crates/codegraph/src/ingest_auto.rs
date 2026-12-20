@@ -43,35 +43,22 @@ fn is_ts_declaration_path(path: &str) -> bool {
 
 fn detect_languages(root: &Path) -> std::io::Result<LangFlags> {
     let mut flags = LangFlags::default();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let p = entry?.path();
-            let name = p.file_name().unwrap_or_default().to_string_lossy();
-            if p.is_dir() {
-                if !SKIP_DIRS.contains(&name.as_ref())
-                    && !name.starts_with('.')
-                    && !name.starts_with("cmake-build-")
-                {
-                    stack.push(p);
-                }
-            } else if !is_ts_declaration_path(&name) {
-                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                    match ext.to_ascii_lowercase().as_str() {
-                        "rs" => flags.rust = true,
-                        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => {
-                            flags.ts = true;
-                        }
-                        "kt" | "java" => flags.jvm = true,
-                        "py" => flags.py = true,
-                        "go" => flags.go = true,
-                        "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++"
-                        | "cu" | "cuh" => flags.cpp = true,
-                        "php" => flags.php = true,
-                        _ => {}
-                    }
-                }
-            }
+    let files = crate::walk_files(
+        root,
+        |d| SKIP_DIRS.contains(&d) || d.starts_with("cmake-build-"),
+        |p| !is_ts_declaration_path(&p.to_string_lossy()),
+    )?;
+    for ext in files.iter().filter_map(|p| p.extension()?.to_str()) {
+        match ext.to_ascii_lowercase().as_str() {
+            "rs" => flags.rust = true,
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => flags.ts = true,
+            "kt" | "java" => flags.jvm = true,
+            "py" => flags.py = true,
+            "go" => flags.go = true,
+            "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "cu"
+            | "cuh" => flags.cpp = true,
+            "php" => flags.php = true,
+            _ => {}
         }
     }
     Ok(flags)
