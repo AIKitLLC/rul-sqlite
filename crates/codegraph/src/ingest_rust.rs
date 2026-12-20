@@ -1047,6 +1047,8 @@ fn extract_rust_calls(line: &str) -> Vec<(Option<String>, ResolvedCall)> {
                         name: word.to_string(),
                         qualifier: None,
                         same_file_only: is_self && RUST_STDLIB_METHODS.contains(&word),
+                        same_scope_only: is_self,
+                        is_other_receiver: !is_self,
                     },
                 ));
             } else if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
@@ -1102,6 +1104,8 @@ fn extract_rust_calls(line: &str) -> Vec<(Option<String>, ResolvedCall)> {
                         name: word.to_string(),
                         qualifier,
                         same_file_only,
+                        same_scope_only: same_file_only,
+                        is_other_receiver: false,
                     },
                 ));
             } else {
@@ -1116,6 +1120,8 @@ fn extract_rust_calls(line: &str) -> Vec<(Option<String>, ResolvedCall)> {
                         name: word.to_string(),
                         qualifier: None,
                         same_file_only: false,
+                        same_scope_only: false,
+                        is_other_receiver: false,
                     },
                 ));
             }

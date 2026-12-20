@@ -1419,4 +1419,35 @@ pub fn caller_b() { hot_nested(20); }
         assert_eq!(reloaded, g_rs);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn issue314_phase3_field_receiver_delegation_creates_zero_false_scc_or_self_loop() {
+        let g = crate::ingest_rust_files(&[(
+            "crates/alpha/src/wrap.rs".into(),
+            "pub struct State { inner: i32 }\n\
+             impl State {\n\
+                 fn register(&mut self, x: i32) { self.inner = self.store.register(x); }\n\
+             }\n\
+             pub struct Outer { state: State }\n\
+             impl Outer {\n\
+                 pub fn register(&mut self, x: i32) { self.state.register(x); }\n\
+             }\n\
+             pub struct Peer { state: State }\n\
+             impl Peer {\n\
+                 pub fn register(&mut self, x: i32) { self.state.register(x); }\n\
+             }\n"
+            .into(),
+        )]);
+        let r = build_report(&g);
+        assert_eq!(
+            r.summary.function_scc_count, 0,
+            "field-receiver delegation must not form false cross-type SCCs: {:?}",
+            r.sccs
+        );
+        assert_eq!(
+            r.summary.function_self_loop_count, 0,
+            "self.field.method() must not form false self-loops: {:?}",
+            r.self_loops
+        );
+    }
 }

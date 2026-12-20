@@ -128,6 +128,30 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
         }
         esc(n, &mut out);
     }
+    out.push_str("],\"added_symbols\":[");
+    for (i, n) in added.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let f = hf[n.as_str()];
+        out.push('{');
+        push_str_field(&mut out, "module", &f.module);
+        out.push(',');
+        push_str_field(&mut out, "fqn", &f.fqn);
+        out.push('}');
+    }
+    out.push_str("],\"removed_symbols\":[");
+    for (i, n) in removed.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let f = bf[n.as_str()];
+        out.push('{');
+        push_str_field(&mut out, "module", &f.module);
+        out.push(',');
+        push_str_field(&mut out, "fqn", &f.fqn);
+        out.push('}');
+    }
     out.push_str("]}");
 
     // --- fan movers (present in both, fan changed)
@@ -153,6 +177,10 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
         }
         out.push('{');
         push_str_field(&mut out, "node", name);
+        out.push(',');
+        push_str_field(&mut out, "module", &h.module);
+        out.push(',');
+        push_str_field(&mut out, "fqn", &h.fqn);
         out.push_str(&format!(
             ",\"fan_in\":{{\"base\":{},\"head\":{}}},\"fan_out\":{{\"base\":{},\"head\":{}}}}}",
             b.fan_in, h.fan_in, b.fan_out, h.fan_out
@@ -200,6 +228,10 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
         }
         out.push('{');
         push_str_field(&mut out, "node", name);
+        out.push(',');
+        push_str_field(&mut out, "module", &h.module);
+        out.push(',');
+        push_str_field(&mut out, "fqn", &h.fqn);
         out.push_str(&format!(
             ",\"fan_in\":{},\"regression\":{},\"cyclomatic\":{{\"base\":{},\"head\":{}}},\"cognitive\":{{\"base\":{},\"head\":{}}},\"max_loop_depth\":{{\"base\":{},\"head\":{}}},\"loc\":{{\"base\":{},\"head\":{}}}}}",
             h.fan_in,
@@ -322,7 +354,7 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
     push_scc_list(&mut out, &bsccs.difference(&hsccs).cloned().collect());
     out.push_str("]}");
 
-    // --- self-loop changes (by identity)
+    // --- self-loop changes (by identity + canonical (module, fqn) symbols)
     let loop_names = |r: &Report| -> BTreeSet<String> {
         let by_id: HashMap<u32, &NodeFan> = r.node_fans.iter().map(|f| (f.node, f)).collect();
         r.self_loops
@@ -331,19 +363,45 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
             .collect()
     };
     let (bl, hl) = (loop_names(base), loop_names(head));
+    let loop_added: Vec<&String> = hl.difference(&bl).collect();
+    let loop_removed: Vec<&String> = bl.difference(&hl).collect();
     out.push_str(",\n\"self_loops\":{\"added\":[");
-    for (i, n) in hl.difference(&bl).enumerate() {
+    for (i, n) in loop_added.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         esc(n, &mut out);
     }
     out.push_str("],\"removed\":[");
-    for (i, n) in bl.difference(&hl).enumerate() {
+    for (i, n) in loop_removed.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         esc(n, &mut out);
+    }
+    out.push_str("],\"added_symbols\":[");
+    for (i, n) in loop_added.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let f = hf[n.as_str()];
+        out.push('{');
+        push_str_field(&mut out, "module", &f.module);
+        out.push(',');
+        push_str_field(&mut out, "fqn", &f.fqn);
+        out.push('}');
+    }
+    out.push_str("],\"removed_symbols\":[");
+    for (i, n) in loop_removed.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let f = bf[n.as_str()];
+        out.push('{');
+        push_str_field(&mut out, "module", &f.module);
+        out.push(',');
+        push_str_field(&mut out, "fqn", &f.fqn);
+        out.push('}');
     }
     out.push_str("]}");
 
@@ -400,10 +458,17 @@ mod tests {
             d.contains("x.rs::a"),
             "removed SCC must name its members: {d}"
         );
-        // d is an added node.
+        // d is an added node (with canonical module + fqn).
         assert!(d.contains("\"added\":[\"x.rs::d\"]"), "added node: {d}");
-        // c's fan-out changed 0 -> 1; it must be a mover.
-        assert!(d.contains("\"node\":\"x.rs::c\""), "fan mover c: {d}");
+        assert!(
+            d.contains("\"added_symbols\":[{\"module\":\"x.rs\",\"fqn\":\"x.rs::x::d\"}]"),
+            "added_symbols: {d}"
+        );
+        // c's fan-out changed 0 -> 1; it must be a mover with module + fqn.
+        assert!(
+            d.contains("\"node\":\"x.rs::c\",\"module\":\"x.rs\",\"fqn\":\"x.rs::x::c\""),
+            "fan mover c: {d}"
+        );
         assert!(d.contains("\"changed\":true"), "{d}");
         // Determinism.
         assert_eq!(d, delta_json(&base, &head));
