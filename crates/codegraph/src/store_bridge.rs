@@ -20,8 +20,8 @@
 //! v1 contract: one graph per store. `save_graph` refuses a store
 //! whose `cg_nodes` table already holds rows.
 
-use rulite_columns::{Dictionary, VectorColumn};
-use rulite_store::{ColKind, Column, ColumnBatch, ColumnDef, Store, StoreError};
+use rulite_columns::{Dictionary, TextColumn, VectorColumn};
+use rulite_store::{ColKind, Column, ColumnDef, Store, StoreError, TableData};
 
 use crate::{CodeGraph, Edge, Node, EMBED_DIM};
 
@@ -46,91 +46,104 @@ fn text_col(name: &str) -> ColumnDef {
     }
 }
 
-fn dict_batch(d: &Dictionary) -> ColumnBatch {
-    ColumnBatch::Text(d.values().to_vec())
+fn dict_table(id: u64, name: &str, d: &Dictionary) -> TableData {
+    let mut dict = Dictionary::new();
+    let mut codes = Vec::with_capacity(d.len());
+    for s in d.values() {
+        codes.push(dict.intern(s) as f64);
+    }
+    TableData {
+        id,
+        name: name.to_string(),
+        defs: vec![text_col("value")],
+        fks: vec![],
+        columns: vec![Column::Text(TextColumn { dict, codes })],
+        aggs: vec![],
+    }
 }
 
 fn codes(nodes: &[Node], pick: impl Fn(&Node) -> u32) -> Vec<f64> {
     nodes.iter().map(|n| pick(n) as f64).collect()
 }
 
-/// Save `g` into `store` in ONE atomic commit (all six tables land
-/// in the same epoch or none do). Returns the commit epoch.
+fn build_graph_tables(g: &CodeGraph) -> Vec<TableData> {
+    let nodes_table = TableData {
+        id: T_NODES,
+        name: "cg_nodes".to_string(),
+        defs: vec![
+            f64_col("kind"),
+            f64_col("name"),
+            f64_col("path"),
+            ColumnDef {
+                name: "embedding".to_string(),
+                kind: ColKind::Vector(EMBED_DIM as u32),
+            },
+            f64_col("line"),
+            f64_col("cyclomatic"),
+            f64_col("cognitive"),
+            f64_col("max_loop_depth"),
+            f64_col("loc"),
+        ],
+        fks: vec![],
+        columns: vec![
+            Column::F64(codes(&g.nodes, |n| n.kind)),
+            Column::F64(codes(&g.nodes, |n| n.name)),
+            Column::F64(codes(&g.nodes, |n| n.path)),
+            Column::Vector(g.embeddings.clone()),
+            Column::F64(codes(&g.nodes, |n| n.line)),
+            Column::F64(codes(&g.nodes, |n| u32::from(n.cyclomatic))),
+            Column::F64(codes(&g.nodes, |n| u32::from(n.cognitive))),
+            Column::F64(codes(&g.nodes, |n| u32::from(n.max_loop_depth))),
+            Column::F64(codes(&g.nodes, |n| n.loc)),
+        ],
+        aggs: vec![],
+    };
+    let edges_table = TableData {
+        id: T_EDGES,
+        name: "cg_edges".to_string(),
+        defs: vec![f64_col("src"), f64_col("kind"), f64_col("dst")],
+        fks: vec![],
+        columns: vec![
+            Column::F64(g.edges.iter().map(|e| e.src as f64).collect()),
+            Column::F64(g.edges.iter().map(|e| e.kind as f64).collect()),
+            Column::F64(g.edges.iter().map(|e| e.dst as f64).collect()),
+        ],
+        aggs: vec![],
+    };
+    vec![
+        nodes_table,
+        edges_table,
+        dict_table(T_DICT_KIND, "cg_dict_kind", &g.kind_dict),
+        dict_table(T_DICT_NAME, "cg_dict_name", &g.name_dict),
+        dict_table(T_DICT_PATH, "cg_dict_path", &g.path_dict),
+        dict_table(T_DICT_EDGE_KIND, "cg_dict_edge_kind", &g.edge_kind_dict),
+    ]
+}
+
+/// Save `g` into an empty `store` in ONE atomic commit (all six tables land
+/// in the same epoch or none do). Refuses a store whose `cg_nodes` table
+/// already holds rows; use [`save_graph_replace`] for atomic multi-generation
+/// refresh (issue #304). Returns the commit epoch.
 pub fn save_graph(store: &Store, g: &CodeGraph) -> Result<u64, StoreError> {
-    let ids = store.table_ids();
-    if !ids.contains(&T_NODES) {
-        store.create_table(
-            T_NODES,
-            "cg_nodes",
-            vec![
-                f64_col("kind"),
-                f64_col("name"),
-                f64_col("path"),
-                ColumnDef {
-                    name: "embedding".to_string(),
-                    kind: ColKind::Vector(EMBED_DIM as u32),
-                },
-                f64_col("line"),
-                f64_col("cyclomatic"),
-                f64_col("cognitive"),
-                f64_col("max_loop_depth"),
-                f64_col("loc"),
-            ],
-            vec![],
-        )?;
-        store.create_table(
-            T_EDGES,
-            "cg_edges",
-            vec![f64_col("src"), f64_col("kind"), f64_col("dst")],
-            vec![],
-        )?;
-        for (id, name) in [
-            (T_DICT_KIND, "cg_dict_kind"),
-            (T_DICT_NAME, "cg_dict_name"),
-            (T_DICT_PATH, "cg_dict_path"),
-            (T_DICT_EDGE_KIND, "cg_dict_edge_kind"),
-        ] {
-            store.create_table(id, name, vec![text_col("value")], vec![])?;
-        }
-    } else if store.reader().rows(T_NODES).unwrap_or(0) > 0 {
+    if store.reader().rows(T_NODES).unwrap_or(0) > 0 {
         return Err(StoreError::Schema(
             "store already holds a code graph (v1: one graph per store)".to_string(),
         ));
     }
-
-    let flat: Vec<f32> = g.embeddings.as_slice().to_vec();
-    store.append_multi(vec![
-        (
-            T_NODES,
-            vec![
-                ColumnBatch::F64(codes(&g.nodes, |n| n.kind)),
-                ColumnBatch::F64(codes(&g.nodes, |n| n.name)),
-                ColumnBatch::F64(codes(&g.nodes, |n| n.path)),
-                ColumnBatch::Vector(flat),
-                ColumnBatch::F64(codes(&g.nodes, |n| n.line)),
-                ColumnBatch::F64(codes(&g.nodes, |n| u32::from(n.cyclomatic))),
-                ColumnBatch::F64(codes(&g.nodes, |n| u32::from(n.cognitive))),
-                ColumnBatch::F64(codes(&g.nodes, |n| u32::from(n.max_loop_depth))),
-                ColumnBatch::F64(codes(&g.nodes, |n| n.loc)),
-            ],
-        ),
-        (
-            T_EDGES,
-            vec![
-                ColumnBatch::F64(g.edges.iter().map(|e| e.src as f64).collect()),
-                ColumnBatch::F64(g.edges.iter().map(|e| e.kind as f64).collect()),
-                ColumnBatch::F64(g.edges.iter().map(|e| e.dst as f64).collect()),
-            ],
-        ),
-        (T_DICT_KIND, vec![dict_batch(&g.kind_dict)]),
-        (T_DICT_NAME, vec![dict_batch(&g.name_dict)]),
-        (T_DICT_PATH, vec![dict_batch(&g.path_dict)]),
-        (T_DICT_EDGE_KIND, vec![dict_batch(&g.edge_kind_dict)]),
-    ])
+    store.commit_tables(build_graph_tables(g))
 }
 
-fn load_dict(store: &Store, id: u64) -> Result<Dictionary, StoreError> {
-    let r = store.reader();
+/// Atomically publish `g` as a new generation into `store` (issue #304),
+/// replacing any prior graph in ONE atomic `MANIFEST` epoch flip.
+///
+/// Readers pinned to an earlier epoch continue observing the previous
+/// generation cleanly without mixed-generation races; new readers observe the
+/// new generation completely or not at all.
+pub fn save_graph_replace(store: &Store, g: &CodeGraph) -> Result<u64, StoreError> {
+    store.commit_tables(build_graph_tables(g))
+}
+
+fn load_dict(r: &rulite_store::Reader, id: u64) -> Result<Dictionary, StoreError> {
     let t = r
         .table(id)
         .ok_or_else(|| StoreError::Schema(format!("missing dictionary table {id}")))?;
@@ -150,12 +163,18 @@ fn f64s(t: &rulite_store::TableData, col: usize) -> Vec<f64> {
     t.columns[col].as_f64().to_vec()
 }
 
-/// Load the graph saved by [`save_graph`], or `Ok(None)` if the
-/// store holds no code graph. The reconstruction rebuilds the
-/// materialised adjacency exactly as ingest does (edges are stored
-/// in the graph's canonical sorted order).
+/// Load the graph saved by [`save_graph`] or [`save_graph_replace`], or
+/// `Ok(None)` if the store holds no code graph. Captures ONE pinned
+/// [`rulite_store::Reader`] snapshot so all 6 tables are guaranteed to come
+/// from the exact same commit epoch (zero mixed-generation reads, issue #304).
 pub fn load_graph(store: &Store) -> Result<Option<CodeGraph>, StoreError> {
     let r = store.reader();
+    load_graph_from_reader(&r)
+}
+
+/// Load a code graph from an already-pinned [`rulite_store::Reader`] epoch
+/// snapshot (issue #304).
+pub fn load_graph_from_reader(r: &rulite_store::Reader) -> Result<Option<CodeGraph>, StoreError> {
     let Some(nodes_t) = r.table(T_NODES) else {
         return Ok(None);
     };
@@ -166,10 +185,10 @@ pub fn load_graph(store: &Store) -> Result<Option<CodeGraph>, StoreError> {
         .table(T_EDGES)
         .ok_or_else(|| StoreError::Schema("cg_nodes present but cg_edges missing".to_string()))?;
 
-    let kind_dict = load_dict(store, T_DICT_KIND)?;
-    let name_dict = load_dict(store, T_DICT_NAME)?;
-    let path_dict = load_dict(store, T_DICT_PATH)?;
-    let edge_kind_dict = load_dict(store, T_DICT_EDGE_KIND)?;
+    let kind_dict = load_dict(r, T_DICT_KIND)?;
+    let name_dict = load_dict(r, T_DICT_NAME)?;
+    let path_dict = load_dict(r, T_DICT_PATH)?;
+    let edge_kind_dict = load_dict(r, T_DICT_EDGE_KIND)?;
 
     let kinds = f64s(&nodes_t, 0);
     let names = f64s(&nodes_t, 1);
@@ -254,6 +273,7 @@ pub fn load_graph(store: &Store) -> Result<Option<CodeGraph>, StoreError> {
 mod tests {
     use super::*;
     use crate::ingest_dir;
+    use rulite_store::ColumnBatch;
     use std::fs;
     use std::path::PathBuf;
 
@@ -789,5 +809,89 @@ mod tests {
             .values()
             .iter()
             .any(|p| p.contains("mô_đun")));
+    }
+
+    fn dir_bytes(path: &std::path::Path) -> u64 {
+        let mut total = 0u64;
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for entry in rd.flatten() {
+                if let Ok(m) = entry.metadata() {
+                    if m.is_file() {
+                        total += m.len();
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn compressed_store_v3_shrinks_disk_and_preserves_bit_exact_graph() {
+        let src_dir = tmp("v3_src");
+        gen_tree(&src_dir, 25);
+        let g = ingest_dir(&src_dir).unwrap();
+
+        let raw_dir = tmp("v3_raw");
+        let raw_store = Store::open(&raw_dir).unwrap();
+        save_graph(&raw_store, &g).unwrap();
+        let raw_bytes = dir_bytes(&raw_dir);
+
+        let comp_dir = tmp("v3_comp");
+        let comp_store = Store::open_compressed(&comp_dir).unwrap();
+        save_graph(&comp_store, &g).unwrap();
+        let comp_bytes = dir_bytes(&comp_dir);
+
+        assert!(
+            comp_bytes * 2 < raw_bytes,
+            "expected >=2x disk reduction: compressed={comp_bytes} B, raw={raw_bytes} B"
+        );
+
+        // Fresh Store::open transparently reads compressed .cvec + .ccol files.
+        let reopened = Store::open(&comp_dir).unwrap();
+        let reloaded = load_graph(&reopened).unwrap().expect("reloaded graph");
+        assert_eq!(
+            reloaded, g,
+            "compressed store v3 must be bit-exact lossless"
+        );
+    }
+
+    #[test]
+    fn atomic_multi_generation_swap_isolates_pinned_readers() {
+        let g1 = crate::ingest_rust_files(&[
+            ("src/a.rs".into(), "pub fn alpha() -> i32 { 1 }\n".into()),
+            (
+                "src/b.rs".into(),
+                "use crate::a::alpha;\npub fn beta() -> i32 { alpha() }\n".into(),
+            ),
+        ]);
+        let g2 = crate::ingest_rust_files(&[
+            ("src/x.rs".into(), "pub fn gamma() -> i32 { 2 }\n".into()),
+            ("src/y.rs".into(), "pub fn delta() -> i32 { 3 }\n".into()),
+            (
+                "src/z.rs".into(),
+                "use crate::x::gamma;\nuse crate::y::delta;\npub fn omega() -> i32 { gamma() + delta() }\n"
+                    .into(),
+            ),
+        ]);
+
+        let dir = tmp("atomic_swap");
+        let store = Store::open_compressed(&dir).unwrap();
+        let e1 = save_graph_replace(&store, &g1).unwrap();
+        // Pin a reader to generation 1 BEFORE publishing generation 2.
+        let pinned_r1 = store.reader();
+        assert_eq!(pinned_r1.epoch(), e1);
+
+        let e2 = save_graph_replace(&store, &g2).unwrap();
+        assert!(e2 > e1);
+
+        // Pinned generation-1 reader MUST still observe g1 completely (no mixed gen).
+        let loaded_g1 = load_graph_from_reader(&pinned_r1).unwrap().unwrap();
+        assert_eq!(loaded_g1, g1);
+
+        // Current reader and freshly reopened store MUST observe g2 completely.
+        let loaded_g2 = load_graph(&store).unwrap().unwrap();
+        assert_eq!(loaded_g2, g2);
+        let reopened = Store::open(&dir).unwrap();
+        assert_eq!(load_graph(&reopened).unwrap().unwrap(), g2);
     }
 }
