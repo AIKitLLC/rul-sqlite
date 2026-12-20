@@ -623,6 +623,16 @@ pub(crate) struct ResolvedCall {
     pub(crate) name: String,
     pub(crate) qualifier: Option<String>,
     pub(crate) same_file_only: bool,
+    /// True for `self.method()` calls: restrict same-file resolution to the caller's base type scope.
+    pub(crate) same_scope_only: bool,
+    /// True for non-`self` receiver calls (`other.method()`, `self.field.method()`): forbid
+    /// bare-name cross-type same-file fallback and spurious self-recursion edges (#314 Phase 3).
+    pub(crate) is_other_receiver: bool,
+}
+
+#[inline]
+fn base_scope(scope: &str) -> &str {
+    scope.split("::").next().unwrap_or(scope)
 }
 
 /// Optional scoping and workspace-dependency metadata passed into
@@ -803,6 +813,8 @@ pub(crate) fn assemble_graph(
                     name,
                     qualifier: None,
                     same_file_only: false,
+                    same_scope_only: false,
+                    is_other_receiver: false,
                 },
             )
         })
@@ -1020,12 +1032,9 @@ pub(crate) fn assemble_graph_with_resolution(
             fns.iter()
                 .copied()
                 .find(|&c| {
-                    c != src && keys[c as usize].0 == src_path && keys[c as usize].3 == caller.3
-                })
-                .or_else(|| {
-                    fns.iter()
-                        .copied()
-                        .find(|&c| c != src && keys[c as usize].0 == src_path)
+                    c != src
+                        && keys[c as usize].0 == src_path
+                        && base_scope(&keys[c as usize].3) == base_scope(&caller.3)
                 })
                 .or_else(|| (call.name == caller.2).then_some(src))
         } else if let Some(qual) = call.qualifier.as_deref() {
@@ -1094,22 +1103,49 @@ pub(crate) fn assemble_graph_with_resolution(
                 })
         } else {
             // Unqualified bare call or non-stdlib method call.
-            // 1. Same-file candidate wins (preferring matching scope, then direct self-recursion).
-            if let Some(c) = fns
-                .iter()
-                .copied()
-                .find(|&c| {
-                    c != src && keys[c as usize].0 == src_path && keys[c as usize].3 == caller.3
+            // 1. Same-file candidate wins (scope-safe, #314 Phase 3):
+            //    - `self.method()` stays strictly within the caller's base type scope.
+            //    - Non-`self` receiver calls (`self.field.m()`, `other.m()`) MUST NOT
+            //      jump across distinct same-file types or self-loop onto the caller.
+            //    - Bare calls prefer exact scope, then same base scope, then unscoped free fns.
+            let same_file_hit = if call.same_scope_only {
+                fns.iter().copied().find(|&c| {
+                    c != src
+                        && keys[c as usize].0 == src_path
+                        && base_scope(&keys[c as usize].3) == base_scope(&caller.3)
                 })
-                .or_else(|| {
-                    fns.iter()
-                        .copied()
-                        .find(|&c| c != src && keys[c as usize].0 == src_path)
-                })
-            {
+            } else if call.is_other_receiver {
+                None
+            } else {
+                fns.iter()
+                    .copied()
+                    .find(|&c| {
+                        c != src && keys[c as usize].0 == src_path && keys[c as usize].3 == caller.3
+                    })
+                    .or_else(|| {
+                        let cb = base_scope(&caller.3);
+                        (!cb.is_empty()).then(|| {
+                            fns.iter().copied().find(|&c| {
+                                c != src
+                                    && keys[c as usize].0 == src_path
+                                    && base_scope(&keys[c as usize].3) == cb
+                            })
+                        })?
+                    })
+                    .or_else(|| {
+                        fns.iter().copied().find(|&c| {
+                            c != src
+                                && keys[c as usize].0 == src_path
+                                && keys[c as usize].3.is_empty()
+                        })
+                    })
+            };
+            if let Some(c) = same_file_hit {
                 Some(c)
-            } else if call.name == caller.2 && fns.contains(&src) {
+            } else if !call.is_other_receiver && call.name == caller.2 && fns.contains(&src) {
                 Some(src)
+            } else if call.is_other_receiver && !caller.3.is_empty() && imp_files.is_none() {
+                None
             } else if let Some(c) = imp_files.and_then(|files_set| {
                 // 2. Imported-file + imported-scope affinity (#314 Phase 2): when an imported
                 //    file declares identically named methods on distinct types (e.g. an interface
