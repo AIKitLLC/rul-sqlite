@@ -536,11 +536,14 @@ fn parse_impl_trait_for(trimmed: &str) -> Option<(String, String)> {
         return None;
     }
     // Strip leading `unsafe`, `impl`, and generic parameters `<...>`.
-    let rest = trimmed
+    let mut rest = trimmed
         .trim_start_matches("unsafe")
         .trim_start()
-        .strip_prefix("impl")?
-        .trim_start();
+        .strip_prefix("impl")?;
+    if !rest.starts_with(|c: char| c.is_whitespace() || c == '<') {
+        return None;
+    }
+    rest = rest.trim_start();
     let rest = strip_leading_angle_group(rest).trim_start();
     // Split on top-level ` for ` (outside `<...>`).
     let for_idx = find_top_level_for(rest)?;
@@ -555,6 +558,26 @@ fn parse_impl_trait_for(trimmed: &str) -> Option<(String, String)> {
         .trim();
     let type_name = last_path_ident(strip_trailing_generics(type_head))?;
     Some((trait_name, type_name))
+}
+
+/// Extract canonical enclosing scope from an `impl` header (#314 Phase 2):
+/// - `impl<...> Trait for Type` -> `"Type::Trait"`
+/// - `impl<...> Type<...>` -> `"Type"`
+fn parse_impl_scope(trimmed: &str) -> Option<String> {
+    if let Some((trait_name, type_name)) = parse_impl_trait_for(trimmed) {
+        return Some(format!("{type_name}::{trait_name}"));
+    }
+    let mut rest = trimmed
+        .trim_start_matches("unsafe")
+        .trim_start()
+        .strip_prefix("impl")?;
+    if !rest.starts_with(|c: char| c.is_whitespace() || c == '<') {
+        return None;
+    }
+    rest = rest.trim_start();
+    let rest = strip_leading_angle_group(rest).trim_start();
+    let type_head = rest.split(['{', ';', ' ']).next().unwrap_or(rest).trim();
+    last_path_ident(strip_trailing_generics(type_head))
 }
 
 fn strip_leading_angle_group(s: &str) -> &str {
@@ -1133,12 +1156,13 @@ pub(crate) fn ingest_rust_files_with_deps(
     let known_files: BTreeSet<String> = ordered.iter().map(|(rel, _)| rel.clone()).collect();
 
     for (rel, text) in ordered {
-        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
+        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone(), String::new());
         ensure(&mut raw, file_key.clone());
 
         let sanitized = sanitize_rust_source(text);
         let mut depth: i64 = 0;
         let mut stack: Vec<(NodeKey, i64, Option<CStyleFnTracker>)> = Vec::new();
+        let mut impl_scopes: Vec<(String, i64)> = Vec::new();
         // Function declared on a line whose body brace opens on a LATER line
         // (multi-line signature, #246): remember `(key, decl_line)` so the
         // opening-brace line can push it onto the scope & complexity stacks.
@@ -1159,7 +1183,8 @@ pub(crate) fn ingest_rust_files_with_deps(
             if let Some(Some(target)) = sanitized.path_attrs.get(line_idx) {
                 let resolved = normalize_relative_path(&rel, target);
                 if known_files.contains(&resolved) && resolved != rel {
-                    let target_key: NodeKey = (resolved.clone(), NodeKind::File, resolved);
+                    let target_key: NodeKey =
+                        (resolved.clone(), NodeKind::File, resolved, String::new());
                     extra_edges.push((file_key.clone(), EdgeKind::Imports, target_key));
                 }
             }
@@ -1235,6 +1260,13 @@ pub(crate) fn ingest_rust_files_with_deps(
                     use_lines = 0;
                 }
                 depth += opens - closes;
+                while let Some((_, close_depth)) = impl_scopes.last() {
+                    if depth < *close_depth {
+                        impl_scopes.pop();
+                    } else {
+                        break;
+                    }
+                }
                 while let Some((_, close_depth, _)) = stack.last() {
                     if depth < *close_depth {
                         let (popped_key, _, tracker_opt) = stack.pop().expect("non-empty stack");
@@ -1273,6 +1305,11 @@ pub(crate) fn ingest_rust_files_with_deps(
                     if let Some((trait_name, type_name)) = parse_impl_trait_for(&impl_buf) {
                         pending_inherits_named.push((rel.clone(), type_name, trait_name));
                     }
+                    if opens > closes {
+                        if let Some(sc) = parse_impl_scope(&impl_buf) {
+                            impl_scopes.push((sc, depth + opens - closes));
+                        }
+                    }
                     impl_buf.clear();
                     impl_lines = 0;
                 }
@@ -1305,21 +1342,32 @@ pub(crate) fn ingest_rust_files_with_deps(
                             .next()
                             .is_some_and(|c| c.is_lowercase() || c == '_')
                     {
-                        declared = Some((rel.clone(), NodeKind::Function, name));
+                        let scope = impl_scopes
+                            .last()
+                            .map(|(s, _)| s.clone())
+                            .or_else(|| {
+                                stack
+                                    .iter()
+                                    .rev()
+                                    .find(|(k, _, _)| k.1 == NodeKind::Trait)
+                                    .map(|(k, _, _)| k.2.clone())
+                            })
+                            .unwrap_or_default();
+                        declared = Some((rel.clone(), NodeKind::Function, name, scope));
                     }
                 }
             }
             if declared.is_none() && is_type_declaration_line(trimmed) {
                 if let Some(name) = ident_after(trimmed, &["struct", "enum", "union"]) {
                     if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                        declared = Some((rel.clone(), NodeKind::Type, name));
+                        declared = Some((rel.clone(), NodeKind::Type, name, String::new()));
                     }
                 }
             }
             if declared.is_none() && is_trait_declaration_line(trimmed) {
                 if let Some(name) = ident_after(trimmed, &["trait"]) {
                     if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                        declared = Some((rel.clone(), NodeKind::Trait, name));
+                        declared = Some((rel.clone(), NodeKind::Trait, name, String::new()));
                     }
                 }
             }
@@ -1330,7 +1378,7 @@ pub(crate) fn ingest_rust_files_with_deps(
                         .next()
                         .is_some_and(|c| c.is_lowercase() || c == '_')
                     {
-                        declared = Some((rel.clone(), NodeKind::Module, name));
+                        declared = Some((rel.clone(), NodeKind::Module, name, String::new()));
                     }
                 }
             }
@@ -1338,6 +1386,19 @@ pub(crate) fn ingest_rust_files_with_deps(
             // `impl<...> Trait for Type` -> inherits edge (resolved cross-file after scan).
             if let Some((trait_name, type_name)) = parse_impl_trait_for(trimmed) {
                 pending_inherits_named.push((rel.clone(), type_name, trait_name));
+            }
+            // Track multi-line inherent or trait `impl ... {` scope (#314 Phase 2).
+            if !inside_fn && opens > closes {
+                let impl_part = if let Some(r) = trimmed.strip_prefix("unsafe ") {
+                    r.trim_start()
+                } else {
+                    trimmed
+                };
+                if impl_part.starts_with("impl ") || impl_part.starts_with("impl<") {
+                    if let Some(sc) = parse_impl_scope(trimmed) {
+                        impl_scopes.push((sc, depth + opens - closes));
+                    }
+                }
             }
             // Single-line `impl ... { pub fn m(...) { ... } }` (possibly preceded by `struct S; `):
             // extract inline method declarations and their single-line body calls.
@@ -1348,6 +1409,7 @@ pub(crate) fn ingest_rust_files_with_deps(
                         pending_inherits_named.push((rel.clone(), type_name, trait_name));
                     }
                 }
+                let inline_scope = parse_impl_scope(impl_part).unwrap_or_default();
                 if let Some(brace_off) = impl_part.find('{') {
                     let after_impl_brace = impl_part[brace_off + 1..].trim();
                     if is_fn_declaration_line(after_impl_brace) {
@@ -1364,7 +1426,8 @@ pub(crate) fn ingest_rust_files_with_deps(
                                     .next()
                                     .is_some_and(|c| c.is_lowercase() || c == '_')
                             {
-                                let mkey: NodeKey = (rel.clone(), NodeKind::Function, mname);
+                                let mkey: NodeKey =
+                                    (rel.clone(), NodeKind::Function, mname, inline_scope);
                                 ensure(&mut raw, mkey.clone());
                                 if let Some(node) = raw.get_mut(&mkey) {
                                     if node.line == 0 {
@@ -1552,6 +1615,13 @@ pub(crate) fn ingest_rust_files_with_deps(
             }
 
             depth += opens - closes;
+            while let Some((_, close_depth)) = impl_scopes.last() {
+                if depth < *close_depth {
+                    impl_scopes.pop();
+                } else {
+                    break;
+                }
+            }
             while let Some((_, close_depth, _)) = stack.last() {
                 if depth < *close_depth {
                     let (popped_key, _, tracker_opt) = stack.pop().expect("non-empty stack");

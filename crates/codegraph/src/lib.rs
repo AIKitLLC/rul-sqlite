@@ -83,7 +83,7 @@ pub mod recover;
 pub mod rul_host;
 pub mod smells;
 pub mod store_bridge;
-pub use arcade::{build_report, canonical_fqn, module_of_path, Report};
+pub use arcade::{build_report, canonical_fqn, canonical_fqn_scoped, module_of_path, Report};
 pub use complexity::FnComplexity;
 
 /// Embedding dimension for v1 lexical embeddings.
@@ -152,6 +152,7 @@ pub struct Node {
     pub kind: u32,
     pub name: u32,
     pub path: u32,
+    pub scope: u32,
     pub line: u32,
     pub cyclomatic: u16,
     pub cognitive: u16,
@@ -174,6 +175,7 @@ pub struct CodeGraph {
     pub kind_dict: Dictionary,
     pub name_dict: Dictionary,
     pub path_dict: Dictionary,
+    pub scope_dict: Dictionary,
     pub edge_kind_dict: Dictionary,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
@@ -221,6 +223,13 @@ impl CodeGraph {
             .expect("node path id in dictionary")
     }
 
+    /// Enclosing symbol scope (e.g. `impl`/class/receiver type name), or `""` for top-level nodes.
+    pub fn scope_of(&self, node: u32) -> &str {
+        self.scope_dict
+            .value(self.nodes[node as usize].scope)
+            .unwrap_or("")
+    }
+
     /// Canonical module name derived from `node`'s path.
     pub fn module_of(&self, node: u32) -> String {
         module_of_path(self.path_of(node))
@@ -230,7 +239,13 @@ impl CodeGraph {
     pub fn fqn_of(&self, node: u32) -> String {
         let path = self.path_of(node);
         let module = module_of_path(path);
-        canonical_fqn(&module, path, self.kind_of(node), self.name_of(node))
+        canonical_fqn_scoped(
+            &module,
+            path,
+            self.kind_of(node),
+            self.scope_of(node),
+            self.name_of(node),
+        )
     }
 
     /// 1-based declaration line of `node` in its file, or `0` for file/synthetic nodes.
@@ -547,9 +562,11 @@ pub fn embed_tokens(tokens: &[String]) -> Vec<f32> {
 // Ingest v1 — deterministic, line/token based, Rust sources only
 // ---------------------------------------------------------------------------
 
-/// A node key before ids are assigned: (path, kind, name). BTree
-/// ordering over keys IS the id assignment order.
-pub(crate) type NodeKey = (String, NodeKind, String);
+/// A node key before ids are assigned: `(path, kind, name, scope)`. BTree
+/// ordering over keys IS the id assignment order. `scope` is `""` for
+/// top-level/file/module/type/trait declarations and the enclosing type/receiver
+/// scope for methods so same-file methods sharing a name never collide (#314 Phase 2).
+pub(crate) type NodeKey = (String, NodeKind, String, String);
 
 pub(crate) struct RawNode {
     pub(crate) tokens: Vec<String>,
@@ -811,6 +828,8 @@ pub(crate) fn assemble_graph_with_resolution(
     // reproduces the exact code assignment the private tables had.
     let mut name_dict = Dictionary::new();
     let mut path_dict = Dictionary::new();
+    let mut scope_dict = Dictionary::new();
+    scope_dict.intern("");
     let mut kind_dict = Dictionary::new();
     for k in ["file", "module", "function", "type", "trait"] {
         kind_dict.intern(k);
@@ -827,6 +846,7 @@ pub(crate) fn assemble_graph_with_resolution(
     for key in &keys {
         let name = name_dict.intern(&key.2);
         let path = path_dict.intern(&key.0);
+        let scope = scope_dict.intern(&key.3);
         let raw_node = &raw[key];
         let c = if key.1 == NodeKind::Function {
             raw_node.complexity
@@ -837,6 +857,7 @@ pub(crate) fn assemble_graph_with_resolution(
             kind: kind_id(key.1),
             name,
             path,
+            scope,
             line: raw_node.line,
             cyclomatic: c.cyclomatic,
             cognitive: c.cognitive,
@@ -906,7 +927,9 @@ pub(crate) fn assemble_graph_with_resolution(
     // uses: file -> each node it declares
     for (i, key) in keys.iter().enumerate() {
         if key.1 != NodeKind::File {
-            if let Some(&fid) = id_of.get(&(key.0.clone(), NodeKind::File, key.0.clone())) {
+            if let Some(&fid) =
+                id_of.get(&(key.0.clone(), NodeKind::File, key.0.clone(), String::new()))
+            {
                 edge_set.insert(Edge {
                     src: fid,
                     kind: edge_kind_id(EdgeKind::Uses),
@@ -916,8 +939,9 @@ pub(crate) fn assemble_graph_with_resolution(
         }
     }
 
-    // imports: resolve first so call resolution can use imported-file affinity.
+    // imports: resolve first so call resolution can use imported-file and imported-type-scope affinity.
     let mut imported_files_by_src: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut imported_scopes_by_src: HashMap<&str, HashSet<&str>> = HashMap::new();
     for (file_key, name) in &pending_imports {
         let Some(&src) = id_of.get(file_key) else {
             continue;
@@ -958,6 +982,12 @@ pub(crate) fn assemble_graph_with_resolution(
                     .entry(src_path)
                     .or_default()
                     .insert(keys[dst as usize].0.as_str());
+                if matches!(keys[dst as usize].1, NodeKind::Type | NodeKind::Trait) {
+                    imported_scopes_by_src
+                        .entry(src_path)
+                        .or_default()
+                        .insert(keys[dst as usize].2.as_str());
+                }
                 edge_set.insert(Edge {
                     src,
                     kind: edge_kind_id(EdgeKind::Imports),
@@ -978,6 +1008,7 @@ pub(crate) fn assemble_graph_with_resolution(
         let src_mod = node_modules[src as usize].as_str();
         let src_path = caller.0.as_str();
         let imp_files = imported_files_by_src.get(src_path);
+        let imp_scopes = imported_scopes_by_src.get(src_path);
 
         let is_legal = |c: u32| -> bool {
             c != src
@@ -988,7 +1019,14 @@ pub(crate) fn assemble_graph_with_resolution(
         let dst_opt: Option<u32> = if call.same_file_only {
             fns.iter()
                 .copied()
-                .find(|&c| c != src && keys[c as usize].0 == src_path)
+                .find(|&c| {
+                    c != src && keys[c as usize].0 == src_path && keys[c as usize].3 == caller.3
+                })
+                .or_else(|| {
+                    fns.iter()
+                        .copied()
+                        .find(|&c| c != src && keys[c as usize].0 == src_path)
+                })
                 .or_else(|| (call.name == caller.2).then_some(src))
         } else if let Some(qual) = call.qualifier.as_deref() {
             // Qualified call (`Prefix::func()`): resolve against matching crate/module/file/type.
@@ -1056,30 +1094,42 @@ pub(crate) fn assemble_graph_with_resolution(
                 })
         } else {
             // Unqualified bare call or non-stdlib method call.
-            // 1. Same-file candidate wins (including direct self-recursion when
-            //    no other function with the same name exists in this file).
+            // 1. Same-file candidate wins (preferring matching scope, then direct self-recursion).
             if let Some(c) = fns
                 .iter()
                 .copied()
-                .find(|&c| c != src && keys[c as usize].0 == src_path)
+                .find(|&c| {
+                    c != src && keys[c as usize].0 == src_path && keys[c as usize].3 == caller.3
+                })
+                .or_else(|| {
+                    fns.iter()
+                        .copied()
+                        .find(|&c| c != src && keys[c as usize].0 == src_path)
+                })
             {
                 Some(c)
             } else if call.name == caller.2 && fns.contains(&src) {
                 Some(src)
             } else if let Some(c) = imp_files.and_then(|files_set| {
-                // 2. Imported-file affinity: if this file explicitly imported a symbol/type
-                //    from a legal file that defines `call.name`, prefer it (handles e.g.
-                //    `use rulite_sql::SqlDb; db.execute(...)` without false sibling cycles).
-                let mut imp_iter = fns
-                    .iter()
-                    .copied()
-                    .filter(|&c| is_legal(c) && files_set.contains(keys[c as usize].0.as_str()));
-                let first = imp_iter.next()?;
-                if imp_iter.next().is_none() {
-                    Some(first)
-                } else {
-                    None
-                }
+                // 2. Imported-file + imported-scope affinity (#314 Phase 2): when an imported
+                //    file declares identically named methods on distinct types (e.g. an interface
+                //    and its implementing class), disambiguate using explicitly imported types.
+                let scoped = imp_scopes.and_then(|scopes| {
+                    let mut it = fns.iter().copied().filter(|&c| {
+                        is_legal(c)
+                            && files_set.contains(keys[c as usize].0.as_str())
+                            && scopes.contains(keys[c as usize].3.as_str())
+                    });
+                    let first = it.next()?;
+                    it.next().is_none().then_some(first)
+                });
+                scoped.or_else(|| {
+                    let mut imp_iter = fns.iter().copied().filter(|&c| {
+                        is_legal(c) && files_set.contains(keys[c as usize].0.as_str())
+                    });
+                    let first = imp_iter.next()?;
+                    imp_iter.next().is_none().then_some(first)
+                })
             }) {
                 Some(c)
             } else {
@@ -1142,6 +1192,7 @@ pub(crate) fn assemble_graph_with_resolution(
         kind_dict,
         name_dict,
         path_dict,
+        scope_dict,
         edge_kind_dict,
         nodes,
         edges,

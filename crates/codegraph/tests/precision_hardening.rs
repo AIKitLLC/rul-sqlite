@@ -246,11 +246,18 @@ pub fn real_leaf() {}
         .collect();
     assert_eq!(types, vec!["RealService"], "only RealService should exist");
 
-    let fns: Vec<&str> = (0..g.node_count() as u32)
+    let fns: Vec<String> = (0..g.node_count() as u32)
         .filter(|&n| g.kind_of(n) == NodeKind::Function)
-        .map(|n| g.name_of(n))
+        .map(|n| g.fqn_of(n))
         .collect();
-    assert_eq!(fns, vec!["invoke", "real_leaf"]);
+    assert_eq!(
+        fns,
+        vec![
+            "src::torture::RealContract::invoke",
+            "src::torture::RealService::RealContract::invoke",
+            "src::torture::real_leaf",
+        ]
+    );
 
     // Verify exact 1-based line numbers preserved across multi-line comments & raw strings.
     let find = |k: NodeKind, nm: &str| {
@@ -275,7 +282,9 @@ pub fn real_leaf() {}
     );
 
     // Verify real call & inherits edges survived the torture cleanly.
-    let invoke = find(NodeKind::Function, "invoke");
+    let invoke = (0..g.node_count() as u32)
+        .find(|&n| g.fqn_of(n) == "src::torture::RealService::RealContract::invoke")
+        .unwrap();
     let leaf = find(NodeKind::Function, "real_leaf");
     let svc = find(NodeKind::Type, "RealService");
     let contract = find(NodeKind::Trait, "RealContract");

@@ -501,7 +501,12 @@ pub fn federate_graphs(
     for (repo_idx, (repo_name, g)) in member_graphs.iter().enumerate() {
         for id in 0..g.node_count() as u32 {
             let ns_path = format!("{repo_name}/{}", g.path_of(id));
-            let key: NodeKey = (ns_path, g.kind_of(id), g.name_of(id).to_string());
+            let key: NodeKey = (
+                ns_path,
+                g.kind_of(id),
+                g.name_of(id).to_string(),
+                g.scope_of(id).to_string(),
+            );
             node_meta.entry(key).or_insert_with(|| {
                 (
                     g.line_of(id),
@@ -518,6 +523,8 @@ pub fn federate_graphs(
     let mut node_repo: Vec<usize> = Vec::with_capacity(keys.len());
     let mut name_dict = Dictionary::new();
     let mut path_dict = Dictionary::new();
+    let mut scope_dict = Dictionary::new();
+    scope_dict.intern("");
     let mut kind_dict = Dictionary::new();
     for k in ["file", "module", "function", "type", "trait"] {
         kind_dict.intern(k);
@@ -535,10 +542,12 @@ pub fn federate_graphs(
         node_repo.push(*repo_idx);
         let name = name_dict.intern(&key.2);
         let path = path_dict.intern(&key.0);
+        let scope = scope_dict.intern(&key.3);
         nodes.push(Node {
             kind: key.1 as u32,
             name,
             path,
+            scope,
             line: *line,
             cyclomatic: comp.cyclomatic,
             cognitive: comp.cognitive,
@@ -556,7 +565,12 @@ pub fn federate_graphs(
         let remap: Vec<u32> = (0..g.node_count() as u32)
             .map(|id| {
                 let ns_path = format!("{repo_name}/{}", g.path_of(id));
-                let key: NodeKey = (ns_path, g.kind_of(id), g.name_of(id).to_string());
+                let key: NodeKey = (
+                    ns_path,
+                    g.kind_of(id),
+                    g.name_of(id).to_string(),
+                    g.scope_of(id).to_string(),
+                );
                 key_to_id[&key]
             })
             .collect();
@@ -671,6 +685,7 @@ pub fn federate_graphs(
             kind_dict,
             name_dict,
             path_dict,
+            scope_dict,
             edge_kind_dict,
             nodes,
             edges,

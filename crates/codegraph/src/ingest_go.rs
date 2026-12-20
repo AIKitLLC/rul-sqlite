@@ -217,11 +217,24 @@ fn go_call_names(line: &str) -> Vec<String> {
     out
 }
 
-fn parse_go_func(trimmed: &str) -> Option<String> {
+fn parse_go_func(trimmed: &str) -> Option<(String, String)> {
     let mut rest = trimmed.strip_prefix("func ")?.trim();
-    // Skip optional receiver `(r *Receiver)`
+    let mut recv_scope = String::new();
+    // Extract optional receiver type `(r *Receiver)` -> scope "Receiver"
     if let Some(after_lparen) = rest.strip_prefix('(') {
         let close = after_lparen.find(')')?;
+        let recv_spec = after_lparen[..close].trim();
+        if let Some(raw_ty) = recv_spec.split_whitespace().last() {
+            let cleaned = raw_ty
+                .trim_start_matches('*')
+                .split('[')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if is_valid_ident(cleaned) {
+                recv_scope = cleaned.to_string();
+            }
+        }
         rest = after_lparen[close + 1..].trim();
     }
     let end = rest
@@ -229,7 +242,7 @@ fn parse_go_func(trimmed: &str) -> Option<String> {
         .unwrap_or(rest.len());
     let name = &rest[..end];
     if is_valid_ident(name) {
-        Some(name.to_string())
+        Some((recv_scope, name.to_string()))
     } else {
         None
     }
@@ -320,7 +333,7 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
     ordered.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (rel, src) in ordered {
-        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone());
+        let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone(), String::new());
         raw.entry(file_key.clone()).or_insert_with(|| RawNode {
             tokens: tokenize(&rel),
             line: 0,
@@ -365,7 +378,12 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
             if let Some(rest) = trimmed.strip_prefix("package ") {
                 let pkg = rest.split_whitespace().next().unwrap_or("");
                 if is_valid_ident(pkg) {
-                    let mod_key: NodeKey = (rel.clone(), NodeKind::Module, pkg.to_string());
+                    let mod_key: NodeKey = (
+                        rel.clone(),
+                        NodeKind::Module,
+                        pkg.to_string(),
+                        String::new(),
+                    );
                     raw.entry(mod_key).or_insert_with(|| RawNode {
                         tokens: tokenize(pkg),
                         line: line_no,
@@ -378,8 +396,8 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
             let (opens, closes) = brace_delta(trimmed);
 
             if depth == 0 {
-                if let Some(fn_name) = parse_go_func(trimmed) {
-                    let key: NodeKey = (rel.clone(), NodeKind::Function, fn_name.clone());
+                if let Some((scope, fn_name)) = parse_go_func(trimmed) {
+                    let key: NodeKey = (rel.clone(), NodeKind::Function, fn_name.clone(), scope);
                     raw.entry(key.clone()).or_insert_with(|| RawNode {
                         tokens: tokenize(&fn_name),
                         line: line_no,
@@ -413,7 +431,7 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                     continue;
                 }
                 if let Some((ty_name, kind)) = parse_go_type(trimmed) {
-                    let key: NodeKey = (rel.clone(), kind, ty_name.clone());
+                    let key: NodeKey = (rel.clone(), kind, ty_name.clone(), String::new());
                     raw.entry(key.clone()).or_insert_with(|| RawNode {
                         tokens: tokenize(&ty_name),
                         line: line_no,
