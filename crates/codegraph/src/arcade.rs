@@ -1469,9 +1469,11 @@ pub fn caller_b() { hot_nested(20); }
             (
                 "crates/adapter/src/wrap.rs".into(),
                 "use core::{EngineA, EngineB};\n\
-                 pub struct WrapA { inner: EngineA }\n\
+                 pub struct Helper;\n\
+                 impl Helper { pub fn normalize(&self) {} }\n\
+                 pub struct WrapA { inner: EngineA, helper: Helper }\n\
                  impl WrapA {\n\
-                     pub fn register(&self) { self.inner.register(); }\n\
+                     pub fn register(&self) { self.helper.normalize(); self.inner.register(); }\n\
                  }\n\
                  pub struct WrapB { inner: EngineB }\n\
                  impl WrapB {\n\
@@ -1490,6 +1492,17 @@ pub fn caller_b() { hot_nested(20); }
             r.summary.function_self_loop_count, 0,
             "two wrappers with imports must not form false self-loops: {:?}",
             r.self_loops
+        );
+        // Distinct-name intra-file field delegation (`self.helper.normalize()`) must stay linked.
+        let norm_fan_in = r
+            .node_fans
+            .iter()
+            .find(|n| g.fqn_of(n.node) == "adapter::wrap::Helper::normalize")
+            .expect("Helper::normalize must exist")
+            .fan_in_by_kind[EdgeKind::Calls as usize];
+        assert_eq!(
+            norm_fan_in, 1,
+            "distinct-name intra-file field delegation must be preserved"
         );
         // Verify canonical (module, fqn) identities stay distinct.
         let regs: Vec<(String, String)> = (0..g.node_count() as u32)

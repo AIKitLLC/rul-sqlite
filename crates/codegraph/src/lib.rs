@@ -1171,10 +1171,15 @@ pub(crate) fn assemble_graph_with_resolution(
             } else {
                 // 3. Unique same-module candidate.
                 //    Non-`self` receiver calls (`self.field.m()`, `other.m()`) must not fall
-                //    back to another same-file type's method when imported-file affinity does
-                //    not uniquely resolve (#314 Phase 3b).
+                //    back to another same-file type's same-named method when imported-file
+                //    affinity does not uniquely resolve (#314 Phase 3b). Distinct-name intra-file
+                //    delegation (e.g. `self.builder.emit_const()` from `eval_expr`) is preserved
+                //    until field-type tracking lands.
                 let is_legal_fallback = |c: u32| -> bool {
-                    is_legal(c) && (!call.is_other_receiver || keys[c as usize].0 != src_path)
+                    is_legal(c)
+                        && !(call.is_other_receiver
+                            && keys[c as usize].0 == src_path
+                            && call.name == caller.2)
                 };
                 let mut same_mod_iter = fns
                     .iter()
