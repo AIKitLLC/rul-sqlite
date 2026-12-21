@@ -1,0 +1,78 @@
+# join_group.test — equi-join, grouped join, two-column GROUP BY.
+statement ok
+CREATE TABLE events (id INTEGER, cat INTEGER, amount INTEGER)
+
+statement ok
+CREATE TABLE dim (k INTEGER, bonus INTEGER, label TEXT)
+
+statement ok
+INSERT INTO events VALUES (1, 0, 100)
+
+statement ok
+INSERT INTO events VALUES (2, 1, 200)
+
+statement ok
+INSERT INTO events VALUES (3, 0, 300)
+
+statement ok
+INSERT INTO events VALUES (4, 2, 400)
+
+statement ok
+INSERT INTO dim VALUES (0, 10, 'alpha')
+
+statement ok
+INSERT INTO dim VALUES (1, 20, 'beta')
+
+statement ok
+INSERT INTO dim VALUES (2, 30, 'gamma')
+
+statement ok
+INSERT INTO dim VALUES (3, 40, 'orphan')
+
+query I rowsort
+SELECT bonus FROM events JOIN dim ON events.cat = dim.k
+----
+10
+20
+10
+30
+
+query I
+SELECT SUM(bonus) FROM events JOIN dim ON events.cat = dim.k
+----
+70
+
+query I
+SELECT COUNT(*) FROM events JOIN dim ON events.cat = dim.k
+----
+4
+
+query TI rowsort
+SELECT label, SUM(amount) FROM events JOIN dim ON events.cat = dim.k GROUP BY label
+----
+alpha 400
+beta 200
+gamma 400
+
+query II rowsort
+SELECT cat, COUNT(*) FROM events GROUP BY cat
+----
+0 2
+1 1
+2 1
+
+query I
+SELECT SUM(amount) FROM events WHERE cat IN (0, 2)
+----
+800
+
+query I
+SELECT COUNT(*) FROM events WHERE amount BETWEEN 200 AND 400
+----
+3
+
+# Out-of-subset: LEFT JOIN is not in the L3 subset.
+query I
+SELECT COUNT(*) FROM events LEFT JOIN dim ON events.cat = dim.k
+----
+4

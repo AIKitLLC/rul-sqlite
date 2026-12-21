@@ -1,0 +1,40 @@
+# errors.test — statement error expectations + mutation statements.
+statement ok
+CREATE TABLE m (id INTEGER, amount INTEGER)
+
+statement ok
+INSERT INTO m VALUES (1, 10)
+
+statement ok
+INSERT INTO m VALUES (2, 20)
+
+statement ok
+UPDATE m SET amount = 99 WHERE id = 2
+
+query I
+SELECT amount FROM m WHERE id = 2
+----
+99
+
+statement ok
+DELETE FROM m WHERE id = 1
+
+query I
+SELECT COUNT(*) FROM m
+----
+1
+
+statement error
+SELECT nope FROM missing_table
+
+statement error
+INSERT INTO m VALUES (1, 2, 3, 4)
+
+statement error
+SELEC COUNT(*) FROM m
+
+# Out-of-subset: UNION is not in the L3 subset.
+query I
+SELECT id FROM m UNION ALL SELECT id FROM m
+----
+2

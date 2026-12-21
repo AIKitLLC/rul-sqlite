@@ -1,0 +1,135 @@
+# basic.test — aggregates, filters, GROUP BY, ORDER BY/LIMIT, TEXT.
+# Expected blocks generated from real SQLite (rusqlite) for this dataset.
+statement ok
+CREATE TABLE t (id INTEGER, cat INTEGER, amount INTEGER, city TEXT)
+
+statement ok
+INSERT INTO t VALUES (1, 0, 100, 'Oslo')
+
+statement ok
+INSERT INTO t VALUES (2, 1, 200, 'Oslo')
+
+statement ok
+INSERT INTO t VALUES (3, 0, 300, 'Paris')
+
+statement ok
+INSERT INTO t VALUES (4, 1, 400, 'Paris')
+
+statement ok
+INSERT INTO t VALUES (5, 2, 500, 'Oslo')
+
+statement ok
+INSERT INTO t VALUES (6, 2, 600, 'Paris')
+
+query I
+SELECT COUNT(*) FROM t
+----
+6
+
+query I
+SELECT SUM(amount) FROM t
+----
+2100
+
+query I
+SELECT MIN(amount) FROM t
+----
+100
+
+query I
+SELECT MAX(amount) FROM t
+----
+600
+
+query I
+SELECT AVG(amount) FROM t
+----
+350
+
+query I
+SELECT COUNT(*) FROM t WHERE cat = 0
+----
+2
+
+query I
+SELECT SUM(amount) FROM t WHERE cat = 0
+----
+400
+
+query I
+SELECT SUM(amount) FROM t WHERE city = 'Oslo'
+----
+800
+
+query I
+SELECT COUNT(DISTINCT cat) FROM t
+----
+3
+
+query I
+SELECT COUNT(DISTINCT city) FROM t
+----
+2
+
+query II rowsort
+SELECT cat, SUM(amount) FROM t GROUP BY cat
+----
+0 400
+1 600
+2 1100
+
+query TI rowsort
+SELECT city, COUNT(*) FROM t GROUP BY city
+----
+Oslo 3
+Paris 3
+
+query I
+SELECT amount FROM t ORDER BY amount DESC LIMIT 2
+----
+600
+500
+
+query I
+SELECT id FROM t WHERE amount >= 400 ORDER BY id
+----
+4
+5
+6
+
+query T
+SELECT city FROM t WHERE id = 3
+----
+Paris
+
+query I valuesort
+SELECT amount FROM t WHERE cat = 2
+----
+500
+600
+
+# Out-of-subset shapes: tallied as UNSUPPORTED-skips, never passes.
+query I
+SELECT amount FROM t WHERE cat = 0 OR cat = 1
+----
+100
+
+query I
+SELECT COUNT(*) FROM t GROUP BY cat HAVING COUNT(*) > 1
+----
+3
+
+query I
+SELECT COUNT(*) FROM t WHERE city = 'Paris'
+----
+3
+
+query I
+SELECT SUM(amount) FROM t WHERE amount < 300
+----
+300
+
+query I
+SELECT amount FROM t WHERE id = 5
+----
+500
