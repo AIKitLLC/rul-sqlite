@@ -96,11 +96,16 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rulite_columns::codec::{compress_tile, try_decode_tile, CodecId, TILE};
 use rulite_columns::{Dictionary, TextColumn, VectorColumn};
 use rulite_frames::Pred;
 use rulite_kernels::HyperLogLog;
+
+pub mod f_small;
+use f_small::{eval_generated_range, parse_gen_tokens, render_gen_line, validate_generated_expr};
+pub use f_small::{GenPredOp, GeneratedCol, GeneratedExpr, TableTtl};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -693,10 +698,13 @@ struct TableMeta {
     fks: Vec<ForeignKey>,
     cols: Vec<ColMeta>,
     aggs: Vec<AggMeta>,
+    generated: Vec<GeneratedCol>,
+    ttl: Option<TableTtl>,
 }
 #[derive(Clone, Debug)]
 struct Manifest {
     epoch: u64,
+    snapshot_ttl_ms: Option<u64>,
     tables: Vec<TableMeta>,
 }
 
@@ -743,6 +751,14 @@ struct State {
     tables: PublishedTables,
     /// epoch -> tables snapshot, for pinned-epoch readers (session).
     history: BTreeMap<u64, PublishedTables>,
+    /// F-small (#13): epoch -> commit timestamp in unix ms.
+    epoch_timestamps: BTreeMap<u64, u64>,
+    /// F-small (#13): optional retention TTL for session history snapshots.
+    snapshot_ttl_ms: Option<u64>,
+    /// F-small (#13): per-table registered generated column specs.
+    generated: BTreeMap<u64, Vec<GeneratedCol>>,
+    /// F-small (#13): per-table TTL policies enforced on the commit path.
+    table_ttls: BTreeMap<u64, TableTtl>,
     /// Per-table manifest metadata for the files the current epoch
     /// references (unchanged tables keep their original epoch files).
     metas: BTreeMap<u64, TableMeta>,
@@ -753,6 +769,8 @@ pub struct Store {
     /// F1: when true, commits write F64 columns (and TEXT code
     /// columns) as per-tile compressed `.ccol` sidecar files.
     compress: bool,
+    /// F-small (#13): optional deterministic clock override in ms (0 = wall clock).
+    clock_override_ms: AtomicU64,
     state: RwLock<State>,
     // Invalidation marker only. A refresh always pins the epoch and catalog
     // together under the original state lock.
@@ -1413,12 +1431,22 @@ impl Store {
     }
 
     fn from_manifest(dir: &Path, compress: bool, manifest: Option<&str>) -> Result<Store> {
-        let (epoch, tables, metas) = if let Some(text) = manifest {
+        let (epoch, tables, metas, snapshot_ttl_ms, generated, table_ttls) = if let Some(text) =
+            manifest
+        {
             let m = parse_manifest(text)?;
             let metas: BTreeMap<u64, TableMeta> =
                 m.tables.iter().map(|t| (t.id, t.clone())).collect();
             let mut tables = BTreeMap::new();
+            let mut generated = BTreeMap::new();
+            let mut table_ttls = BTreeMap::new();
             for tm in &m.tables {
+                if !tm.generated.is_empty() {
+                    generated.insert(tm.id, tm.generated.clone());
+                }
+                if let Some(ttl) = tm.ttl {
+                    table_ttls.insert(tm.id, ttl);
+                }
                 let mut columns = Vec::new();
                 for (ci, cm) in tm.cols.iter().enumerate() {
                     let (col, checksum) = match cm.kind {
@@ -1513,9 +1541,23 @@ impl Store {
                 }
                 tables.insert(tm.id, Arc::new(td));
             }
-            (m.epoch, tables, metas)
+            (
+                m.epoch,
+                tables,
+                metas,
+                m.snapshot_ttl_ms,
+                generated,
+                table_ttls,
+            )
         } else {
-            (0, BTreeMap::new(), BTreeMap::new())
+            (
+                0,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                None,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
         };
         let locks: HashMap<u64, Arc<Mutex<()>>> = tables
             .keys()
@@ -1524,9 +1566,12 @@ impl Store {
         let tables = Arc::new(tables);
         let mut history = BTreeMap::new();
         history.insert(epoch, tables.clone());
+        let mut epoch_timestamps = BTreeMap::new();
+        epoch_timestamps.insert(epoch, wall_clock_ms());
         Ok(Store {
             dir: dir.to_path_buf(),
             compress,
+            clock_override_ms: AtomicU64::new(0),
             published_epoch: AtomicU64::new(epoch),
             changed: Condvar::new(),
             wait_lock: Mutex::new(()),
@@ -1534,12 +1579,38 @@ impl Store {
                 epoch,
                 tables,
                 history,
+                epoch_timestamps,
+                snapshot_ttl_ms,
+                generated,
+                table_ttls,
                 metas,
             }),
             table_locks: RwLock::new(locks),
             ddl_lock: Mutex::new(()),
             commit_lock: Mutex::new(()),
         })
+    }
+
+    /// Current store clock in milliseconds (wall clock unless overridden via
+    /// [`Store::set_clock_ms`]).
+    pub fn now_ms(&self) -> u64 {
+        let ov = self.clock_override_ms.load(Ordering::Acquire);
+        if ov != 0 {
+            ov
+        } else {
+            wall_clock_ms()
+        }
+    }
+
+    /// Override the store clock with a deterministic millisecond timestamp
+    /// (pass `None` to restore the real system wall clock; `Some(0)` is
+    /// clamped to `1` so `0` remains the wall-clock sentinel).
+    pub fn set_clock_ms(&self, now_ms: Option<u64>) {
+        let v = match now_ms {
+            Some(ms) => ms.max(1),
+            None => 0,
+        };
+        self.clock_override_ms.store(v, Ordering::Release);
     }
 
     pub fn epoch(&self) -> u64 {
@@ -1660,10 +1731,123 @@ impl Store {
             aggs: Vec::new(),
         };
         let td = match initial {
-            Some(batch) => build_append(&td, batch)?,
+            Some(batch) => build_append(&td, batch, &[])?,
             None => td,
         };
         self.commit(vec![td])
+    }
+
+    /// F-small (#13): register a generated column on `table`, defined as a pure
+    /// frame expression over preceding sibling `f64` columns. Materialised
+    /// immediately for existing rows and on every subsequent append/update by
+    /// the writer (never computed at read time); persisted in MANIFEST v5.
+    pub fn register_generated_column(
+        &self,
+        table: u64,
+        name: &str,
+        expr: GeneratedExpr,
+    ) -> Result<u64> {
+        let lock = self.lock_for(table);
+        let _g = lock.lock().unwrap();
+        let cur = self.snapshot(table)?;
+        if !valid_name(name) {
+            return Err(StoreError::Schema(
+                "column names must be [A-Za-z0-9_-]+".into(),
+            ));
+        }
+        if cur.defs.iter().any(|d| d.name == name) {
+            return Err(StoreError::Schema(format!(
+                "column {name} already exists on table {table}"
+            )));
+        }
+        let col_index = cur.defs.len();
+        validate_generated_expr(&expr, &cur.defs, col_index)?;
+        let values = eval_generated_range(&expr, &cur.columns, 0, cur.rows());
+        let mut new = (*cur).clone();
+        new.defs.push(ColumnDef {
+            name: name.to_string(),
+            kind: ColKind::F64,
+        });
+        new.columns.push(Column::F64(values));
+        let mut gens = self.generated_columns(table);
+        gens.push(GeneratedCol {
+            col_index,
+            name: name.to_string(),
+            expr,
+        });
+        let mut gen_updates = BTreeMap::new();
+        gen_updates.insert(table, gens);
+        self.commit_locked_with_policy(vec![new], gen_updates, BTreeMap::new(), None)
+    }
+
+    /// F-small (#13): generated columns registered on `table` at the current epoch.
+    pub fn generated_columns(&self, table: u64) -> Vec<GeneratedCol> {
+        self.state
+            .read()
+            .unwrap()
+            .generated
+            .get(&table)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// F-small (#13): configure an optional TTL (in milliseconds) for `table`.
+    /// When expired at a later commit, the commit path drops the table so it is
+    /// unreachable by readers pinning that or any later epoch.
+    pub fn set_table_ttl(&self, table: u64, ttl_ms: Option<u64>) -> Result<u64> {
+        let lock = self.lock_for(table);
+        let _g = lock.lock().unwrap();
+        let _ = self.snapshot(table)?;
+        let now = self.now_ms();
+        let policy = ttl_ms.map(|ttl| TableTtl {
+            ttl_ms: ttl,
+            expires_at_ms: now.saturating_add(ttl),
+        });
+        let mut ttl_updates = BTreeMap::new();
+        ttl_updates.insert(table, policy);
+        self.commit_locked_with_policy(Vec::new(), BTreeMap::new(), ttl_updates, None)
+    }
+
+    /// F-small (#13): current TTL policy on `table`, if any.
+    pub fn table_ttl(&self, table: u64) -> Option<TableTtl> {
+        self.state.read().unwrap().table_ttls.get(&table).copied()
+    }
+
+    /// F-small (#13): configure an optional retention TTL (in milliseconds) for
+    /// historical epoch snapshots held in memory for `reader_at(epoch)`.
+    /// Expired snapshots are dropped by the commit path.
+    pub fn set_snapshot_ttl(&self, ttl_ms: Option<u64>) -> Result<u64> {
+        self.commit_locked_with_policy(Vec::new(), BTreeMap::new(), BTreeMap::new(), Some(ttl_ms))
+    }
+
+    /// F-small (#13): configured snapshot history retention TTL in milliseconds.
+    pub fn snapshot_ttl(&self) -> Option<u64> {
+        self.state.read().unwrap().snapshot_ttl_ms
+    }
+
+    /// F-small (#13): run commit-path TTL expiry now. Drops expired tables
+    /// (publishing a new durable epoch when any table expires) and prunes
+    /// expired history snapshots so `reader_at(expired_epoch)` returns `None`.
+    pub fn purge_expired(&self) -> Result<u64> {
+        let now = self.now_ms();
+        let any_table_expired = {
+            let st = self.state.read().unwrap();
+            st.table_ttls.values().any(|ttl| ttl.expires_at_ms <= now)
+        };
+        if any_table_expired {
+            return self.commit_locked_with_policy(
+                Vec::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                None,
+            );
+        }
+        let mut st = self.state.write().unwrap();
+        let cur_epoch = st.epoch;
+        if let Some(ttl_ms) = st.snapshot_ttl_ms {
+            prune_expired_history(&mut st, cur_epoch, now, ttl_ms);
+        }
+        Ok(cur_epoch)
     }
 
     /// F3: register a maintained aggregate on a table. The initial
@@ -1738,11 +1922,15 @@ impl Store {
 
     // -- Write path -------------------------------------------------------
     /// Append a row batch to one table (the C of CRUD).
+    /// When the table has registered F-small generated columns, callers pass
+    /// only the base (non-generated) columns and the writer materialises all
+    /// generated columns before commit.
     pub fn append(&self, table: u64, batch: Vec<ColumnBatch>) -> Result<u64> {
         let lock = self.lock_for(table);
         let _g = lock.lock().unwrap();
         let cur = self.snapshot(table)?;
-        let new = build_append(&cur, batch)?;
+        let gens = self.generated_columns(table);
+        let new = build_append(&cur, batch, &gens)?;
         self.commit_locked(vec![new])
     }
 
@@ -1756,13 +1944,15 @@ impl Store {
         let _guards: Vec<_> = locks.iter().map(|l| l.lock().unwrap()).collect();
         let mut news = Vec::new();
         for (id, batch) in parts {
-            news.push(build_append(&*self.snapshot(id)?, batch)?);
+            let gens = self.generated_columns(id);
+            news.push(build_append(&*self.snapshot(id)?, batch, &gens)?);
         }
         self.commit_locked(news)
     }
 
     /// UPDATE: set `assignments` (f64 columns, by column index) on rows
-    /// matching all predicates; snapshot-rebuild commit.
+    /// matching all predicates; snapshot-rebuild commit. Recomputes any
+    /// registered F-small generated columns before commit.
     pub fn update(
         &self,
         table: u64,
@@ -1773,7 +1963,8 @@ impl Store {
         let _g = lock.lock().unwrap();
         let cur = self.snapshot(table)?;
         check_pred_cols(&cur, &preds)?;
-        let new = build_update(&cur, &preds, &assignments)?;
+        let gens = self.generated_columns(table);
+        let new = build_update(&cur, &preds, &assignments, &gens)?;
         self.commit_locked(vec![new])
     }
 
@@ -1813,17 +2004,74 @@ impl Store {
     /// written; the epoch is published only after all file writes,
     /// the manifest rename, and all in-RAM swaps are done.
     fn commit_locked(&self, news: Vec<TableData>) -> Result<u64> {
+        self.commit_locked_with_policy(news, BTreeMap::new(), BTreeMap::new(), None)
+    }
+
+    fn commit_locked_with_policy(
+        &self,
+        news: Vec<TableData>,
+        gen_updates: BTreeMap<u64, Vec<GeneratedCol>>,
+        ttl_updates: BTreeMap<u64, Option<TableTtl>>,
+        snapshot_ttl_update: Option<Option<u64>>,
+    ) -> Result<u64> {
         let _commit = self.commit_lock.lock().unwrap();
+        let now = self.now_ms();
         // The FK check and publication share the same immutable tables.
         // Cloning TableData here would duplicate every column until commit.
         let news: Vec<_> = news.into_iter().map(Arc::new).collect();
-        let mut post: BTreeMap<u64, Arc<TableData>> =
-            self.state.read().unwrap().tables.as_ref().clone();
+        let written_ids: HashSet<u64> = news.iter().map(|t| t.id).collect();
+        let (mut post, mut next_generated, mut next_ttls, next_snap_ttl, cur_epoch, mut all_map) = {
+            let st = self.state.read().unwrap();
+            (
+                st.tables.as_ref().clone(),
+                st.generated.clone(),
+                st.table_ttls.clone(),
+                snapshot_ttl_update.unwrap_or(st.snapshot_ttl_ms),
+                st.epoch,
+                st.metas.clone(),
+            )
+        };
+        for (tid, gens) in gen_updates {
+            if gens.is_empty() {
+                next_generated.remove(&tid);
+            } else {
+                next_generated.insert(tid, gens);
+            }
+        }
+        for (tid, policy) in ttl_updates {
+            match policy {
+                Some(t) => {
+                    next_ttls.insert(tid, t);
+                }
+                None => {
+                    next_ttls.remove(&tid);
+                }
+            }
+        }
         for t in &news {
             post.insert(t.id, Arc::clone(t));
+            // Refresh TTL on active non-expired writes to the table.
+            if let Some(ttl) = next_ttls.get_mut(&t.id) {
+                if ttl.expires_at_ms > now {
+                    ttl.expires_at_ms = now.saturating_add(ttl.ttl_ms);
+                }
+            }
+        }
+        // F-small (#13): drop expired tables at the commit path so any reader
+        // pinning the new (or later) epoch cannot observe expired snapshots.
+        let expired_tables: Vec<u64> = next_ttls
+            .iter()
+            .filter(|(tid, ttl)| ttl.expires_at_ms <= now && !written_ids.contains(tid))
+            .map(|(&tid, _)| tid)
+            .collect();
+        for tid in &expired_tables {
+            post.remove(tid);
+            all_map.remove(tid);
+            next_generated.remove(tid);
+            next_ttls.remove(tid);
         }
         check_fks(&post)?;
-        let new_epoch = self.state.read().unwrap().epoch + 1;
+        let new_epoch = cur_epoch + 1;
         // Steps 2–3: write + fsync new column files, fsync dir.
         let mut metas: HashMap<u64, TableMeta> = HashMap::new();
         for t in &news {
@@ -1942,6 +2190,8 @@ impl Store {
                     fks: t.fks.clone(),
                     cols,
                     aggs: agg_metas,
+                    generated: next_generated.get(&t.id).cloned().unwrap_or_default(),
+                    ttl: next_ttls.get(&t.id).copied(),
                 },
             );
         }
@@ -1949,13 +2199,17 @@ impl Store {
         #[cfg(all(test, unix))]
         crash_gate::checkpoint(&self.dir, "columns");
         // Steps 4–5: manifest tmp + fsync, atomic rename, dir fsync.
-        let mut all_map: BTreeMap<u64, TableMeta> = self.state.read().unwrap().metas.clone();
         for (id, m) in &metas {
             all_map.insert(*id, m.clone());
+        }
+        for (id, m) in all_map.iter_mut() {
+            m.generated = next_generated.get(id).cloned().unwrap_or_default();
+            m.ttl = next_ttls.get(id).copied();
         }
         let all: Vec<TableMeta> = all_map.values().cloned().collect();
         let manifest = Manifest {
             epoch: new_epoch,
+            snapshot_ttl_ms: next_snap_ttl,
             tables: all,
         };
         let mtmp = self
@@ -1970,13 +2224,20 @@ impl Store {
         fsync_dir(&self.dir)?;
         #[cfg(all(test, unix))]
         crash_gate::checkpoint(&self.dir, "synced");
-        // Publish: swap all tables, then bump epoch + record history.
+        // Publish: swap all tables, then bump epoch + record history + prune expired history.
         let mut st = self.state.write().unwrap();
         st.tables = Arc::new(post);
         st.epoch = new_epoch;
         st.metas = all_map;
+        st.generated = next_generated;
+        st.table_ttls = next_ttls;
+        st.snapshot_ttl_ms = next_snap_ttl;
         let snap = st.tables.clone();
         st.history.insert(new_epoch, snap);
+        st.epoch_timestamps.insert(new_epoch, now);
+        if let Some(ttl_ms) = st.snapshot_ttl_ms {
+            prune_expired_history(&mut st, new_epoch, now, ttl_ms);
+        }
         // Serialize the predicate transition with entering a wait. A waiter
         // always releases wait_lock before it tries to take the state lock.
         {
@@ -2037,13 +2298,43 @@ fn check_fks(post: &BTreeMap<u64, Arc<TableData>>) -> Result<()> {
     Ok(())
 }
 
-fn build_append(cur: &TableData, batch: Vec<ColumnBatch>) -> Result<TableData> {
-    if batch.len() != cur.columns.len() {
+fn wall_clock_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(1)
+        .max(1)
+}
+
+fn prune_expired_history(st: &mut State, latest_epoch: u64, now_ms: u64, ttl_ms: u64) {
+    let expired: Vec<u64> = st
+        .epoch_timestamps
+        .iter()
+        .filter(|(&ep, &ts)| ep < latest_epoch && now_ms.saturating_sub(ts) >= ttl_ms)
+        .map(|(&ep, _)| ep)
+        .collect();
+    for ep in expired {
+        st.history.remove(&ep);
+        st.epoch_timestamps.remove(&ep);
+    }
+}
+
+fn build_append(
+    cur: &TableData,
+    batch: Vec<ColumnBatch>,
+    gen_cols: &[GeneratedCol],
+) -> Result<TableData> {
+    let base_count = cur
+        .columns
+        .len()
+        .checked_sub(gen_cols.len())
+        .ok_or_else(|| StoreError::Schema("generated column count exceeds table columns".into()))?;
+    if batch.len() != base_count {
         return Err(StoreError::Schema("batch column count mismatch".into()));
     }
-    let mut columns = Vec::new();
+    let mut columns = Vec::with_capacity(cur.columns.len());
     let mut nrows: Option<usize> = None;
-    for (col, b) in cur.columns.iter().zip(batch) {
+    for (col, b) in cur.columns.iter().take(base_count).zip(batch) {
         let blen = match (&col, &b) {
             (Column::Vector(vc), ColumnBatch::Vector(v)) => {
                 if v.len() % vc.dim() != 0 {
@@ -2130,6 +2421,25 @@ fn build_append(cur: &TableData, batch: Vec<ColumnBatch>) -> Result<TableData> {
             }
         });
     }
+    // F-small (#13): materialise registered generated columns for the appended
+    // tail ONLY at write time (never at read time), before F3 agg maintenance.
+    let new_total = cur.rows() + nrows.unwrap_or(0);
+    for g in gen_cols {
+        if g.col_index != columns.len() {
+            return Err(StoreError::Schema(format!(
+                "generated column {} index {} out of order",
+                g.name, g.col_index
+            )));
+        }
+        let tail = eval_generated_range(&g.expr, &columns, cur.rows(), new_total);
+        let old = cur.columns[g.col_index].as_f64();
+        let mut nv = Vec::<f64>::new();
+        nv.try_reserve_exact(new_total)
+            .map_err(std::io::Error::other)?;
+        nv.extend_from_slice(old);
+        nv.extend_from_slice(&tail);
+        columns.push(Column::F64(nv));
+    }
     // F3 incremental maintenance: fold ONLY the appended tail
     // (rows cur.rows()..) of the new columns into each registered
     // state. Per-row accumulation in row order keeps maintained
@@ -2152,9 +2462,15 @@ fn build_update(
     cur: &TableData,
     preds: &Predicates,
     assignments: &[(usize, f64)],
+    gen_cols: &[GeneratedCol],
 ) -> Result<TableData> {
     for &(ci, _) in assignments {
-        if cur.columns[ci].kind() != ColKind::F64 {
+        if gen_cols.iter().any(|g| g.col_index == ci) {
+            return Err(StoreError::Schema(format!(
+                "cannot UPDATE generated column {ci}"
+            )));
+        }
+        if ci >= cur.columns.len() || cur.columns[ci].kind() != ColKind::F64 {
             return Err(StoreError::Schema(
                 "UPDATE assignments support f64 columns only".into(),
             ));
@@ -2169,6 +2485,13 @@ fn build_update(
                 }
             }
         }
+    }
+    // F-small (#13): recompute generated columns in registration order after
+    // base-column updates so readers always see consistent materialised values.
+    let nrows = cur.rows();
+    for g in gen_cols {
+        let vals = eval_generated_range(&g.expr, &columns, 0, nrows);
+        columns[g.col_index] = Column::F64(vals);
     }
     let aggs = rebuild_aggs(cur, &columns);
     Ok(TableData {
@@ -2320,12 +2643,32 @@ fn parse_kind(tok: &str) -> Result<ColKind> {
 
 fn render_manifest(m: &Manifest) -> String {
     let mut s = String::new();
-    s.push_str("RULITE-MANIFEST 4\n");
+    let uses_v5 = m.snapshot_ttl_ms.is_some()
+        || m.tables
+            .iter()
+            .any(|t| !t.generated.is_empty() || t.ttl.is_some());
+    if uses_v5 {
+        s.push_str("RULITE-MANIFEST 5\n");
+    } else {
+        s.push_str("RULITE-MANIFEST 4\n");
+    }
     s.push_str(&format!("epoch {}\n", m.epoch));
+    if let Some(ttl_ms) = m.snapshot_ttl_ms {
+        s.push_str(&format!("snapttl {ttl_ms}\n"));
+    }
     for t in &m.tables {
         s.push_str(&format!("table {} {} {}\n", t.id, t.name, t.rows));
+        if let Some(ttl) = t.ttl {
+            s.push_str(&format!(
+                "tablettl {} {} {}\n",
+                t.id, ttl.ttl_ms, ttl.expires_at_ms
+            ));
+        }
         for d in &t.defs {
             s.push_str(&format!("def {} {} {}\n", t.id, d.name, kind_token(d.kind)));
+        }
+        for g in &t.generated {
+            s.push_str(&render_gen_line(t.id, g));
         }
         for fk in &t.fks {
             s.push_str(&format!(
@@ -2380,14 +2723,18 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
     // `aggstate` state-file lines; v1/v2 manifests have neither.
     // v4 (F2) adds vector columns: kind tokens `vec<dim>` in `def`
     // and `col` lines (older manifests contain no such tokens).
+    // v5 (F-small #13) adds `gen` (generated column specs), `tablettl`,
+    // and `snapttl` lines; v1–v4 manifests remain accepted unchanged.
     let version = match lines.next() {
         Some("RULITE-MANIFEST 1") => 1,
         Some("RULITE-MANIFEST 2") => 2,
         Some("RULITE-MANIFEST 3") => 3,
         Some("RULITE-MANIFEST 4") => 4,
+        Some("RULITE-MANIFEST 5") => 5,
         _ => return Err(StoreError::Corrupt("bad manifest header".into())),
     };
     let mut epoch = None;
+    let mut snapshot_ttl_ms = None;
     let mut tables: BTreeMap<u64, TableMeta> = BTreeMap::new();
     for line in lines {
         let p: Vec<&str> = line.split_whitespace().collect();
@@ -2397,6 +2744,12 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
                     e.parse()
                         .map_err(|_| StoreError::Corrupt("bad epoch".into()))?,
                 )
+            }
+            ["snapttl", ttl] if version >= 5 => {
+                snapshot_ttl_ms = Some(
+                    ttl.parse()
+                        .map_err(|_| StoreError::Corrupt("bad snapttl".into()))?,
+                );
             }
             ["table", id, name, rows] => {
                 let id: u64 = id
@@ -2414,8 +2767,40 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
                         fks: vec![],
                         cols: vec![],
                         aggs: vec![],
+                        generated: vec![],
+                        ttl: None,
                     },
                 );
+            }
+            ["tablettl", id, ttl_ms, expires_at_ms] if version >= 5 => {
+                let id: u64 = id
+                    .parse()
+                    .map_err(|_| StoreError::Corrupt("bad tablettl id".into()))?;
+                let t = tables
+                    .get_mut(&id)
+                    .ok_or_else(|| StoreError::Corrupt("tablettl before table".into()))?;
+                t.ttl = Some(TableTtl {
+                    ttl_ms: ttl_ms
+                        .parse()
+                        .map_err(|_| StoreError::Corrupt("bad tablettl ms".into()))?,
+                    expires_at_ms: expires_at_ms
+                        .parse()
+                        .map_err(|_| StoreError::Corrupt("bad tablettl expires".into()))?,
+                });
+            }
+            ["gen", rest @ ..] if version >= 5 => {
+                let (id, g) = parse_gen_tokens(rest)?;
+                let t = tables
+                    .get_mut(&id)
+                    .ok_or_else(|| StoreError::Corrupt("gen before table".into()))?;
+                if g.col_index >= t.defs.len() || t.defs[g.col_index].name != g.name {
+                    return Err(StoreError::Corrupt(
+                        "gen column does not match table def".into(),
+                    ));
+                }
+                validate_generated_expr(&g.expr, &t.defs, g.col_index)
+                    .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                t.generated.push(g);
             }
             ["def", id, name, kind] => {
                 let id: u64 = id
@@ -2586,6 +2971,7 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
     }
     Ok(Manifest {
         epoch: epoch.ok_or_else(|| StoreError::Corrupt("no epoch".into()))?,
+        snapshot_ttl_ms,
         tables: tables.into_values().collect(),
     })
 }
