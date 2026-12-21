@@ -805,7 +805,7 @@ impl SqlDb {
                     ..
                 } => self.exec_update(table, assignments, selection.as_ref())?,
                 Statement::Delete(d) => self.exec_delete(d)?,
-                other => return unsupported(format!("statement {} ", stmt_kind(other))),
+                other => return unsupported(format!("statement {} (only SELECT/CREATE TABLE/INSERT/UPDATE/DELETE are in the subset)", stmt_kind(other))),
             });
         }
         Ok(out)
