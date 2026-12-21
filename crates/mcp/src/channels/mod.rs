@@ -39,6 +39,7 @@
 // clearly bounded): one submodule per channel; channels never
 // import each other; everything shared lives here or in the
 // core crates.
+pub mod best_practices;
 pub mod dep;
 pub mod docs;
 pub mod graph;
@@ -110,6 +111,7 @@ pub struct GraphRegistry {
     entries: HashMap<String, GraphEntry>,
 }
 
+pub use best_practices::BestPracticesRegistry;
 pub use docs::DocRegistry;
 
 /// Caps that keep one call from stalling the single-threaded

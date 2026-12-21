@@ -80,6 +80,11 @@ fn main() {
     }
     let mut rows: Option<usize> = None;
     let mut pack_paths: Vec<PathBuf> = Vec::new();
+    let mut best_practices_path: Option<PathBuf> = std::env::var("RULITE_BEST_PRACTICES")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let mut direct_tools = match std::env::var("RULITE_MCP_DIRECT_TOOLS") {
         Ok(v) => rulite_mcp::catalog::DirectToolsMode::parse_flag(&v).unwrap_or_else(|e| fail(e)),
         Err(_) => rulite_mcp::catalog::DirectToolsMode::Off,
@@ -154,6 +159,12 @@ fn main() {
                     .unwrap_or_else(|| fail("--pack needs a pack.json path".to_string()));
                 pack_paths.push(PathBuf::from(v));
             }
+            "--best-practices" => {
+                let v = args
+                    .next()
+                    .unwrap_or_else(|| fail("--best-practices needs a JSON file path".to_string()));
+                best_practices_path = Some(PathBuf::from(v));
+            }
             "--expose-direct-tools" => {
                 direct_tools = rulite_mcp::catalog::DirectToolsMode::Codegraph;
             }
@@ -164,7 +175,7 @@ fn main() {
             }
             other => {
                 fail(format!(
-                    "unknown argument {other:?} (usage: rulite-mcp [--version] [--rows N] [--pack <pack.json> …] [--expose-direct-tools[=codegraph|all|off]])"
+                    "unknown argument {other:?} (usage: rulite-mcp [--version] [--rows N] [--pack <pack.json> …] [--best-practices <path>] [--expose-direct-tools[=codegraph|all|off]])"
                 ));
             }
         }
@@ -196,7 +207,10 @@ fn main() {
     // Pack-only by default when packs are configured; the demo
     // dataset is served alongside only on explicit --rows.
     let rows = rows.unwrap_or(if packs.is_empty() { 1_000_000 } else { 0 });
-    let server = McpServer::new_with_packs(rows, packs).with_direct_tools(direct_tools);
+    let mut server = McpServer::new_with_packs(rows, packs).with_direct_tools(direct_tools);
+    if let Some(bp_path) = best_practices_path {
+        server = server.with_best_practices_path(bp_path);
+    }
     if !calls.is_empty() {
         let mut failed = false;
         for (name, args) in calls {

@@ -26,6 +26,11 @@ This skill drives the persistent `rulite-codegraph-mcp` sidecar server (backed b
    - Ingest both `base` and `head` directories (`handle` `"g1"`, `"g2"`), then call `op: "arcade_delta"`, `arguments: {"base": "g1", "head": "g2"}` to inspect added/removed SCC cycles, fan movers, `complexity_movers`, and coupling shifts.
 6. **Hybrid Rules / Docs Search (`doc` channel):**
    - Ingest `CLAUDE.md`, `.claude/rules/*.md`, and `HARD-RULES.md` via `op: "doc_ingest"`, then query via `op: "doc_search"` (`mode: "hybrid"` — 3-way RRF combining BM25 + F9 FTS + F2 exact vector).
+7. **Vitals Best Practices & Continuous Learning Overlay (`bp_*` in `doc` channel):**
+   - `rulite-mcp` embeds **15 built-in 20-vital 7-axis best practices** (`V01`–`V20`, `L1`–`L4`, `Arch`/`Goals`/`SKY`/`Gates`/`Rules`/`Sec`/`WHY`) and merges them with an **external user-editable JSON overlay** (default `~/.config/rulite-mcp/best-practices.json`, override via `--best-practices <path>` or `RULITE_BEST_PRACTICES`).
+   - Query: `op: "bp_search"` with optional `query`, `level`, `axis`, `vital_id`, `tags`, `source` (`builtin|user|override`), `mode` (`hybrid|bm25|fts_all|fts_any|vector`). Hot-reloads automatically when the overlay file changes on disk.
+   - Learn / extend: `op: "bp_upsert"` adds custom user rules, partially overrides built-ins (preserving unset fields), toggles `disabled`, or increments `applied_delta` / `success_delta` outcome counters — persisted atomically with fail-closed safety filtering (rejects gate-weakening or destructive rules).
+   - Inspect / init template: `op: "bp_template"` with `{"init": true}` creates the clean starter overlay if absent without overwriting existing user changes.
 
 ## Best-Practice Division of Labor (From A/B Benchmark)
 

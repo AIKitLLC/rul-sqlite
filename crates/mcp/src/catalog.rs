@@ -553,6 +553,56 @@ pub fn catalog() -> Vec<OpDef> {
             ],
             required: &["handle", "query"],
         },
+        OpDef {
+            name: "bp_search",
+            channel: "doc",
+            description: "Doc channel: retrieve merged built-in 20-vital best practices and external user overlay rules by hybrid RRF, bm25, fts_all, fts_any, or vector search with level, axis, vital_id, tags, and source filters.",
+            properties: vec![
+                ("query", str_prop("optional free-text query (empty returns matching entries in id order)")),
+                ("k", num_prop("max hits (default 8, cap 100)")),
+                ("mode", str_prop("hybrid (default) | bm25 | fts_all | fts_any | vector")),
+                ("level", str_prop("optional level filter: L1 | L2 | L3 | L4")),
+                ("axis", str_prop("optional axis filter: Arch | Goals | SKY | Gates | Rules | Sec | WHY")),
+                ("vital_id", str_prop("optional vital ID filter, e.g. V05 or V14")),
+                ("tags", str_arr_prop("optional tag filter (all listed tags must match)")),
+                ("source", str_prop("optional source filter: builtin | user | override")),
+                ("include_disabled", bool_prop("include disabled entries (default false)")),
+                ("overlay_path", str_prop("optional explicit path to external JSON overlay")),
+            ],
+            required: &[],
+        },
+        OpDef {
+            name: "bp_upsert",
+            channel: "doc",
+            description: "Doc channel: add a custom rule, override or extend a built-in vital best practice, toggle disabled status, or record outcome counters in the external JSON overlay template.",
+            properties: vec![
+                ("id", str_prop("entry ID matching [A-Za-z0-9._-]{2,128}")),
+                ("title", str_prop("short title (required for new user entries)")),
+                ("rule", str_prop("actionable rule text (required for new user entries; safety-filtered)")),
+                ("rationale", str_prop("optional explanation of why the rule matters")),
+                ("level", str_prop("optional level: L1 | L2 | L3 | L4")),
+                ("axis", str_prop("optional axis: Arch | Goals | SKY | Gates | Rules | Sec | WHY")),
+                ("vital_ids", str_arr_prop("optional vital IDs to attach/merge")),
+                ("tags", str_arr_prop("optional tags to attach/merge")),
+                ("evidence", str_prop("optional PR/benchmark/log evidence string")),
+                ("applied_delta", num_prop("optional increment for applied_count (0..=1000)")),
+                ("success_delta", num_prop("optional increment for success_count (0..=1000)")),
+                ("disabled", bool_prop("optional disable/re-enable toggle")),
+                ("overlay_path", str_prop("optional explicit path to external JSON overlay")),
+            ],
+            required: &["id"],
+        },
+        OpDef {
+            name: "bp_template",
+            channel: "doc",
+            description: "Doc channel: inspect or initialize the external best-practices JSON overlay template without overwriting existing user changes.",
+            properties: vec![
+                ("init", bool_prop("create starter overlay file if missing (default false)")),
+                ("include_builtins", bool_prop("include full built-in entries list (default false)")),
+                ("overlay_path", str_prop("optional explicit path to external JSON overlay")),
+            ],
+            required: &[],
+        },
     ]
 }
 
@@ -1193,6 +1243,9 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
             };
             payload(server.doc_search(handle, query, k, mode, kinds.as_deref())?)
         }
+        "bp_search" => payload(server.bp_search(args)?),
+        "bp_upsert" => payload(server.bp_upsert(args)?),
+        "bp_template" => payload(server.bp_template(args)?),
         other => unreachable!("catalog op {other} has no dispatch arm"),
     })
 }

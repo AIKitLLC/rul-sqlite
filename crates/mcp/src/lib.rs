@@ -72,7 +72,7 @@ use rulite_engine::{gen_dataset, run_verified_scalar, Dataset, Engine, VerifiedH
 use rulite_frames::{layout, Frame, Query};
 use rulite_sql::SqlDb;
 
-use channels::{DocRegistry, GraphRegistry};
+use channels::{BestPracticesRegistry, DocRegistry, GraphRegistry};
 use json::Value;
 
 /// Column names of the snapshot table, in dataset column order.
@@ -100,6 +100,8 @@ pub struct McpServer {
     graphs: RefCell<GraphRegistry>,
     /// Doc-channel registry: handle -> F9 FTS + Rul BM25 + F2 vector index.
     docs: RefCell<DocRegistry>,
+    /// Vitals best-practices registry with hot-reloaded external JSON overlay.
+    best_practices: RefCell<BestPracticesRegistry>,
     /// External snapshots loaded + verified via [`packs`]
     /// (issue #141). Empty in demo-only mode.
     packs: Vec<packs::LoadedPack>,
@@ -126,6 +128,7 @@ impl McpServer {
             sqldb: RefCell::new(None),
             graphs: RefCell::new(GraphRegistry::default()),
             docs: RefCell::new(DocRegistry::default()),
+            best_practices: RefCell::new(BestPracticesRegistry::default()),
             packs,
             direct_tools: catalog::DirectToolsMode::Off,
         }
@@ -135,6 +138,13 @@ impl McpServer {
     /// and `rulite.execute` (`--expose-direct-tools`, issue #234 P1-3).
     pub fn with_direct_tools(mut self, mode: catalog::DirectToolsMode) -> Self {
         self.direct_tools = mode;
+        self
+    }
+
+    /// Configure the external user-editable best-practices JSON overlay path
+    /// (`--best-practices` or `RULITE_BEST_PRACTICES`).
+    pub fn with_best_practices_path(self, path: std::path::PathBuf) -> Self {
+        self.best_practices.borrow_mut().set_default_path(path);
         self
     }
 
