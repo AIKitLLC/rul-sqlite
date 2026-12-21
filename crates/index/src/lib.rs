@@ -31,7 +31,9 @@ pub use hnsw::{HnswIndex, HnswParams};
 pub mod ivf;
 pub use ivf::{IvfIndex, IvfParams};
 pub mod vector;
-pub use vector::{nearest_k, Metric as VectorMetric, NearestK, Neighbor};
+pub use vector::{
+    nearest_k, nearest_k_by_row, nearest_k_le_bytes, Metric as VectorMetric, NearestK, Neighbor,
+};
 pub mod pruning;
 pub use pruning::{
     count_via_zone_map, exists_via_bloom, filter_agg_pruned, ColumnPruning, ColumnZoneMap,

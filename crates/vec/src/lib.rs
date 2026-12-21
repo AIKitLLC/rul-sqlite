@@ -62,8 +62,8 @@ use std::sync::{Arc, Mutex};
 
 use rulite_columns::{SplitMix64, VectorColumn, VectorError};
 use rulite_frames::Pred;
-use rulite_index::{nearest_k, NearestK};
-use rulite_store::{ColKind, ColumnBatch, ColumnDef, Store, StoreError};
+use rulite_index::{nearest_k, nearest_k_by_row, nearest_k_le_bytes, NearestK};
+use rulite_store::{ColKind, ColumnBatch, ColumnDef, MmapSnapshot, Store, StoreError};
 
 pub use rulite_frames::Pred as Predicate;
 pub use rulite_index::VectorMetric as Metric;
@@ -227,6 +227,14 @@ impl VecStore {
             collections.insert(name, Arc::new(col));
         }
         Ok(VecStore { store, collections })
+    }
+
+    /// Open an existing store directory read-only using memory-mapped `.col`
+    /// and `.vec` columns (#111 Slice 3). Open is O(collections × columns)
+    /// without materializing the vector matrix or id HashSet on the heap, and
+    /// selective searches fault only the OS pages of matched rows.
+    pub fn open_mmap(dir: impl AsRef<Path>) -> Result<MmapVecStore> {
+        MmapVecStore::open(dir)
     }
 
     /// Create a collection. `meta_names` are the f64 metadata
@@ -689,6 +697,219 @@ impl Collection {
         let inputs: Vec<&[f64]> = layout_cols
             .iter()
             .map(|&ci| td.columns[ci].as_f64())
+            .collect();
+        let mask = prog.execute_mask(&inputs).map_err(VecError::Rul)?;
+        if mask.len() != n {
+            return Err(VecError::Rul(format!(
+                "mask length {} != row count {n}",
+                mask.len()
+            )));
+        }
+        Ok(mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &m)| m.then_some(i as u32))
+            .collect())
+    }
+}
+
+/// Read-only memory-mapped vector store (`#111` Slice 3) over an existing
+/// `rulite-store` directory. Open validates headers in O(columns) with ~0
+/// payload RSS, and filtered searches touch only the OS pages of matched rows.
+pub struct MmapVecStore {
+    snapshot: Arc<MmapSnapshot>,
+    collections: HashMap<String, Arc<MmapCollection>>,
+}
+
+impl MmapVecStore {
+    pub fn open(dir: impl AsRef<Path>) -> Result<MmapVecStore> {
+        let snapshot = Arc::new(Store::open_mmap(dir.as_ref())?);
+        let mut collections = HashMap::new();
+        for table_id in snapshot.table_ids() {
+            let Some(mt) = snapshot.table(table_id) else {
+                continue;
+            };
+            let Some((metric, name)) = parse_table_name(&mt.name) else {
+                continue;
+            };
+            if !has_vec_layout(&mt.defs) {
+                continue;
+            }
+            let dim = match mt.defs[2].kind {
+                ColKind::Vector(d) => d as usize,
+                _ => continue,
+            };
+            let meta_names: Vec<String> = mt.defs[3..].iter().map(|d| d.name.clone()).collect();
+            collections.insert(
+                name.clone(),
+                Arc::new(MmapCollection {
+                    snapshot: Arc::clone(&snapshot),
+                    table: table_id,
+                    name,
+                    dim,
+                    metric,
+                    meta_names,
+                    programs: Mutex::new(HashMap::new()),
+                }),
+            );
+        }
+        Ok(MmapVecStore {
+            snapshot,
+            collections,
+        })
+    }
+
+    pub fn collection(&self, name: &str) -> Option<Arc<MmapCollection>> {
+        self.collections.get(name).cloned()
+    }
+
+    pub fn collection_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.collections.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.snapshot.epoch()
+    }
+
+    /// Explicitly verify FNV-1a checksums across all mapped columns.
+    pub fn verify_checksums(&self) -> Result<()> {
+        self.snapshot.verify_checksums()?;
+        Ok(())
+    }
+}
+
+/// Read-only memory-mapped collection inside [`MmapVecStore`].
+pub struct MmapCollection {
+    snapshot: Arc<MmapSnapshot>,
+    table: u64,
+    name: String,
+    dim: usize,
+    metric: Metric,
+    meta_names: Vec<String>,
+    programs: Mutex<HashMap<String, Arc<rulite_rul::VerifiedHandle>>>,
+}
+
+impl MmapCollection {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+    pub fn metric(&self) -> Metric {
+        self.metric
+    }
+    pub fn meta_names(&self) -> &[String] {
+        &self.meta_names
+    }
+    pub fn len(&self) -> usize {
+        self.snapshot.rows(self.table).unwrap_or(0)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn is_vec_mapped(&self) -> bool {
+        self.snapshot
+            .table(self.table)
+            .and_then(|t| t.columns[2].as_vector())
+            .is_some_and(|v| v.is_mapped())
+    }
+
+    /// Exact top-k search directly over memory-mapped columns, returning
+    /// results bit-identical to [`Collection::search`].
+    pub fn search(
+        &self,
+        query: &[f32],
+        k: usize,
+        filter: Option<&[MetaFilter]>,
+    ) -> Result<Vec<Hit>> {
+        let mt = self
+            .snapshot
+            .table(self.table)
+            .expect("collection table must exist");
+        let vec_col = mt.columns[2].as_vector().expect("layout checked at open");
+        let n = mt.rows();
+
+        let selection: Option<Vec<u32>> = match filter {
+            None | Some([]) => None,
+            Some(preds) => Some(self.run_filter(mt, n, preds)?),
+        };
+
+        let req = NearestK {
+            vector_col: 2,
+            query: query.to_vec(),
+            k,
+            metric: self.metric,
+            filter: selection,
+        };
+        let neighbours = if let Some(raw_bytes) = vec_col.raw_le_bytes() {
+            nearest_k_le_bytes(n, self.dim, raw_bytes, &req)?
+        } else if let Some(owned) = vec_col.as_owned() {
+            nearest_k(owned, &req)?
+        } else {
+            nearest_k_by_row(n, self.dim, &req, |row, dst| {
+                vec_col.read_row_into(row, dst)
+            })?
+        };
+
+        let hi = mt.columns[0].as_f64();
+        let lo = mt.columns[1].as_f64();
+        Ok(neighbours
+            .iter()
+            .map(|nb| Hit {
+                id: join_id(hi[nb.row as usize], lo[nb.row as usize]),
+                distance: nb.distance,
+            })
+            .collect())
+    }
+
+    fn run_filter(
+        &self,
+        mt: &rulite_store::MmapTable,
+        n: usize,
+        preds: &[MetaFilter],
+    ) -> Result<Vec<u32>> {
+        let mut layout_cols: Vec<usize> = Vec::new();
+        let mut resolved: Vec<(usize, Pred, f64)> = Vec::with_capacity(preds.len());
+        for p in preds {
+            let Some(ord) = self.meta_names.iter().position(|m| m == &p.column) else {
+                return Err(VecError::UnknownMetaColumn(p.column.clone()));
+            };
+            let col_idx = 3 + ord;
+            if !layout_cols.contains(&col_idx) {
+                layout_cols.push(col_idx);
+            }
+            resolved.push((col_idx, p.pred, p.threshold));
+        }
+        let key = format!(
+            "{}|{}",
+            n,
+            resolved
+                .iter()
+                .map(|(c, p, t)| format!("{c}:{p:?}:{}", t.to_bits()))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let prog = {
+            let mut progs = self.programs.lock().unwrap();
+            match progs.get(&key) {
+                Some(p) => Arc::clone(p),
+                None => {
+                    let built = rulite_rul::build_filter_mask_program(n, &layout_cols, &resolved);
+                    let src = rulite_rul::program_to_rul(&built);
+                    let assembled = Arc::new(
+                        rulite_rul::VerifiedHandle::assemble(&src).map_err(VecError::Rul)?,
+                    );
+                    progs.insert(key.clone(), Arc::clone(&assembled));
+                    assembled
+                }
+            }
+        };
+        let inputs: Vec<&[f64]> = layout_cols
+            .iter()
+            .map(|&ci| mt.columns[ci].as_f64())
             .collect();
         let mask = prog.execute_mask(&inputs).map_err(VecError::Rul)?;
         if mask.len() != n {
