@@ -344,7 +344,6 @@ pub fn nearest_k_with_schedule(
     });
     Ok(merge_topk(parts, q.k))
 }
-
 /// Dimension-aware default chunk size (~2 MiB of `f32` per work-stealing
 /// chunk, clamped to `[1_024, 16_384]` rows) chosen from the #51 sweep at
 /// `1M × 128` (4,096 rows = 2 MiB) and `1M × 768` (1,024 rows = 3 MiB).
@@ -359,6 +358,405 @@ pub fn nearest_k(col: &VectorColumn, q: &NearestK) -> Result<Vec<Neighbor>, Vect
     // dimensions (measured in the #51 sweep at 1M×128 and 1M×768; see
     // docs/checks/nearestk-51/README.md).
     nearest_k_with_schedule(col, q, 6, default_target_chunk(col.dim()))
+}
+
+fn validate_shape(rows_len: usize, dim: usize, q: &NearestK) -> Result<(), VectorError> {
+    if dim == 0 {
+        return Err(VectorError::ZeroDim);
+    }
+    if q.query.len() != dim {
+        return Err(VectorError::DimMismatch {
+            expected: dim,
+            got: q.query.len(),
+        });
+    }
+    for (i, &v) in q.query.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(VectorError::NonFinite { index: i });
+        }
+    }
+    if let Some(f) = &q.filter {
+        for &r in f {
+            if (r as usize) >= rows_len {
+                return Err(VectorError::DimMismatch {
+                    expected: rows_len,
+                    got: r as usize,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn topk_by_row(
+    dim: usize,
+    query: &[f32],
+    metric: Metric,
+    k: usize,
+    rows: impl Iterator<Item = u32>,
+    read_row: &(impl Fn(usize, &mut [f32]) + Sync),
+) -> Vec<Neighbor> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut scratch = vec![0.0f32; dim];
+    let mut heap: BinaryHeap<Cand> = BinaryHeap::with_capacity(k);
+    for r in rows {
+        read_row(r as usize, &mut scratch);
+        let d = if metric == Metric::L2Squared && heap.len() == k {
+            let cutoff = heap.peek().expect("heap non-empty when full").dist;
+            match distance_l2_cutoff(&scratch, query, cutoff) {
+                Some(d) => d,
+                None => continue,
+            }
+        } else {
+            distance(metric, &scratch, query)
+        };
+        let cand = Cand { dist: d, row: r };
+        if heap.len() < k {
+            heap.push(cand);
+        } else if cand < *heap.peek().expect("heap non-empty when full") {
+            heap.pop();
+            heap.push(cand);
+        }
+    }
+    let mut out: Vec<Neighbor> = heap
+        .into_iter()
+        .map(|c| Neighbor {
+            row: c.row,
+            distance: c.dist,
+        })
+        .collect();
+    out.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
+    out
+}
+
+/// Exact [`NearestK`] search over any row-addressable vector source (such as
+/// `rulite_store::MmapVecColumn`, issue #111 Slice 3) without materializing
+/// the full vector matrix on the heap. Produces results bit-identical to
+/// [`nearest_k`].
+pub fn nearest_k_by_row(
+    rows_len: usize,
+    dim: usize,
+    q: &NearestK,
+    read_row: impl Fn(usize, &mut [f32]) + Sync,
+) -> Result<Vec<Neighbor>, VectorError> {
+    validate_shape(rows_len, dim, q)?;
+    if q.k == 0 || rows_len == 0 {
+        return Ok(Vec::new());
+    }
+    let avail = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1);
+    let threads = avail.min(6);
+    let chunk_cap = default_target_chunk(dim);
+
+    if let Some(f) = &q.filter {
+        let mut rows: Vec<u32> = f.clone();
+        rows.sort_unstable();
+        rows.dedup();
+        if threads <= 1 || rows.len().saturating_mul(dim) < 2_000_000 {
+            return Ok(topk_by_row(
+                dim,
+                &q.query,
+                q.metric,
+                q.k,
+                rows.into_iter(),
+                &read_row,
+            ));
+        }
+        let chunk = rows.len().div_ceil(threads).min(chunk_cap).max(1_024);
+        let n_chunks = rows.len().div_ceil(chunk);
+        let workers = threads.min(n_chunks);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let parts: Vec<Vec<Neighbor>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let (query, metric, k, r, nx, rr) =
+                    (&q.query, q.metric, q.k, &rows, &next, &read_row);
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let ci = nx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if ci >= n_chunks {
+                            break;
+                        }
+                        let lo = ci * chunk;
+                        let hi = (lo + chunk).min(r.len());
+                        local.push(topk_by_row(
+                            dim,
+                            query,
+                            metric,
+                            k,
+                            r[lo..hi].iter().copied(),
+                            rr,
+                        ));
+                    }
+                    merge_topk(local, k)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        return Ok(merge_topk(parts, q.k));
+    }
+
+    if threads <= 1 || rows_len.saturating_mul(dim) < 2_000_000 {
+        return Ok(topk_by_row(
+            dim,
+            &q.query,
+            q.metric,
+            q.k,
+            0..rows_len as u32,
+            &read_row,
+        ));
+    }
+    let chunk = rows_len.div_ceil(threads).min(chunk_cap).max(1_024);
+    let n_chunks = rows_len.div_ceil(chunk);
+    let workers = threads.min(n_chunks);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts: Vec<Vec<Neighbor>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (query, metric, k, nx, rr) = (&q.query, q.metric, q.k, &next, &read_row);
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let ci = nx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if ci >= n_chunks {
+                        break;
+                    }
+                    let lo = ci * chunk;
+                    let hi = (lo + chunk).min(rows_len);
+                    local.push(topk_by_row(dim, query, metric, k, lo as u32..hi as u32, rr));
+                }
+                merge_topk(local, k)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    Ok(merge_topk(parts, q.k))
+}
+
+#[inline]
+fn distance_le_bytes(metric: Metric, row_bytes: &[u8], query: &[f32]) -> f64 {
+    let chunks = row_bytes.as_chunks::<4>().0;
+    match metric {
+        Metric::L2Squared => {
+            let mut acc = 0.0f64;
+            for d in 0..query.len() {
+                let diff = f32::from_le_bytes(chunks[d]) as f64 - query[d] as f64;
+                acc += diff * diff;
+            }
+            acc
+        }
+        Metric::Cosine => {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for d in 0..query.len() {
+                let (a, b) = (f32::from_le_bytes(chunks[d]) as f64, query[d] as f64);
+                dot += a * b;
+                na += a * a;
+                nb += b * b;
+            }
+            if na == 0.0 || nb == 0.0 {
+                return 1.0;
+            }
+            1.0 - dot / (na.sqrt() * nb.sqrt())
+        }
+    }
+}
+
+#[inline]
+fn distance_l2_cutoff_le_bytes(row_bytes: &[u8], query: &[f32], cutoff: f64) -> Option<f64> {
+    let chunks = row_bytes.as_chunks::<4>().0;
+    let mut acc = 0.0f64;
+    let mut i = 0usize;
+    let n = query.len();
+    while i + 64 <= n {
+        for d in i..i + 64 {
+            let diff = f32::from_le_bytes(chunks[d]) as f64 - query[d] as f64;
+            acc += diff * diff;
+        }
+        if acc > cutoff {
+            return None;
+        }
+        i += 64;
+    }
+    for d in i..n {
+        let diff = f32::from_le_bytes(chunks[d]) as f64 - query[d] as f64;
+        acc += diff * diff;
+    }
+    Some(acc)
+}
+
+fn topk_le_bytes(
+    raw_bytes: &[u8],
+    dim: usize,
+    query: &[f32],
+    metric: Metric,
+    k: usize,
+    rows: impl Iterator<Item = u32>,
+) -> Vec<Neighbor> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let row_stride = dim * 4;
+    let mut heap: BinaryHeap<Cand> = BinaryHeap::with_capacity(k);
+    for r in rows {
+        let off = (r as usize) * row_stride;
+        let rb = &raw_bytes[off..off + row_stride];
+        let d = if metric == Metric::L2Squared && heap.len() == k {
+            let cutoff = heap.peek().expect("heap non-empty when full").dist;
+            match distance_l2_cutoff_le_bytes(rb, query, cutoff) {
+                Some(d) => d,
+                None => continue,
+            }
+        } else {
+            distance_le_bytes(metric, rb, query)
+        };
+        let cand = Cand { dist: d, row: r };
+        if heap.len() < k {
+            heap.push(cand);
+        } else if cand < *heap.peek().expect("heap non-empty when full") {
+            heap.pop();
+            heap.push(cand);
+        }
+    }
+    let mut out: Vec<Neighbor> = heap
+        .into_iter()
+        .map(|c| Neighbor {
+            row: c.row,
+            distance: c.dist,
+        })
+        .collect();
+    out.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
+    out
+}
+
+/// Zero-copy exact [`NearestK`] directly over packed little-endian `f32` bytes
+/// (such as a memory-mapped `RULV1` `.vec` payload at unaligned offset 17).
+/// Preserves 64-float L2 early-out without copying rejected row tails and
+/// returns results bit-identical to [`nearest_k`].
+pub fn nearest_k_le_bytes(
+    rows_len: usize,
+    dim: usize,
+    raw_bytes: &[u8],
+    q: &NearestK,
+) -> Result<Vec<Neighbor>, VectorError> {
+    validate_shape(rows_len, dim, q)?;
+    let expected_bytes = rows_len
+        .checked_mul(dim)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(VectorError::DimMismatch {
+            expected: rows_len,
+            got: raw_bytes.len(),
+        })?;
+    if raw_bytes.len() != expected_bytes {
+        return Err(VectorError::DimMismatch {
+            expected: expected_bytes,
+            got: raw_bytes.len(),
+        });
+    }
+    if q.k == 0 || rows_len == 0 {
+        return Ok(Vec::new());
+    }
+    let avail = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1);
+    let threads = avail.min(6);
+    let chunk_cap = default_target_chunk(dim);
+
+    if let Some(f) = &q.filter {
+        let mut rows: Vec<u32> = f.clone();
+        rows.sort_unstable();
+        rows.dedup();
+        if threads <= 1 || rows.len().saturating_mul(dim) < 2_000_000 {
+            return Ok(topk_le_bytes(
+                raw_bytes,
+                dim,
+                &q.query,
+                q.metric,
+                q.k,
+                rows.into_iter(),
+            ));
+        }
+        let chunk = rows.len().div_ceil(threads).min(chunk_cap).max(1_024);
+        let n_chunks = rows.len().div_ceil(chunk);
+        let workers = threads.min(n_chunks);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let parts: Vec<Vec<Neighbor>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let (query, metric, k, r, nx) = (&q.query, q.metric, q.k, &rows, &next);
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let ci = nx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if ci >= n_chunks {
+                            break;
+                        }
+                        let lo = ci * chunk;
+                        let hi = (lo + chunk).min(r.len());
+                        local.push(topk_le_bytes(
+                            raw_bytes,
+                            dim,
+                            query,
+                            metric,
+                            k,
+                            r[lo..hi].iter().copied(),
+                        ));
+                    }
+                    merge_topk(local, k)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        return Ok(merge_topk(parts, q.k));
+    }
+
+    if threads <= 1 || rows_len.saturating_mul(dim) < 2_000_000 {
+        return Ok(topk_le_bytes(
+            raw_bytes,
+            dim,
+            &q.query,
+            q.metric,
+            q.k,
+            0..rows_len as u32,
+        ));
+    }
+    let chunk = rows_len.div_ceil(threads).min(chunk_cap).max(1_024);
+    let n_chunks = rows_len.div_ceil(chunk);
+    let workers = threads.min(n_chunks);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts: Vec<Vec<Neighbor>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (query, metric, k, nx) = (&q.query, q.metric, q.k, &next);
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let ci = nx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if ci >= n_chunks {
+                        break;
+                    }
+                    let lo = ci * chunk;
+                    let hi = (lo + chunk).min(rows_len);
+                    local.push(topk_le_bytes(
+                        raw_bytes,
+                        dim,
+                        query,
+                        metric,
+                        k,
+                        lo as u32..hi as u32,
+                    ));
+                }
+                merge_topk(local, k)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    Ok(merge_topk(parts, q.k))
 }
 
 #[cfg(test)]

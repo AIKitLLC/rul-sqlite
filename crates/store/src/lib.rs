@@ -104,8 +104,10 @@ use rulite_frames::Pred;
 use rulite_kernels::HyperLogLog;
 
 pub mod f_small;
+pub mod mmap;
 use f_small::{eval_generated_range, parse_gen_tokens, render_gen_line, validate_generated_expr};
 pub use f_small::{GenPredOp, GeneratedCol, GeneratedExpr, TableTtl};
+pub use mmap::{MmapColumn, MmapF64Column, MmapSnapshot, MmapTable, MmapVecColumn};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -1415,6 +1417,16 @@ impl Store {
     /// manifest references (row count + checksum).
     pub fn open(dir: &Path) -> Result<Store> {
         Self::open_inner(dir, false)
+    }
+
+    /// Open an existing store directory read-only with memory-mapped raw
+    /// `.col` and `.vec` columns (#111 Slices 2–3). Validates `MANIFEST`,
+    /// column headers, and exact byte lengths in O(columns) without faulting
+    /// payload pages into RSS; call [`MmapSnapshot::verify_checksums`] for
+    /// full-file FNV-1a verification. On `wasm32`, falls back cleanly to
+    /// materialized columns with bit-identical values.
+    pub fn open_mmap(dir: &Path) -> Result<MmapSnapshot> {
+        mmap::open_mmap_snapshot(dir)
     }
 
     /// Open with F1 compression enabled for subsequent commits.
