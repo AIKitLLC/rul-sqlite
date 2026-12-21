@@ -29,7 +29,15 @@ use rulite_store::Store;
 
 use crate::atlas_export::ingest_dir_for_lang;
 use crate::ingest_auto::discover_scip_files;
-use crate::store_bridge::{load_graph_owned, save_graph_replace};
+use crate::ingest_rust::{
+    assemble_rust_units, discover_cargo_workspace_deps, parse_rust_dir_units,
+    parse_rust_subset_units,
+};
+use crate::ingest_ts::{assemble_ts_units, parse_ts_dir_units, parse_ts_subset_units};
+use crate::store_bridge::{load_graph_owned, save_graph_replace_dir};
+use crate::unit_cache::{
+    load_rust_units, load_ts_units, save_rust_units_atomic, save_ts_units_atomic,
+};
 use crate::{CodeGraph, EMBED_DIM};
 
 /// Bump whenever `CodeGraph` schema, parser output, or embedding format changes.
@@ -46,6 +54,7 @@ const SKIP_DIRS: &[&str] = &[
     "vendor",
     "build",
     "dist",
+    "coverage",
     ".gradle",
 ];
 
@@ -54,6 +63,8 @@ const SKIP_DIRS: &[&str] = &[
 pub struct CachedIngestResult {
     pub graph: CodeGraph,
     pub cache_hit: bool,
+    pub incremental_reparse: bool,
+    pub reparsed_files: usize,
     pub cache_dir: PathBuf,
     pub tracked_files: usize,
     pub added_files: usize,
@@ -702,7 +713,6 @@ fn write_manifest_atomic(
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(out.as_bytes())?;
-        f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
     Ok(())
@@ -791,6 +801,8 @@ pub fn ingest_dir_cached(
                     return Ok(CachedIngestResult {
                         graph,
                         cache_hit: true,
+                        incremental_reparse: false,
+                        reparsed_files: 0,
                         cache_dir: cache_dir.to_path_buf(),
                         tracked_files: cur_files.len(),
                         added_files: 0,
@@ -804,22 +816,173 @@ pub fn ingest_dir_cached(
         }
     }
 
-    // Cache miss or invalid/corrupt cache: perform clean full ingest and refresh atomically.
-    let (added_files, changed_files, removed_files) = match &prev_manifest {
-        Some(prev) => diff_trees(&prev.files, &cur_files),
-        None => (cur_files.len(), 0, 0),
-    };
-    let graph = ingest_dir_for_lang(root, canon_lang)?;
+    // Drop any speculatively loaded stale graph immediately so its memory is
+    // reclaimed before dirty re-parse or full ingest.
+    drop(spec_loaded);
 
-    // Re-stat right after ingest with racy-window content hashing against `now`
-    // so files touched within the last 2 seconds carry an exact content digest.
-    let (fresh_files, fresh_hash) = stat_tree(root, canon_lang, None, true, true)?;
+    // Compute exact added / changed / removed sets (including racy-git hashes
+    // for previously racy files whose mtime/size did not visibly change).
+    let (added_files, changed_files, removed_files, dirty_rels, removed_rels) = match &prev_manifest
+    {
+        Some(prev) => {
+            let mut added = 0usize;
+            let mut changed = 0usize;
+            let mut dirty = Vec::new();
+            for (k, cur_st) in &cur_files {
+                match prev.files.get(k) {
+                    None => {
+                        added += 1;
+                        dirty.push(k.clone());
+                    }
+                    Some(prev_st) => {
+                        let mut is_dirty = !stamps_match(prev_st, cur_st);
+                        if !is_dirty && prev_st.content_hash != 0 {
+                            if cur_st.content_hash == 0 {
+                                is_dirty = hash_file_bytes(&root.join(k)).ok()
+                                    != Some(prev_st.content_hash);
+                            } else {
+                                is_dirty = cur_st.content_hash != prev_st.content_hash;
+                            }
+                        }
+                        if is_dirty {
+                            changed += 1;
+                            dirty.push(k.clone());
+                        }
+                    }
+                }
+            }
+            let removed: Vec<String> = prev
+                .files
+                .keys()
+                .filter(|k| !cur_files.contains_key(*k))
+                .cloned()
+                .collect();
+            (added, changed, removed.len(), dirty, removed)
+        }
+        None => (cur_files.len(), 0, 0, Vec::new(), Vec::new()),
+    };
+
+    let can_try_incremental = prev_manifest.is_some()
+        && dirty_rels.len() <= 256
+        && dirty_rels.len() * 4 <= cur_files.len().max(4);
+
     let cached_at_ns = now_unix_ns();
     std::fs::create_dir_all(&store_dir)?;
-    let store = Store::open_compressed(&store_dir)
-        .map_err(|e| io::Error::other(format!("open codegraph cache store: {e}")))?;
-    save_graph_replace(&store, &graph)
-        .map_err(|e| io::Error::other(format!("save codegraph cache store: {e}")))?;
+
+    let (graph, incremental_reparse, reparsed_files) = match canon_lang {
+        "ts" => {
+            let units_path = cache_dir.join("units.ts.lz4");
+            let inc_units = if can_try_incremental {
+                load_ts_units(&units_path).and_then(|mut units| {
+                    for r in &removed_rels {
+                        units.remove(r);
+                    }
+                    for d in &dirty_rels {
+                        units.remove(d);
+                    }
+                    match parse_ts_subset_units(root, &dirty_rels) {
+                        Ok(fresh) => {
+                            for (rel, u_opt) in fresh {
+                                if let Some(u) = u_opt {
+                                    units.insert(rel, u);
+                                }
+                            }
+                            Some(units)
+                        }
+                        Err(_) => None,
+                    }
+                })
+            } else {
+                None
+            };
+            let (units, is_inc, n_reparsed) = if let Some(units) = inc_units {
+                (units, true, dirty_rels.len())
+            } else {
+                let units = parse_ts_dir_units(root)?;
+                let n = units.len();
+                (units, false, n)
+            };
+            // Overlap saving units.ts.lz4 with assembling the CodeGraph.
+            let g = std::thread::scope(|s| -> io::Result<CodeGraph> {
+                let uref = &units;
+                let upath = &units_path;
+                let save_h = s.spawn(move || save_ts_units_atomic(upath, uref, cached_at_ns));
+                let g = assemble_ts_units(uref);
+                save_h.join().expect("ts unit save thread panicked")?;
+                Ok(g)
+            })?;
+            (g, is_inc, n_reparsed)
+        }
+        "rust" => {
+            let units_path = cache_dir.join("units.rs.lz4");
+            let workspace_deps = discover_cargo_workspace_deps(root);
+            let deps_opt = if workspace_deps.allowed_deps.is_empty() {
+                None
+            } else {
+                Some(&workspace_deps)
+            };
+            let inc_units = if can_try_incremental {
+                load_rust_units(&units_path).and_then(|mut units| {
+                    for r in &removed_rels {
+                        units.remove(r);
+                    }
+                    for d in &dirty_rels {
+                        units.remove(d);
+                    }
+                    match parse_rust_subset_units(root, &dirty_rels) {
+                        Ok(fresh) => {
+                            for (rel, u) in fresh {
+                                units.insert(rel, u);
+                            }
+                            Some(units)
+                        }
+                        Err(_) => None,
+                    }
+                })
+            } else {
+                None
+            };
+            let (units, is_inc, n_reparsed) = if let Some(units) = inc_units {
+                (units, true, dirty_rels.len())
+            } else {
+                let units = parse_rust_dir_units(root)?;
+                let n = units.len();
+                (units, false, n)
+            };
+            let g = std::thread::scope(|s| -> io::Result<CodeGraph> {
+                let uref = &units;
+                let upath = &units_path;
+                let save_h = s.spawn(move || save_rust_units_atomic(upath, uref, cached_at_ns));
+                let g = assemble_rust_units(uref, deps_opt);
+                save_h.join().expect("rust unit save thread panicked")?;
+                Ok(g)
+            })?;
+            (g, is_inc, n_reparsed)
+        }
+        _ => (
+            ingest_dir_for_lang(root, canon_lang)?,
+            false,
+            cur_files.len(),
+        ),
+    };
+
+    // Persist Compact Store v3 snapshot (parallel column writes + zero stale
+    // reload + O(1) old-epoch GC) and post-ingest racy-git stat pass concurrently,
+    // then publish fingerprint.v1 atomically.
+    let (fresh_files, fresh_hash) = std::thread::scope(|s| -> io::Result<_> {
+        let store_dir_ref = &store_dir;
+        let graph_ref = &graph;
+        let save_store_handle = s.spawn(move || {
+            save_graph_replace_dir(store_dir_ref, graph_ref)
+                .map_err(|e| io::Error::other(format!("save codegraph cache store: {e}")))
+        });
+        let stat_res = stat_tree(root, canon_lang, None, true, true);
+        let store_res = save_store_handle
+            .join()
+            .expect("store save thread panicked");
+        store_res?;
+        stat_res
+    })?;
     write_manifest_atomic(
         &fp_path,
         root,
@@ -833,6 +996,8 @@ pub fn ingest_dir_cached(
     Ok(CachedIngestResult {
         graph,
         cache_hit: false,
+        incremental_reparse,
+        reparsed_files,
         cache_dir: cache_dir.to_path_buf(),
         tracked_files: fresh_files.len(),
         added_files,
@@ -941,5 +1106,106 @@ mod tests {
         assert_eq!(r2.graph, r1.graph);
 
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn dirty_unit_incremental_reparse_ts_and_rust_bit_exact_and_o1_disk() {
+        // --- TypeScript: 8 files, edit 1 file -> incremental_reparse == true, reparsed_files == 1 ---
+        let ts_repo = tmp_dir("ts_unit_repo");
+        let ts_cache = tmp_dir("ts_unit_cache");
+        for i in 0..8 {
+            let next = (i + 1) % 8;
+            std::fs::write(
+                ts_repo.join(format!("m{i}.ts")),
+                format!(
+                    "import {{ fn{next} }} from './m{next}';\nexport function fn{i}(): number {{ return fn{next}(); }}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let r0 = ingest_dir_cached(&ts_repo, "ts", &ts_cache).unwrap();
+        assert!(!r0.cache_hit);
+        assert!(!r0.incremental_reparse);
+        assert_eq!(r0.reparsed_files, 8);
+        let store_files_e1 = std::fs::read_dir(ts_cache.join("store")).unwrap().count();
+
+        // Edit ONLY m3.ts (add a new helper function & call).
+        std::fs::write(
+            ts_repo.join("m3.ts"),
+            "import { fn4 } from './m4';\nexport function helper3(): number { return 42; }\nexport function fn3(): number { return helper3() + fn4(); }\n",
+        )
+        .unwrap();
+        let ts_oracle = ingest_dir_for_lang(&ts_repo, "ts").unwrap();
+        let r1 = ingest_dir_cached(&ts_repo, "ts", &ts_cache).unwrap();
+        assert!(!r1.cache_hit);
+        assert!(r1.incremental_reparse, "expected TS dirty unit reparse");
+        assert_eq!(r1.reparsed_files, 1);
+        assert_eq!(r1.changed_files, 1);
+        assert_eq!(r1.graph, ts_oracle);
+        assert_eq!(
+            crate::build_report(&r1.graph).to_json(),
+            crate::build_report(&ts_oracle).to_json()
+        );
+
+        // Corrupt units.ts.lz4 and edit m5.ts -> fail closed cleanly to full ingest and repair.
+        std::fs::write(ts_cache.join("units.ts.lz4"), b"CORRUPT_UNITS").unwrap();
+        std::fs::write(
+            ts_repo.join("m5.ts"),
+            "export function fn5(): number { return 99; }\n",
+        )
+        .unwrap();
+        let ts_oracle2 = ingest_dir_for_lang(&ts_repo, "ts").unwrap();
+        let r2 = ingest_dir_cached(&ts_repo, "ts", &ts_cache).unwrap();
+        assert!(!r2.cache_hit);
+        assert!(!r2.incremental_reparse);
+        assert_eq!(r2.graph, ts_oracle2);
+
+        // Next edit uses repaired unit cache again AND old-epoch store files were GC'd (O(1) count).
+        std::fs::write(
+            ts_repo.join("m6.ts"),
+            "export function fn6(): number { return 100; }\n",
+        )
+        .unwrap();
+        let ts_oracle3 = ingest_dir_for_lang(&ts_repo, "ts").unwrap();
+        let r3 = ingest_dir_cached(&ts_repo, "ts", &ts_cache).unwrap();
+        assert!(r3.incremental_reparse);
+        assert_eq!(r3.reparsed_files, 1);
+        assert_eq!(r3.graph, ts_oracle3);
+        let store_files_e4 = std::fs::read_dir(ts_cache.join("store")).unwrap().count();
+        assert_eq!(
+            store_files_e4, store_files_e1,
+            "superseded epoch files must be GC'd to keep cache disk O(1)"
+        );
+
+        // --- Rust: 6 files, edit 1 file -> incremental_reparse == true, reparsed_files == 1 ---
+        let rs_repo = tmp_dir("rs_unit_repo");
+        let rs_cache = tmp_dir("rs_unit_cache");
+        std::fs::create_dir_all(rs_repo.join("src")).unwrap();
+        for i in 0..6 {
+            std::fs::write(
+                rs_repo.join(format!("src/f{i}.rs")),
+                format!("pub fn rf{i}() -> i32 {{ {i} }}\n"),
+            )
+            .unwrap();
+        }
+        let rr0 = ingest_dir_cached(&rs_repo, "rust", &rs_cache).unwrap();
+        assert!(!rr0.cache_hit);
+        assert!(!rr0.incremental_reparse);
+        std::fs::write(
+            rs_repo.join("src/f2.rs"),
+            "pub fn rf2_extra() -> i32 { 7 }\npub fn rf2() -> i32 { rf2_extra() }\n",
+        )
+        .unwrap();
+        let rs_oracle = ingest_dir_for_lang(&rs_repo, "rust").unwrap();
+        let rr1 = ingest_dir_cached(&rs_repo, "rust", &rs_cache).unwrap();
+        assert!(!rr1.cache_hit);
+        assert!(rr1.incremental_reparse, "expected Rust dirty unit reparse");
+        assert_eq!(rr1.reparsed_files, 1);
+        assert_eq!(rr1.graph, rs_oracle);
+
+        let _ = std::fs::remove_dir_all(&ts_repo);
+        let _ = std::fs::remove_dir_all(&ts_cache);
+        let _ = std::fs::remove_dir_all(&rs_repo);
+        let _ = std::fs::remove_dir_all(&rs_cache);
     }
 }

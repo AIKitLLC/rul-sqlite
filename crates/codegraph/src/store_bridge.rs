@@ -147,6 +147,15 @@ pub fn save_graph_replace(store: &Store, g: &CodeGraph) -> Result<u64, StoreErro
     store.commit_tables(build_graph_tables(g))
 }
 
+/// Atomically publish `g` into compressed cache store `dir` without loading the
+/// previous generation's columns and while garbage-collecting superseded epoch
+/// files strictly after the new `MANIFEST` is published. Uses derived-cache
+/// atomic temp→rename publication + FNV-1a checksums (omitting per-column
+/// `F_FULLFSYNC` barriers since the cache is deterministically rebuildable).
+pub fn save_graph_replace_dir(dir: &std::path::Path, g: &CodeGraph) -> Result<u64, StoreError> {
+    Store::replace_all_cache_compressed(dir, build_graph_tables(g))
+}
+
 fn load_dict(r: &rulite_store::Reader, id: u64) -> Result<Dictionary, StoreError> {
     let t = r
         .table(id)

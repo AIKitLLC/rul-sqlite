@@ -2083,6 +2083,346 @@ impl Store {
         self.commit_locked(news)
     }
 
+    /// Atomically replace ALL tables in `dir` with `news` without loading the
+    /// prior generation's column payloads (reads only `MANIFEST` to advance the
+    /// epoch and identify superseded files). Uses the exact same crash-safe
+    /// temp → fsync → rename → dir-fsync → MANIFEST-publish protocol, and
+    /// best-effort unlinks superseded files strictly AFTER the new `MANIFEST`
+    /// is durably published and synced so repeated refreshes keep O(1) disk.
+    pub fn replace_all_compressed(dir: &Path, news: Vec<TableData>) -> Result<u64> {
+        Self::replace_all_inner(dir, true, true, news)
+    }
+
+    /// Derived-cache variant of [`Store::replace_all_compressed`] that keeps
+    /// atomic `temp → rename` publication, full FNV-1a column checksums, and
+    /// O(1) old-epoch garbage collection while omitting per-file `sync_all()`
+    /// barriers. Intended ONLY for deterministically rebuildable caches where
+    /// power-loss recovery is fail-closed checksum validation + rebuild;
+    /// primary durable tables MUST use [`Store::commit_tables`] or
+    /// [`Store::replace_all_compressed`].
+    pub fn replace_all_cache_compressed(dir: &Path, news: Vec<TableData>) -> Result<u64> {
+        Self::replace_all_inner(dir, true, false, news)
+    }
+
+    fn replace_all_inner(
+        dir: &Path,
+        compress: bool,
+        durable_sync: bool,
+        news: Vec<TableData>,
+    ) -> Result<u64> {
+        std::fs::create_dir_all(dir)?;
+        let mpath = dir.join("MANIFEST");
+        let (cur_epoch, prev_files): (u64, Vec<String>) = if mpath.try_exists()? {
+            match std::fs::read_to_string(&mpath)
+                .ok()
+                .and_then(|txt| parse_manifest(&txt).ok())
+            {
+                Some(prev_m) => {
+                    let mut files = Vec::new();
+                    for tm in &prev_m.tables {
+                        for cm in &tm.cols {
+                            files.push(cm.file.clone());
+                            if let Some(df) = &cm.dict_file {
+                                files.push(df.clone());
+                            }
+                        }
+                        for am in &tm.aggs {
+                            files.push(am.file.clone());
+                        }
+                    }
+                    (prev_m.epoch, files)
+                }
+                None => (0, Vec::new()),
+            }
+        } else {
+            (0, Vec::new())
+        };
+
+        let news: Vec<Arc<TableData>> = news.into_iter().map(Arc::new).collect();
+        let mut post: BTreeMap<u64, Arc<TableData>> = BTreeMap::new();
+        for t in &news {
+            post.insert(t.id, Arc::clone(t));
+        }
+        check_fks(&post)?;
+
+        let new_epoch = cur_epoch + 1;
+        let metas = Self::write_commit_tables(
+            dir,
+            compress,
+            durable_sync,
+            new_epoch,
+            &news,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )?;
+        if durable_sync {
+            fsync_dir(dir)?;
+        }
+
+        let mut all_map: BTreeMap<u64, TableMeta> = BTreeMap::new();
+        for (id, m) in metas {
+            all_map.insert(id, m);
+        }
+        let mut live_files: HashSet<String> = HashSet::new();
+        for tm in all_map.values() {
+            for cm in &tm.cols {
+                live_files.insert(cm.file.clone());
+                if let Some(df) = &cm.dict_file {
+                    live_files.insert(df.clone());
+                }
+            }
+            for am in &tm.aggs {
+                live_files.insert(am.file.clone());
+            }
+        }
+        let manifest = Manifest {
+            epoch: new_epoch,
+            snapshot_ttl_ms: None,
+            tables: all_map.into_values().collect(),
+        };
+        let mtmp = dir.join(format!("MANIFEST.tmp-{}-{}", std::process::id(), new_epoch));
+        let rendered = render_manifest(&manifest);
+        if durable_sync {
+            write_fsynced(&mtmp, rendered.as_bytes())?;
+        } else {
+            std::fs::write(&mtmp, rendered.as_bytes())?;
+        }
+        std::fs::rename(&mtmp, &mpath)?;
+        if durable_sync {
+            fsync_dir(dir)?;
+        }
+
+        // Best-effort garbage collection of files superseded by the new
+        // published MANIFEST so derived caches stay O(1) on disk.
+        for old in prev_files {
+            if !live_files.contains(&old) {
+                let _ = std::fs::remove_file(dir.join(old));
+            }
+        }
+        Ok(new_epoch)
+    }
+
+    fn write_commit_column(
+        dir: &Path,
+        compress: bool,
+        durable_sync: bool,
+        table_id: u64,
+        ci: usize,
+        new_epoch: u64,
+        col: &Column,
+    ) -> Result<ColMeta> {
+        let (ext, enc) = match col {
+            Column::Vector(_) if compress => ("cvec", 1),
+            Column::Vector(_) => ("vec", 0),
+            _ if compress => ("ccol", 1),
+            _ => ("col", 0),
+        };
+        let fname = format!("t{table_id}_c{ci}_e{new_epoch}.{ext}");
+        let tmp = dir.join(format!("{fname}.tmp-{}-{}", std::process::id(), new_epoch));
+        let checksum = {
+            let mut f = std::fs::File::create(&tmp)?;
+            let csum = match col {
+                Column::Vector(vc) if compress => write_cvec(&mut f, vc)?,
+                Column::Vector(vc) => write_vec(&mut f, vc)?,
+                _ if compress => {
+                    let csum = write_ccol(&mut f, col.as_f64())?;
+                    if let Column::Text(tc) = col {
+                        let mut h = Fnv(csum);
+                        for s in tc.dict.values() {
+                            h.write(s.as_bytes());
+                            h.write(&[0xff]);
+                        }
+                        h.0
+                    } else {
+                        csum
+                    }
+                }
+                _ => {
+                    let csum = write_raw_and_checksum(&mut f, col.as_f64())?;
+                    if let Column::Text(tc) = col {
+                        let mut h = Fnv(csum);
+                        for s in tc.dict.values() {
+                            h.write(s.as_bytes());
+                            h.write(&[0xff]);
+                        }
+                        h.0
+                    } else {
+                        csum
+                    }
+                }
+            };
+            if durable_sync {
+                f.sync_all()?;
+            }
+            csum
+        };
+        std::fs::rename(&tmp, dir.join(&fname))?;
+        let dict_file = match col {
+            Column::Text(tc) => {
+                let df = format!("t{table_id}_c{ci}_e{new_epoch}.dict");
+                let dtmp = dir.join(format!("{df}.tmp-{}-{}", std::process::id(), new_epoch));
+                let mut df_file = std::fs::File::create(&dtmp)?;
+                write_dict(&mut df_file, &tc.dict)?;
+                if durable_sync {
+                    df_file.sync_all()?;
+                }
+                drop(df_file);
+                std::fs::rename(&dtmp, dir.join(&df))?;
+                Some(df)
+            }
+            _ => None,
+        };
+        Ok(ColMeta {
+            kind: col.kind(),
+            file: fname,
+            dict_file,
+            rows: col.len(),
+            checksum,
+            enc,
+        })
+    }
+
+    fn write_commit_tables(
+        dir: &Path,
+        compress: bool,
+        durable_sync: bool,
+        new_epoch: u64,
+        news: &[Arc<TableData>],
+        next_generated: &BTreeMap<u64, Vec<GeneratedCol>>,
+        next_ttls: &BTreeMap<u64, TableTtl>,
+    ) -> Result<HashMap<u64, TableMeta>> {
+        let mut col_jobs: Vec<(u64, usize, &Column)> = Vec::new();
+        for t in news {
+            for (ci, col) in t.columns.iter().enumerate() {
+                col_jobs.push((t.id, ci, col));
+            }
+        }
+        let written_cols: Vec<Result<ColMeta>> = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .clamp(1, 8)
+                    .min(col_jobs.len());
+                if col_jobs.len() >= 4 && workers > 1 {
+                    use std::sync::atomic::AtomicUsize;
+                    let slots: Vec<Mutex<Option<Result<ColMeta>>>> =
+                        (0..col_jobs.len()).map(|_| Mutex::new(None)).collect();
+                    let next = AtomicUsize::new(0);
+                    std::thread::scope(|s| {
+                        for _ in 0..workers {
+                            let jobs = &col_jobs;
+                            let slots_ref = &slots;
+                            let next_ref = &next;
+                            s.spawn(move || loop {
+                                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if idx >= jobs.len() {
+                                    break;
+                                }
+                                let (tid, ci, col) = jobs[idx];
+                                let res = Self::write_commit_column(
+                                    dir,
+                                    compress,
+                                    durable_sync,
+                                    tid,
+                                    ci,
+                                    new_epoch,
+                                    col,
+                                );
+                                *slots_ref[idx].lock().unwrap() = Some(res);
+                            });
+                        }
+                    });
+                    slots
+                        .into_iter()
+                        .map(|slot| slot.into_inner().unwrap().expect("col write slot filled"))
+                        .collect()
+                } else {
+                    col_jobs
+                        .iter()
+                        .map(|&(tid, ci, col)| {
+                            Self::write_commit_column(
+                                dir,
+                                compress,
+                                durable_sync,
+                                tid,
+                                ci,
+                                new_epoch,
+                                col,
+                            )
+                        })
+                        .collect()
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                col_jobs
+                    .iter()
+                    .map(|&(tid, ci, col)| {
+                        Self::write_commit_column(
+                            dir,
+                            compress,
+                            durable_sync,
+                            tid,
+                            ci,
+                            new_epoch,
+                            col,
+                        )
+                    })
+                    .collect()
+            }
+        };
+
+        let mut col_iter = written_cols.into_iter();
+        let mut metas: HashMap<u64, TableMeta> = HashMap::new();
+        for t in news {
+            let mut cols = Vec::with_capacity(t.columns.len());
+            for _ in 0..t.columns.len() {
+                cols.push(col_iter.next().expect("column job count matches")?);
+            }
+            // F3: write each maintained-aggregate state file with
+            // the same temp→fsync→rename ordering, BEFORE the
+            // manifest publish below — so the published epoch's
+            // manifest references data and aggregate state that are
+            // both already durable, and no published epoch can pair
+            // new data with a stale aggregate (or vice versa).
+            let mut agg_metas = Vec::new();
+            for (ai, agg) in t.aggs.iter().enumerate() {
+                let fname = format!("t{}_a{}_e{}.agg", t.id, ai, new_epoch);
+                let tmp = dir.join(format!("{fname}.tmp-{}-{}", std::process::id(), new_epoch));
+                let mut af = std::fs::File::create(&tmp)?;
+                let checksum = agg.state.write_to(&mut af)?;
+                if durable_sync {
+                    af.sync_all()?;
+                }
+                drop(af);
+                std::fs::rename(&tmp, dir.join(&fname))?;
+                agg_metas.push(AggMeta {
+                    name: agg.name.clone(),
+                    spec: agg.spec,
+                    file: fname,
+                    checksum,
+                });
+            }
+            metas.insert(
+                t.id,
+                TableMeta {
+                    id: t.id,
+                    name: t.name.clone(),
+                    rows: t.rows(),
+                    defs: t.defs.clone(),
+                    fks: t.fks.clone(),
+                    cols,
+                    aggs: agg_metas,
+                    generated: next_generated.get(&t.id).cloned().unwrap_or_default(),
+                    ttl: next_ttls.get(&t.id).copied(),
+                },
+            );
+        }
+        Ok(metas)
+    }
+
     /// Publish phase. Caller holds the relevant table locks.
     /// FK checks run against the post-commit state before anything is
     /// written; the epoch is published only after all file writes,
@@ -2156,129 +2496,16 @@ impl Store {
         }
         check_fks(&post)?;
         let new_epoch = cur_epoch + 1;
-        // Steps 2–3: write + fsync new column files, fsync dir.
-        let mut metas: HashMap<u64, TableMeta> = HashMap::new();
-        for t in &news {
-            let mut cols = Vec::new();
-            for (ci, col) in t.columns.iter().enumerate() {
-                let (ext, enc) = match col {
-                    Column::Vector(_) if self.compress => ("cvec", 1),
-                    Column::Vector(_) => ("vec", 0),
-                    _ if self.compress => ("ccol", 1),
-                    _ => ("col", 0),
-                };
-                let fname = format!("t{}_c{}_e{}.{ext}", t.id, ci, new_epoch);
-                let tmp = self.dir.join(format!(
-                    "{}.tmp-{}-{}",
-                    fname,
-                    std::process::id(),
-                    new_epoch
-                ));
-                let checksum = {
-                    let mut f = std::fs::File::create(&tmp)?;
-                    let csum = match col {
-                        Column::Vector(vc) if self.compress => write_cvec(&mut f, vc)?,
-                        Column::Vector(vc) => write_vec(&mut f, vc)?,
-                        _ if self.compress => {
-                            let csum = write_ccol(&mut f, col.as_f64())?;
-                            if let Column::Text(tc) = col {
-                                let mut h = Fnv(csum);
-                                for s in tc.dict.values() {
-                                    h.write(s.as_bytes());
-                                    h.write(&[0xff]);
-                                }
-                                h.0
-                            } else {
-                                csum
-                            }
-                        }
-                        _ => {
-                            let csum = write_raw_and_checksum(&mut f, col.as_f64())?;
-                            if let Column::Text(tc) = col {
-                                let mut h = Fnv(csum);
-                                for s in tc.dict.values() {
-                                    h.write(s.as_bytes());
-                                    h.write(&[0xff]);
-                                }
-                                h.0
-                            } else {
-                                csum
-                            }
-                        }
-                    };
-                    f.sync_all()?;
-                    csum
-                };
-                std::fs::rename(&tmp, self.dir.join(&fname))?;
-                let dict_file = match col {
-                    Column::Text(tc) => {
-                        let df = format!("t{}_c{}_e{}.dict", t.id, ci, new_epoch);
-                        let dtmp = self.dir.join(format!(
-                            "{}.tmp-{}-{}",
-                            df,
-                            std::process::id(),
-                            new_epoch
-                        ));
-                        let mut df_file = std::fs::File::create(&dtmp)?;
-                        write_dict(&mut df_file, &tc.dict)?;
-                        df_file.sync_all()?;
-                        drop(df_file);
-                        std::fs::rename(&dtmp, self.dir.join(&df))?;
-                        Some(df)
-                    }
-                    _ => None,
-                };
-                cols.push(ColMeta {
-                    kind: col.kind(),
-                    file: fname,
-                    dict_file,
-                    rows: col.len(),
-                    checksum,
-                    enc,
-                });
-            }
-            // F3: write each maintained-aggregate state file with
-            // the same temp→fsync→rename ordering, BEFORE the
-            // manifest publish below — so the published epoch's
-            // manifest references data and aggregate state that are
-            // both already durable, and no published epoch can pair
-            // new data with a stale aggregate (or vice versa).
-            let mut agg_metas = Vec::new();
-            for (ai, agg) in t.aggs.iter().enumerate() {
-                let fname = format!("t{}_a{}_e{}.agg", t.id, ai, new_epoch);
-                let tmp = self.dir.join(format!(
-                    "{}.tmp-{}-{}",
-                    fname,
-                    std::process::id(),
-                    new_epoch
-                ));
-                let mut af = std::fs::File::create(&tmp)?;
-                let checksum = agg.state.write_to(&mut af)?;
-                af.sync_all()?;
-                drop(af);
-                std::fs::rename(&tmp, self.dir.join(&fname))?;
-                agg_metas.push(AggMeta {
-                    name: agg.name.clone(),
-                    spec: agg.spec,
-                    file: fname,
-                    checksum,
-                });
-            }
-            metas.insert(
-                t.id,
-                TableMeta {
-                    id: t.id,
-                    name: t.name.clone(),
-                    rows: t.rows(),
-                    defs: t.defs.clone(),
-                    fks: t.fks.clone(),
-                    cols,
-                    aggs: agg_metas,
-                    generated: next_generated.get(&t.id).cloned().unwrap_or_default(),
-                    ttl: next_ttls.get(&t.id).copied(),
-                },
-            );
-        }
+        // Steps 2–3: write + fsync new column files (in parallel on native), fsync dir.
+        let metas = Self::write_commit_tables(
+            &self.dir,
+            self.compress,
+            true,
+            new_epoch,
+            &news,
+            &next_generated,
+            &next_ttls,
+        )?;
         fsync_dir(&self.dir)?;
         #[cfg(all(test, unix))]
         crash_gate::checkpoint(&self.dir, "columns");
