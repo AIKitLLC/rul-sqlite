@@ -1092,19 +1092,73 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
 /// only the declaration/call/import extractor differs.
 pub fn ingest_ts_dir(root: &Path) -> std::io::Result<CodeGraph> {
     let files = collect_ts_files(root)?;
-    let mut loaded: Vec<(String, String)> = Vec::with_capacity(files.len());
-    for file in &files {
+    let read_one = |file: &Path| -> std::io::Result<Option<(String, String)>> {
         let rel = file
             .strip_prefix(root)
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
         let bytes = std::fs::read(file)?;
-        let Ok(source) = String::from_utf8(bytes) else {
-            continue;
-        };
-        loaded.push((rel, source));
-    }
+        match String::from_utf8(bytes) {
+            Ok(source) => Ok(Some((rel, source))),
+            Err(_) => Ok(None),
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let loaded: Vec<(String, String)> = {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        if files.len() >= 16 && workers > 1 {
+            let chunk_size = files.len().div_ceil(workers);
+            let chunks: Vec<std::io::Result<Vec<(String, String)>>> = std::thread::scope(|s| {
+                let handles: Vec<_> = files
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        let read_ref = &read_one;
+                        s.spawn(move || {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for file in chunk {
+                                if let Some(pair) = read_ref(file)? {
+                                    out.push(pair);
+                                }
+                            }
+                            Ok(out)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("ts file reader thread panicked"))
+                    .collect()
+            });
+            let mut all = Vec::with_capacity(files.len());
+            for c in chunks {
+                all.extend(c?);
+            }
+            all
+        } else {
+            let mut all = Vec::with_capacity(files.len());
+            for file in &files {
+                if let Some(pair) = read_one(file)? {
+                    all.push(pair);
+                }
+            }
+            all
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let loaded: Vec<(String, String)> = {
+        let mut all = Vec::with_capacity(files.len());
+        for file in &files {
+            if let Some(pair) = read_one(file)? {
+                all.push(pair);
+            }
+        }
+        all
+    };
     Ok(ingest_ts_files(&loaded))
 }
 
@@ -1148,47 +1202,35 @@ fn resolve_ts_relative_file(
     None
 }
 
-/// Pure in-memory, WASM-safe TypeScript/JavaScript/TSX ingest over
-/// `(relative_path, source_text)` pairs.
-pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
-    let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
-    let mut pending_calls: Vec<(NodeKey, ResolvedCall)> = Vec::new();
-    let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
-    let mut pending_export_all: Vec<(NodeKey, String)> = Vec::new();
-    let mut pending_extends: Vec<(NodeKey, String)> = Vec::new();
-    let mut pending_news: Vec<(NodeKey, String)> = Vec::new();
+#[derive(Default)]
+struct TsChunkParsed {
+    raw: BTreeMap<NodeKey, RawNode>,
+    pending_calls: Vec<(NodeKey, ResolvedCall)>,
+    pending_imports: Vec<(NodeKey, String)>,
+    pending_export_all: Vec<(NodeKey, String)>,
+    pending_extends: Vec<(NodeKey, String)>,
+    pending_news: Vec<(NodeKey, String)>,
+}
 
-    // Reuse a single bump allocator across all files in the batch.
-    let mut allocator = Allocator::default();
-
-    let mut ordered: Vec<(String, &str)> = files
-        .iter()
-        .map(|(p, text)| (p.replace('\\', "/"), text.as_str()))
-        .filter(|(p, _)| {
-            let lower = p.to_ascii_lowercase();
-            !(lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts"))
-        })
-        .collect();
-    ordered.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (rel, source) in ordered {
+fn parse_ts_slice(slice: &[(String, &str)], allocator: &mut Allocator, out: &mut TsChunkParsed) {
+    for (rel, source) in slice {
         let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone(), String::new());
-        let file_entry = raw.entry(file_key.clone()).or_insert_with(|| RawNode {
+        let file_entry = out.raw.entry(file_key.clone()).or_insert_with(|| RawNode {
             tokens: Vec::new(),
             line: 0,
             complexity: FnComplexity::default(),
         });
-        file_entry.tokens.extend(tokenize(&rel));
+        file_entry.tokens.extend(tokenize(rel));
 
         let source_type =
-            SourceType::from_path(Path::new(&rel)).unwrap_or_else(|_| SourceType::ts());
-        let parsed = Parser::new(&allocator, source, source_type).parse();
+            SourceType::from_path(Path::new(rel)).unwrap_or_else(|_| SourceType::ts());
+        let parsed = Parser::new(allocator, source, source_type).parse();
 
         if parsed.program.body.is_empty() && !parsed.diagnostics.is_empty() {
             // Unrecoverable syntax error (e.g. a file mid-edit): keep top-level
             // declarations alive via a lightweight line fallback so one broken
             // line never erases valid symbols in the same file.
-            recover_declarations_on_panicked_file(&rel, source, &mut raw);
+            recover_declarations_on_panicked_file(rel, source, &mut out.raw);
             drop(parsed);
             allocator.reset();
             continue;
@@ -1209,7 +1251,7 @@ pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
         }
 
         let mut visitor = TsFileVisitor {
-            rel: &rel,
+            rel,
             source,
             lines: LineIndex::new(source),
             file_key,
@@ -1218,18 +1260,117 @@ pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
             fn_stack: Vec::new(),
             scope_stack: Vec::new(),
             complexity_stack: Vec::new(),
-            raw: &mut raw,
-            pending_calls: &mut pending_calls,
-            pending_imports: &mut pending_imports,
-            pending_export_all: &mut pending_export_all,
-            pending_extends: &mut pending_extends,
-            pending_news: &mut pending_news,
+            raw: &mut out.raw,
+            pending_calls: &mut out.pending_calls,
+            pending_imports: &mut out.pending_imports,
+            pending_export_all: &mut out.pending_export_all,
+            pending_extends: &mut out.pending_extends,
+            pending_news: &mut out.pending_news,
         };
         visitor.visit_program(&parsed.program);
 
         drop(parsed);
         allocator.reset();
     }
+}
+
+/// Pure in-memory, WASM-safe TypeScript/JavaScript/TSX ingest over
+/// `(relative_path, source_text)` pairs.
+pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
+    let mut ordered: Vec<(String, &str)> = files
+        .iter()
+        .map(|(p, text)| (p.replace('\\', "/"), text.as_str()))
+        .filter(|(p, _)| {
+            let lower = p.to_ascii_lowercase();
+            !(lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts"))
+        })
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let TsChunkParsed {
+        raw,
+        pending_calls,
+        pending_imports,
+        pending_export_all,
+        pending_extends,
+        pending_news,
+    } = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Mutex;
+
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8);
+            if ordered.len() >= 16 && workers > 1 {
+                // Split into work-stealing ranges of ~16 files without ever
+                // splitting identical relative paths across boundaries.
+                let mut ranges: Vec<(usize, usize)> = Vec::new();
+                let mut start = 0usize;
+                while start < ordered.len() {
+                    let mut end = (start + 16).min(ordered.len());
+                    while end < ordered.len() && ordered[end].0 == ordered[end - 1].0 {
+                        end += 1;
+                    }
+                    ranges.push((start, end));
+                    start = end;
+                }
+                let slots: Vec<Mutex<Option<TsChunkParsed>>> =
+                    (0..ranges.len()).map(|_| Mutex::new(None)).collect();
+                let next = AtomicUsize::new(0);
+                std::thread::scope(|s| {
+                    for _ in 0..workers.min(ranges.len()) {
+                        let ordered_ref = &ordered;
+                        let ranges_ref = &ranges;
+                        let slots_ref = &slots;
+                        let next_ref = &next;
+                        s.spawn(move || {
+                            let mut allocator = Allocator::default();
+                            loop {
+                                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if idx >= ranges_ref.len() {
+                                    break;
+                                }
+                                let (lo, hi) = ranges_ref[idx];
+                                let mut chunk_out = TsChunkParsed::default();
+                                parse_ts_slice(
+                                    &ordered_ref[lo..hi],
+                                    &mut allocator,
+                                    &mut chunk_out,
+                                );
+                                *slots_ref[idx].lock().unwrap() = Some(chunk_out);
+                            }
+                        });
+                    }
+                });
+                let mut merged = TsChunkParsed::default();
+                for slot in slots {
+                    let part = slot.into_inner().unwrap().expect("ts chunk filled");
+                    merged.raw.extend(part.raw);
+                    merged.pending_calls.extend(part.pending_calls);
+                    merged.pending_imports.extend(part.pending_imports);
+                    merged.pending_export_all.extend(part.pending_export_all);
+                    merged.pending_extends.extend(part.pending_extends);
+                    merged.pending_news.extend(part.pending_news);
+                }
+                merged
+            } else {
+                let mut allocator = Allocator::default();
+                let mut out = TsChunkParsed::default();
+                parse_ts_slice(&ordered, &mut allocator, &mut out);
+                out
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut allocator = Allocator::default();
+            let mut out = TsChunkParsed::default();
+            parse_ts_slice(&ordered, &mut allocator, &mut out);
+            out
+        }
+    };
 
     // Index type nodes by name once (O(V)) for fast O(1) lookup of extends/implements/new.
     let mut types_by_name: HashMap<String, Vec<NodeKey>> = HashMap::new();

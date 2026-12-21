@@ -741,6 +741,12 @@ pub fn lz4_decompress_bytes(src: &[u8], uncompressed_len: usize) -> Option<Vec<u
     lz4_flex::block::decompress(src, uncompressed_len).ok()
 }
 
+/// Decompress an LZ4 block directly into a caller-provided buffer whose length
+/// matches the expected uncompressed size. Returns the number of bytes written.
+pub fn lz4_decompress_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+    lz4_flex::block::decompress_into(src, dst).ok()
+}
+
 // ---------------------------------------------------------------------------
 // Delta / DoubleDelta (zigzag varint)
 // ---------------------------------------------------------------------------

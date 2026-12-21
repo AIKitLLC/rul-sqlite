@@ -120,6 +120,13 @@ impl Dictionary {
         Dictionary::default()
     }
 
+    pub fn with_capacity(capacity: usize) -> Dictionary {
+        Dictionary {
+            values: Vec::with_capacity(capacity),
+            index: std::collections::HashMap::with_capacity(capacity),
+        }
+    }
+
     /// Return the code for `s`, interning it if new.
     pub fn intern(&mut self, s: &str) -> u32 {
         if let Some(&c) = self.index.get(s) {

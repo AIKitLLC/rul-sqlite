@@ -1019,6 +1019,7 @@ fn read_cvec(
     dim: u32,
     expected_checksum: Option<u64>,
 ) -> Result<VectorColumn> {
+    use zerocopy::IntoBytes;
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     let mut header = [0u8; 25];
@@ -1049,19 +1050,32 @@ fn read_cvec(
         .ok_or_else(|| StoreError::Corrupt("cvec byte length overflow".into()))?;
     let mut comp = vec![0u8; comp_len as usize];
     file.read_exact(&mut comp)?;
-    let raw = rulite_columns::codec::lz4_decompress_bytes(&comp, raw_len)
+    // Decompress directly into the final f32 buffer to avoid allocating a
+    // second multi-MB byte buffer and copying every f32 element-by-element.
+    let mut data = Vec::<f32>::new();
+    data.try_reserve_exact(count)
+        .map_err(std::io::Error::other)?;
+    data.resize(count, 0.0);
+    let written = rulite_columns::codec::lz4_decompress_into(&comp, data.as_mut_bytes())
         .ok_or_else(|| StoreError::Corrupt("cvec lz4 decompression failed".into()))?;
+    if written != raw_len {
+        return Err(StoreError::Corrupt(
+            "cvec lz4 decompressed length mismatch".into(),
+        ));
+    }
     let mut h = Fnv::new();
     h.write(&(dim as u64).to_le_bytes());
-    h.write(&raw);
+    #[cfg(target_endian = "little")]
+    h.write(data.as_bytes());
+    #[cfg(target_endian = "big")]
+    for value in &mut data {
+        *value = f32::from_le_bytes(value.to_ne_bytes());
+        h.write(&value.to_bits().to_le_bytes());
+    }
     if let Some(expected) = expected_checksum {
         if h.0 != expected {
             return Err(StoreError::Corrupt("vec checksum mismatch".into()));
         }
-    }
-    let mut data = Vec::with_capacity(count);
-    for &chunk in raw.as_chunks::<4>().0 {
-        data.push(f32::from_le_bytes(chunk));
     }
     VectorColumn::from_flat(dim as usize, data)
         .map_err(|e| StoreError::Corrupt(format!("cvec data: {e}")))
@@ -1162,7 +1176,7 @@ fn read_dict_from_reader(reader: impl Read, file_len: u64) -> Result<Dictionary>
     if (n as u64) > remaining / 4 {
         return Err(StoreError::Corrupt("dict truncated".into()));
     }
-    let mut d = Dictionary::new();
+    let mut d = Dictionary::with_capacity(n);
     let mut buf = Vec::<u8>::new();
     let mut lbuf = [0u8; 4];
     for i in 0..n {
@@ -1430,6 +1444,60 @@ impl Store {
         Ok((state.epoch, state.tables.values().cloned().collect()))
     }
 
+    fn load_manifest_column(dir: &Path, table_id: u64, ci: usize, cm: &ColMeta) -> Result<Column> {
+        let (col, checksum) = match cm.kind {
+            ColKind::Vector(dim) => {
+                let vc = match cm.enc {
+                    0 => read_vec(&dir.join(&cm.file), cm.rows, dim, Some(cm.checksum)),
+                    1 => read_cvec(&dir.join(&cm.file), cm.rows, dim, Some(cm.checksum)),
+                    _ => {
+                        return Err(StoreError::Corrupt(
+                            "vector column with unsupported enc".into(),
+                        ));
+                    }
+                }
+                .map_err(|e| match e {
+                    StoreError::Corrupt(ref m) if m == "vec checksum mismatch" => {
+                        StoreError::Corrupt(format!("table {table_id} col {ci}: checksum mismatch"))
+                    }
+                    other => other,
+                })?;
+                (Column::Vector(vc), cm.checksum)
+            }
+            _ => {
+                let (vals, _, mut h) = read_values(dir, cm)?;
+                match cm.kind {
+                    ColKind::F64 => (Column::F64(vals), h.0),
+                    ColKind::Text => {
+                        let df = cm
+                            .dict_file
+                            .as_ref()
+                            .ok_or_else(|| StoreError::Corrupt("text col without dict".into()))?;
+                        let dict = read_dict_stream(&dir.join(df))?;
+                        if vals
+                            .iter()
+                            .any(|&v| v < 0. || v.fract() != 0. || v >= dict.len() as f64)
+                        {
+                            return Err(StoreError::Corrupt("invalid dictionary code".into()));
+                        }
+                        for s in dict.values() {
+                            h.write(s.as_bytes());
+                            h.write(&[0xff]);
+                        }
+                        (Column::Text(TextColumn { dict, codes: vals }), h.0)
+                    }
+                    ColKind::Vector(_) => unreachable!("vector handled above"),
+                }
+            }
+        };
+        if checksum != cm.checksum {
+            return Err(StoreError::Corrupt(format!(
+                "table {table_id} col {ci}: checksum mismatch"
+            )));
+        }
+        Ok(col)
+    }
+
     fn from_manifest(dir: &Path, compress: bool, manifest: Option<&str>) -> Result<Store> {
         let (epoch, tables, metas, snapshot_ttl_ms, generated, table_ttls) = if let Some(text) =
             manifest
@@ -1440,6 +1508,67 @@ impl Store {
             let mut tables = BTreeMap::new();
             let mut generated = BTreeMap::new();
             let mut table_ttls = BTreeMap::new();
+
+            // Load and verify all columns across tables. On multi-core native
+            // targets, decode columns concurrently via work-stealing so large
+            // `.cvec` / `.dict` columns overlap with smaller `.ccol` files,
+            // while preserving deterministic table/column order and error reporting.
+            let mut col_jobs: Vec<(u64, usize, &ColMeta)> = Vec::new();
+            for tm in &m.tables {
+                for (ci, cm) in tm.cols.iter().enumerate() {
+                    col_jobs.push((tm.id, ci, cm));
+                }
+            }
+            let loaded_cols: Vec<Result<Column>> = {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let workers = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1)
+                        .clamp(1, 8)
+                        .min(col_jobs.len());
+                    if col_jobs.len() >= 4 && workers > 1 {
+                        use std::sync::atomic::AtomicUsize;
+                        let slots: Vec<Mutex<Option<Result<Column>>>> =
+                            (0..col_jobs.len()).map(|_| Mutex::new(None)).collect();
+                        let next = AtomicUsize::new(0);
+                        std::thread::scope(|s| {
+                            for _ in 0..workers {
+                                let jobs = &col_jobs;
+                                let slots_ref = &slots;
+                                let next_ref = &next;
+                                s.spawn(move || loop {
+                                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= jobs.len() {
+                                        break;
+                                    }
+                                    let (tid, ci, cm) = jobs[idx];
+                                    let res = Self::load_manifest_column(dir, tid, ci, cm);
+                                    *slots_ref[idx].lock().unwrap() = Some(res);
+                                });
+                            }
+                        });
+                        slots
+                            .into_iter()
+                            .map(|slot| slot.into_inner().unwrap().expect("slot filled"))
+                            .collect()
+                    } else {
+                        col_jobs
+                            .iter()
+                            .map(|&(tid, ci, cm)| Self::load_manifest_column(dir, tid, ci, cm))
+                            .collect()
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    col_jobs
+                        .iter()
+                        .map(|&(tid, ci, cm)| Self::load_manifest_column(dir, tid, ci, cm))
+                        .collect()
+                }
+            };
+
+            let mut col_iter = loaded_cols.into_iter();
             for tm in &m.tables {
                 if !tm.generated.is_empty() {
                     generated.insert(tm.id, tm.generated.clone());
@@ -1447,65 +1576,9 @@ impl Store {
                 if let Some(ttl) = tm.ttl {
                     table_ttls.insert(tm.id, ttl);
                 }
-                let mut columns = Vec::new();
-                for (ci, cm) in tm.cols.iter().enumerate() {
-                    let (col, checksum) = match cm.kind {
-                        ColKind::Vector(dim) => {
-                            let vc = match cm.enc {
-                                0 => read_vec(&dir.join(&cm.file), cm.rows, dim, Some(cm.checksum)),
-                                1 => {
-                                    read_cvec(&dir.join(&cm.file), cm.rows, dim, Some(cm.checksum))
-                                }
-                                _ => {
-                                    return Err(StoreError::Corrupt(
-                                        "vector column with unsupported enc".into(),
-                                    ));
-                                }
-                            }
-                            .map_err(|e| match e {
-                                StoreError::Corrupt(ref m) if m == "vec checksum mismatch" => {
-                                    StoreError::Corrupt(format!(
-                                        "table {} col {ci}: checksum mismatch",
-                                        tm.id
-                                    ))
-                                }
-                                other => other,
-                            })?;
-                            (Column::Vector(vc), cm.checksum)
-                        }
-                        _ => {
-                            let (vals, _, mut h) = read_values(dir, cm)?;
-                            match cm.kind {
-                                ColKind::F64 => (Column::F64(vals), h.0),
-                                ColKind::Text => {
-                                    let df = cm.dict_file.as_ref().ok_or_else(|| {
-                                        StoreError::Corrupt("text col without dict".into())
-                                    })?;
-                                    let dict = read_dict_stream(&dir.join(df))?;
-                                    if vals.iter().any(|&v| {
-                                        v < 0. || v.fract() != 0. || v >= dict.len() as f64
-                                    }) {
-                                        return Err(StoreError::Corrupt(
-                                            "invalid dictionary code".into(),
-                                        ));
-                                    }
-                                    for s in dict.values() {
-                                        h.write(s.as_bytes());
-                                        h.write(&[0xff]);
-                                    }
-                                    (Column::Text(TextColumn { dict, codes: vals }), h.0)
-                                }
-                                ColKind::Vector(_) => unreachable!("vector handled above"),
-                            }
-                        }
-                    };
-                    if checksum != cm.checksum {
-                        return Err(StoreError::Corrupt(format!(
-                            "table {} col {ci}: checksum mismatch",
-                            tm.id
-                        )));
-                    }
-                    columns.push(col);
+                let mut columns = Vec::with_capacity(tm.cols.len());
+                for _ in 0..tm.cols.len() {
+                    columns.push(col_iter.next().expect("column job count matches")?);
                 }
                 let mut aggs = Vec::new();
                 for am in &tm.aggs {
@@ -1619,6 +1692,17 @@ impl Store {
 
     pub fn table_ids(&self) -> Vec<u64> {
         self.state.read().unwrap().tables.keys().copied().collect()
+    }
+
+    /// Consume this [`Store`] and unwrap its latest epoch's tables without
+    /// cloning when no external [`Reader`] holds a snapshot reference.
+    pub fn into_tables(self) -> BTreeMap<u64, TableData> {
+        let mut state = self.state.into_inner().unwrap();
+        state.history.clear();
+        let map = Arc::try_unwrap(state.tables).unwrap_or_else(|a| (*a).clone());
+        map.into_iter()
+            .map(|(id, arc)| (id, Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())))
+            .collect()
     }
 
     /// Pin the current epoch for reading.

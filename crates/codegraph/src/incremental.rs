@@ -29,7 +29,7 @@ use rulite_store::Store;
 
 use crate::atlas_export::ingest_dir_for_lang;
 use crate::ingest_auto::discover_scip_files;
-use crate::store_bridge::{load_graph, save_graph_replace};
+use crate::store_bridge::{load_graph_owned, save_graph_replace};
 use crate::{CodeGraph, EMBED_DIM};
 
 /// Bump whenever `CodeGraph` schema, parser output, or embedding format changes.
@@ -744,7 +744,7 @@ pub fn ingest_dir_cached(
             let load_handle = s.spawn(move || {
                 Store::open_compressed(store_dir_ref)
                     .ok()
-                    .and_then(|st| load_graph(&st).ok().flatten())
+                    .and_then(|st| load_graph_owned(st).ok().flatten())
             });
             let git_head = read_git_head(root);
             let prev_manifest = std::fs::read_to_string(fp_path_ref)

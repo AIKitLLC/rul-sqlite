@@ -1132,12 +1132,17 @@ fn extract_rust_calls(line: &str) -> Vec<(Option<String>, ResolvedCall)> {
     out
 }
 
-/// Pure in-memory, WASM-safe Rust ingest with optional workspace `Cargo.toml`
-/// crate-dependency enforcement.
-pub(crate) fn ingest_rust_files_with_deps(
-    files: &[(String, String)],
-    workspace_deps: Option<&CargoWorkspaceDeps>,
-) -> CodeGraph {
+#[derive(Default)]
+struct RustChunkParsed {
+    raw: BTreeMap<NodeKey, RawNode>,
+    pending_calls: Vec<(NodeKey, Option<String>, ResolvedCall)>,
+    fn_param_types: BTreeMap<NodeKey, BTreeMap<String, String>>,
+    pending_imports: Vec<(NodeKey, String)>,
+    pending_inherits_named: Vec<(String, String, String)>,
+    extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)>,
+}
+
+fn parse_rust_slice(ordered: &[(String, &str)], known_files: &BTreeSet<String>) -> RustChunkParsed {
     let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
     let mut pending_calls: Vec<(NodeKey, Option<String>, ResolvedCall)> = Vec::new();
     let mut fn_param_types: BTreeMap<NodeKey, BTreeMap<String, String>> = BTreeMap::new();
@@ -1153,15 +1158,9 @@ pub(crate) fn ingest_rust_files_with_deps(
         });
     };
 
-    let mut ordered: Vec<(String, &str)> = files
-        .iter()
-        .map(|(p, text)| (p.replace('\\', "/"), text.as_str()))
-        .collect();
-    ordered.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let known_files: BTreeSet<String> = ordered.iter().map(|(rel, _)| rel.clone()).collect();
-
     for (rel, text) in ordered {
+        let rel = rel.clone();
+        let text = *text;
         let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone(), String::new());
         ensure(&mut raw, file_key.clone());
 
@@ -1653,6 +1652,102 @@ pub(crate) fn ingest_rust_files_with_deps(
             }
         }
     }
+
+    RustChunkParsed {
+        raw,
+        pending_calls,
+        fn_param_types,
+        pending_imports,
+        pending_inherits_named,
+        extra_edges,
+    }
+}
+
+/// Pure in-memory, WASM-safe Rust ingest with optional workspace `Cargo.toml`
+/// crate-dependency enforcement.
+pub(crate) fn ingest_rust_files_with_deps(
+    files: &[(String, String)],
+    workspace_deps: Option<&CargoWorkspaceDeps>,
+) -> CodeGraph {
+    let mut ordered: Vec<(String, &str)> = files
+        .iter()
+        .map(|(p, text)| (p.replace('\\', "/"), text.as_str()))
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let known_files: BTreeSet<String> = ordered.iter().map(|(rel, _)| rel.clone()).collect();
+
+    let RustChunkParsed {
+        raw,
+        pending_calls,
+        fn_param_types,
+        pending_imports,
+        pending_inherits_named,
+        mut extra_edges,
+    } = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Mutex;
+
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8);
+            if ordered.len() >= 16 && workers > 1 {
+                let mut ranges: Vec<(usize, usize)> = Vec::new();
+                let mut start = 0usize;
+                while start < ordered.len() {
+                    let mut end = (start + 8).min(ordered.len());
+                    while end < ordered.len() && ordered[end].0 == ordered[end - 1].0 {
+                        end += 1;
+                    }
+                    ranges.push((start, end));
+                    start = end;
+                }
+                let slots: Vec<Mutex<Option<RustChunkParsed>>> =
+                    (0..ranges.len()).map(|_| Mutex::new(None)).collect();
+                let next = AtomicUsize::new(0);
+                std::thread::scope(|s| {
+                    for _ in 0..workers.min(ranges.len()) {
+                        let ordered_ref = &ordered;
+                        let known_ref = &known_files;
+                        let ranges_ref = &ranges;
+                        let slots_ref = &slots;
+                        let next_ref = &next;
+                        s.spawn(move || loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= ranges_ref.len() {
+                                break;
+                            }
+                            let (lo, hi) = ranges_ref[idx];
+                            let part = parse_rust_slice(&ordered_ref[lo..hi], known_ref);
+                            *slots_ref[idx].lock().unwrap() = Some(part);
+                        });
+                    }
+                });
+                let mut merged = RustChunkParsed::default();
+                for slot in slots {
+                    let part = slot.into_inner().unwrap().expect("rust chunk filled");
+                    merged.raw.extend(part.raw);
+                    merged.pending_calls.extend(part.pending_calls);
+                    merged.fn_param_types.extend(part.fn_param_types);
+                    merged.pending_imports.extend(part.pending_imports);
+                    merged
+                        .pending_inherits_named
+                        .extend(part.pending_inherits_named);
+                    merged.extra_edges.extend(part.extra_edges);
+                }
+                merged
+            } else {
+                parse_rust_slice(&ordered, &known_files)
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            parse_rust_slice(&ordered, &known_files)
+        }
+    };
 
     // Resolve `impl Trait for Type` across files (same-file -> same-module -> unique).
     let mut types_by_name: BTreeMap<String, Vec<NodeKey>> = BTreeMap::new();
