@@ -100,6 +100,10 @@ fn main() {
         ivf_main();
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("sweep-51") {
+        sweep_51_main();
+        return;
+    }
     let query = gen_embeddings(1, 128, EMBED_SEED ^ 0x51EED).row(0).to_vec();
 
     // ---- full scale: 1M x 128 ----
@@ -532,4 +536,141 @@ fn hnsw_clustered_main() {
         "filtered (id%16==7) ef 200: recall@10 {:.3}",
         hits as f64 / 80.0
     );
+}
+
+fn assert_neighbors_bit_exact(got: &[Neighbor], want: &[Neighbor], label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert_eq!(g.row, w.row, "{label}: row mismatch at rank {i}");
+        assert_eq!(
+            g.distance.to_bits(),
+            w.distance.to_bits(),
+            "{label}: distance bits mismatch at rank {i}"
+        );
+    }
+}
+
+fn sweep_dataset(n: usize, dim: usize, warmups: usize, iters: usize) {
+    let t = Instant::now();
+    let col = gen_embeddings(n, dim, EMBED_SEED);
+    let query = gen_embeddings(1, dim, EMBED_SEED ^ 0x51EED).row(0).to_vec();
+    let bytes = col.as_slice().len() * 4;
+    println!(
+        "\n=== #51 chunk-size sweep: {n} x {dim} f32 ({:.2} GiB, generated in {:.1} ms, warmups={warmups}, reps={iters}) ===",
+        bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        t.elapsed().as_secs_f64() * 1e3
+    );
+
+    let chunks = [
+        1_024usize, 2_048, 4_096, 8_192, 16_384, 32_768, 65_536, 131_072,
+    ];
+    let thread_counts = [1usize, 4, 6, 8, 10];
+    let avail = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1);
+
+    for metric in [VectorMetric::L2Squared, VectorMetric::Cosine] {
+        let frame = NearestK {
+            vector_col: 0,
+            query: query.clone(),
+            k: 10,
+            metric,
+            filter: None,
+        };
+        let oracle = rulite_index::vector::nearest_k_with_schedule(&col, &frame, 1, n).unwrap();
+        let default_res = nearest_k(&col, &frame).unwrap();
+        assert_neighbors_bit_exact(
+            &default_res,
+            &oracle,
+            &format!("{n}x{dim} {metric:?} default"),
+        );
+
+        println!(
+            "\n--- {n} x {dim} {metric:?} (chunk sweep @ threads=6; oracle top row={}, dist={:.6}) ---",
+            oracle[0].row, oracle[0].distance
+        );
+        println!("| threads | target_chunk | chunk_MiB | median_ms | q/s | exact |");
+        println!("|---:|---:|---:|---:|---:|:---:|");
+
+        let mut best_chunk = 16_384usize;
+        let mut best_ms = f64::INFINITY;
+        for &chunk in &chunks {
+            let mut times = Vec::with_capacity(iters);
+            for w in 0..(warmups + iters) {
+                let t0 = Instant::now();
+                let got =
+                    rulite_index::vector::nearest_k_with_schedule(&col, &frame, 6, chunk).unwrap();
+                let dt = t0.elapsed().as_secs_f64();
+                if w == 0 {
+                    assert_neighbors_bit_exact(
+                        &got,
+                        &oracle,
+                        &format!("{n}x{dim} {metric:?} t=6 chunk={chunk}"),
+                    );
+                }
+                std::hint::black_box(&got);
+                if w >= warmups {
+                    times.push(dt);
+                }
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med_s = times[times.len() / 2];
+            let med_ms = med_s * 1e3;
+            let qps = 1.0 / med_s;
+            let chunk_mib = (chunk * dim * 4) as f64 / (1024.0 * 1024.0);
+            println!("| 6 | {chunk} | {chunk_mib:.2} | {med_ms:.2} | {qps:.2} | PASS |");
+            if med_ms < best_ms {
+                best_ms = med_ms;
+                best_chunk = chunk;
+            }
+        }
+
+        println!(
+            "\n--- {n} x {dim} {metric:?} (thread sweep @ best_chunk={best_chunk} and default=16384; avail={avail}) ---"
+        );
+        println!("| threads | target_chunk | median_ms | q/s | exact |");
+        println!("|---:|---:|---:|---:|:---:|");
+        let mut test_chunks = vec![best_chunk];
+        if best_chunk != 16_384 {
+            test_chunks.push(16_384);
+        }
+        for &chunk in &test_chunks {
+            for &th in &thread_counts {
+                if th > avail {
+                    continue;
+                }
+                let mut times = Vec::with_capacity(iters);
+                for w in 0..(warmups + iters) {
+                    let t0 = Instant::now();
+                    let got =
+                        rulite_index::vector::nearest_k_with_schedule(&col, &frame, th, chunk)
+                            .unwrap();
+                    let dt = t0.elapsed().as_secs_f64();
+                    if w == 0 {
+                        assert_neighbors_bit_exact(
+                            &got,
+                            &oracle,
+                            &format!("{n}x{dim} {metric:?} t={th} chunk={chunk}"),
+                        );
+                    }
+                    std::hint::black_box(&got);
+                    if w >= warmups {
+                        times.push(dt);
+                    }
+                }
+                times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let med_s = times[times.len() / 2];
+                println!(
+                    "| {th} | {chunk} | {:.2} | {:.2} | PASS |",
+                    med_s * 1e3,
+                    1.0 / med_s
+                );
+            }
+        }
+    }
+}
+
+fn sweep_51_main() {
+    sweep_dataset(1_000_000, 128, 3, 15);
+    sweep_dataset(1_000_000, 768, 2, 9);
 }
