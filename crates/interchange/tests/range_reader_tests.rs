@@ -285,7 +285,7 @@ fn range_reader_matches_full_parquet_and_sqlite_oracle_with_pruning_and_http_ran
     assert_eq!(import_stats.kept_row_groups, 1);
     assert_eq!(store.reader().rows(2), Some(10_000));
 
-    // Disjoint filter prunes ALL 10 row groups -> only 1 footer Range request, 0 data fetches!
+    // Disjoint filter prunes ALL 10 row groups -> footer tail + 4-byte header magic check, 0 data fetches!
     let empty_filter = [RowGroupFilter {
         column: "rg_key".into(),
         pred: RangePred::Gt(99_999.0),
@@ -301,7 +301,11 @@ fn range_reader_matches_full_parquet_and_sqlite_oracle_with_pruning_and_http_ran
     .unwrap();
     assert_eq!(empty_res.rows, 0);
     assert_eq!(empty_res.stats.pruned_row_groups, 10);
-    assert_eq!(empty_res.stats.range_requests, 1);
+    assert_eq!(empty_res.stats.range_requests, 2);
+    assert_eq!(
+        empty_res.stats.bytes_read,
+        rulite_interchange::range_reader::DEFAULT_FOOTER_PREFETCH as u64 + 4
+    );
 
     // Fail-closed error paths: corrupt magic, truncated file, unknown column.
     assert!(read_parquet_range(
