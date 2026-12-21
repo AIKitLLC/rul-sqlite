@@ -104,6 +104,10 @@ fn main() {
         sweep_51_main();
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("quant") {
+        quant_main();
+        return;
+    }
     let query = gen_embeddings(1, 128, EMBED_SEED ^ 0x51EED).row(0).to_vec();
 
     // ---- full scale: 1M x 128 ----
@@ -696,4 +700,343 @@ fn sweep_dataset(n: usize, dim: usize, warmups: usize, iters: usize) {
 fn sweep_51_main() {
     sweep_dataset(1_000_000, 128, 3, 15);
     sweep_dataset(1_000_000, 768, 2, 9);
+}
+
+// ================= Direct-SIMD SQ4 / SQ8 + Adaptive Probe mode (issues #9 & #35) =================
+fn exact_f64_distance(metric: VectorMetric, a: &[f32], b: &[f32]) -> f64 {
+    match metric {
+        VectorMetric::L2Squared => {
+            let mut acc = 0.0f64;
+            for i in 0..a.len() {
+                let d = a[i] as f64 - b[i] as f64;
+                acc += d * d;
+            }
+            acc
+        }
+        VectorMetric::Cosine => {
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for i in 0..a.len() {
+                let (x, y) = (a[i] as f64, b[i] as f64);
+                dot += x * y;
+                na += x * x;
+                nb += y * y;
+            }
+            if na == 0.0 || nb == 0.0 {
+                1.0
+            } else {
+                1.0 - dot / (na.sqrt() * nb.sqrt())
+            }
+        }
+    }
+}
+
+fn verify_ann_hits(
+    col: &rulite_columns::VectorColumn,
+    query: &[f32],
+    metric: VectorMetric,
+    hits: &[Neighbor],
+    k: usize,
+    filter_mod16_eq7: bool,
+    tag: &str,
+) {
+    assert_eq!(
+        hits.len(),
+        k,
+        "{tag}: expected {k} hits, got {}",
+        hits.len()
+    );
+    for (i, nb) in hits.iter().enumerate() {
+        if filter_mod16_eq7 {
+            assert_eq!(
+                nb.row % 16,
+                7,
+                "{tag}: filtered hit row {} violates predicate",
+                nb.row
+            );
+        }
+        let d = exact_f64_distance(metric, col.row(nb.row as usize), query);
+        assert_eq!(
+            nb.distance.to_bits(),
+            d.to_bits(),
+            "{tag}: rank {i} row {} distance bits differ from exact f64",
+            nb.row
+        );
+        if i > 0 {
+            let prev = &hits[i - 1];
+            let ord = prev
+                .distance
+                .total_cmp(&nb.distance)
+                .then(prev.row.cmp(&nb.row));
+            assert!(
+                ord == std::cmp::Ordering::Less,
+                "{tag}: non-strict order/duplicate at rank {i}: prev=({},{}) cur=({},{})",
+                prev.distance,
+                prev.row,
+                nb.distance,
+                nb.row
+            );
+        }
+    }
+}
+
+fn quant_main() {
+    use rulite_engine::{probe_data_shape, Sq4Index, Sq8Index};
+
+    let n = 1_000_000usize;
+    let dim = 128usize;
+    let nq = 32usize;
+    let warmups = 2usize;
+    let queries = gen_embeddings(nq + warmups, dim, EMBED_SEED ^ 0x51EED);
+    let dump_oracle_path = std::env::args().skip_while(|a| a != "--dump-oracle").nth(1);
+
+    let med_qps = |mut v: Vec<f64>| -> f64 {
+        v.sort_by(|a, b| a.total_cmp(b));
+        let mid = v.len() / 2;
+        let med_s = if v.len() % 2 == 1 {
+            v[mid]
+        } else {
+            0.5 * (v[mid - 1] + v[mid])
+        };
+        1.0 / med_s
+    };
+
+    for (ds_idx, (label, col, qset)) in [
+        (
+            "1M x 128 uniform [-1,1)^128 (exact #9 dataset)",
+            gen_embeddings(n, dim, EMBED_SEED),
+            queries,
+        ),
+        (
+            "1M x 128 synthetic 64-cluster Gaussian (sigma=0.25, in-dist)",
+            gen_clustered_embeddings(n, dim, 64, 0.25, EMBED_SEED, EMBED_SEED),
+            gen_clustered_embeddings(
+                nq + warmups,
+                dim,
+                64,
+                0.25,
+                EMBED_SEED,
+                EMBED_SEED ^ 0x51EED,
+            ),
+        ),
+        (
+            "100k x 768 uniform [-1,1)^768 (high-dim validation)",
+            gen_embeddings(100_000, 768, EMBED_SEED ^ 0x768),
+            gen_embeddings(nq + warmups, 768, EMBED_SEED ^ 0x768 ^ 0x51EED),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let raw_mib = (col.len() * col.dim() * 4) as f64 / (1024.0 * 1024.0);
+        println!("\n============================================================");
+        println!("## Quantized Direct-SIMD Rotated-Interleaved Bench: {label} (raw f32={raw_mib:.1} MiB)");
+        for metric in [VectorMetric::L2Squared, VectorMetric::Cosine] {
+            let tp = Instant::now();
+            let shape = probe_data_shape(&col, metric);
+            let probe_ms = tp.elapsed().as_secs_f64() * 1e3;
+
+            let t4 = Instant::now();
+            let sq4 = Sq4Index::build(&col, metric).unwrap();
+            let b4_ms = t4.elapsed().as_secs_f64() * 1e3;
+
+            let t8 = Instant::now();
+            let sq8 = Sq8Index::build(&col, metric).unwrap();
+            let b8_ms = t8.elapsed().as_secs_f64() * 1e3;
+
+            // Warmup all backends on dedicated warmup queries (excluded from timing & recall).
+            for wi in 0..warmups {
+                let qw = NearestK {
+                    vector_col: 0,
+                    query: qset.row(nq + wi).to_vec(),
+                    k: 10,
+                    metric,
+                    filter: None,
+                };
+                std::hint::black_box(nearest_k(&col, &qw).unwrap());
+                std::hint::black_box(sq4.search(&col, &qw, 64).unwrap());
+                std::hint::black_box(sq8.search(&col, &qw, 32).unwrap());
+            }
+
+            // Rotated interleaved order per query separating same-codec scans:
+            // slot order [exact, sq4(64), sq8(32), sq4(128), sq8(64)] rotated by `qi % 5`.
+            let mut exact_secs = Vec::with_capacity(nq);
+            let mut sq4_64_secs = Vec::with_capacity(nq);
+            let mut sq4_128_secs = Vec::with_capacity(nq);
+            let mut sq8_32_secs = Vec::with_capacity(nq);
+            let mut sq8_64_secs = Vec::with_capacity(nq);
+            let (mut hits4_64, mut hits4_128, mut hits8_32, mut hits8_64) =
+                (0usize, 0usize, 0usize, 0usize);
+            let mut oracle_q0 = Vec::new();
+
+            for qi in 0..nq {
+                let q = NearestK {
+                    vector_col: 0,
+                    query: qset.row(qi).to_vec(),
+                    k: 10,
+                    metric,
+                    filter: None,
+                };
+                let mut exact_q = Vec::new();
+                let mut r4_64 = Vec::new();
+                let mut r4_128 = Vec::new();
+                let mut r8_32 = Vec::new();
+                let mut r8_64 = Vec::new();
+                for s in 0..5 {
+                    match (qi + s) % 5 {
+                        0 => {
+                            let t = Instant::now();
+                            exact_q = nearest_k(&col, &q).unwrap();
+                            exact_secs.push(t.elapsed().as_secs_f64());
+                        }
+                        1 => {
+                            let t = Instant::now();
+                            r4_64 = sq4.search(&col, &q, 64).unwrap();
+                            sq4_64_secs.push(t.elapsed().as_secs_f64());
+                        }
+                        2 => {
+                            let t = Instant::now();
+                            r8_32 = sq8.search(&col, &q, 32).unwrap();
+                            sq8_32_secs.push(t.elapsed().as_secs_f64());
+                        }
+                        3 => {
+                            let t = Instant::now();
+                            r4_128 = sq4.search(&col, &q, 128).unwrap();
+                            sq4_128_secs.push(t.elapsed().as_secs_f64());
+                        }
+                        _ => {
+                            let t = Instant::now();
+                            r8_64 = sq8.search(&col, &q, 64).unwrap();
+                            sq8_64_secs.push(t.elapsed().as_secs_f64());
+                        }
+                    }
+                }
+
+                // Cross-check qi == 0 exact against independent reference() (correctness before speed).
+                if qi == 0 && ds_idx == 2 {
+                    let ref_q = reference(&col, &q.query, metric, 10);
+                    assert_neighbors_bit_exact(&exact_q, &ref_q, "quant reference qi=0");
+                }
+                verify_ann_hits(&col, &q.query, metric, &r4_64, 10, false, "SQ4 R=64");
+                verify_ann_hits(&col, &q.query, metric, &r4_128, 10, false, "SQ4 R=128");
+                verify_ann_hits(&col, &q.query, metric, &r8_32, 10, false, "SQ8 R=32");
+                verify_ann_hits(&col, &q.query, metric, &r8_64, 10, false, "SQ8 R=64");
+
+                let want: std::collections::HashSet<u32> =
+                    exact_q.iter().map(|nb| nb.row).collect();
+                hits4_64 += r4_64.iter().filter(|nb| want.contains(&nb.row)).count();
+                hits4_128 += r4_128.iter().filter(|nb| want.contains(&nb.row)).count();
+                hits8_32 += r8_32.iter().filter(|nb| want.contains(&nb.row)).count();
+                hits8_64 += r8_64.iter().filter(|nb| want.contains(&nb.row)).count();
+
+                if qi == 0 && ds_idx == 0 && metric == VectorMetric::L2Squared {
+                    oracle_q0 = r8_32;
+                }
+            }
+
+            let qps_exact = med_qps(exact_secs);
+            let qps4_64 = med_qps(sq4_64_secs);
+            let qps4_128 = med_qps(sq4_128_secs);
+            let qps8_32 = med_qps(sq8_32_secs);
+            let qps8_64 = med_qps(sq8_64_secs);
+
+            println!(
+                "\n[{metric:?}] probe={probe_ms:.2}ms ({:?}, contrast={:.2}, lid={:.1}, outlier={:.2})",
+                shape.regime, shape.cluster_contrast, shape.est_lid, shape.outlier_ratio
+            );
+            println!(
+                "  exact rotated-32 med: {qps_exact:.2} q/s -> 5x bar: {:.2} q/s | SQ4 build={b4_ms:.1}ms (+{:.1} MiB, {:.1} B/vec) | SQ8 build={b8_ms:.1}ms (+{:.1} MiB, {:.1} B/vec)",
+                qps_exact * 5.0,
+                sq4.memory_bytes() as f64 / (1024.0 * 1024.0),
+                sq4.bytes_per_vector(),
+                sq8.memory_bytes() as f64 / (1024.0 * 1024.0),
+                sq8.bytes_per_vector(),
+            );
+            for (tag, rec, qps) in [
+                ("SQ4 R= 64", hits4_64 as f64 / (nq * 10) as f64, qps4_64),
+                ("SQ4 R=128", hits4_128 as f64 / (nq * 10) as f64, qps4_128),
+                ("SQ8 R= 32", hits8_32 as f64 / (nq * 10) as f64, qps8_32),
+                ("SQ8 R= 64", hits8_64 as f64 / (nq * 10) as f64, qps8_64),
+            ] {
+                println!(
+                    "  {tag}: recall@10={rec:.3} | {qps:>7.1} q/s ({:.2}x exact) {}",
+                    qps / qps_exact,
+                    if rec >= 0.95 && qps >= qps_exact * 5.0 {
+                        "<<< CLEARS #9 5x BAR >>>"
+                    } else {
+                        ""
+                    }
+                );
+            }
+
+            // Also test 6.25% filtered search (`row % 16 == 7`, 62,500 candidates) on 1M uniform dataset.
+            if ds_idx == 0 {
+                let sel: Vec<u32> = (0..n as u32).filter(|r| r % 16 == 7).collect();
+                let mut ex_f = Vec::with_capacity(16);
+                let mut s8_f = Vec::with_capacity(16);
+                let mut s4_f = Vec::with_capacity(16);
+                let (mut h8, mut h4) = (0usize, 0usize);
+                for qi in 0..16 {
+                    let q = NearestK {
+                        vector_col: 0,
+                        query: qset.row(qi).to_vec(),
+                        k: 10,
+                        metric,
+                        filter: Some(sel.clone()),
+                    };
+                    let mut ex = Vec::new();
+                    let mut r8 = Vec::new();
+                    let mut r4 = Vec::new();
+                    for s in 0..3 {
+                        match (qi + s) % 3 {
+                            0 => {
+                                let t = Instant::now();
+                                ex = nearest_k(&col, &q).unwrap();
+                                ex_f.push(t.elapsed().as_secs_f64());
+                            }
+                            1 => {
+                                let t = Instant::now();
+                                r8 = sq8.search(&col, &q, 32).unwrap();
+                                s8_f.push(t.elapsed().as_secs_f64());
+                            }
+                            _ => {
+                                let t = Instant::now();
+                                r4 = sq4.search(&col, &q, 64).unwrap();
+                                s4_f.push(t.elapsed().as_secs_f64());
+                            }
+                        }
+                    }
+                    verify_ann_hits(&col, &q.query, metric, &r8, 10, true, "filtered SQ8 R=32");
+                    verify_ann_hits(&col, &q.query, metric, &r4, 10, true, "filtered SQ4 R=64");
+                    let want: std::collections::HashSet<u32> = ex.iter().map(|nb| nb.row).collect();
+                    h8 += r8.iter().filter(|nb| want.contains(&nb.row)).count();
+                    h4 += r4.iter().filter(|nb| want.contains(&nb.row)).count();
+                }
+                let qe = med_qps(ex_f);
+                let q8 = med_qps(s8_f);
+                let q4 = med_qps(s4_f);
+                println!(
+                    "  [6.25% filtered, 62.5k cands] exact={qe:.1} q/s | SQ8 R=32: rec={:.3}, {q8:.1} q/s ({:.2}x) | SQ4 R=64: rec={:.3}, {q4:.1} q/s ({:.2}x)",
+                    h8 as f64 / 160.0,
+                    q8 / qe,
+                    h4 as f64 / 160.0,
+                    q4 / qe,
+                );
+            }
+
+            if ds_idx == 0 && metric == VectorMetric::L2Squared {
+                if let Some(path) = &dump_oracle_path {
+                    let mut out = String::new();
+                    for nb in &oracle_q0 {
+                        out.push_str(&format!(
+                            "{} {:016x} {:.17e}\n",
+                            nb.row,
+                            nb.distance.to_bits(),
+                            nb.distance
+                        ));
+                    }
+                    std::fs::write(path, out).unwrap();
+                }
+            }
+        }
+    }
 }

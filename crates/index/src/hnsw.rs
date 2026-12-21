@@ -81,7 +81,7 @@ pub enum RowFilter<'a> {
 
 impl RowFilter<'_> {
     #[inline]
-    fn allowed_count(&self, n: usize) -> usize {
+    pub fn allowed_count(&self, n: usize) -> usize {
         match *self {
             RowFilter::All => n,
             RowFilter::IncludeBitset { allowed_count, .. } => allowed_count.min(n),
@@ -90,7 +90,7 @@ impl RowFilter<'_> {
     }
 
     #[inline]
-    fn allows(&self, row: u32) -> bool {
+    pub fn allows(&self, row: u32) -> bool {
         let idx = (row as usize) >> 6;
         let bit = 1u64 << (row & 63);
         match *self {
