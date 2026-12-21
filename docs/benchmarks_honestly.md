@@ -1,5 +1,7 @@
 # Benchmarks, honestly
 
+**Last refreshed 2026-12-21** against `main` @ `1d45f43` (published snapshot [`benchmark.json`](benchmark.json) @ `05a08355`, SQLite 3.55.0 / `rusqlite 0.44`, Rul v1.3.1 @ `bd5af990`).
+
 The standalone statement of this project's claim discipline: what a
 number on the [Pages site](index.html) means, what it does not mean,
 and how to re-run the evidence yourself. The rules below are the same
@@ -12,89 +14,175 @@ a reader never has to take a headline on faith.
 
 Every published number carries four things: the **dataset** (shape
 and size), the **machine class**, the **versions** compared, and a
-**link to the bench doc** that produced it. See the [current samples](benchmark.json) and
+**link to the bench doc or artifact** that produced it. See the
+[current published samples](benchmark.json), the
+[Q1–Q26 native reference](reference.json), and
 [reproduction instructions](../scripts/bench_compare/README.md).
-The archived Phase 6 measurements below used in-memory,
-single-table `events(id, category, amount)`, 1,000,000 rows,
-deterministic splitmix64 dataset, medians on a shared VM (AMD EPYC
-9D25, ~1.5 effective vCPUs), SQLite 3.46, DuckDB 2.0.1, Polars 2.2.0 —
-evidence: [`bench_compare_2026-12-10_phase6-f2.md`](bench_compare_2026-12-10_phase6-f2.md).
 A number quoted without that scope is not a claim this project makes.
 
-## Historical Phase 6 comparison
+## Current published snapshot (2026-12-20, SQLite 3.55.0)
 
-| Query | rul-sqlite | vs SQLite | vs best competitor |
+Dataset: in-memory, single-table `events(id, category, amount)`,
+1,000,000 rows, deterministic `splitmix64` (`seed = 0xA17_5EED_0000_0001`),
+medians of 15 reps (3 warmups) on GitHub Actions Linux x86\_64
+(`AMD EPYC 9V45`, 4 logical CPUs), comparing `rul-sqlite` (`rustc 1.100.1`),
+**SQLite 3.55.0** (`rusqlite 0.44`), **DuckDB 2.0.1**, **Polars 2.2.0**,
+and `rul-sqlite` **WASM (Node.js v24.24.0)** — raw samples in
+[`benchmark.json`](benchmark.json) (`rev 05a08355`, `2026-12-20T16:26:48Z`):
+
+| Query | `rul-sqlite` | `WASM (Node.js)` | vs SQLite 3.55.0 | vs best external competitor |
+|---|---:|---:|---:|---:|
+| Q1 full-scan COUNT+SUM | 0.085 ms | 0.242 ms | ~328× (27.83 ms) | ~6.8× (`DuckDB memory t4`, 0.578 ms) |
+| Q2 filter agg (~1%) | 0.208 ms | 1.901 ms | ~114× (23.78 ms) | ~4.6× (`DuckDB memory t4`, 0.951 ms) |
+| Q5 GROUP BY 16 groups | 0.532 ms | 0.721 ms | ~401× (213.34 ms sorter; see best-plan note below) | ~4.7× (`DuckDB memory t4`, 2.490 ms) |
+
+Compare engines **within one run** — never across hosts or dates. Two
+SQLite-fairness caveats apply directly to this table:
+
+- **SQLite 3.46.0 → 3.55.0 changed Q5 materially:** in same-host
+  interleaved A/B (`scripts/bench_compare/noise_floor.py`, 5 rounds each,
+  identical rul code; recorded in [`bench_compare_2026-12-18.md`](bench_compare_2026-12-18.md)),
+  upgrading bundled SQLite cut SQLite's Q5 `GROUP BY` time by −43.8%
+  (388.5 → 218.3 ms) while Q1–Q4 moved ≤0.8%. Older SQLite 3.46 columns
+  overstated rul's Q5 lead.
+- **SQLite's best plan matters:** without an index, SQLite answers Q5
+  through its general sorter (213–228 ms); with a covering index
+  `(category, amount)`, SQLite 3.55.0 answers the same Q5 shape in
+  **35.1 ms** ([`sqlite_groupby_bound.rs`](../crates/bench/examples/sqlite_groupby_bound.rs),
+  [`sqlite_upstream_groupby_2026-12-18.md`](sqlite_upstream_groupby_2026-12-18.md)).
+  Quote rul vs SQLite against the best plan whenever comparing SQLite
+  workloads that can carry an index.
+
+### Archived Phase 6 comparison (2026-12-10, SQLite 3.46)
+
+Kept for historical continuity (`AMD EPYC 9D25`, ~1.5 effective vCPUs,
+SQLite 3.46, DuckDB 2.0.1, Polars 2.2.0 —
+[`bench_compare_2026-12-10_phase6-f2.md`](bench_compare_2026-12-10_phase6-f2.md)):
+
+| Query | rul-sqlite | vs SQLite 3.46 | vs best competitor |
 |---|---:|---:|---:|
 | Q1 full-scan COUNT+SUM | 0.399 ms | ~150× | ~2.5× |
 | Q2 filter agg (~1%) | 0.831 ms | ~62× | ~2.4× |
 | Q5 GROUP BY 16 groups | 1.23 ms | ~347× | ~4.1× |
 
-The historical SQLite ratios reflect scans against a row store. The
-current comparison uses a different driver, API boundaries and lookup
-sequence. Compare engines within one run.
-
 ## Why Q3/Q4 are marked †
 
-Q3 (PK range) and Q4 (point lookup) are **overhead-dominated rows**:
-the DuckDB/Polars figures are ~entirely per-statement fixed cost, and
+Q3 (PK range, 1,000 rows: `110 ns` vs SQLite `29.37 µs` in
+[`benchmark.json`](benchmark.json)) and Q4 (point lookup: `30 ns` vs
+SQLite `520 ns` across the 15-key lookup sequence in `benchmark.json`,
+or `0.011 µs` vs `3.000 µs` across 10,000 random keys in
+[`bench_compare_2026-12-18.md`](bench_compare_2026-12-18.md)) are
+**overhead-dominated rows**: the DuckDB/Polars figures are ~entirely
+per-statement fixed cost (SQL parse/plan or Python-API dispatch), and
 the rul-sqlite/SQLite Q4 figures are mixed-key diagnostic averages.
 They show the frame API's fixed-cost advantage in a many-small-queries
 regime; they are **not kernel-speed comparisons** and must not be
 quoted as such. The project's own history shows why the rule exists:
 an earlier headline quoted Q4 as "80 ns ≈150×" from a single repeated
-warm key — that figure is retired; the mixed-key diagnostic
-(0.334 µs, ~48×) is the publishable form.
+warm key — that figure is retired; the mixed-key diagnostic is the
+publishable form.
 
 ## Losses are printed next to wins
 
-The same site that carries the table above also carries the v1 table
-where SQLite beat the scan path by ~29× (Q3) and ~107× (Q4) before
-the index layer existed, the admission that rul has no index,
-persistence, transactions or SQL of its own, and the open items
-(ANN not built, `.db` compatibility not implied; F8 ≤1 µs is met
-only for the built-in verified SumAll handle — 972 ns paired median,
-156 ns handle-only on the post-merge Linux run that closed #8 —
-with no general sub-microsecond SQL, storage or WASM guarantee). A claim set that only shows wins is marketing; this
-project's rule is that the caveats ship in the same table as the
-numbers.
+A claim set that only shows wins is marketing; this project's rule is
+that the caveats and losses ship beside the numbers:
 
-## The shared-VM caveat
+- **Mixed OLTP writes (`examples/sqlite-oltp`, #61):** SQLite plainly
+  wins row-by-row inserts, point updates, and mixed OLTP write loops
+  where L4's snapshot-rebuild `UPDATE`/`DELETE` pays full-table rewrite
+  cost ([`../examples/sqlite-oltp`](../examples/sqlite-oltp)).
+- **Pre-index v1 table:** the Pages site still carries the v1 table
+  where SQLite beat the scan path by ~29× (Q3) and ~107× (Q4) before
+  the index layer existed.
+- **Scope & file format:** `rul` itself has no index, persistence,
+  transactions, or SQL; `rulite` L4 uses its own directory/epoch format
+  and **cannot open native SQLite `.db` files** (explicitly out of
+  scope, #4 / #319; #229 is a proposed bulk importer spec only). See
+  [`feature_matrix_sqlite_2026-12-09.md`](feature_matrix_sqlite_2026-12-09.md).
+- **Verify-once & plan cache (#8 & #50 closed):** on Rul v1.3.1 GA,
+  cached programs verify once (`VerifiedHandle` /
+  `rul::engine::VerifiedProgram`, `verify_ns == 0` across `PlanCache`,
+  `Engine`, `AmountGt`, `RulHost`, BM25, `rulite-vec`, and WASM), and
+  the ≤1 µs bar is met for the built-in verified `SumAll` handle
+  (972 ns paired median, 156 ns handle-only on the post-merge Linux run
+  that closed #8) — there is still **no general sub-microsecond SQL,
+  storage, or WASM guarantee**.
+- **Vector ANN (#9 / #34 / #35):** IVF (#34 closed) and heuristic-flat
+  HNSW (#35) prototypes exist but remain unwired because exact
+  `NearestK` stays the default path until ANN clears the recall/speed
+  bar. Ecosystem comparisons print recall and speed together:
+  [`../examples/sqlite-vec-compare`](../examples/sqlite-vec-compare) (#39),
+  [`../examples/duckdb-vss-compare`](../examples/duckdb-vss-compare) (#40),
+  [`../examples/lancedb-compare`](../examples/lancedb-compare) (#53),
+  and [`../examples/libsql-compare`](../examples/libsql-compare) (#54).
+- **Resource & multi-axis accounting:** query latency is paired with
+  isolated **RSS, CPU time, active disk footprint, and snapshot load
+  break-even** in [`checks/rss`](checks/rss), [`checks/cold`](checks/cold),
+  [`mcp_codegraph_proof_2026-12-18.md`](mcp_codegraph_proof_2026-12-18.md),
+  and the parallel codegraph gate
+  [`../scripts/bench_codegraph_gate.py`](../scripts/bench_codegraph_gate.py) (#303).
 
-The Phase 6 numbers were measured on a shared VM whose absolute
-timings move ±20–50% between runs. Comparisons are therefore only
-valid **within one run** (same process, same machine state), and the
-regression gate is a *band*: a >3% frame-path regression blocks a
-change, but a single-run delta inside ~±30% is treated as noise
-unless it repeats or an attribution test isolates it. The bench docs
-record discarded runs and why (e.g. a throttled window, a missing
-`RUSTFLAGS=-C target-cpu=native` build) rather than silently
-re-rolling.
+## The shared-VM & noise-floor caveat
+
+CI and shared-VM hosts exhibit substantial run-to-run jitter: on a
+single host with identical code, `rul-sqlite`'s run-to-run spread
+measured ±35% (Q1), up to ±71% (Q2), and ±18% (Q4) while medians
+stayed stable ([`bench_compare_2026-12-18.md`](bench_compare_2026-12-18.md)).
+Therefore:
+
+- Comparisons are only valid **within one run** (same process/host
+  state), never across hosts or dates.
+- The frame-path regression gate (>3%) is enforced via **interleaved
+  same-host A/B** (`scripts/bench_compare/noise_floor.py` and the
+  paired `frame-delta` CI check), not from single-run point diffs.
+- Bench docs record discarded runs and why (e.g. a throttled window, a
+  missing `RUSTFLAGS=-C target-cpu=native` build) rather than silently
+  re-rolling.
 
 ## Correctness before speed
 
 No timing is accepted from a run whose results were not first proven
-**exactly equal** to the reference: the native harness asserts exact
-equality vs SQLite and panics on mismatch, and the bench+compare
-script checks every engine against the generator reference before
-timing. Approximate features (F4 sketches) are firewalled by name and
-type from every exact path and publish their measured error bounds
-instead of exact figures.
+**exactly equal** to the reference:
+
+- The native harness asserts exact equality vs SQLite (Q1–Q26 in
+  [`reference.json`](reference.json)) and panics on mismatch;
+  `scripts/bench_compare/` checks every engine against the generator
+  reference before timing.
+- L3 SQL correctness is checked against real SQLite by the 228-statement
+  parity suite, the Non-TPC 8-shape analytical suite (#317), the L3
+  error-message matrix (#319), and the sqllogictest-format runner with
+  53 SQLite-checked seed statements (#36 — **no upstream sqllogictest
+  corpus numbers are claimed**; see [`test_suites_2026-12-09.md`](test_suites_2026-12-09.md)).
+- Approximate features (F4 sketches) are firewalled by name and type
+  from every exact path and publish their measured error bounds instead
+  of exact figures.
 
 ## Re-run the evidence
+
+Fast package-scoped path (see [`../CONTRIBUTING.md`](../CONTRIBUTING.md), #318):
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 export RUSTFLAGS="-C target-cpu=native"   # required; without it kernels measure ~2× slower
-cargo build --release
-./target/release/rul-sqlite               # exact-equality gates vs SQLite, then benches
-python3 scripts/bench_compare/run_bench_compare.py   # legacy comparison
+cargo build --release -p rulite-bench
+RULITE_N=10000 ./target/release/rul-sqlite   # fast smoke + exact-equality gates
+./target/release/rul-sqlite                  # full 1M-row gates vs SQLite, then benches
 ```
 
-Upstream rul's own figures (e.g. its 51.53 GB/s "logical bandwidth")
+Full competitor, interleaved A/B, and codegraph multi-axis gates:
+
+```bash
+python3 scripts/bench_compare/snapshot.py --verify    # verify benchmark.json & Pages snapshot
+python3 scripts/bench_compare/noise_floor.py          # same-host interleaved A/B noise check
+python3 scripts/bench_compare/run_bench_compare.py    # legacy full competitor comparison
+python3 scripts/bench_codegraph_gate.py --rounds 3    # speed, CPU, RSS, disk, recall & determinism
+```
+
+Upstream `rul`'s own figures (e.g. its 51.53 GB/s "logical bandwidth")
 are **rul's self-reported numbers**, cited as such wherever they
 appear — this project verified the *mechanism* on differently-shaped
-workloads, not rul's absolute numbers. The Tier-1 harness
-re-measurement (2026-12-11, `docs/bench_t1_harness_2026-12-11.md`)
+workloads, not `rul`'s absolute numbers. The Tier-1 harness
+re-measurement (2026-12-11, [`bench_t1_harness_2026-12-11.md`](bench_t1_harness_2026-12-11.md))
 rebuilt the claim's own workload shape: the "logical" figure is a
 function of the zone-map skip rate (≈25–26 GB/s at ≈51% skip,
 ≈119–125 GB/s at 90% skip, 1.3–2.8 GB/s effective unskipped, all on
