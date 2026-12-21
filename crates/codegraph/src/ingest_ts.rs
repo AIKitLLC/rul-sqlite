@@ -35,8 +35,9 @@ use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::operator::LogicalOperator;
 
 use crate::{
-    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
-    RawNode, ResolvedCall,
+    assemble_graph_from_parts, assemble_graph_with_resolution, embed_tokens_into, tokenize,
+    CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode, ResolvedCall, UnitNode,
+    EMBED_DIM,
 };
 
 const MAX_NODE_SLICE_BYTES: usize = 8 * 1024;
@@ -1202,6 +1203,285 @@ fn resolve_ts_relative_file(
     None
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct TsFileUnit {
+    pub(crate) nodes: Vec<UnitNode>,
+    pub(crate) pending_calls: Vec<(NodeKey, ResolvedCall)>,
+    pub(crate) pending_imports: Vec<(NodeKey, String)>,
+    pub(crate) pending_export_all: Vec<(NodeKey, String)>,
+    pub(crate) pending_extends: Vec<(NodeKey, String)>,
+    pub(crate) pending_news: Vec<(NodeKey, String)>,
+}
+
+fn parse_ts_single(rel: &str, source: &str, allocator: &mut Allocator) -> TsFileUnit {
+    let mut chunk = TsChunkParsed::default();
+    parse_ts_slice(&[(rel.to_string(), source)], allocator, &mut chunk);
+    let nodes = chunk
+        .raw
+        .into_iter()
+        .map(|(key, rn)| {
+            let mut embedding = [0.0f32; EMBED_DIM];
+            embed_tokens_into(&rn.tokens, &mut embedding);
+            UnitNode {
+                key,
+                line: rn.line,
+                complexity: rn.complexity,
+                embedding,
+            }
+        })
+        .collect();
+    TsFileUnit {
+        nodes,
+        pending_calls: chunk.pending_calls,
+        pending_imports: chunk.pending_imports,
+        pending_export_all: chunk.pending_export_all,
+        pending_extends: chunk.pending_extends,
+        pending_news: chunk.pending_news,
+    }
+}
+
+/// Read and parse all TS/JS files under `root` into per-file units keyed by
+/// normalized relative path (used by the incremental dirty unit cache).
+pub(crate) fn parse_ts_dir_units(root: &Path) -> std::io::Result<BTreeMap<String, TsFileUnit>> {
+    let files = collect_ts_files(root)?;
+    let rels: Vec<String> = files
+        .iter()
+        .map(|f| {
+            f.strip_prefix(root)
+                .unwrap_or(f)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    let parsed = parse_ts_subset_units(root, &rels)?;
+    let mut map = BTreeMap::new();
+    for (rel, unit_opt) in parsed {
+        if let Some(u) = unit_opt {
+            map.insert(rel, u);
+        }
+    }
+    Ok(map)
+}
+
+/// Read and parse ONLY the requested relative TS/JS paths under `root`.
+pub(crate) fn parse_ts_subset_units(
+    root: &Path,
+    rels: &[String],
+) -> std::io::Result<Vec<(String, Option<TsFileUnit>)>> {
+    let process_one =
+        |rel: &str, allocator: &mut Allocator| -> std::io::Result<Option<TsFileUnit>> {
+            let lower = rel.to_ascii_lowercase();
+            if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+                return Ok(None);
+            }
+            let bytes = std::fs::read(root.join(rel))?;
+            let Ok(source) = String::from_utf8(bytes) else {
+                return Ok(None);
+            };
+            Ok(Some(parse_ts_single(rel, &source, allocator)))
+        };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        if rels.len() >= 16 && workers > 1 {
+            let slots: Vec<Mutex<Option<std::io::Result<Option<TsFileUnit>>>>> =
+                (0..rels.len()).map(|_| Mutex::new(None)).collect();
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..workers.min(rels.len()) {
+                    let rels_ref = rels;
+                    let slots_ref = &slots;
+                    let next_ref = &next;
+                    let proc_ref = &process_one;
+                    s.spawn(move || {
+                        let mut allocator = Allocator::default();
+                        loop {
+                            let start = next_ref.fetch_add(16, Ordering::Relaxed);
+                            if start >= rels_ref.len() {
+                                break;
+                            }
+                            let end = (start + 16).min(rels_ref.len());
+                            for i in start..end {
+                                let res = proc_ref(&rels_ref[i], &mut allocator);
+                                *slots_ref[i].lock().unwrap() = Some(res);
+                            }
+                        }
+                    });
+                }
+            });
+            let mut out = Vec::with_capacity(rels.len());
+            for (rel, slot) in rels.iter().zip(slots) {
+                let unit = slot.into_inner().unwrap().expect("ts unit slot filled")?;
+                out.push((rel.clone(), unit));
+            }
+            return Ok(out);
+        }
+    }
+
+    let mut allocator = Allocator::default();
+    let mut out = Vec::with_capacity(rels.len());
+    for rel in rels {
+        out.push((rel.clone(), process_one(rel, &mut allocator)?));
+    }
+    Ok(out)
+}
+
+/// Assemble a deterministic [`CodeGraph`] from cached/fresh pre-embedded per-file TS units
+/// in a single linear O(V) pass (zero BTreeMap rebuild, zero embedding recomputation).
+pub(crate) fn assemble_ts_units(units: &BTreeMap<String, TsFileUnit>) -> CodeGraph {
+    let total_nodes: usize = units.values().map(|u| u.nodes.len()).sum();
+    let mut keys: Vec<NodeKey> = Vec::with_capacity(total_nodes);
+    let mut meta: Vec<(u32, FnComplexity)> = Vec::with_capacity(total_nodes);
+    let mut flat_emb: Vec<f32> = Vec::with_capacity(total_nodes * EMBED_DIM);
+    let mut pending_calls: Vec<(NodeKey, ResolvedCall)> = Vec::new();
+    let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_export_all: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_extends: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_news: Vec<(NodeKey, String)> = Vec::new();
+
+    for u in units.values() {
+        for n in &u.nodes {
+            keys.push(n.key.clone());
+            meta.push((n.line, n.complexity));
+            flat_emb.extend_from_slice(&n.embedding);
+        }
+        pending_calls.extend(u.pending_calls.iter().cloned());
+        pending_imports.extend(u.pending_imports.iter().cloned());
+        pending_export_all.extend(u.pending_export_all.iter().cloned());
+        pending_extends.extend(u.pending_extends.iter().cloned());
+        pending_news.extend(u.pending_news.iter().cloned());
+    }
+
+    let mut types_by_name: HashMap<String, Vec<NodeKey>> = HashMap::new();
+    let mut file_keys_by_path: HashMap<String, NodeKey> = HashMap::new();
+    for key in &keys {
+        if key.1 == NodeKind::Type {
+            types_by_name
+                .entry(key.2.clone())
+                .or_default()
+                .push(key.clone());
+        } else if key.1 == NodeKind::File {
+            file_keys_by_path.insert(key.0.clone(), key.clone());
+        }
+    }
+
+    let mut extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)> = Vec::new();
+    for (file_key, spec) in &pending_export_all {
+        if let Some(target_key) = resolve_ts_relative_file(&file_key.0, spec, &file_keys_by_path) {
+            if &target_key != file_key {
+                extra_edges.push((file_key.clone(), EdgeKind::Imports, target_key));
+            }
+        }
+    }
+    for (src, parent) in &pending_extends {
+        if let Some(cands) = types_by_name.get(parent) {
+            let dst = cands
+                .iter()
+                .find(|k| k.0 == src.0)
+                .or_else(|| cands.first());
+            if let Some(dst) = dst {
+                if dst != src {
+                    extra_edges.push((src.clone(), EdgeKind::Inherits, dst.clone()));
+                }
+            }
+        }
+    }
+    for (caller, class_name) in &pending_news {
+        if let Some(cands) = types_by_name.get(class_name) {
+            let dst = cands
+                .iter()
+                .find(|k| k.0 == caller.0)
+                .or_else(|| cands.first());
+            if let Some(dst) = dst {
+                if dst != caller {
+                    extra_edges.push((caller.clone(), EdgeKind::Uses, dst.clone()));
+                }
+            }
+        }
+    }
+
+    let embeddings = rulite_columns::VectorColumn::from_flat(EMBED_DIM, flat_emb)
+        .expect("embedding rows are finite and dim-aligned");
+    assemble_graph_from_parts(
+        keys,
+        meta,
+        embeddings,
+        pending_calls,
+        pending_imports,
+        extra_edges,
+        None,
+    )
+}
+
+fn assemble_ts_parsed(parsed: TsChunkParsed) -> CodeGraph {
+    let TsChunkParsed {
+        raw,
+        pending_calls,
+        pending_imports,
+        pending_export_all,
+        pending_extends,
+        pending_news,
+    } = parsed;
+
+    // Index type nodes by name once (O(V)) for fast O(1) lookup of extends/implements/new.
+    let mut types_by_name: HashMap<String, Vec<NodeKey>> = HashMap::new();
+    let mut file_keys_by_path: HashMap<String, NodeKey> = HashMap::new();
+    for key in raw.keys() {
+        if key.1 == NodeKind::Type {
+            types_by_name
+                .entry(key.2.clone())
+                .or_default()
+                .push(key.clone());
+        } else if key.1 == NodeKind::File {
+            file_keys_by_path.insert(key.0.clone(), key.clone());
+        }
+    }
+
+    let mut extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)> = Vec::new();
+    for (file_key, spec) in &pending_export_all {
+        if let Some(target_key) = resolve_ts_relative_file(&file_key.0, spec, &file_keys_by_path) {
+            if &target_key != file_key {
+                extra_edges.push((file_key.clone(), EdgeKind::Imports, target_key));
+            }
+        }
+    }
+    for (src, parent) in &pending_extends {
+        if let Some(cands) = types_by_name.get(parent) {
+            let dst = cands
+                .iter()
+                .find(|k| k.0 == src.0)
+                .or_else(|| cands.first());
+            if let Some(dst) = dst {
+                if dst != src {
+                    extra_edges.push((src.clone(), EdgeKind::Inherits, dst.clone()));
+                }
+            }
+        }
+    }
+    for (caller, class_name) in &pending_news {
+        if let Some(cands) = types_by_name.get(class_name) {
+            let dst = cands
+                .iter()
+                .find(|k| k.0 == caller.0)
+                .or_else(|| cands.first());
+            if let Some(dst) = dst {
+                if dst != caller {
+                    extra_edges.push((caller.clone(), EdgeKind::Uses, dst.clone()));
+                }
+            }
+        }
+    }
+
+    assemble_graph_with_resolution(raw, pending_calls, pending_imports, extra_edges, None)
+}
+
 #[derive(Default)]
 struct TsChunkParsed {
     raw: BTreeMap<NodeKey, RawNode>,
@@ -1287,14 +1567,7 @@ pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
         .collect();
     ordered.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let TsChunkParsed {
-        raw,
-        pending_calls,
-        pending_imports,
-        pending_export_all,
-        pending_extends,
-        pending_news,
-    } = {
+    let parsed = {
         #[cfg(not(target_arch = "wasm32"))]
         {
             use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1372,56 +1645,7 @@ pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
         }
     };
 
-    // Index type nodes by name once (O(V)) for fast O(1) lookup of extends/implements/new.
-    let mut types_by_name: HashMap<String, Vec<NodeKey>> = HashMap::new();
-    let mut file_keys_by_path: HashMap<String, NodeKey> = HashMap::new();
-    for key in raw.keys() {
-        if key.1 == NodeKind::Type {
-            types_by_name
-                .entry(key.2.clone())
-                .or_default()
-                .push(key.clone());
-        } else if key.1 == NodeKind::File {
-            file_keys_by_path.insert(key.0.clone(), key.clone());
-        }
-    }
-
-    let mut extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)> = Vec::new();
-    for (file_key, spec) in &pending_export_all {
-        if let Some(target_key) = resolve_ts_relative_file(&file_key.0, spec, &file_keys_by_path) {
-            if &target_key != file_key {
-                extra_edges.push((file_key.clone(), EdgeKind::Imports, target_key));
-            }
-        }
-    }
-    for (src, parent) in &pending_extends {
-        if let Some(cands) = types_by_name.get(parent) {
-            let dst = cands
-                .iter()
-                .find(|k| k.0 == src.0)
-                .or_else(|| cands.first());
-            if let Some(dst) = dst {
-                if dst != src {
-                    extra_edges.push((src.clone(), EdgeKind::Inherits, dst.clone()));
-                }
-            }
-        }
-    }
-    for (caller, class_name) in &pending_news {
-        if let Some(cands) = types_by_name.get(class_name) {
-            let dst = cands
-                .iter()
-                .find(|k| k.0 == caller.0)
-                .or_else(|| cands.first());
-            if let Some(dst) = dst {
-                if dst != caller {
-                    extra_edges.push((caller.clone(), EdgeKind::Uses, dst.clone()));
-                }
-            }
-        }
-    }
-
-    assemble_graph_with_resolution(raw, pending_calls, pending_imports, extra_edges, None)
+    assemble_ts_parsed(parsed)
 }
 
 #[cfg(test)]

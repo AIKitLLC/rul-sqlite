@@ -155,6 +155,8 @@ impl McpServer {
             ("edges", json::num(edges as f64)),
             ("nodes_by_kind", Value::Arr(by_kind)),
             ("cache_hit", Value::Bool(res.cache_hit)),
+            ("incremental_reparse", Value::Bool(res.incremental_reparse)),
+            ("reparsed_files", json::num(res.reparsed_files as f64)),
             (
                 "cache_dir",
                 Value::Str(res.cache_dir.to_string_lossy().into_owned()),

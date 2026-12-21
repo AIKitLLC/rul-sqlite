@@ -85,6 +85,7 @@ pub mod recover;
 pub mod rul_host;
 pub mod smells;
 pub mod store_bridge;
+mod unit_cache;
 pub use arcade::{build_report, canonical_fqn, canonical_fqn_scoped, module_of_path, Report};
 pub use complexity::FnComplexity;
 
@@ -578,10 +579,21 @@ pub fn embed_tokens(tokens: &[String]) -> Vec<f32> {
 /// scope for methods so same-file methods sharing a name never collide (#314 Phase 2).
 pub(crate) type NodeKey = (String, NodeKind, String, String);
 
+#[derive(Clone)]
 pub(crate) struct RawNode {
     pub(crate) tokens: Vec<String>,
     pub(crate) line: u32,
     pub(crate) complexity: FnComplexity,
+}
+
+/// Pre-embedded node stored in per-file incremental parse units (#234 P1-1 Wave 3),
+/// avoiding persisting or re-hashing hundreds of thousands of token strings.
+#[derive(Clone)]
+pub(crate) struct UnitNode {
+    pub(crate) key: NodeKey,
+    pub(crate) line: u32,
+    pub(crate) complexity: FnComplexity,
+    pub(crate) embedding: [f32; EMBED_DIM],
 }
 
 /// Collect the files under `root` that `want` accepts, recursively, in sorted
@@ -619,7 +631,7 @@ pub(crate) fn walk_files(
 /// Collect `.rs` files under `root`. `target/` and `vendor/` are skipped
 /// (matching `ingest_auto::SKIP_DIRS` so vendored third-party trees never
 /// drown out project hotspots or inflate graph size).
-fn collect_rs_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+pub(crate) fn collect_rs_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     walk_files(
         root,
         |d| d == "target" || d == "vendor",
@@ -882,50 +894,6 @@ pub(crate) fn assemble_graph_with_resolution(
         keys.push(k);
         raw_nodes.push(v);
     }
-    let id_of: HashMap<NodeKey, u32> = keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (k.clone(), i as u32))
-        .collect();
-    // Shared dictionary type (#108 P2): interning in key order
-    // reproduces the exact code assignment the private tables had.
-    let mut name_dict = Dictionary::with_capacity(keys.len());
-    let mut path_dict = Dictionary::with_capacity(keys.len() / 4 + 16);
-    let mut scope_dict = Dictionary::with_capacity(keys.len() / 4 + 16);
-    scope_dict.intern("");
-    let mut kind_dict = Dictionary::with_capacity(5);
-    for k in ["file", "module", "function", "type", "trait"] {
-        kind_dict.intern(k);
-    }
-    let mut edge_kind_dict = Dictionary::with_capacity(4);
-    for k in ["calls", "imports", "uses", "inherits"] {
-        edge_kind_dict.intern(k);
-    }
-    let kind_id = |k: NodeKind| k as u32;
-    let edge_kind_id = |k: EdgeKind| k as u32;
-
-    let mut nodes: Vec<Node> = Vec::with_capacity(keys.len());
-    for (key, raw_node) in keys.iter().zip(raw_nodes.iter()) {
-        let name = name_dict.intern(&key.2);
-        let path = path_dict.intern(&key.0);
-        let scope = scope_dict.intern(&key.3);
-        let c = if key.1 == NodeKind::Function {
-            raw_node.complexity
-        } else {
-            FnComplexity::default()
-        };
-        nodes.push(Node {
-            kind: kind_id(key.1),
-            name,
-            path,
-            scope,
-            line: raw_node.line,
-            cyclomatic: c.cyclomatic,
-            cognitive: c.cognitive,
-            max_loop_depth: c.max_loop_depth,
-            loc: c.loc,
-        });
-    }
 
     // Compute L2-normalised hashing embeddings directly into one flat buffer
     // (zero per-node Vec allocations, parallelised across chunks on native).
@@ -971,8 +939,77 @@ pub(crate) fn assemble_graph_with_resolution(
             embed_tokens_into(&rn.tokens, slot);
         }
     }
+    let meta: Vec<(u32, FnComplexity)> = raw_nodes
+        .into_iter()
+        .map(|rn| (rn.line, rn.complexity))
+        .collect();
     let embeddings = VectorColumn::from_flat(EMBED_DIM, flat_emb)
         .expect("embedding rows are finite and dim-aligned");
+
+    assemble_graph_from_parts(
+        keys,
+        meta,
+        embeddings,
+        pending_calls,
+        pending_imports,
+        extra_edges,
+        ctx,
+    )
+}
+
+pub(crate) fn assemble_graph_from_parts(
+    keys: Vec<NodeKey>,
+    meta: Vec<(u32, FnComplexity)>,
+    embeddings: VectorColumn,
+    pending_calls: Vec<(NodeKey, ResolvedCall)>,
+    pending_imports: Vec<(NodeKey, String)>,
+    extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)>,
+    ctx: Option<&ResolutionContext<'_>>,
+) -> CodeGraph {
+    let id_of: HashMap<NodeKey, u32> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.clone(), i as u32))
+        .collect();
+    // Shared dictionary type (#108 P2): interning in key order
+    // reproduces the exact code assignment the private tables had.
+    let mut name_dict = Dictionary::with_capacity(keys.len());
+    let mut path_dict = Dictionary::with_capacity(keys.len() / 4 + 16);
+    let mut scope_dict = Dictionary::with_capacity(keys.len() / 4 + 16);
+    scope_dict.intern("");
+    let mut kind_dict = Dictionary::with_capacity(5);
+    for k in ["file", "module", "function", "type", "trait"] {
+        kind_dict.intern(k);
+    }
+    let mut edge_kind_dict = Dictionary::with_capacity(4);
+    for k in ["calls", "imports", "uses", "inherits"] {
+        edge_kind_dict.intern(k);
+    }
+    let kind_id = |k: NodeKind| k as u32;
+    let edge_kind_id = |k: EdgeKind| k as u32;
+
+    let mut nodes: Vec<Node> = Vec::with_capacity(keys.len());
+    for (key, (line, complexity)) in keys.iter().zip(meta) {
+        let name = name_dict.intern(&key.2);
+        let path = path_dict.intern(&key.0);
+        let scope = scope_dict.intern(&key.3);
+        let c = if key.1 == NodeKind::Function {
+            complexity
+        } else {
+            FnComplexity::default()
+        };
+        nodes.push(Node {
+            kind: kind_id(key.1),
+            name,
+            path,
+            scope,
+            line,
+            cyclomatic: c.cyclomatic,
+            cognitive: c.cognitive,
+            max_loop_depth: c.max_loop_depth,
+            loc: c.loc,
+        });
+    }
 
     // Pre-index candidates ONCE (zero per-call heap allocations):
     // - `by_name`: all node ids with that symbol name
