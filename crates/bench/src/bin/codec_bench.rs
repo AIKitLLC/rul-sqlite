@@ -13,8 +13,10 @@
 
 use std::time::Instant;
 
-use rulite_columns::codec::{filter_count_sum, CompressedColumn};
-use rulite_columns::gen_dataset;
+use rulite_columns::codec::{
+    decode_tile, encode_with, filter_count_sum, CodecId, CompressedColumn, TILE,
+};
+use rulite_columns::{gen_dataset, SplitMix64};
 use rulite_store::{ColKind, ColumnBatch, ColumnDef, Store};
 
 fn median_ms(mut f: impl FnMut() -> (i64, f64), iters: usize) -> (f64, (i64, f64)) {
@@ -46,10 +48,60 @@ fn col_report(name: &str, col: &[f64]) -> (usize, usize, String) {
     (cc.framed_bytes(), col.len() * 8, hist.join(", "))
 }
 
+fn codec_breakdown(name: &str, col: &[f64]) {
+    let raw_bytes = col.len() * 8;
+    let codecs = [
+        CodecId::Raw,
+        CodecId::Delta,
+        CodecId::DoubleDelta,
+        CodecId::Gorilla,
+        CodecId::Lz4,
+        CodecId::Zstd,
+    ];
+    for codec in codecs {
+        let mut tiles: Vec<(Vec<u8>, usize)> = Vec::new();
+        let mut eligible = true;
+        for chunk in col.chunks(TILE) {
+            match encode_with(codec, chunk) {
+                Some(data) => tiles.push((data, chunk.len())),
+                None => {
+                    eligible = false;
+                    break;
+                }
+            }
+        }
+        if !eligible {
+            println!("| {name} | {} | n/a | n/a | n/a |", codec.name());
+            continue;
+        }
+        let framed: usize = 21 + tiles.iter().map(|(d, _)| 5 + d.len()).sum::<usize>();
+        let mut buf = Vec::with_capacity(TILE);
+        let mut times = Vec::with_capacity(11);
+        for _ in 0..11 {
+            let t = Instant::now();
+            for (data, len) in &tiles {
+                decode_tile(codec, data, *len, &mut buf);
+                std::hint::black_box(&buf);
+            }
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med_ms = times[times.len() / 2];
+        println!(
+            "| {name} | {} | {} | {:.2}% | {med_ms:.3} |",
+            codec.name(),
+            framed,
+            framed as f64 / raw_bytes as f64 * 100.0
+        );
+    }
+}
+
 fn main() {
     let n = 1_000_000;
     let ds = gen_dataset(n);
-    println!("## Storage (1M-row events, framed bytes incl. 21 B header + 5 B/tile)");
+    let mut rng = SplitMix64(0xC0DE_0037);
+    let random_col: Vec<f64> = (0..n).map(|_| f64::from_bits(rng.next_u64())).collect();
+    println!("## Storage (1M-row events + random, framed bytes incl. 21 B header + 5 B/tile)");
     println!("| column | compressed | raw | % of raw | codecs (tiles) |");
     println!("|---|---|---|---|---|");
     let (id_c, id_r, _) = col_report("id", &ds.id);
@@ -58,7 +110,18 @@ fn main() {
     let cl = ds.clustered();
     let (cid_c, _, _) = col_report("id (clustered by amount)", &cl.id);
     let (camt_c, _, _) = col_report("amount (clustered)", &cl.amount);
+    let _ = col_report("random (u64 bits)", &random_col);
     let _ = (cat_c, cat_r, cid_c);
+
+    println!("\n## Per-codec encoded size & full-scan decode cost (median of 11, 1M rows)");
+    println!("| column | codec | framed bytes | % of raw | decode (ms) |");
+    println!("|---|---|---|---|---|");
+    codec_breakdown("id", &ds.id);
+    codec_breakdown("category", &ds.category);
+    codec_breakdown("amount", &ds.amount);
+    codec_breakdown("id (clustered)", &cl.id);
+    codec_breakdown("amount (clustered)", &cl.amount);
+    codec_breakdown("random (u64 bits)", &random_col);
     assert!(
         amt_c * 2 <= amt_r,
         "ACCEPTANCE FAIL: amount {} > 50% of raw {}",

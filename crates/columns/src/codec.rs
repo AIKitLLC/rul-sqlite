@@ -34,6 +34,14 @@
 //!   purely on bits.
 //! - `Lz4` (4): `lz4_flex` block compression of the tile's raw LE
 //!   bytes. General fallback; bit-exact (it compresses bytes).
+//! - `Zstd` (5): `zstd` frame compression of the tile's raw LE bytes,
+//!   dictionary-free at fixed level [`ZSTD_LEVEL`] (non-`wasm32`
+//!   targets only; `wasm32` keeps the append-only id but omits the C
+//!   dependency). Offered only when the current best candidate is not
+//!   `Delta`/`DoubleDelta` so fused integer scan paths stay intact
+//!   (on `category`, pure size-based selection traded a 2.7% size win
+//!   for a ~6.8× Q2 ratio; see issue #37). General fallback; bit-exact
+//!   (it compresses bytes).
 //!
 //! Canonicalisation rule: there is none. Every codec that can be
 //! selected for a tile reproduces the tile's f64 bit patterns exactly;
@@ -47,6 +55,8 @@
 //! ([`CompressedColumn::count_sum`], [`filter_count_sum`]).
 
 pub const TILE: usize = 1024;
+/// Fixed dictionary-free ZSTD compression level (issue #37).
+pub const ZSTD_LEVEL: i32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -56,6 +66,7 @@ pub enum CodecId {
     DoubleDelta = 2,
     Gorilla = 3,
     Lz4 = 4,
+    Zstd = 5,
 }
 
 impl CodecId {
@@ -66,6 +77,7 @@ impl CodecId {
             2 => CodecId::DoubleDelta,
             3 => CodecId::Gorilla,
             4 => CodecId::Lz4,
+            5 => CodecId::Zstd,
             _ => return None,
         })
     }
@@ -76,6 +88,7 @@ impl CodecId {
             CodecId::DoubleDelta => "double-delta",
             CodecId::Gorilla => "gorilla",
             CodecId::Lz4 => "lz4",
+            CodecId::Zstd => "zstd",
         }
     }
 }
@@ -449,6 +462,9 @@ pub fn filter_count_sum(
 // ---------------------------------------------------------------------------
 
 /// Compress a single tile of up to [`TILE`] values, picking the smallest codec.
+///
+/// `Zstd` is only evaluated when the best candidate so far is not `Delta` or
+/// `DoubleDelta`, keeping fused integer scan paths intact (issue #37).
 pub fn compress_tile(chunk: &[f64]) -> Tile {
     let mut best = Tile {
         codec: CodecId::Raw,
@@ -472,6 +488,17 @@ pub fn compress_tile(chunk: &[f64]) -> Tile {
     }
     consider(CodecId::Gorilla, encode_gorilla(chunk));
     consider(CodecId::Lz4, encode_lz4(chunk));
+    #[cfg(not(target_arch = "wasm32"))]
+    if !matches!(best.codec, CodecId::Delta | CodecId::DoubleDelta) {
+        let data = encode_zstd(chunk);
+        if data.len() < best.data.len() {
+            best = Tile {
+                codec: CodecId::Zstd,
+                data,
+                len: chunk.len(),
+            };
+        }
+    }
     best
 }
 
@@ -483,6 +510,10 @@ pub fn encode_with(codec: CodecId, chunk: &[f64]) -> Option<Vec<u8>> {
         CodecId::DoubleDelta => encode_double_delta(chunk),
         CodecId::Gorilla => Some(encode_gorilla(chunk)),
         CodecId::Lz4 => Some(encode_lz4(chunk)),
+        #[cfg(not(target_arch = "wasm32"))]
+        CodecId::Zstd => Some(encode_zstd(chunk)),
+        #[cfg(target_arch = "wasm32")]
+        CodecId::Zstd => None,
     }
 }
 
@@ -683,6 +714,10 @@ pub fn try_decode_tile(codec: CodecId, data: &[u8], len: usize, out: &mut Vec<f6
             let raw = lz4_flex::block::decompress(data, len.checked_mul(8)?).ok()?;
             try_decode_tile(CodecId::Raw, &raw, len, out)?;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        CodecId::Zstd => decode_zstd(data, len, out)?,
+        #[cfg(target_arch = "wasm32")]
+        CodecId::Zstd => return None,
     }
     (out.len() == len).then_some(())
 }
@@ -697,6 +732,8 @@ fn quality_checked_tiles() {
         CodecId::DoubleDelta,
         CodecId::Gorilla,
         CodecId::Lz4,
+        #[cfg(not(target_arch = "wasm32"))]
+        CodecId::Zstd,
     ] {
         let data = encode_with(codec, &values).unwrap();
         try_decode_tile(codec, &data, values.len(), &mut out).unwrap();
@@ -728,6 +765,72 @@ fn encode_raw(chunk: &[f64]) -> Vec<u8> {
 
 fn encode_lz4(chunk: &[f64]) -> Vec<u8> {
     lz4_flex::block::compress(&raw_bytes(chunk))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod zstd_codec {
+    use super::ZSTD_LEVEL;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static COMP: RefCell<zstd::bulk::Compressor<'static>> = RefCell::new(
+            zstd::bulk::Compressor::new(ZSTD_LEVEL).expect("init zstd compressor"),
+        );
+        static DECOMP: RefCell<zstd::bulk::Decompressor<'static>> = RefCell::new(
+            zstd::bulk::Decompressor::new().expect("init zstd decompressor"),
+        );
+    }
+
+    pub(super) fn encode(src: &[u8]) -> Vec<u8> {
+        COMP.with(|c| {
+            c.borrow_mut()
+                .compress(src)
+                .expect("zstd tile compression failed")
+        })
+    }
+
+    pub(super) fn decode_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+        DECOMP.with(|d| d.borrow_mut().decompress_to_buffer(src, dst).ok())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_zstd(chunk: &[f64]) -> Vec<u8> {
+    #[cfg(target_endian = "little")]
+    {
+        use zerocopy::IntoBytes;
+        zstd_codec::encode(chunk.as_bytes())
+    }
+    #[cfg(target_endian = "big")]
+    {
+        zstd_codec::encode(&raw_bytes(chunk))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_zstd(data: &[u8], len: usize, out: &mut Vec<f64>) -> Option<()> {
+    let expected = len.checked_mul(8)?;
+    #[cfg(target_endian = "little")]
+    {
+        use zerocopy::IntoBytes;
+        out.resize(len, 0.0);
+        match zstd_codec::decode_into(data, out.as_mut_bytes()) {
+            Some(n) if n == expected => Some(()),
+            _ => {
+                out.clear();
+                None
+            }
+        }
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let mut raw = vec![0u8; expected];
+        let n = zstd_codec::decode_into(data, &mut raw)?;
+        if n != expected {
+            return None;
+        }
+        try_decode_tile(CodecId::Raw, &raw, len, out)
+    }
 }
 
 /// Compress arbitrary bytes with an LZ4 block (used by `rulite-store` `.cvec`
@@ -1326,7 +1429,13 @@ mod tests {
         let col: Vec<f64> = (0..3000)
             .map(|i| (i as f64) * 1.5 + ((i % 7) as f64))
             .collect();
-        for codec in [CodecId::Raw, CodecId::Gorilla, CodecId::Lz4] {
+        for codec in [
+            CodecId::Raw,
+            CodecId::Gorilla,
+            CodecId::Lz4,
+            #[cfg(not(target_arch = "wasm32"))]
+            CodecId::Zstd,
+        ] {
             let data = encode_with(codec, &col).unwrap();
             let mut out = Vec::new();
             decode_tile(codec, &data, col.len(), &mut out);
@@ -1344,6 +1453,133 @@ mod tests {
             decode_tile(codec, &data, ints.len(), &mut out);
             assert_eq!(ints, out, "{codec:?}");
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn zstd_forced_nan_signed_zero_and_edge_cases() {
+        let specials = vec![
+            f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_0001),
+            f64::from_bits(0x7ff0_0000_0000_0001), // signaling NaN payload
+            f64::from_bits(0xfff8_0000_0000_0042), // negative quiet NaN payload
+            -0.0,
+            0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+        ];
+        let mut rng = SplitMix64(0x57D0_3700);
+        let random: Vec<f64> = (0..TILE).map(|_| f64::from_bits(rng.next_u64())).collect();
+        let mut out = Vec::new();
+        for case in [&[][..], &[42.0][..], &specials[..], &random[..]] {
+            let data = encode_with(CodecId::Zstd, case).unwrap();
+            try_decode_tile(CodecId::Zstd, &data, case.len(), &mut out).unwrap();
+            assert_eq!(out.len(), case.len());
+            for (a, b) in case.iter().zip(&out) {
+                assert_eq!(a.to_bits(), b.to_bits(), "zstd bit mismatch {a} vs {b}");
+            }
+            // Wrong expected length must fail cleanly and leave `out` empty.
+            if !case.is_empty() {
+                assert!(try_decode_tile(CodecId::Zstd, &data, case.len() - 1, &mut out).is_none());
+                assert!(out.is_empty());
+                assert!(try_decode_tile(CodecId::Zstd, &data, case.len() + 1, &mut out).is_none());
+                assert!(out.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_codec_ids_are_append_only_and_decode_identically() {
+        assert_eq!(CodecId::from_u8(0), Some(CodecId::Raw));
+        assert_eq!(CodecId::from_u8(1), Some(CodecId::Delta));
+        assert_eq!(CodecId::from_u8(2), Some(CodecId::DoubleDelta));
+        assert_eq!(CodecId::from_u8(3), Some(CodecId::Gorilla));
+        assert_eq!(CodecId::from_u8(4), Some(CodecId::Lz4));
+        assert_eq!(CodecId::from_u8(5), Some(CodecId::Zstd));
+        assert_eq!(CodecId::from_u8(6), None);
+        assert_eq!(CodecId::Raw as u8, 0);
+        assert_eq!(CodecId::Delta as u8, 1);
+        assert_eq!(CodecId::DoubleDelta as u8, 2);
+        assert_eq!(CodecId::Gorilla as u8, 3);
+        assert_eq!(CodecId::Lz4 as u8, 4);
+        assert_eq!(CodecId::Zstd as u8, 5);
+
+        let vals: [f64; 4] = [10.0, 11.0, 12.0, 13.0];
+        let mut out = Vec::new();
+        // Raw (id 0)
+        let raw_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        try_decode_tile(
+            CodecId::from_u8(0).unwrap(),
+            &raw_bytes,
+            vals.len(),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, vals);
+        // Delta (id 1): first=10i64, min=1i64, lane=0 (constant step)
+        let mut delta_bytes = Vec::new();
+        delta_bytes.extend_from_slice(&10i64.to_le_bytes());
+        delta_bytes.extend_from_slice(&1i64.to_le_bytes());
+        delta_bytes.push(0);
+        try_decode_tile(
+            CodecId::from_u8(1).unwrap(),
+            &delta_bytes,
+            vals.len(),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, vals);
+        // DoubleDelta (id 2): first=10i64, d0=1i64, min=0i64, lane=0
+        let mut dd_bytes = Vec::new();
+        dd_bytes.extend_from_slice(&10i64.to_le_bytes());
+        dd_bytes.extend_from_slice(&1i64.to_le_bytes());
+        dd_bytes.extend_from_slice(&0i64.to_le_bytes());
+        dd_bytes.push(0);
+        try_decode_tile(
+            CodecId::from_u8(2).unwrap(),
+            &dd_bytes,
+            vals.len(),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, vals);
+        // Gorilla (id 3) and Lz4 (id 4)
+        for id in [3u8, 4u8] {
+            let codec = CodecId::from_u8(id).unwrap();
+            let data = encode_with(codec, &vals).unwrap();
+            try_decode_tile(codec, &data, vals.len(), &mut out).unwrap();
+            assert_eq!(out, vals);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn zstd_preserves_delta_and_competes_on_non_delta_fallback() {
+        // Uniform 0..16 category-shaped tile: Zstd is slightly smaller than
+        // Delta on raw bytes, yet Delta must stay selected to preserve fused
+        // (Delta, Delta) scan paths (issue #37).
+        let mut rng = SplitMix64(crate::SEED);
+        let cat: Vec<f64> = (0..TILE).map(|_| (rng.next_u64() % 16) as f64).collect();
+        let delta_len = encode_with(CodecId::Delta, &cat).unwrap().len();
+        let zstd_len = encode_with(CodecId::Zstd, &cat).unwrap().len();
+        assert!(
+            zstd_len < delta_len,
+            "expected category fixture where zstd ({zstd_len}) < delta ({delta_len})"
+        );
+        assert_eq!(compress_tile(&cat).codec, CodecId::Delta);
+
+        // Clustered integer tile where non-Delta fallback already beats Delta:
+        // Zstd should compete strictly by size and win cleanly.
+        let clustered: Vec<f64> = (0..TILE).map(|i| (1 + i / 128) as f64).collect();
+        let delta_c = encode_with(CodecId::Delta, &clustered).unwrap().len();
+        let lz4_c = encode_with(CodecId::Lz4, &clustered).unwrap().len();
+        let zstd_c = encode_with(CodecId::Zstd, &clustered).unwrap().len();
+        assert!(lz4_c < delta_c && zstd_c < lz4_c);
+        let chosen = compress_tile(&clustered);
+        assert_eq!(chosen.codec, CodecId::Zstd);
+        assert_eq!(chosen.data.len(), zstd_c);
     }
 
     #[test]
