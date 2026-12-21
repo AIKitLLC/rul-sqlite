@@ -8,6 +8,10 @@ repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+import-sqlite = ["dep:rusqlite"]
+
 [dependencies]
 rulite-columns = { path = "../columns" }
 rulite-kernels = { path = "../kernels" }
@@ -17,6 +21,9 @@ arrow-schema = "57"
 arrow-ipc = "57"
 parquet = { version = "57", features = ["arrow"] }
 bytes = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rusqlite = { workspace = true, optional = true }
 
 [dev-dependencies]
 rusqlite = { workspace = true }

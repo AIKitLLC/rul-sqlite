@@ -33,10 +33,48 @@ def git_tracked_files(root: Path = ROOT) -> list[str]:
     return [p for p in out.decode("utf-8", errors="replace").split("\0") if p]
 
 
+def _is_optional_inline_dep(line: str) -> bool:
+    code = line.split("#", 1)[0]
+    return bool(re.search(r"\{[^}]*\boptional\s*=\s*true\b[^}]*\}", code))
+
+
+def _default_enables_sqlite(text: str) -> bool:
+    section = ""
+    in_default = False
+    buf = ""
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            section = line.strip("[]").strip()
+            in_default = False
+            continue
+        if section != "features":
+            continue
+        if not in_default:
+            m = re.match(r"^default\s*=\s*\[(.*)", line)
+            if not m:
+                continue
+            buf = m.group(1)
+            in_default = True
+        else:
+            buf += " " + line
+        if "]" in buf:
+            items = buf.split("]", 1)[0]
+            if re.search(r'"(import-sqlite|rusqlite|dep:rusqlite)"', items):
+                return True
+            in_default = False
+            buf = ""
+    return False
+
+
 def check_crate_boundaries(root: Path = ROOT) -> list[str]:
     """Enforce sacred workspace boundaries:
     - only crates/rul-adapter may depend on `rul` (any section)
-    - only crates/bench may have a runtime `[dependencies]` on `rusqlite` (`[dev-dependencies]` allowed for parity oracles)
+    - only crates/bench may have a non-optional runtime dep on `rusqlite`
+      (`crates/interchange` may declare `rusqlite` as `optional = true` behind
+      the non-default `import-sqlite` feature; `[dev-dependencies]` allowed for parity oracles)
     """
     errors: list[str] = []
     crates_dir = root / "crates"
@@ -46,11 +84,21 @@ def check_crate_boundaries(root: Path = ROOT) -> list[str]:
     for cargo_toml in sorted(crates_dir.glob("*/Cargo.toml")):
         crate_dir = cargo_toml.parent.name
         text = cargo_toml.read_text(encoding="utf-8", errors="replace")
+        default_enables_sqlite = _default_enables_sqlite(text)
         section = ""
         for lineno, raw in enumerate(text.splitlines(), 1):
             line = raw.strip()
             if line.startswith("["):
                 section = line.strip("[]").strip()
+                if (
+                    "dev-dependencies" not in section
+                    and section.endswith(".rusqlite")
+                    and crate_dir != "bench"
+                ):
+                    errors.append(
+                        f"boundary: {cargo_toml.relative_to(root)}:{lineno} uses table-form runtime dep on `rusqlite` "
+                        f"(only `crates/bench` may have a non-optional runtime dep; `crates/interchange` must use inline `optional = true`)"
+                    )
                 continue
             if "dependencies" not in section or line.startswith("#") or not line:
                 continue
@@ -65,9 +113,18 @@ def check_crate_boundaries(root: Path = ROOT) -> list[str]:
                     f"(only `crates/rul-adapter` may depend on `rul`)"
                 )
             if dep == "rusqlite" and not is_dev and crate_dir != "bench":
+                if crate_dir == "interchange" and _is_optional_inline_dep(line):
+                    if default_enables_sqlite:
+                        errors.append(
+                            f"boundary: {cargo_toml.relative_to(root)}:{lineno} enables optional `rusqlite` "
+                            f"via `default` features (`import-sqlite` must remain opt-in)"
+                        )
+                    continue
                 errors.append(
                     f"boundary: {cargo_toml.relative_to(root)}:{lineno} has runtime dep on `rusqlite` "
-                    f"(only `crates/bench` may have a runtime dep; `[dev-dependencies]` is fine for parity tests)"
+                    f"(only `crates/bench` may have a non-optional runtime dep; "
+                    f"`crates/interchange` may use `optional = true` non-default; "
+                    f"`[dev-dependencies]` is fine for parity tests)"
                 )
     return errors
 
@@ -137,11 +194,68 @@ def check_pr_body(body_text: str) -> list[str]:
 
 
 def run_self_test() -> int:
+    import tempfile
+
     # Boundary + PR body parser checks
     assert check_pr_body("## BEFORE/AFTER\nDocs only") == []
     assert len(check_pr_body("Fixed a typo")) == 1
     assert check_repo_hygiene(ROOT, ["README.md", "readme.md"]) != []
     assert check_repo_hygiene(ROOT, ["data/events.f64"]) != []
+
+    def check_fake_crate(name: str, toml: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "crates" / name
+            d.mkdir(parents=True)
+            (d / "Cargo.toml").write_text(toml, encoding="utf-8")
+            return check_crate_boundaries(Path(td))
+
+    # Optional non-default rusqlite in crates/interchange is allowed.
+    assert check_fake_crate(
+        "interchange",
+        '[features]\ndefault = []\nimport-sqlite = ["dep:rusqlite"]\n'
+        '[target.\'cfg(not(target_arch = "wasm32"))\'.dependencies]\n'
+        'rusqlite = { workspace = true, optional = true }\n',
+    ) == []
+    # Non-optional, commented-out optional, optional=false, or default-enabled fail.
+    assert check_fake_crate(
+        "interchange",
+        '[dependencies]\nrusqlite = { workspace = true }\n',
+    ) != []
+    assert check_fake_crate(
+        "interchange",
+        '[dependencies]\nrusqlite = { workspace = true } # optional = true\n',
+    ) != []
+    assert check_fake_crate(
+        "interchange",
+        '[dependencies]\nrusqlite = { workspace = true, optional = false }\n',
+    ) != []
+    assert check_fake_crate(
+        "interchange",
+        '[features]\ndefault = [\n  "import-sqlite",\n]\n'
+        '[dependencies]\nrusqlite = { workspace = true, optional = true }\n',
+    ) != []
+    assert check_fake_crate(
+        "interchange",
+        '[dependencies.rusqlite]\nworkspace = true\noptional = true\n',
+    ) != []
+    # Other crates fail even with optional = true.
+    assert check_fake_crate(
+        "store",
+        '[dependencies]\nrusqlite = { workspace = true, optional = true }\n',
+    ) != []
+    assert check_fake_crate(
+        "store",
+        '[dependencies]\nrusqlite = { workspace = true }\n',
+    ) != []
+    # bench runtime dep and dev-dependencies remain allowed.
+    assert check_fake_crate(
+        "bench",
+        '[dependencies]\nrusqlite = { workspace = true }\n',
+    ) == []
+    assert check_fake_crate(
+        "sql",
+        '[dev-dependencies]\nrusqlite = { workspace = true }\n',
+    ) == []
     print("scripts/check --self-test: PASS")
     return 0
 

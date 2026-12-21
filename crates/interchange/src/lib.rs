@@ -33,6 +33,10 @@
 //!   Arrow IPC export (TEXT as plain Utf8 in Parquet — Parquet has
 //!   no dictionary column type; dictionary encoding is a Parquet
 //!   page-level encoding the writer applies itself).
+//! - **SQLite `.db` bulk import** (opt-in feature `import-sqlite`,
+//!   non-`wasm32` targets only) — read-only importer via bundled
+//!   `rusqlite`, strictly excluded from default and WASM builds.
+//!   Rejects `NULL` and `BLOB` explicitly with `IxError::Format`.
 //!
 //! All imports use the durable store writer. File-backed Parquet
 //! publishes the initial rows with the schema in one epoch. Stream
@@ -51,6 +55,8 @@ use rulite_store::{ColKind, Column, ColumnBatch, ColumnDef, Store, TableData};
 
 pub mod ask;
 pub mod range_reader;
+#[cfg(all(feature = "import-sqlite", not(target_arch = "wasm32")))]
+pub mod sqlite_import;
 pub mod tsv;
 pub use range_reader::{
     import_parquet_range, import_parquet_range_async, read_parquet_metadata_async,
@@ -58,6 +64,10 @@ pub use range_reader::{
     CountingRangeReader, FileRangeReader, ParquetRangeOptions, ParquetRangeResult, RangeColumn,
     RangePred, RangeReadStats, RangeReader, RowGroupFilter, SyncRangeAdapter,
 };
+#[cfg(all(feature = "import-sqlite", not(target_arch = "wasm32")))]
+pub use sqlite_import::{import_sqlite_table, list_sqlite_tables};
+#[cfg(all(feature = "import-sqlite", target_arch = "wasm32"))]
+compile_error!("feature `import-sqlite` requires a non-wasm32 target");
 pub use tsv::{ingest_tsv_file, ingest_tsv_str};
 
 // ---------------------------------------------------------------------------
