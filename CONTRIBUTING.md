@@ -79,6 +79,31 @@ Labels to know: `good first issue`, `help wanted`, `llm-friendly`
 | Competitor benchmarks | `scripts/bench_compare/` | `run_bench_compare.py` (rulite vs SQLite vs DuckDB vs Polars) |
 | Community ops & CI parity | `scripts/check`, `scripts/community_ops.py` | Local+CI guards, status/triage, deduped batch generator |
 
+## Fast contributor path (package-scoped)
+
+A full-workspace release build also builds the heavy `arrow`/`parquet`
+crates in `crates/interchange/` — measured at 723 s on the reference VM
+(see `docs/onboarding.md`, issue #76). For a first run, scope every
+command to the package you actually need:
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"          # if cargo is not on PATH
+export RUSTFLAGS="-C target-cpu=native"       # REQUIRED — without it the
+                                              # kernels measure ~2× slower
+python3 scripts/check --guards-only           # <1s: boundaries, hygiene, claim links
+cargo test -p rulite-sql                      # L3 SQL parity suite, no interchange build
+cargo build --release -p rulite-bench         # harness binary only
+RULITE_N=10000 ./target/release/rul-sqlite    # fast exact-equality smoke gate
+./target/release/rul-sqlite                   # full run: 1M rows, deterministic
+                                              # splitmix64 (seed 0xA17_5EED_0000_0001,
+                                              # docs/bench_compare_2026-12-09.md)
+```
+
+Reach for the full workspace build (`cargo build --release` /
+`python3 scripts/check`) only when the change actually touches it —
+e.g. `crates/interchange/` (Parquet/Arrow) work, or a final pre-PR
+full-workspace check.
+
 ## Build & local CI parity
 
 ```bash
