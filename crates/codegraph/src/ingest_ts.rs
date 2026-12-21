@@ -35,7 +35,8 @@ use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::operator::LogicalOperator;
 
 use crate::{
-    assemble_graph, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode,
+    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
+    RawNode, ResolvedCall,
 };
 
 const MAX_NODE_SLICE_BYTES: usize = 8 * 1024;
@@ -138,6 +139,65 @@ fn callee_name(expr: &Expression<'_>) -> Option<String> {
                 Some(m.property.name.to_string())
             }
             oxc_ast::ast::ChainElement::PrivateFieldExpression(m) => Some(m.field.name.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn resolved_call_from_object(obj: &Expression<'_>, method: String) -> ResolvedCall {
+    match unwrap_expr(obj) {
+        Expression::ThisExpression(_) | Expression::Super(_) => ResolvedCall {
+            name: method,
+            qualifier: None,
+            same_file_only: false,
+            same_scope_only: true,
+            is_other_receiver: false,
+        },
+        Expression::Identifier(id) if id.name.chars().next().is_some_and(char::is_uppercase) => {
+            ResolvedCall {
+                name: method,
+                qualifier: Some(id.name.to_string()),
+                same_file_only: false,
+                same_scope_only: false,
+                is_other_receiver: true,
+            }
+        }
+        _ => ResolvedCall {
+            name: method,
+            qualifier: None,
+            same_file_only: false,
+            same_scope_only: false,
+            is_other_receiver: true,
+        },
+    }
+}
+
+fn callee_resolved_call(expr: &Expression<'_>) -> Option<ResolvedCall> {
+    match unwrap_expr(expr) {
+        Expression::Identifier(id) => Some(ResolvedCall {
+            name: id.name.to_string(),
+            qualifier: None,
+            same_file_only: false,
+            same_scope_only: false,
+            is_other_receiver: false,
+        }),
+        Expression::StaticMemberExpression(m) => Some(resolved_call_from_object(
+            &m.object,
+            m.property.name.to_string(),
+        )),
+        Expression::PrivateFieldExpression(m) => Some(resolved_call_from_object(
+            &m.object,
+            m.field.name.to_string(),
+        )),
+        Expression::ChainExpression(c) => match &c.expression {
+            oxc_ast::ast::ChainElement::CallExpression(call) => callee_resolved_call(&call.callee),
+            oxc_ast::ast::ChainElement::StaticMemberExpression(m) => Some(
+                resolved_call_from_object(&m.object, m.property.name.to_string()),
+            ),
+            oxc_ast::ast::ChainElement::PrivateFieldExpression(m) => Some(
+                resolved_call_from_object(&m.object, m.field.name.to_string()),
+            ),
             _ => None,
         },
         _ => None,
@@ -262,7 +322,7 @@ struct TsFileVisitor<'s, 'g> {
     /// Active function complexity stack (innermost last).
     complexity_stack: Vec<TsFnTracker>,
     raw: &'g mut BTreeMap<NodeKey, RawNode>,
-    pending_calls: &'g mut Vec<(NodeKey, String)>,
+    pending_calls: &'g mut Vec<(NodeKey, ResolvedCall)>,
     pending_imports: &'g mut Vec<(NodeKey, String)>,
     pending_export_all: &'g mut Vec<(NodeKey, String)>,
     pending_extends: &'g mut Vec<(NodeKey, String)>,
@@ -957,8 +1017,8 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if let Some(caller) = self.current_caller() {
-            if let Some(callee) = callee_name(&it.callee) {
-                self.pending_calls.push((caller, callee));
+            if let Some(call) = callee_resolved_call(&it.callee) {
+                self.pending_calls.push((caller, call));
             }
         }
         walk::walk_call_expression(self, it);
@@ -977,13 +1037,36 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
         if let Some(caller) = self.current_caller() {
             // Only component references (`<UserCard />`, `<Ui.Modal />`),
             // never intrinsic HTML elements (`<div>`, `<span>`).
-            let comp = match &it.name {
-                JSXElementName::IdentifierReference(id) => Some(id.name.to_string()),
-                JSXElementName::MemberExpression(m) => Some(m.property.name.to_string()),
+            let call = match &it.name {
+                JSXElementName::IdentifierReference(id) => Some(ResolvedCall {
+                    name: id.name.to_string(),
+                    qualifier: None,
+                    same_file_only: false,
+                    same_scope_only: false,
+                    is_other_receiver: false,
+                }),
+                JSXElementName::MemberExpression(m) => {
+                    let obj_name = match &m.object {
+                        oxc_ast::ast::JSXMemberExpressionObject::IdentifierReference(id) => {
+                            Some(id.name.as_str())
+                        }
+                        _ => None,
+                    };
+                    let qualifier = obj_name
+                        .filter(|s| s.chars().next().is_some_and(char::is_uppercase))
+                        .map(str::to_string);
+                    Some(ResolvedCall {
+                        name: m.property.name.to_string(),
+                        qualifier,
+                        same_file_only: false,
+                        same_scope_only: false,
+                        is_other_receiver: true,
+                    })
+                }
                 _ => None,
             };
-            if let Some(name) = comp {
-                self.pending_calls.push((caller, name));
+            if let Some(c) = call {
+                self.pending_calls.push((caller, c));
             }
         }
         walk::walk_jsx_opening_element(self, it);
@@ -1069,7 +1152,7 @@ fn resolve_ts_relative_file(
 /// `(relative_path, source_text)` pairs.
 pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
     let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
-    let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_calls: Vec<(NodeKey, ResolvedCall)> = Vec::new();
     let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
     let mut pending_export_all: Vec<(NodeKey, String)> = Vec::new();
     let mut pending_extends: Vec<(NodeKey, String)> = Vec::new();
@@ -1197,7 +1280,7 @@ pub fn ingest_ts_files(files: &[(String, String)]) -> CodeGraph {
         }
     }
 
-    assemble_graph(raw, pending_calls, pending_imports, extra_edges)
+    assemble_graph_with_resolution(raw, pending_calls, pending_imports, extra_edges, None)
 }
 
 #[cfg(test)]

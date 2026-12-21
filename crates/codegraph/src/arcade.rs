@@ -132,7 +132,16 @@ pub fn canonical_fqn_scoped(
     }
     let base = canonical_fqn(module, path, kind, name);
     if let Some((prefix, leaf)) = base.rsplit_once("::") {
-        format!("{prefix}::{scope}::{leaf}")
+        let base_sc = scope.split("::").next().unwrap_or(scope);
+        let trimmed_leaf = leaf
+            .strip_prefix(scope)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .or_else(|| {
+                leaf.strip_prefix(base_sc)
+                    .and_then(|rest| rest.strip_prefix('.'))
+            })
+            .unwrap_or(leaf);
+        format!("{prefix}::{scope}::{trimmed_leaf}")
     } else {
         format!("{module}::{scope}::{name}")
     }

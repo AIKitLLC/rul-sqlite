@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 
 use crate::complexity::PyFnTracker;
 use crate::{
-    assemble_graph, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode,
+    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
+    RawNode, ResolvedCall,
 };
 
 const SKIP_DIRS: &[&str] = &[
@@ -175,7 +176,7 @@ fn leading_indent(line: &str) -> usize {
     n
 }
 
-fn py_call_names(line: &str) -> Vec<String> {
+fn py_calls(line: &str) -> Vec<ResolvedCall> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -191,7 +192,62 @@ fn py_call_names(line: &str) -> Vec<String> {
                 j += 1;
             }
             if j < bytes.len() && bytes[j] == b'(' && !NOT_CALLS.contains(&word) {
-                out.push(word.to_string());
+                let mut p = start;
+                while p > 0 && bytes[p - 1] == b' ' {
+                    p -= 1;
+                }
+                let call = if p > 0 && bytes[p - 1] == b'.' {
+                    let mut r = p - 1;
+                    while r > 0 && bytes[r - 1] == b' ' {
+                        r -= 1;
+                    }
+                    let r_end = r;
+                    while r > 0 && (bytes[r - 1].is_ascii_alphanumeric() || bytes[r - 1] == b'_') {
+                        r -= 1;
+                    }
+                    let recv = &line[r..r_end];
+                    let mut before_recv = r;
+                    while before_recv > 0 && bytes[before_recv - 1] == b' ' {
+                        before_recv -= 1;
+                    }
+                    let chained = before_recv > 0 && bytes[before_recv - 1] == b'.';
+                    let is_super_call =
+                        recv.is_empty() && line[..r_end].trim_end().ends_with("super()");
+                    if is_super_call || (!chained && matches!(recv, "self" | "cls")) {
+                        ResolvedCall {
+                            name: word.to_string(),
+                            qualifier: None,
+                            same_file_only: false,
+                            same_scope_only: true,
+                            is_other_receiver: false,
+                        }
+                    } else if !chained && recv.chars().next().is_some_and(char::is_uppercase) {
+                        ResolvedCall {
+                            name: word.to_string(),
+                            qualifier: Some(recv.to_string()),
+                            same_file_only: false,
+                            same_scope_only: false,
+                            is_other_receiver: true,
+                        }
+                    } else {
+                        ResolvedCall {
+                            name: word.to_string(),
+                            qualifier: None,
+                            same_file_only: false,
+                            same_scope_only: false,
+                            is_other_receiver: true,
+                        }
+                    }
+                } else {
+                    ResolvedCall {
+                        name: word.to_string(),
+                        qualifier: None,
+                        same_file_only: false,
+                        same_scope_only: false,
+                        is_other_receiver: false,
+                    }
+                };
+                out.push(call);
             }
         } else {
             i += 1;
@@ -345,7 +401,7 @@ pub fn ingest_py_dir(root: &Path) -> std::io::Result<CodeGraph> {
 /// Pure in-memory, WASM-safe Python ingest over `(relative_path, source_text)` pairs.
 pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
     let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
-    let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_calls: Vec<(NodeKey, ResolvedCall)> = Vec::new();
     let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
     let mut pending_inherits: Vec<(NodeKey, String)> = Vec::new();
 
@@ -512,7 +568,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                         }
                         node.tokens.extend(tokenize(body));
                     }
-                    for callee in py_call_names(body) {
+                    for callee in py_calls(body) {
                         pending_calls.push((key.clone(), callee));
                     }
                 } else {
@@ -535,7 +591,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                 .find(|(k, _)| k.1 == NodeKind::Function)
                 .map(|(k, _)| k.clone());
             if let Some(caller) = current_fn {
-                for callee in py_call_names(trimmed) {
+                for callee in py_calls(trimmed) {
                     pending_calls.push((caller.clone(), callee));
                 }
                 if let Some(node) = raw.get_mut(&caller) {
@@ -581,7 +637,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
         }
     }
 
-    assemble_graph(raw, pending_calls, pending_imports, extra_edges)
+    assemble_graph_with_resolution(raw, pending_calls, pending_imports, extra_edges, None)
 }
 
 #[cfg(test)]

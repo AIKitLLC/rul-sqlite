@@ -20,27 +20,67 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::arcade::{esc, CouplingEntry, ModuleStats, NodeFan, Report};
+use crate::arcade::{canonical_fqn, esc, CouplingEntry, ModuleStats, NodeFan, Report};
+use crate::NodeKind;
 
-/// Identity of a node across reports.
+/// Canonical collision-free key across reports: `(module, kind, fqn)`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct DeltaKey<'a> {
+    module: &'a str,
+    kind: &'a str,
+    fqn: &'a str,
+}
+
+fn key_of(f: &NodeFan) -> DeltaKey<'_> {
+    DeltaKey {
+        module: f.module.as_str(),
+        kind: f.kind.as_str(),
+        fqn: f.fqn.as_str(),
+    }
+}
+
+fn node_kind_from_str(kind: &str) -> NodeKind {
+    match kind {
+        "file" => NodeKind::File,
+        "module" => NodeKind::Module,
+        "function" => NodeKind::Function,
+        "type" => NodeKind::Type,
+        _ => NodeKind::Trait,
+    }
+}
+
+/// Legacy display identity of a node across reports.
+/// Unscoped nodes keep `path::name` for backwards compatibility; scoped methods
+/// use canonical `fqn` so distinct types in the same file never collide (#314 Phase 4).
 fn ident(f: &NodeFan) -> String {
-    format!("{}::{}", f.path, f.name)
+    let kind = node_kind_from_str(&f.kind);
+    if f.fqn != canonical_fqn(&f.module, &f.path, kind, &f.name) {
+        f.fqn.clone()
+    } else {
+        format!("{}::{}", f.path, f.name)
+    }
 }
 
-fn fan_map(r: &Report) -> HashMap<String, &NodeFan> {
-    r.node_fans.iter().map(|f| (ident(f), f)).collect()
+fn fan_map(r: &Report) -> BTreeMap<DeltaKey<'_>, &NodeFan> {
+    r.node_fans.iter().map(|f| (key_of(f), f)).collect()
 }
 
-/// Resolve an SCC's member ids to sorted identity strings via
-/// the report's own fan table.
-fn scc_names(r: &Report, nodes: &[u32]) -> Vec<String> {
+/// Resolve an SCC's member ids to sorted canonical `(key, ident, module, fqn)` entries
+/// via the report's own fan table.
+type SccMemberSet<'a> = Vec<(DeltaKey<'a>, String, &'a str, &'a str)>;
+
+fn scc_members<'a>(r: &'a Report, nodes: &[u32]) -> SccMemberSet<'a> {
     let by_id: HashMap<u32, &NodeFan> = r.node_fans.iter().map(|f| (f.node, f)).collect();
-    let mut names: Vec<String> = nodes
+    let mut members: SccMemberSet<'a> = nodes
         .iter()
-        .filter_map(|id| by_id.get(id).map(|f| ident(f)))
+        .filter_map(|id| {
+            by_id
+                .get(id)
+                .map(|f| (key_of(f), ident(f), f.module.as_str(), f.fqn.as_str()))
+        })
         .collect();
-    names.sort();
-    names
+    members.sort_by(|a, b| a.0.cmp(&b.0));
+    members
 }
 
 fn push_str_field(out: &mut String, key: &str, val: &str) {
@@ -105,35 +145,40 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
     );
     out.push('}');
 
-    // --- nodes added / removed
+    // --- nodes added / removed (keyed by canonical (module, kind, fqn))
     let bf = fan_map(base);
     let hf = fan_map(head);
-    let added: Vec<&String> = hf.keys().filter(|k| !bf.contains_key(*k)).collect();
-    let removed: Vec<&String> = bf.keys().filter(|k| !hf.contains_key(*k)).collect();
-    let mut added: Vec<&String> = added;
-    let mut removed: Vec<&String> = removed;
-    added.sort();
-    removed.sort();
+    let mut added: Vec<(&DeltaKey<'_>, &NodeFan)> = hf
+        .iter()
+        .filter(|(k, _)| !bf.contains_key(*k))
+        .map(|(k, f)| (k, *f))
+        .collect();
+    let mut removed: Vec<(&DeltaKey<'_>, &NodeFan)> = bf
+        .iter()
+        .filter(|(k, _)| !hf.contains_key(*k))
+        .map(|(k, f)| (k, *f))
+        .collect();
+    added.sort_by(|a, b| a.0.cmp(b.0));
+    removed.sort_by(|a, b| a.0.cmp(b.0));
     out.push_str(",\n\"nodes\":{\"added\":[");
-    for (i, n) in added.iter().enumerate() {
+    for (i, (_, f)) in added.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        esc(n, &mut out);
+        esc(&ident(f), &mut out);
     }
     out.push_str("],\"removed\":[");
-    for (i, n) in removed.iter().enumerate() {
+    for (i, (_, f)) in removed.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        esc(n, &mut out);
+        esc(&ident(f), &mut out);
     }
     out.push_str("],\"added_symbols\":[");
-    for (i, n) in added.iter().enumerate() {
+    for (i, (_, f)) in added.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        let f = hf[n.as_str()];
         out.push('{');
         push_str_field(&mut out, "module", &f.module);
         out.push(',');
@@ -141,11 +186,10 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
         out.push('}');
     }
     out.push_str("],\"removed_symbols\":[");
-    for (i, n) in removed.iter().enumerate() {
+    for (i, (_, f)) in removed.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        let f = bf[n.as_str()];
         out.push('{');
         push_str_field(&mut out, "module", &f.module);
         out.push(',');
@@ -155,9 +199,9 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
     out.push_str("]}");
 
     // --- fan movers (present in both, fan changed)
-    let mut movers: Vec<(&String, &NodeFan, &NodeFan)> = Vec::new();
+    let mut movers: Vec<(&DeltaKey<'_>, &NodeFan, &NodeFan)> = Vec::new();
     for (k, b) in &bf {
-        if let Some(h) = hf.get(k.as_str()) {
+        if let Some(h) = hf.get(k) {
             if b.fan_in != h.fan_in || b.fan_out != h.fan_out {
                 movers.push((k, b, h));
             }
@@ -171,12 +215,12 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
     let mover_total = movers.len();
     movers.truncate(100);
     out.push_str(",\n\"fan_movers\":[");
-    for (i, (name, b, h)) in movers.iter().enumerate() {
+    for (i, (_, b, h)) in movers.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         out.push('{');
-        push_str_field(&mut out, "node", name);
+        push_str_field(&mut out, "node", &ident(h));
         out.push(',');
         push_str_field(&mut out, "module", &h.module);
         out.push(',');
@@ -189,9 +233,9 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
     out.push_str(&format!("],\n\"fan_movers_total\":{mover_total}"));
 
     // --- complexity movers (functions present in both whose complexity changed)
-    let mut comp_movers: Vec<(&String, &NodeFan, &NodeFan, bool)> = Vec::new();
+    let mut comp_movers: Vec<(&DeltaKey<'_>, &NodeFan, &NodeFan, bool)> = Vec::new();
     for (k, b) in &bf {
-        if let Some(h) = hf.get(k.as_str()) {
+        if let Some(h) = hf.get(k) {
             if b.kind == "function"
                 && h.kind == "function"
                 && (b.cyclomatic != h.cyclomatic
@@ -222,12 +266,12 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
     let comp_total = comp_movers.len();
     comp_movers.truncate(100);
     out.push_str(",\n\"complexity_movers\":[");
-    for (i, (name, b, h, regression)) in comp_movers.iter().enumerate() {
+    for (i, (_, b, h, regression)) in comp_movers.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         out.push('{');
-        push_str_field(&mut out, "node", name);
+        push_str_field(&mut out, "node", &ident(h));
         out.push(',');
         push_str_field(&mut out, "module", &h.module);
         out.push(',');
@@ -322,69 +366,111 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
     }
     out.push(']');
 
-    // --- SCC changes (as name sets)
-    let bsccs: BTreeSet<Vec<String>> = base
-        .sccs
+    // --- SCC changes (keyed by canonical (module, kind, fqn) member sets)
+    fn scc_map<'a>(r: &'a Report) -> BTreeMap<Vec<DeltaKey<'a>>, SccMemberSet<'a>> {
+        r.sccs
+            .iter()
+            .map(|s| {
+                let members = scc_members(r, &s.nodes);
+                let key: Vec<DeltaKey<'a>> = members.iter().map(|m| m.0.clone()).collect();
+                (key, members)
+            })
+            .collect()
+    }
+    let bsccs = scc_map(base);
+    let hsccs = scc_map(head);
+    let scc_added: Vec<&SccMemberSet<'_>> = hsccs
         .iter()
-        .map(|s| scc_names(base, &s.nodes))
+        .filter(|(k, _)| !bsccs.contains_key(*k))
+        .map(|(_, v)| v)
         .collect();
-    let hsccs: BTreeSet<Vec<String>> = head
-        .sccs
+    let scc_removed: Vec<&SccMemberSet<'_>> = bsccs
         .iter()
-        .map(|s| scc_names(head, &s.nodes))
+        .filter(|(k, _)| !hsccs.contains_key(*k))
+        .map(|(_, v)| v)
         .collect();
-    let push_scc_list = |out: &mut String, sets: &BTreeSet<Vec<String>>| {
+    let push_scc_idents = |out: &mut String, sets: &[&SccMemberSet<'_>]| {
         for (i, set) in sets.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
             out.push('[');
-            for (j, n) in set.iter().enumerate() {
+            for (j, (_, name, _, _)) in set.iter().enumerate() {
                 if j > 0 {
                     out.push(',');
                 }
-                esc(n, out);
+                esc(name, out);
+            }
+            out.push(']');
+        }
+    };
+    let push_scc_symbols = |out: &mut String, sets: &[&SccMemberSet<'_>]| {
+        for (i, set) in sets.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('[');
+            for (j, (_, _, module, fqn)) in set.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push('{');
+                push_str_field(out, "module", module);
+                out.push(',');
+                push_str_field(out, "fqn", fqn);
+                out.push('}');
             }
             out.push(']');
         }
     };
     out.push_str(",\n\"sccs\":{\"added\":[");
-    push_scc_list(&mut out, &hsccs.difference(&bsccs).cloned().collect());
+    push_scc_idents(&mut out, &scc_added);
     out.push_str("],\"removed\":[");
-    push_scc_list(&mut out, &bsccs.difference(&hsccs).cloned().collect());
+    push_scc_idents(&mut out, &scc_removed);
+    out.push_str("],\"added_symbols\":[");
+    push_scc_symbols(&mut out, &scc_added);
+    out.push_str("],\"removed_symbols\":[");
+    push_scc_symbols(&mut out, &scc_removed);
     out.push_str("]}");
 
-    // --- self-loop changes (by identity + canonical (module, fqn) symbols)
-    let loop_names = |r: &Report| -> BTreeSet<String> {
-        let by_id: HashMap<u32, &NodeFan> = r.node_fans.iter().map(|f| (f.node, f)).collect();
+    // --- self-loop changes (keyed by canonical (module, kind, fqn))
+    fn loop_map<'a>(r: &'a Report) -> BTreeMap<DeltaKey<'a>, &'a NodeFan> {
+        let by_id: HashMap<u32, &'a NodeFan> = r.node_fans.iter().map(|f| (f.node, f)).collect();
         r.self_loops
             .iter()
-            .filter_map(|id| by_id.get(id).map(|f| ident(f)))
+            .filter_map(|id| by_id.get(id).map(|f| (key_of(f), *f)))
             .collect()
-    };
-    let (bl, hl) = (loop_names(base), loop_names(head));
-    let loop_added: Vec<&String> = hl.difference(&bl).collect();
-    let loop_removed: Vec<&String> = bl.difference(&hl).collect();
+    }
+    let (bl, hl) = (loop_map(base), loop_map(head));
+    let loop_added: Vec<&NodeFan> = hl
+        .iter()
+        .filter(|(k, _)| !bl.contains_key(*k))
+        .map(|(_, f)| *f)
+        .collect();
+    let loop_removed: Vec<&NodeFan> = bl
+        .iter()
+        .filter(|(k, _)| !hl.contains_key(*k))
+        .map(|(_, f)| *f)
+        .collect();
     out.push_str(",\n\"self_loops\":{\"added\":[");
-    for (i, n) in loop_added.iter().enumerate() {
+    for (i, f) in loop_added.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        esc(n, &mut out);
+        esc(&ident(f), &mut out);
     }
     out.push_str("],\"removed\":[");
-    for (i, n) in loop_removed.iter().enumerate() {
+    for (i, f) in loop_removed.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        esc(n, &mut out);
+        esc(&ident(f), &mut out);
     }
     out.push_str("],\"added_symbols\":[");
-    for (i, n) in loop_added.iter().enumerate() {
+    for (i, f) in loop_added.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        let f = hf[n.as_str()];
         out.push('{');
         push_str_field(&mut out, "module", &f.module);
         out.push(',');
@@ -392,11 +478,10 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
         out.push('}');
     }
     out.push_str("],\"removed_symbols\":[");
-    for (i, n) in loop_removed.iter().enumerate() {
+    for (i, f) in loop_removed.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        let f = bf[n.as_str()];
         out.push('{');
         push_str_field(&mut out, "module", &f.module);
         out.push(',');

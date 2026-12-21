@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
 use crate::{
-    assemble_graph, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode,
+    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
+    RawNode, ResolvedCall,
 };
 
 /// Collect `.kt` and `.java` files under `root`. `target`, `build`, and
@@ -180,16 +181,66 @@ fn is_valid_ident(s: &str) -> bool {
     }
 }
 
-/// Identifiers used as calls on a line: `name(` or `.name(`,
+fn extract_jvm_field_type(trimmed: &str, is_kotlin: bool) -> Option<(String, String)> {
+    let head = trimmed.split('=').next().unwrap_or(trimmed).trim();
+    if head.contains('(') || head.ends_with('{') {
+        return None;
+    }
+    if is_kotlin {
+        // `private val auth: Auth` or `val auth = Auth()`
+        let after_kw = head
+            .split_once("val ")
+            .or_else(|| head.split_once("var "))
+            .map(|(_, r)| r.trim())?;
+        if let Some((lhs, rhs)) = after_kw.split_once(':') {
+            let name = lhs.trim().trim_end_matches(';');
+            let ty = leading_type_ident(rhs.trim().trim_end_matches('?'))?;
+            if is_valid_ident(name) && ty.chars().next().is_some_and(char::is_uppercase) {
+                return Some((name.to_string(), ty));
+            }
+        }
+        if let Some((_, rhs)) = trimmed.split_once('=') {
+            let name = after_kw.split_whitespace().next()?;
+            let ty = leading_type_ident(rhs.trim())?;
+            if is_valid_ident(name) && ty.chars().next().is_some_and(char::is_uppercase) {
+                return Some((name.to_string(), ty));
+            }
+        }
+        return None;
+    }
+    // Java field declaration: `[modifiers...] TypeName fieldName [=|;]`
+    let clean = head.trim_end_matches(';').trim();
+    let parts: Vec<&str> = clean.split_whitespace().collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let name = *parts.last()?;
+    let raw_ty = parts[parts.len() - 2];
+    let ty = leading_type_ident(raw_ty)?;
+    if is_valid_ident(name)
+        && ty.chars().next().is_some_and(char::is_uppercase)
+        && !JVM_KEYWORDS.contains(&name)
+    {
+        Some((name.to_string(), ty))
+    } else {
+        None
+    }
+}
+
+/// Identifiers used as calls on a line: `name(` or `recv.name(`,
 /// excluding Kotlin/Java keywords and unqualified stdlib helpers.
-fn jvm_call_names(line: &str) -> Vec<String> {
+fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<ResolvedCall> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
-            let qualified = start > 0 && bytes[start - 1] == b'.';
+            let mut p = start;
+            while p > 0 && bytes[p - 1] == b' ' {
+                p -= 1;
+            }
+            let qualified = p > 0 && bytes[p - 1] == b'.';
             while i < bytes.len() && is_ident_char(bytes[i]) {
                 i += 1;
             }
@@ -203,13 +254,76 @@ fn jvm_call_names(line: &str) -> Vec<String> {
                 && !JVM_KEYWORDS.contains(&word)
                 && (qualified || !BARE_STDLIB_CALLS.contains(&word))
             {
-                out.push(word.to_string());
+                let call = if qualified {
+                    let mut r = p - 1;
+                    while r > 0 && bytes[r - 1] == b' ' {
+                        r -= 1;
+                    }
+                    let r_end = r;
+                    while r > 0 && is_ident_char(bytes[r - 1]) {
+                        r -= 1;
+                    }
+                    let recv = &line[r..r_end];
+                    let mut before_recv = r;
+                    while before_recv > 0 && bytes[before_recv - 1] == b' ' {
+                        before_recv -= 1;
+                    }
+                    let chained = before_recv > 0 && bytes[before_recv - 1] == b'.';
+                    if !chained && matches!(recv, "this" | "super") {
+                        ResolvedCall {
+                            name: word.to_string(),
+                            qualifier: None,
+                            same_file_only: false,
+                            same_scope_only: true,
+                            is_other_receiver: false,
+                        }
+                    } else if !chained {
+                        let qualifier = field_types.get(recv).cloned().or_else(|| {
+                            recv.chars()
+                                .next()
+                                .is_some_and(char::is_uppercase)
+                                .then(|| recv.to_string())
+                        });
+                        ResolvedCall {
+                            name: word.to_string(),
+                            qualifier,
+                            same_file_only: false,
+                            same_scope_only: false,
+                            is_other_receiver: true,
+                        }
+                    } else {
+                        ResolvedCall {
+                            name: word.to_string(),
+                            qualifier: None,
+                            same_file_only: false,
+                            same_scope_only: false,
+                            is_other_receiver: true,
+                        }
+                    }
+                } else {
+                    ResolvedCall {
+                        name: word.to_string(),
+                        qualifier: None,
+                        same_file_only: false,
+                        same_scope_only: false,
+                        is_other_receiver: false,
+                    }
+                };
+                out.push(call);
             }
         } else {
             i += 1;
         }
     }
     out
+}
+
+#[cfg(test)]
+fn jvm_call_names(line: &str) -> Vec<String> {
+    jvm_calls(line, &BTreeMap::new())
+        .into_iter()
+        .map(|c| c.name)
+        .collect()
 }
 
 fn ident_after_kw(line: &str, kw: &str) -> Option<String> {
@@ -507,7 +621,7 @@ pub fn ingest_jvm_dir(root: &Path) -> std::io::Result<CodeGraph> {
 /// Pure in-memory, WASM-safe Kotlin/Java ingest over `(relative_path, source_text)` pairs.
 pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
     let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
-    let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_calls: Vec<(NodeKey, ResolvedCall)> = Vec::new();
     let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
     let mut pending_inherits: Vec<(NodeKey, String)> = Vec::new();
 
@@ -536,6 +650,8 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
         let mut pending_fn: Option<(NodeKey, u32)> = None;
         let mut pending_doc: Vec<String> = Vec::new();
         let mut in_block_comment = false;
+        let mut type_field_types: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let empty_fields: BTreeMap<String, String> = BTreeMap::new();
 
         for (line_idx, line) in text.lines().enumerate() {
             let line_no = (line_idx + 1) as u32;
@@ -661,7 +777,8 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                     }
                     if let Some(body_off) = trimmed.find('{') {
                         let body = &trimmed[body_off + 1..];
-                        for callee in jvm_call_names(body) {
+                        let ft = type_field_types.get(&src.3).unwrap_or(&empty_fields);
+                        for callee in jvm_calls(body, ft) {
                             pending_calls.push((src.clone(), callee));
                         }
                         if let Some(node) = raw.get_mut(&src) {
@@ -672,7 +789,8 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                 } else if src.1 == NodeKind::Function && is_kotlin && trimmed.contains('=') {
                     if let Some(eq_off) = trimmed.find('=') {
                         let expr = &trimmed[eq_off + 1..];
-                        for callee in jvm_call_names(expr) {
+                        let ft = type_field_types.get(&src.3).unwrap_or(&empty_fields);
+                        for callee in jvm_calls(expr, ft) {
                             pending_calls.push((src.clone(), callee));
                         }
                         if let Some(node) = raw.get_mut(&src) {
@@ -705,7 +823,8 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                         }
                         if let Some(body_off) = trimmed.find('{') {
                             let body = &trimmed[body_off + 1..];
-                            for callee in jvm_call_names(body) {
+                            let ft = type_field_types.get(&key.3).unwrap_or(&empty_fields);
+                            for callee in jvm_calls(body, ft) {
                                 pending_calls.push((key.clone(), callee));
                             }
                             if let Some(node) = raw.get_mut(&key) {
@@ -715,7 +834,8 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                     } else if is_kotlin && trimmed.contains('=') {
                         if let Some(eq_off) = trimmed.find('=') {
                             let expr = &trimmed[eq_off + 1..];
-                            for callee in jvm_call_names(expr) {
+                            let ft = type_field_types.get(&key.3).unwrap_or(&empty_fields);
+                            for callee in jvm_calls(expr, ft) {
                                 pending_calls.push((key.clone(), callee));
                             }
                         }
@@ -738,7 +858,8 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                 .map(|(k, _)| k.clone());
             if let Some(caller) = current_fn {
                 if declared.as_ref() != Some(&caller) {
-                    for callee in jvm_call_names(trimmed) {
+                    let ft = type_field_types.get(&caller.3).unwrap_or(&empty_fields);
+                    for callee in jvm_calls(trimmed, ft) {
                         pending_calls.push((caller.clone(), callee));
                     }
                 }
@@ -746,6 +867,14 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                     node.tokens.extend(tokenize(trimmed));
                 }
             } else if let Some((top, _)) = stack.last().cloned() {
+                if matches!(top.1, NodeKind::Type | NodeKind::Trait) && declared.is_none() {
+                    if let Some((fname, fty)) = extract_jvm_field_type(trimmed, is_kotlin) {
+                        type_field_types
+                            .entry(top.2.clone())
+                            .or_default()
+                            .insert(fname, fty);
+                    }
+                }
                 if let Some(node) = raw.get_mut(&top) {
                     node.tokens.extend(tokenize(trimmed));
                 }
@@ -796,7 +925,7 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
         }
     }
 
-    assemble_graph(raw, pending_calls, pending_imports, extra_edges)
+    assemble_graph_with_resolution(raw, pending_calls, pending_imports, extra_edges, None)
 }
 
 #[cfg(test)]

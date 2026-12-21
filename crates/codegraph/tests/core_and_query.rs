@@ -580,7 +580,9 @@ fn delta_ignores_shifted_node_ids_for_unchanged_symbols() {
     let d = delta_json(&build_report(&base_g), &build_report(&head_g));
     assert!(!d.contains("\"removed\":[\"crates/z/src/lib.rs::z_one"));
     assert!(!d.contains("\"removed\":[\"crates/z/src/lib.rs::z_two"));
-    assert!(d.contains("\"sccs\":{\"added\":[],\"removed\":[]}"));
+    assert!(d.contains(
+        "\"sccs\":{\"added\":[],\"removed\":[],\"added_symbols\":[],\"removed_symbols\":[]}"
+    ));
 }
 
 #[test]
