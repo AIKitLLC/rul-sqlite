@@ -930,7 +930,12 @@ mod tests {
     }
 
     /// Reference naive O(M^3) BTreeMap implementation for exact parity verification.
-    fn ref_ib_cost(a: &BTreeMap<usize, f64>, sum_a: f64, b: &BTreeMap<usize, f64>, sum_b: f64) -> f64 {
+    fn ref_ib_cost(
+        a: &BTreeMap<usize, f64>,
+        sum_a: f64,
+        b: &BTreeMap<usize, f64>,
+        sum_b: f64,
+    ) -> f64 {
         if sum_a <= 0.0 || sum_b <= 0.0 {
             return 0.0;
         }

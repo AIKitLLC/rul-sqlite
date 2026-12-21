@@ -204,7 +204,12 @@ fn parse_wit_file(
     pending_imports: &mut Vec<(NodeKey, String)>,
     pending_refs: &mut Vec<(NodeKey, EdgeKind, String)>,
 ) {
-    let file_key: NodeKey = (rel.to_string(), NodeKind::File, rel.to_string(), String::new());
+    let file_key: NodeKey = (
+        rel.to_string(),
+        NodeKind::File,
+        rel.to_string(),
+        String::new(),
+    );
     raw.entry(file_key.clone()).or_insert_with(|| RawNode {
         tokens: tokenize(rel),
         line: 1,
@@ -459,7 +464,12 @@ fn parse_wat_file(
     pending_calls: &mut Vec<(NodeKey, ResolvedCall)>,
     pending_imports: &mut Vec<(NodeKey, String)>,
 ) {
-    let file_key: NodeKey = (rel.to_string(), NodeKind::File, rel.to_string(), String::new());
+    let file_key: NodeKey = (
+        rel.to_string(),
+        NodeKind::File,
+        rel.to_string(),
+        String::new(),
+    );
     raw.entry(file_key.clone()).or_insert_with(|| RawNode {
         tokens: tokenize(rel),
         line: 1,
@@ -556,8 +566,15 @@ fn parse_wat_file(
             }
         }
 
-        if let Some((ref fkey, close_depth, start_line, ref mut cyc, ref mut cog, ref mut ldepth, ref mut max_l)) =
-            active_fn
+        if let Some((
+            ref fkey,
+            close_depth,
+            start_line,
+            ref mut cyc,
+            ref mut cog,
+            ref mut ldepth,
+            ref mut max_l,
+        )) = active_fn
         {
             if let Some(node) = raw.get_mut(fkey) {
                 node.tokens.extend(tokenize(trimmed));
@@ -654,8 +671,20 @@ pub fn ingest_wasm_files(files: &[(String, String)]) -> CodeGraph {
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase);
         match ext.as_deref() {
-            Some("wit") => parse_wit_file(&rel, content, &mut raw, &mut pending_imports, &mut pending_refs),
-            Some("wat") => parse_wat_file(&rel, content, &mut raw, &mut pending_calls, &mut pending_imports),
+            Some("wit") => parse_wit_file(
+                &rel,
+                content,
+                &mut raw,
+                &mut pending_imports,
+                &mut pending_refs,
+            ),
+            Some("wat") => parse_wat_file(
+                &rel,
+                content,
+                &mut raw,
+                &mut pending_calls,
+                &mut pending_imports,
+            ),
             _ => {}
         }
     }
