@@ -30,6 +30,66 @@ use crate::McpServer;
 /// The channels an operation can belong to.
 pub const CHANNELS: [&str; 5] = ["core", "sql", "vector", "graph", "doc"];
 
+/// Core codegraph operations exposed directly alongside `rulite.search` /
+/// `rulite.execute` when `--expose-direct-tools` is enabled (#234 P1-3).
+pub const DIRECT_CODEGRAPH_OPS: [&str; 11] = [
+    "graph_ingest",
+    "graph_explore",
+    "graph_lookup",
+    "graph_expand",
+    "graph_blast_radius",
+    "graph_hotspots",
+    "arcade_report",
+    "arcade_delta",
+    "arcade_analyze",
+    "arcade_guard",
+    "arcade_context",
+];
+
+/// Opt-in direct tool exposure mode for `tools/list` and `tools/call` (#234 P1-3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DirectToolsMode {
+    /// Default: expose ONLY the two meta-tools (`rulite.search`, `rulite.execute`).
+    #[default]
+    Off,
+    /// Expose [`DIRECT_CODEGRAPH_OPS`] directly alongside the two meta-tools.
+    Codegraph,
+    /// Expose every built-in catalog operation directly alongside the two meta-tools.
+    All,
+}
+
+impl DirectToolsMode {
+    pub fn parse_flag(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "false" | "off" | "none" => Ok(Self::Off),
+            "1" | "true" | "codegraph" | "graph" => Ok(Self::Codegraph),
+            "all" => Ok(Self::All),
+            other => Err(format!(
+                "invalid --expose-direct-tools mode {other:?} (expected off|codegraph|all)"
+            )),
+        }
+    }
+
+    pub fn allows_direct(self, op_name: &str) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Codegraph => DIRECT_CODEGRAPH_OPS.contains(&op_name),
+            Self::All => catalog().iter().any(|op| op.name == op_name),
+        }
+    }
+
+    pub fn direct_ops(self) -> Vec<OpDef> {
+        match self {
+            Self::Off => Vec::new(),
+            Self::Codegraph => catalog()
+                .into_iter()
+                .filter(|op| DIRECT_CODEGRAPH_OPS.contains(&op.name))
+                .collect(),
+            Self::All => catalog(),
+        }
+    }
+}
+
 /// Upper bound on `rulite.search` results per call (the catalog
 /// is small; the cap keeps the meta-tool contract bounded as the
 /// catalog grows).

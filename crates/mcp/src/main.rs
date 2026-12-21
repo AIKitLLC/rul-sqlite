@@ -80,6 +80,10 @@ fn main() {
     }
     let mut rows: Option<usize> = None;
     let mut pack_paths: Vec<PathBuf> = Vec::new();
+    let mut direct_tools = match std::env::var("RULITE_MCP_DIRECT_TOOLS") {
+        Ok(v) => rulite_mcp::catalog::DirectToolsMode::parse_flag(&v).unwrap_or_else(|e| fail(e)),
+        Err(_) => rulite_mcp::catalog::DirectToolsMode::Off,
+    };
     if let Ok(env) = std::env::var("RULITE_MCP_PACKS") {
         for p in env.split(',') {
             let p = p.trim();
@@ -150,9 +154,17 @@ fn main() {
                     .unwrap_or_else(|| fail("--pack needs a pack.json path".to_string()));
                 pack_paths.push(PathBuf::from(v));
             }
+            "--expose-direct-tools" => {
+                direct_tools = rulite_mcp::catalog::DirectToolsMode::Codegraph;
+            }
+            other if other.starts_with("--expose-direct-tools=") => {
+                let v = &other["--expose-direct-tools=".len()..];
+                direct_tools =
+                    rulite_mcp::catalog::DirectToolsMode::parse_flag(v).unwrap_or_else(|e| fail(e));
+            }
             other => {
                 fail(format!(
-                    "unknown argument {other:?} (usage: rulite-mcp [--version] [--rows N] [--pack <pack.json> …])"
+                    "unknown argument {other:?} (usage: rulite-mcp [--version] [--rows N] [--pack <pack.json> …] [--expose-direct-tools[=codegraph|all|off]])"
                 ));
             }
         }
@@ -184,7 +196,7 @@ fn main() {
     // Pack-only by default when packs are configured; the demo
     // dataset is served alongside only on explicit --rows.
     let rows = rows.unwrap_or(if packs.is_empty() { 1_000_000 } else { 0 });
-    let server = McpServer::new_with_packs(rows, packs);
+    let server = McpServer::new_with_packs(rows, packs).with_direct_tools(direct_tools);
     if !calls.is_empty() {
         let mut failed = false;
         for (name, args) in calls {
