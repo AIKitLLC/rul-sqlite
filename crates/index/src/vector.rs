@@ -253,7 +253,8 @@ fn merge_topk(parts: Vec<Vec<Neighbor>>, k: usize) -> Vec<Neighbor> {
     all
 }
 
-/// Execute an exact [`NearestK`] search over `col`.
+/// Tunable parallel exact [`NearestK`] search used by [`nearest_k`] and the
+/// chunk-size sweep benchmark (#51).
 ///
 /// Errors (hard, never a partial answer): query dimension !=
 /// column dimension, a non-finite query component, or a filter row
@@ -261,13 +262,10 @@ fn merge_topk(parts: Vec<Vec<Neighbor>>, k: usize) -> Vec<Neighbor> {
 /// empty vec; `k` larger than the candidate count returns every
 /// candidate, sorted.
 ///
-/// Uses up to 4 scoped threads over contiguous row chunks when the
-/// unfiltered candidate count is large (≥ 16,384 rows); the result
-/// is identical to the single-pass result (see module docs). The
-/// filtered path is single-pass (selections are usually small and
-/// always irregular).
-/// Tunable parallel exact search used by [`nearest_k`] and the chunk-size sweep
-/// benchmark (#51). Always produces results bit-identical to single-pass search.
+/// Uses a work-stealing scoped thread pool over contiguous row chunks
+/// whenever `candidate_rows * dim >= 2_000_000` (both unfiltered and
+/// filtered paths). Always produces results bit-identical to single-pass
+/// exact search.
 pub fn nearest_k_with_schedule(
     col: &VectorColumn,
     q: &NearestK,
@@ -290,7 +288,7 @@ pub fn nearest_k_with_schedule(
         if threads <= 1 || rows.len().saturating_mul(col.dim()) < 2_000_000 {
             return Ok(topk(col, &q.query, q.metric, q.k, rows.into_iter()));
         }
-        let chunk = rows.len().div_ceil(threads).min(chunk_cap).max(4_096);
+        let chunk = rows.len().div_ceil(threads).min(chunk_cap).max(1_024);
         let n_chunks = rows.len().div_ceil(chunk);
         let workers = threads.min(n_chunks);
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -320,7 +318,7 @@ pub fn nearest_k_with_schedule(
     if threads <= 1 || n.saturating_mul(col.dim()) < 2_000_000 {
         return Ok(topk(col, &q.query, q.metric, q.k, 0..n as u32));
     }
-    let chunk = n.div_ceil(threads).min(chunk_cap).max(4_096);
+    let chunk = n.div_ceil(threads).min(chunk_cap).max(1_024);
     let n_chunks = n.div_ceil(chunk);
     let workers = threads.min(n_chunks);
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -347,11 +345,20 @@ pub fn nearest_k_with_schedule(
     Ok(merge_topk(parts, q.k))
 }
 
+/// Dimension-aware default chunk size (~2 MiB of `f32` per work-stealing
+/// chunk, clamped to `[1_024, 16_384]` rows) chosen from the #51 sweep at
+/// `1M × 128` (4,096 rows = 2 MiB) and `1M × 768` (1,024 rows = 3 MiB).
+pub fn default_target_chunk(dim: usize) -> usize {
+    const TARGET_CHUNK_FLOATS: usize = 524_288; // 2 MiB of f32
+    (TARGET_CHUNK_FLOATS / dim.max(1)).clamp(1_024, 16_384)
+}
+
 pub fn nearest_k(col: &VectorColumn, q: &NearestK) -> Result<Vec<Neighbor>, VectorError> {
-    // Work-stealing 16k-row chunks across up to 6 threads avoids both static
-    // tail stragglers on heterogeneous cores (4P+4E) and scheduler thrashing
-    // (measured in the #51 sweep at 1M×128 and 200k×768).
-    nearest_k_with_schedule(col, q, 6, 16_384)
+    // Work-stealing ~2–3 MiB chunks across up to 6 threads avoids both static
+    // tail stragglers on heterogeneous cores and L2/SLC thrashing at high
+    // dimensions (measured in the #51 sweep at 1M×128 and 1M×768; see
+    // docs/checks/nearestk-51/README.md).
+    nearest_k_with_schedule(col, q, 6, default_target_chunk(col.dim()))
 }
 
 #[cfg(test)]
@@ -586,5 +593,33 @@ mod tests {
             nearest_k(&col, &nq).unwrap(),
             reference(&col, &query, Metric::L2Squared, 10, Some(&sel))
         );
+    }
+
+    #[test]
+    fn default_target_chunk_and_schedule_chunk_sizes_are_bit_exact() {
+        assert_eq!(default_target_chunk(0), 16_384);
+        assert_eq!(default_target_chunk(16), 16_384);
+        assert_eq!(default_target_chunk(128), 4_096);
+        assert_eq!(default_target_chunk(768), 1_024);
+        assert_eq!(default_target_chunk(1_536), 1_024);
+
+        let col = gen_embeddings(20_000, 128, EMBED_SEED);
+        let query = gen_embeddings(1, 128, EMBED_SEED ^ 0x51EED).row(0).to_vec();
+        let sel: Vec<u32> = (0..20_000u32).filter(|r| r % 3 == 0).collect();
+        for metric in [Metric::L2Squared, Metric::Cosine] {
+            for filter in [None, Some(sel.clone())] {
+                let mut nq = q(query.clone(), 10, metric);
+                nq.filter = filter;
+                let oracle = nearest_k_with_schedule(&col, &nq, 1, 20_000).unwrap();
+                for chunk in [1_024usize, 2_048, 4_096, 16_384] {
+                    let got = nearest_k_with_schedule(&col, &nq, 6, chunk).unwrap();
+                    assert_eq!(got.len(), oracle.len());
+                    for (g, w) in got.iter().zip(oracle.iter()) {
+                        assert_eq!(g.row, w.row);
+                        assert_eq!(g.distance.to_bits(), w.distance.to_bits());
+                    }
+                }
+            }
+        }
     }
 }
