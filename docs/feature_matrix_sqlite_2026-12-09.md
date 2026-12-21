@@ -1,19 +1,19 @@
-# rulite vs SQLite — feature matrix (2026-12-09; refreshed 2026-12-16)
+# rulite vs SQLite — feature matrix (2026-12-09; refreshed 2026-12-21)
 
-**Last checked 2026-12-16** against `main` @ `0bfaacc`.
+**Last checked 2026-12-21** against `main` @ `245cc71` (SQLite 3.55.0 / `rusqlite 0.44`; Rul v1.3.1 @ `bd5af990`).
 
 Status key: ✅ shipped & measured · 🟡 partial / by composition · 📐 designed, not built · ❌ absent.
 
-This refresh supersedes the 2026-12-10 **Last verified** stamps (issue #78):
+This refresh supersedes the 2026-12-16 refresh (and the 2026-12-10 **Last verified** stamps, issue #78):
 32/37 rows carry positive evidence; 5 are marked —.
 
 This is a map, not the evidence. Each row's **source of truth** is a tracking
-issue or a **Data index** entry (`Qn` = Query checks in the
+issue, a PR, or a **Data index** entry (`Qn` = Query checks in the
 [Data index](https://aikitllc.github.io/rul-sqlite/#index); same data in
 [`reference.json`](reference.json)). Scope, numbers, machine class and caveats
 live there and are not copied here. **—** means no positive evidence: an
-absent feature confirmed by code inspection on 2026-12-16, or the pending
-`.db` owner decision.
+absent feature confirmed by code inspection on 2026-12-21, or an explicitly
+out-of-scope boundary (`.db` file compatibility).
 
 Roadmap refs: L1 TEXT-dict [#1] · L2 hash JOIN [#2] · L3 SQL frontend [#3] ·
 L4 persistence/transactions [#4] · F1 compression [#5] · F2 vectors [#9] ·
@@ -25,61 +25,62 @@ Pinned start-here roadmap and open gaps: [#143].
 
 | Capability | SQLite | rulite today | Source of truth |
 |---|---|---|---|
-| Durable on-disk database | ✅ single .db file, ACID | ✅ L4: per-table column files + MANIFEST (schema, row counts, epoch, checksums); crash-safe commit (temp → fsync → atomic manifest rename → dir fsync); recovery-on-open verifies every file | [#4] · Q18 |
+| Durable on-disk database | ✅ single .db file, ACID | ✅ L4: per-table column files + MANIFEST (schema, row counts, epoch, checksums); crash-safe commit (temp → fsync → atomic manifest rename → dir fsync); recovery-on-open verifies every file; streaming `.ccol`/dict/agg I/O + 1 MiB chunked checksums + zero-copy append ([PR #291]; mmap-backed columns still open in [#111]); atomic multi-generation swap via `commit_tables` ([#304]). Mixed OLTP write workloads honestly compared vs SQLite ([#61], where SQLite wins) | [#4] · [#61] · [#111] · [#304] · Q18 |
 | Transactions / rollback | ✅ full ACID | 🟡 L4: atomic epoch commits (single- and multi-table), a failed commit is not published; no rollback/abort API | [#4] |
-| WAL / crash recovery | ✅ | 🟡 no WAL — immutable epoch files + atomic manifest rename; kill -9 recovery gate | [#4] · [crash gate](issue_checks.md) |
+| WAL / crash recovery | ✅ | 🟡 no WAL — immutable epoch files + atomic manifest rename + pinned-reader snapshot isolation ([#304]); kill -9 recovery gate | [#4] · [#304] · [crash gate](issue_checks.md) |
 | Data types | ✅ INTEGER/REAL/TEXT/BLOB/NULL + type affinity | 🟡 f64 numeric + dictionary-encoded TEXT + f32 vector columns; no i64, NULL or BLOB | [#1] · [#9] |
-| Indexes | ✅ B-tree, unique, partial, expression, multi-column | ✅ sorted-PK array index; per-column per-tile zone maps; sparse PK index; per-tile bloom filters. ❌ no general B-tree; no unique, partial, expression or multi-column indexes | [#7] · Q21–Q23 |
+| Indexes | ✅ B-tree, unique, partial, expression, multi-column | ✅ sorted-PK array index (stable LSD radix build, [PR #292]); per-column per-tile zone maps with metadata-only `COUNT` ([#48]); sparse PK index; per-tile bloom filters. ❌ no general B-tree; no unique, partial, expression or multi-column indexes | [#7] · [#47] · [#48] · Q21–Q23 |
 | Constraints (PK/FK/UNIQUE/CHECK/NOT NULL) | ✅ enforced | 🟡 cross-table FK existence checked at commit (violation aborts the commit unpublished); PK/UNIQUE/CHECK/NOT NULL not enforced | [#4] |
-| Compression | ❌ (page-level via extensions) | ✅ F1: per-tile codecs (Raw, Delta, DoubleDelta, Gorilla/XOR, LZ4) — smallest wins per 1024-row tile; `.ccol` sidecars. Sizes and query cost are workload-dependent; read the [codec scope check](checks/codec/README.md) first | [#5] |
-| Backup / vacuum / incremental blob IO | ✅ | ❌ | — code inspection 2026-12-16 |
-| Data interchange (ingest/export) | 🟡 (.import/.dump, no Arrow/Parquet core) | ✅ F7: CSV, JSONL and TSV ingest; Arrow IPC file format and Parquet import/export; all ingest uses the normal store writer/epoch path | [#11] · [#130] |
-| File-format compatibility (.db) | — | ❌ no .db reader/writer (separate owner decision); [#229] is a proposed external-reader spec only | — pending owner |
-| In-browser storage | 🟡 via sqlite-wasm + OPFS | ✅ WASM + IndexedDB column-buffer demo; column buffers only — the L4 store format is not saved in the browser ([#83]) | [WASM lab](https://aikitllc.github.io/rul-sqlite/#wasm-live) |
-| Concurrency model | ✅ 1 writer/DB (WAL: + parallel readers) | ✅ L4: 1 writer **per table** (same-table writers queue; different tables concurrent); readers pin an epoch and never block; multi-table commits lock in table-id order and publish one global epoch | [#4] · [reader checks](checks/readers/README.md) |
+| Compression | ❌ (page-level via extensions) | ✅ F1: per-tile codecs (Raw, Delta, DoubleDelta, Gorilla/XOR, LZ4) — smallest wins per 1024-row tile (`.ccol` sidecars); Compact Store v3 adds LZ4-compressed `.cvec` (`RULV2`) vector files ([#304]). Sizes and query cost are workload-dependent; read the [codec scope check](checks/codec/README.md) first | [#5] · [#304] |
+| Backup / vacuum / incremental blob IO | ✅ | ❌ | — code inspection 2026-12-21 |
+| Data interchange (ingest/export) | 🟡 (.import/.dump, no Arrow/Parquet core) | ✅ F7: CSV, JSONL and TSV ingest; Arrow IPC file format and Parquet import/export + `ask_parquet` / `ask_arrow` CLI examples ([#315]); real-data snapshot examples ([#84], [#85], [#86]); all ingest uses the normal store writer/epoch path | [#11] · [#130] · [#315] |
+| File-format compatibility (.db) | — | ❌ no .db reader/writer — explicitly out of scope ([#4], [#319]); [#229] is a proposed feature-gated bulk importer spec only, not native `.db` runtime compatibility | — out of scope ([#4] · [#229] · [#319]) |
+| In-browser storage | 🟡 via sqlite-wasm + OPFS | ✅ WASM + IndexedDB column-buffer demo (rebuilt with `ge`/`le`/`ne` filters, exact NaN `!=`, canonical `group_by`, CI staleness guard); column buffers only — the L4 store format is not saved in the browser ([#83]) | [WASM lab](https://aikitllc.github.io/rul-sqlite/#wasm-live) |
+| Concurrency model | ✅ 1 writer/DB (WAL: + parallel readers) | ✅ L4: 1 writer **per table** (same-table writers queue; different tables concurrent); readers pin an epoch (`Reader` / consumer-local `ReadCursor`) and never block ([#304]); multi-table commits lock in table-id order and publish one global epoch | [#4] · [#304] · [reader checks](checks/readers/README.md) · [stream check](checks/stream/README.md) |
 
 ## Compute
 
 | Capability | SQLite | rulite today | Source of truth |
 |---|---|---|---|
-| Query interface | ✅ SQL | 🟡 frame API (canonical for agents) + L3 SQL subset (`rulite-sql`, sqlparser-rs) compiling to the same frames: SELECT aggregates/filters/GROUP BY/ORDER BY/LIMIT, one inner equi-join, CREATE TABLE/INSERT/UPDATE/DELETE; anything outside = typed UNSUPPORTED | [#3] |
+| Query interface | ✅ SQL | 🟡 frame API (canonical for agents) + L3 SQL subset (`rulite-sql`, sqlparser-rs) compiling to the same frames: SELECT aggregates/filters/GROUP BY/ORDER BY/LIMIT, one inner equi-join, CREATE TABLE/INSERT/UPDATE/DELETE; anything outside = typed UNSUPPORTED (verified by 228-statement parity, Non-TPC 8-shape suite [#317], L3 error-message matrix [#319], and sqllogictest-format runner with 53 SQLite-checked seed statements — no upstream corpus claimed [#36]) | [#3] · [#36] · [#317] · [#319] |
 | Row output (SELECT … rows) | ✅ | 🟡 SQL-subset rows (single-table, joined, grouped/aggregate); the frame API returns scalars / group arrays | [#3] |
-| Prepared plans / plan cache | ✅ prepared statements | ✅ F8: plan cache + projection/predicate pushdown; verify-once on Rul v1.3.1; the ≤1 µs target is met for the built-in SumAll handle only (#8 closed) — no general sub-µs guarantee | [#8] · [#50] |
-| Aggregates COUNT/SUM | ✅ | ✅ Q1 full-scan COUNT+SUM · Q5 GROUP BY | Q1 · Q5 |
+| Prepared plans / plan cache | ✅ prepared statements | ✅ F8: plan cache + projection/predicate pushdown; verify-once on Rul v1.3.1 (`VerifiedHandle` / `rul::engine::VerifiedProgram`, `verify_ns == 0` across `PlanCache`, `Engine`, `AmountGt`, `RulHost`, BM25, `rulite-vec`, and WASM; [#8] & [#50] closed); the ≤1 µs target is met for the built-in `SumAll` handle only — no general sub-µs guarantee | [#8] · [#50] |
+| Aggregates COUNT/SUM | ✅ | ✅ Q1 full-scan COUNT+SUM · Q5 GROUP BY (zone-map metadata-only `COUNT` in [#48]; benchmarked vs SQLite 3.55.0 and libSQL [#54]) | Q1 · Q5 · [#48] · [#54] |
 | MIN/MAX | ✅ | ✅ | Q6 |
 | AVG | ✅ | ✅ composed SUM+COUNT; empty selection → NULL | Q7 |
-| GROUP BY | ✅ any columns | ✅ multi-column, numeric and dictionary-TEXT keys | Q10 · Q13 |
-| Filters | ✅ full expression language | ✅ comparisons, AND, IN, BETWEEN over numeric and TEXT; ❌ OR, NOT, LIKE, IS NULL, collation, case-insensitive | Q9 · Q11 · Q12 |
+| GROUP BY | ✅ any columns | ✅ multi-column, numeric and dictionary-TEXT keys; 4-way unrolled counts + native `i32` category path ([PR #295]); Q5 compared against SQLite 3.55.0 ([sorter bound note](sqlite_upstream_groupby_2026-12-18.md)) | Q10 · Q13 · [#46] |
+| Filters | ✅ full expression language | ✅ comparisons, AND, IN, BETWEEN over numeric and TEXT; ❌ OR, NOT, LIKE, IS NULL, HAVING, collation, case-insensitive (typed UNSUPPORTED enforced by [#319] matrix) | Q9 · Q11 · Q12 · [#319] |
 | JOIN | ✅ all types | ✅ one inner equi-join on one column pair (hash join; fan-out exact); ❌ outer, cross, multi-way, non-equality joins | [#2] · Q15–Q17 |
-| Subqueries / CTE / set ops | ✅ | ❌ → post-L3 | — [#143] |
+| Subqueries / CTE / set ops | ✅ | ❌ → post-L3 (typed UNSUPPORTED in [#319] matrix) | — [#143] · [#319] |
 | ORDER BY / LIMIT on rows | ✅ | 🟡 SQL subset only (columns / aliases / ordinals, ASC/DESC, LIMIT/OFFSET); frame group arrays stay caller-sorted | [#3] |
 | DISTINCT | ✅ | ✅ exact COUNT(DISTINCT) and SELECT DISTINCT; approximate distinct is a separate, explicitly named path | Q8 · [#6] |
 | Approximate aggregates (distinct / quantiles) | ❌ (not in core SQLite) | ✅ F4: HyperLogLog approx-count-distinct + quantile sketch; SQL `APPROX_COUNT_DISTINCT`; firewalled by name/type from every exact gate | [#6] · Q24–Q25 |
 | Window functions | ✅ | ❌ → post-L3 | — [#143] |
 | Scalar/date/string functions | ✅ large library | ❌ no function library; TEXT equality/IN/GROUP BY/point only | [#1] · [#143] |
-| Full-text search | ✅ FTS5 | ✅ F9: token inverted index over dictionary TEXT + `TextMatch` any/all/phrase composing with aggregates; build-at-load in RAM, not persisted in snapshots | [#12] |
+| Full-text search | ✅ FTS5 | ✅ F9: token inverted index over dictionary TEXT + `TextMatch` any/all/phrase composing with aggregates; fused Delta→u32 posting decode + tile skip metadata + linear merges ([PR #293]); build-at-load in RAM, not persisted in snapshots | [#12] · [#52] |
 | JSON functions | ✅ | ❌ (JSON is an F7 ingest format, not a query type) | — [#143] |
-| Vector search | ❌ (extension: sqlite-vec) | ✅ F2 exact `NearestK`: f32 vector columns, squared-L2 + cosine, filter-then-search, persisted. 🟡 IVF and HNSW prototypes exist but are unwired and miss the #9 bar — exact stays the default path | [#9] · [PR #30] · [#34] · [#35] · [IVF check](checks/ivf/README.md) |
+| Vector search | ❌ (extension: sqlite-vec) | ✅ F2 exact `NearestK`: f32 vector columns (raw `.vec` & LZ4 `.cvec`), squared-L2 + cosine, filter-then-search, work-stealing 16k-chunk parallel search + L2 early-out ([PR #294]), persisted; exact comparisons vs `sqlite-vec` ([#39]), DuckDB VSS ([#40]), and LanceDB ([#53]). 🟡 IVF ([#34] closed) and heuristic-flat HNSW ([#35]) prototypes exist but remain unwired — exact stays the default path | [#9] · [PR #30] · [#34] · [#35] · [#39] · [#40] · [#51] · [#53] · [IVF check](checks/ivf/README.md) |
 | Triggers / views | ✅ | ❌ triggers/views proper. 🟡 F3 maintained aggregates via the engine/store API only (no SQL surface) | [#10] |
-| Intra-query parallelism | ❌ (single-thread per query) | ✅ measured: multicore path for ≥4M rows; threaded group-by | [parallel + WASM](parallel_and_wasm_2026-12-09.md) |
-| Multi-client read throughput | 🟡 degrades at 8 clients (measured) | ✅ multi-reader throughput measured; epoch-pinned readers during durable commits (no torn snapshot in the check) | [reader checks](checks/readers/README.md) · [parallel + WASM](parallel_and_wasm_2026-12-09.md) |
+| Intra-query parallelism | ❌ (single-thread per query) | ✅ measured: multicore path for ≥4M rows; threaded group-by; work-stealing 16k-chunk parallel `NearestK` ([PR #294]) | [parallel + WASM](parallel_and_wasm_2026-12-09.md) · [#51] |
+| Multi-client read throughput | 🟡 degrades at 8 clients (measured) | ✅ multi-reader throughput measured; epoch-pinned readers during durable commits (no torn snapshot in the check) | [reader checks](checks/readers/README.md) · [stream check](checks/stream/README.md) · [parallel + WASM](parallel_and_wasm_2026-12-09.md) |
 
 ## CRUD verdict
 
 | Op | SQLite | rulite today | Source of truth |
 |---|---|---|---|
-| **C**reate | ✅ CREATE TABLE + INSERT row-by-row, transactional | ✅ L4 create_table + per-table batch append, epoch-committed; L3 SQL CREATE TABLE + INSERT … VALUES | [#4] · [#3] |
+| **C**reate | ✅ CREATE TABLE + INSERT row-by-row, transactional | ✅ L4 `create_table` + per-table batch append (zero-copy streaming append in [PR #291]), epoch-committed; L3 SQL `CREATE TABLE` + `INSERT … VALUES` | [#4] · [#3] · [#111] |
 | **R**ead | ✅ everything | ✅ the shipped aggregate/point/range shapes plus TEXT and inner-join reads; 🟡 general row retrieval only via the L3 SQL subset | [#3] · Q1–Q17 |
-| **U**pdate | ✅ in-place, any predicate | ✅ L4 snapshot-rebuild UPDATE (predicate shapes, f64 assignments); SQL UPDATE via L3 | [#4] · Q19 |
+| **U**pdate | ✅ in-place, any predicate | ✅ L4 snapshot-rebuild UPDATE (predicate shapes, f64 assignments); SQL UPDATE via L3 (mixed OLTP write trade-offs documented in [#61]) | [#4] · [#61] · Q19 |
 | **D**elete | ✅ any predicate + triggers/FK actions | ✅ L4 snapshot-rebuild DELETE (same predicate shapes); ❌ triggers/FK actions | [#4] · Q19 |
 
 ## Where the detail lives
 
 - [compatibility_roadmap.md](compatibility_roadmap.md) — per-layer scope and bounds.
 - [#143] — pinned roadmap, gates and the current hard gaps.
-- [benchmarks_honestly.md](benchmarks_honestly.md) — what a number means, and the claim rules.
+- [benchmarks_honestly.md](benchmarks_honestly.md) — what a number means, and the claim rules (current benchmark baseline: SQLite 3.55.0 in [`benchmark.json`](benchmark.json) / [`reference.json`](reference.json)).
+- [test_suites_2026-12-09.md](test_suites_2026-12-09.md) — SQL parity coverage, Non-TPC analytical suite ([#317]), and sqllogictest-format runner harness ([#36]).
 - [Data index](https://aikitllc.github.io/rul-sqlite/#index) — Q1–Q26 Query checks, data files, run history.
-- Open gaps tracked today: [#9] ANN, [#13] generated columns + snapshot TTL, [#111] disk-delegated store, [#50] verify-once; the live list is in [#143].
+- Open gaps tracked today: [#9] / [#35] ANN, [#13] generated columns + snapshot TTL, [#111] disk-delegated store (streaming I/O landed in [PR #291]; mmap-backed columns remain open), [#83] browser L4 store persistence; [#50] verify-once is now closed; the live list is in [#143].
 
 [#1]: https://github.com/AIKitLLC/rul-sqlite/issues/1
 [#2]: https://github.com/AIKitLLC/rul-sqlite/issues/2
@@ -96,10 +97,33 @@ Pinned start-here roadmap and open gaps: [#143].
 [#13]: https://github.com/AIKitLLC/rul-sqlite/issues/13
 [#34]: https://github.com/AIKitLLC/rul-sqlite/issues/34
 [#35]: https://github.com/AIKitLLC/rul-sqlite/issues/35
+[#36]: https://github.com/AIKitLLC/rul-sqlite/issues/36
+[#39]: https://github.com/AIKitLLC/rul-sqlite/issues/39
+[#40]: https://github.com/AIKitLLC/rul-sqlite/issues/40
+[#46]: https://github.com/AIKitLLC/rul-sqlite/issues/46
+[#47]: https://github.com/AIKitLLC/rul-sqlite/issues/47
+[#48]: https://github.com/AIKitLLC/rul-sqlite/issues/48
 [#50]: https://github.com/AIKitLLC/rul-sqlite/issues/50
+[#51]: https://github.com/AIKitLLC/rul-sqlite/issues/51
+[#52]: https://github.com/AIKitLLC/rul-sqlite/issues/52
+[#53]: https://github.com/AIKitLLC/rul-sqlite/issues/53
+[#54]: https://github.com/AIKitLLC/rul-sqlite/issues/54
+[#61]: https://github.com/AIKitLLC/rul-sqlite/issues/61
 [#83]: https://github.com/AIKitLLC/rul-sqlite/issues/83
+[#84]: https://github.com/AIKitLLC/rul-sqlite/issues/84
+[#85]: https://github.com/AIKitLLC/rul-sqlite/issues/85
+[#86]: https://github.com/AIKitLLC/rul-sqlite/issues/86
 [#111]: https://github.com/AIKitLLC/rul-sqlite/issues/111
 [#130]: https://github.com/AIKitLLC/rul-sqlite/issues/130
 [#143]: https://github.com/AIKitLLC/rul-sqlite/issues/143
 [#229]: https://github.com/AIKitLLC/rul-sqlite/issues/229
+[#304]: https://github.com/AIKitLLC/rul-sqlite/issues/304
+[#315]: https://github.com/AIKitLLC/rul-sqlite/issues/315
+[#317]: https://github.com/AIKitLLC/rul-sqlite/issues/317
+[#319]: https://github.com/AIKitLLC/rul-sqlite/issues/319
 [PR #30]: https://github.com/AIKitLLC/rul-sqlite/pull/30
+[PR #291]: https://github.com/AIKitLLC/rul-sqlite/pull/291
+[PR #292]: https://github.com/AIKitLLC/rul-sqlite/pull/292
+[PR #293]: https://github.com/AIKitLLC/rul-sqlite/pull/293
+[PR #294]: https://github.com/AIKitLLC/rul-sqlite/pull/294
+[PR #295]: https://github.com/AIKitLLC/rul-sqlite/pull/295
