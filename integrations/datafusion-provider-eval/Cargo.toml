@@ -1,0 +1,24 @@
+[package]
+name = "datafusion-provider-eval"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone ecosystem evaluation (#316): single leaf crate datafusion-table-providers-sqlite (default-features = false) bridged via Arrow IPC into rulite-store."
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone crate (detached from the root workspace so it never bloats root Cargo.lock).
+[workspace]
+
+[dependencies]
+arrow-array = "60.1"
+arrow-ipc = "60.1"
+arrow-schema = "60.1"
+datafusion = { version = "56.0", default-features = false, features = ["sql"] }
+datafusion-table-providers-sqlite = { version = "0.16.0", default-features = false, features = ["bundled"] }
+rulite-interchange = { path = "../../crates/interchange" }
+rulite-store = { path = "../../crates/store" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[profile.release]
+opt-level = 3
