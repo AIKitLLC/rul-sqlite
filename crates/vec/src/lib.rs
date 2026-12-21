@@ -81,13 +81,17 @@ use std::time::Instant;
 use rulite_columns::{SplitMix64, VectorColumn, VectorError};
 use rulite_frames::Pred;
 use rulite_index::{
-    nearest_k, nearest_k_by_row, nearest_k_le_bytes, HnswIndex, HnswParams, HnswSearchScratch,
-    NearestK, RowFilter,
+    nearest_k, nearest_k_by_row, nearest_k_le_bytes, plan_vector_search, probe_data_shape,
+    HnswIndex, HnswParams, HnswSearchScratch, NearestK, PlannerInput, RowFilter, Sq4Index,
+    Sq8Index,
 };
 use rulite_store::{ColKind, ColumnDef, MmapSnapshot, Store, StoreError};
 
 pub use rulite_frames::Pred as Predicate;
-pub use rulite_index::VectorMetric as Metric;
+pub use rulite_index::{
+    AnnPolicy, DataRegime, DataShapeProfile, PlanReason, QualityTarget, QuantCodec, SearchBackend,
+    SearchPlan, VectorMetric as Metric,
+};
 
 /// Opt-in HNSW configuration for [`Collection::build_hnsw`] (issue #102 Slice 3).
 /// The distance metric is inherited from the collection so a metric mismatch
@@ -116,6 +120,73 @@ pub struct HnswBuildStats {
     pub memory_bytes: usize,
     pub bytes_per_vector: f64,
     pub build_ms: f64,
+}
+
+/// Which quantized Direct-SIMD indexes [`Collection::build_ann`] constructs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantBuildMode {
+    /// Build only 8-bit SQ8 (`dim` B/vec; fastest build, `1.000` recall @ `R=32` on 128d).
+    Sq8Only,
+    /// Build only 4-bit Split-Nibble SQ4 (`ceil(dim/2)` B/vec; half RAM of SQ8).
+    Sq4Only,
+    /// Build both SQ4 and SQ8 so the planner can pick per-policy / per-dimension.
+    Sq4AndSq8,
+    /// Do not build any quantized index.
+    None,
+}
+
+/// Whether [`Collection::build_ann`] constructs an HNSW graph index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HnswBuildMode {
+    /// Build HNSW only when `probe_data_shape` detects clustered/moderately-structured
+    /// geometry AND `base_len >= 8_192` (avoids wasting build time on uniform high-dim data).
+    Auto,
+    /// Always build HNSW over the committed `base` segment.
+    Always,
+    /// Never build HNSW (quantized + exact only).
+    Never,
+}
+
+/// Configuration for [`Collection::build_ann`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnnBuildConfig {
+    pub quant: QuantBuildMode,
+    pub hnsw: HnswBuildMode,
+    pub hnsw_config: HnswConfig,
+}
+
+impl Default for AnnBuildConfig {
+    fn default() -> Self {
+        Self {
+            quant: QuantBuildMode::Sq8Only,
+            hnsw: HnswBuildMode::Auto,
+            hnsw_config: HnswConfig::default(),
+        }
+    }
+}
+
+/// Build telemetry returned by [`Collection::build_ann`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnnBuildStats {
+    pub nodes: usize,
+    pub shape: DataShapeProfile,
+    pub sq4_bytes: usize,
+    pub sq8_bytes: usize,
+    pub hnsw_bytes: usize,
+    pub total_bytes: usize,
+    pub probe_ms: f64,
+    pub quant_ms: f64,
+    pub hnsw_ms: f64,
+    pub total_ms: f64,
+}
+
+/// Result of [`Collection::search_with_policy`], pairing hits with the
+/// explainable [`SearchPlan`] executed on `base` and exact `delta` rows scanned.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchOutcome {
+    pub hits: Vec<Hit>,
+    pub plan: SearchPlan,
+    pub delta_scanned: usize,
 }
 
 /// One metadata predicate: `column <pred> threshold`, ANDed with
@@ -616,16 +687,24 @@ struct CachedTombBitset {
     count: usize,
 }
 
-struct BaseHnsw {
+struct BaseAnn {
     base_td: Weak<rulite_store::TableData>,
-    index: HnswIndex,
+    shape: DataShapeProfile,
+    sq4: Option<Arc<Sq4Index>>,
+    sq8: Option<Arc<Sq8Index>>,
+    hnsw: Option<Arc<HnswIndex>>,
+    hnsw_m: usize,
     tomb_cache: Mutex<Option<CachedTombBitset>>,
     scratch_pool: Mutex<Vec<HnswSearchScratch>>,
 }
 
-impl BaseHnsw {
+impl BaseAnn {
     fn is_fresh_for(&self, td: &Arc<rulite_store::TableData>) -> bool {
         self.base_td.upgrade().is_some_and(|b| Arc::ptr_eq(&b, td))
+    }
+
+    fn has_any_index(&self) -> bool {
+        self.sq4.is_some() || self.sq8.is_some() || self.hnsw.is_some()
     }
 
     fn take_scratch(&self, n: usize) -> HnswSearchScratch {
@@ -699,9 +778,10 @@ pub struct Collection {
     metric: Metric,
     meta_names: Vec<String>,
     inner: Mutex<Inner>,
-    /// Opt-in HNSW index bound to the committed base `TableData` (#102 Slice 3).
-    /// Separate `RwLock` so concurrent `search_ann` calls never contend with staging.
-    base_hnsw: RwLock<Option<Arc<BaseHnsw>>>,
+    /// Opt-in ANN bundle (`Sq4`/`Sq8`/`Hnsw` + `DataShapeProfile`) bound to the
+    /// committed base `TableData` (#9, #35, #102 Slice 3). Separate `RwLock` so
+    /// concurrent ANN searches never contend with staging.
+    base_ann: RwLock<Option<Arc<BaseAnn>>>,
 }
 
 impl Collection {
@@ -730,7 +810,7 @@ impl Collection {
                 staged_meta,
                 ..Inner::default()
             }),
-            base_hnsw: RwLock::new(None),
+            base_ann: RwLock::new(None),
         }
     }
 
@@ -773,7 +853,7 @@ impl Collection {
                 committed_delta_ids,
                 ..Inner::default()
             }),
-            base_hnsw: RwLock::new(None),
+            base_ann: RwLock::new(None),
         }
     }
 
@@ -979,7 +1059,14 @@ impl Collection {
             return match self.store.commit_tables(vec![td]) {
                 Ok(epoch) => {
                     inner.committed_base_ids.extend(batch_ids);
-                    *self.base_hnsw.write().unwrap() = None;
+                    let mut guard = self.base_ann.write().unwrap();
+                    let cur = self.store.reader().table(self.table);
+                    if !guard
+                        .as_ref()
+                        .is_some_and(|a| cur.as_ref().is_some_and(|c| a.is_fresh_for(c)))
+                    {
+                        *guard = None;
+                    }
                     Ok(epoch)
                 }
                 Err(e) => Err(e.into()),
@@ -1177,9 +1264,16 @@ impl Collection {
                 inner.committed_base_ids = new_base_ids;
                 inner.committed_tomb_ids.clear();
                 inner.committed_delta_ids.clear();
-                // Base segment was replaced; drop stale HNSW immediately so RAM is freed
-                // and subsequent `search_ann` calls fall back safely to exact until rebuilt.
-                *self.base_hnsw.write().unwrap() = None;
+                // Base segment was replaced; drop stale ANN indexes immediately so RAM is freed
+                // while preserving any index freshly built concurrently for the new base snapshot.
+                let mut guard = self.base_ann.write().unwrap();
+                let cur = self.store.reader().table(self.table);
+                if !guard
+                    .as_ref()
+                    .is_some_and(|a| cur.as_ref().is_some_and(|c| a.is_fresh_for(c)))
+                {
+                    *guard = None;
+                }
                 Ok(epoch)
             }
             Err(e) => Err(e.into()),
@@ -1215,18 +1309,34 @@ impl Collection {
             bytes_per_vector: index.bytes_per_vector(),
             build_ms,
         };
+        let shape = {
+            let cur = self.base_ann.read().unwrap();
+            cur.as_ref()
+                .filter(|a| a.is_fresh_for(&td))
+                .map(|a| a.shape)
+        }
+        .unwrap_or_else(|| probe_data_shape(vec_col, self.metric));
+
         // Only install if `self.table` has not been replaced by a concurrent
         // `compact()` or bulk `flush()` while the graph was building.
-        let mut guard = self.base_hnsw.write().unwrap();
+        let mut guard = self.base_ann.write().unwrap();
         let still_current = self
             .store
             .reader()
             .table(self.table)
             .is_some_and(|cur| Arc::ptr_eq(&cur, &td));
         if still_current {
-            *guard = Some(Arc::new(BaseHnsw {
+            let (prev_sq4, prev_sq8) = match guard.as_ref().filter(|a| a.is_fresh_for(&td)) {
+                Some(prev) => (prev.sq4.clone(), prev.sq8.clone()),
+                None => (None, None),
+            };
+            *guard = Some(Arc::new(BaseAnn {
                 base_td: Arc::downgrade(&td),
-                index,
+                shape,
+                sq4: prev_sq4,
+                sq8: prev_sq8,
+                hnsw: Some(Arc::new(index)),
+                hnsw_m: config.m,
                 tomb_cache: Mutex::new(None),
                 scratch_pool: Mutex::new(Vec::new()),
             }));
@@ -1234,24 +1344,550 @@ impl Collection {
         Ok(stats)
     }
 
-    /// Drop any built in-RAM HNSW index to release memory.
+    /// Build opt-in adaptive ANN indexes (`Sq8`/`Sq4` + optional regime-gated `Hnsw`)
+    /// over the current committed `base` segment (issues #9, #35, #102).
+    ///
+    /// Runs [`probe_data_shape`] once (< 15 ms, O(1) in `N`). Under
+    /// [`HnswBuildMode::Auto`], HNSW is built ONLY when the data exhibits
+    /// clustered/structured geometry (`N >= 8_192`), skipping graph build on
+    /// uniform high-dimensional data where Direct-SIMD SQ8/SQ4 dominates.
+    pub fn build_ann(&self, config: AnnBuildConfig) -> Result<AnnBuildStats> {
+        let t_total = Instant::now();
+        let reader = self.store.reader();
+        let td = reader
+            .table(self.table)
+            .expect("collection table must exist");
+        let vec_col = td.columns[2]
+            .as_vector()
+            .expect("layout checked at open/create");
+        let n = vec_col.len();
+
+        let t_probe = Instant::now();
+        let shape = probe_data_shape(vec_col, self.metric);
+        let probe_ms = t_probe.elapsed().as_secs_f64() * 1000.0;
+
+        let t_quant = Instant::now();
+        let sq4 = match config.quant {
+            QuantBuildMode::Sq4Only | QuantBuildMode::Sq4AndSq8 => {
+                Some(Sq4Index::build(vec_col, self.metric)?)
+            }
+            QuantBuildMode::Sq8Only | QuantBuildMode::None => None,
+        };
+        let sq8 = match config.quant {
+            QuantBuildMode::Sq8Only | QuantBuildMode::Sq4AndSq8 => {
+                Some(Sq8Index::build(vec_col, self.metric)?)
+            }
+            QuantBuildMode::Sq4Only | QuantBuildMode::None => None,
+        };
+        let quant_ms = t_quant.elapsed().as_secs_f64() * 1000.0;
+
+        let want_hnsw = match config.hnsw {
+            HnswBuildMode::Always => true,
+            HnswBuildMode::Never => false,
+            HnswBuildMode::Auto => n >= 8_192 && shape.regime != DataRegime::UniformHighDim,
+        };
+        let t_hnsw = Instant::now();
+        let hnsw = if want_hnsw {
+            Some(HnswIndex::build(
+                vec_col,
+                HnswParams {
+                    m: config.hnsw_config.m,
+                    ef_construction: config.hnsw_config.ef_construction,
+                    seed: config.hnsw_config.seed,
+                    metric: self.metric,
+                },
+            )?)
+        } else {
+            None
+        };
+        let hnsw_ms = t_hnsw.elapsed().as_secs_f64() * 1000.0;
+
+        let sq4_bytes = sq4.as_ref().map_or(0, Sq4Index::memory_bytes);
+        let sq8_bytes = sq8.as_ref().map_or(0, Sq8Index::memory_bytes);
+        let hnsw_bytes = hnsw.as_ref().map_or(0, HnswIndex::memory_bytes);
+        let total_bytes = sq4_bytes + sq8_bytes + hnsw_bytes;
+
+        let mut guard = self.base_ann.write().unwrap();
+        let still_current = self
+            .store
+            .reader()
+            .table(self.table)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &td));
+        if still_current {
+            *guard = Some(Arc::new(BaseAnn {
+                base_td: Arc::downgrade(&td),
+                shape,
+                sq4: sq4.map(Arc::new),
+                sq8: sq8.map(Arc::new),
+                hnsw: hnsw.map(Arc::new),
+                hnsw_m: config.hnsw_config.m,
+                tomb_cache: Mutex::new(None),
+                scratch_pool: Mutex::new(Vec::new()),
+            }));
+        }
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        Ok(AnnBuildStats {
+            nodes: n,
+            shape,
+            sq4_bytes,
+            sq8_bytes,
+            hnsw_bytes,
+            total_bytes,
+            probe_ms,
+            quant_ms,
+            hnsw_ms,
+            total_ms,
+        })
+    }
+
+    /// Drop any built in-RAM HNSW graph (preserving built quantized indexes if present).
     pub fn drop_hnsw(&self) {
-        *self.base_hnsw.write().unwrap() = None;
+        let mut guard = self.base_ann.write().unwrap();
+        if let Some(ann) = guard.as_ref() {
+            if ann.sq4.is_none() && ann.sq8.is_none() {
+                *guard = None;
+            } else if ann.hnsw.is_some() {
+                *guard = Some(Arc::new(BaseAnn {
+                    base_td: ann.base_td.clone(),
+                    shape: ann.shape,
+                    sq4: ann.sq4.clone(),
+                    sq8: ann.sq8.clone(),
+                    hnsw: None,
+                    hnsw_m: 0,
+                    tomb_cache: Mutex::new(None),
+                    scratch_pool: Mutex::new(Vec::new()),
+                }));
+            }
+        }
+    }
+
+    /// Drop all built in-RAM ANN indexes (`Sq4`, `Sq8`, `Hnsw`) to release memory.
+    pub fn drop_ann(&self) {
+        *self.base_ann.write().unwrap() = None;
     }
 
     /// Returns `true` iff an in-RAM HNSW index is built and bound to the current
     /// committed `base` snapshot (stays `true` across incremental delta flushes;
-    /// becomes `false` after [`Collection::compact`] or [`Collection::drop_hnsw`]).
+    /// becomes `false` after [`Collection::compact`], [`Collection::drop_hnsw`],
+    /// or [`Collection::drop_ann`]).
     pub fn has_fresh_hnsw(&self) -> bool {
         let reader = self.store.reader();
         let Some(td) = reader.table(self.table) else {
             return false;
         };
-        self.base_hnsw
+        self.base_ann
             .read()
             .unwrap()
             .as_ref()
-            .is_some_and(|h| h.is_fresh_for(&td))
+            .is_some_and(|a| a.is_fresh_for(&td) && a.hnsw.is_some())
+    }
+
+    /// Returns `true` iff any fresh ANN index (`Sq4`, `Sq8`, or `Hnsw`) is bound
+    /// to the current committed `base` snapshot.
+    pub fn has_fresh_ann(&self) -> bool {
+        let reader = self.store.reader();
+        let Some(td) = reader.table(self.table) else {
+            return false;
+        };
+        self.base_ann
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|a| a.is_fresh_for(&td) && a.has_any_index())
+    }
+
+    /// Cached [`DataShapeProfile`] from the current fresh ANN build, if any.
+    pub fn data_shape(&self) -> Option<DataShapeProfile> {
+        let reader = self.store.reader();
+        let td = reader.table(self.table)?;
+        self.base_ann
+            .read()
+            .unwrap()
+            .as_ref()
+            .filter(|a| a.is_fresh_for(&td))
+            .map(|a| a.shape)
+    }
+
+    /// Preview the deterministic [`SearchPlan`] that [`Collection::search_with_policy`]
+    /// would choose for `(k, policy, selectivity_hint)` against the current snapshot.
+    pub fn explain_search(
+        &self,
+        k: usize,
+        policy: AnnPolicy,
+        selectivity_hint: Option<f64>,
+    ) -> SearchPlan {
+        let reader = self.store.reader();
+        let td = reader
+            .table(self.table)
+            .expect("collection table must exist");
+        let tomb_rows = reader.rows(self.tomb_table).unwrap_or(0);
+        let base_n = td.rows();
+        let live_base = base_n.saturating_sub(tomb_rows);
+        let sel = selectivity_hint
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        let allowed_rows = ((live_base as f64) * sel).round() as usize;
+        let ann = self
+            .base_ann
+            .read()
+            .unwrap()
+            .as_ref()
+            .filter(|a| a.is_fresh_for(&td))
+            .cloned();
+        plan_vector_search(&PlannerInput {
+            total_rows: base_n,
+            allowed_rows: allowed_rows.min(live_base),
+            dim: self.dim,
+            k,
+            policy,
+            shape: ann.as_ref().map(|a| a.shape),
+            has_sq4: ann.as_ref().is_some_and(|a| a.sq4.is_some()),
+            has_sq8: ann.as_ref().is_some_and(|a| a.sq8.is_some()),
+            has_hnsw: ann.as_ref().is_some_and(|a| a.hnsw.is_some()),
+            hnsw_m: ann.as_ref().map_or(16, |a| a.hnsw_m),
+        })
+    }
+
+    /// Adaptive, explainable vector search over one pinned epoch (issues #9, #35, #102).
+    ///
+    /// - Evaluates metadata filters via the cached Rul `VerifiedHandle::execute_mask`
+    ///   program ONCE to obtain the exact live candidate set `allowed_rows`.
+    /// - Calls [`plan_vector_search`] to select `Exact`, `QuantizedScan(Sq8|Sq4)`,
+    ///   or `Hnsw` based on `(N, allowed_rows, dim, k, DataShapeProfile, AnnPolicy)`.
+    /// - Always reranks candidates with exact `f64` distances (bit-identical `Hit.distance`)
+    ///   and merges exact `delta` results under the normative `(distance, logical_pos)` order.
+    pub fn search_with_policy(
+        &self,
+        query: &[f32],
+        k: usize,
+        policy: AnnPolicy,
+        filter: Option<&[MetaFilter]>,
+    ) -> Result<SearchOutcome> {
+        // Validate query + filter column names upfront so errors hold even on empty tables / k=0.
+        if query.len() != self.dim {
+            return Err(VecError::Vector(VectorError::DimMismatch {
+                expected: self.dim,
+                got: query.len(),
+            }));
+        }
+        for (i, &v) in query.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(VecError::Vector(VectorError::NonFinite { index: i }));
+            }
+        }
+        let has_preds = filter.is_some_and(|p| !p.is_empty());
+        if let Some(preds) = filter.filter(|p| !p.is_empty()) {
+            for p in preds {
+                if !self.meta_names.iter().any(|m| m == &p.column) {
+                    return Err(VecError::UnknownMetaColumn(p.column.clone()));
+                }
+            }
+        }
+
+        let reader = self.store.reader();
+        let td = reader
+            .table(self.table)
+            .expect("collection table must exist");
+        let delta_td = reader.table(self.delta_table);
+        let tomb_td = reader.table(self.tomb_table);
+        let base_n = td.rows();
+        let delta_rows = delta_td.as_ref().map_or(0, |d| d.rows());
+        let tomb_rows = tomb_td.as_ref().map_or(0, |t| t.rows());
+
+        let ann = {
+            let guard = self.base_ann.read().unwrap();
+            guard.as_ref().filter(|a| a.is_fresh_for(&td)).cloned()
+        };
+
+        // Fast exact shortcut when policy explicitly requests Exact100 or no ANN is fresh.
+        if policy.quality == QualityTarget::Exact100
+            || ann.as_ref().is_none_or(|a| !a.has_any_index())
+        {
+            let allowed_rows = if has_preds && base_n > 0 {
+                let tomb_set = tomb_td
+                    .as_ref()
+                    .map(|t| collect_id_set(t.columns[0].as_f64(), t.columns[1].as_f64()))
+                    .unwrap_or_default();
+                let tomb_opt = (!tomb_set.is_empty()).then_some(&tomb_set);
+                let sel = self.run_filter(&td, base_n, filter.unwrap(), tomb_opt)?;
+                let allowed = sel.len();
+                let plan = plan_vector_search(&PlannerInput {
+                    total_rows: base_n,
+                    allowed_rows: allowed,
+                    dim: self.dim,
+                    k,
+                    policy,
+                    shape: ann.as_ref().map(|a| a.shape),
+                    has_sq4: ann.as_ref().is_some_and(|a| a.sq4.is_some()),
+                    has_sq8: ann.as_ref().is_some_and(|a| a.sq8.is_some()),
+                    has_hnsw: ann.as_ref().is_some_and(|a| a.hnsw.is_some()),
+                    hnsw_m: ann.as_ref().map_or(16, |a| a.hnsw_m),
+                });
+                let vec_col = td.columns[2].as_vector().expect("base vec");
+                let hi = td.columns[0].as_f64();
+                let lo = td.columns[1].as_f64();
+                let base_nbs = nearest_k(
+                    vec_col,
+                    &NearestK {
+                        vector_col: 2,
+                        query: query.to_vec(),
+                        k,
+                        metric: self.metric,
+                        filter: Some(sel),
+                    },
+                )?;
+                let base_hits: Vec<(usize, Hit)> = base_nbs
+                    .into_iter()
+                    .map(|nb| {
+                        let r = nb.row as usize;
+                        (
+                            r,
+                            Hit {
+                                id: join_id(hi[r], lo[r]),
+                                distance: nb.distance,
+                            },
+                        )
+                    })
+                    .collect();
+                let delta_hits = if let Some(d_td) = delta_td.as_deref().filter(|d| d.rows() > 0) {
+                    let empty = HashSet::new();
+                    self.search_segment(d_td, query, k, filter, &empty, base_n)?
+                } else {
+                    Vec::new()
+                };
+                return Ok(SearchOutcome {
+                    hits: merge_segment_hits(base_hits, delta_hits, k),
+                    plan,
+                    delta_scanned: delta_rows,
+                });
+            } else {
+                base_n.saturating_sub(tomb_rows)
+            };
+            let plan = plan_vector_search(&PlannerInput {
+                total_rows: base_n,
+                allowed_rows,
+                dim: self.dim,
+                k,
+                policy,
+                shape: ann.as_ref().map(|a| a.shape),
+                has_sq4: ann.as_ref().is_some_and(|a| a.sq4.is_some()),
+                has_sq8: ann.as_ref().is_some_and(|a| a.sq8.is_some()),
+                has_hnsw: ann.as_ref().is_some_and(|a| a.hnsw.is_some()),
+                hnsw_m: ann.as_ref().map_or(16, |a| a.hnsw_m),
+            });
+            let hits = self.search_with_reader(&reader, query, k, filter)?;
+            return Ok(SearchOutcome {
+                hits,
+                plan,
+                delta_scanned: delta_rows,
+            });
+        }
+
+        let ann = ann.unwrap();
+        let vec_col = td.columns[2]
+            .as_vector()
+            .expect("layout checked at open/create");
+        let hi = td.columns[0].as_f64();
+        let lo = td.columns[1].as_f64();
+
+        // Evaluate Rul filter mask ONCE if filtered, combining with cached tombstone bitset.
+        let (sel_opt, tomb_bits_opt, allowed_rows) = if has_preds && base_n > 0 {
+            let mask = self.run_filter_mask(&td, base_n, filter.unwrap())?;
+            let tomb_bits = if tomb_rows > 0 {
+                Some(ann.tomb_bitset_for(&td, tomb_td.as_ref().unwrap()).0)
+            } else {
+                None
+            };
+            let mut sel = Vec::new();
+            for (i, &m) in mask.iter().enumerate() {
+                if !m {
+                    continue;
+                }
+                if let Some(tb) = &tomb_bits {
+                    if (tb[i >> 6] & (1u64 << (i & 63))) != 0 {
+                        continue;
+                    }
+                }
+                sel.push(i as u32);
+            }
+            let allowed = sel.len();
+            (Some(sel), None, allowed)
+        } else if tomb_rows > 0 && base_n > 0 {
+            let (tb, exc) = ann.tomb_bitset_for(&td, tomb_td.as_ref().unwrap());
+            (None, Some((tb, exc)), base_n.saturating_sub(exc))
+        } else {
+            (None, None, base_n)
+        };
+
+        let plan = plan_vector_search(&PlannerInput {
+            total_rows: base_n,
+            allowed_rows,
+            dim: self.dim,
+            k,
+            policy,
+            shape: Some(ann.shape),
+            has_sq4: ann.sq4.is_some(),
+            has_sq8: ann.sq8.is_some(),
+            has_hnsw: ann.hnsw.is_some(),
+            hnsw_m: ann.hnsw_m,
+        });
+
+        let base_hits: Vec<(usize, Hit)> = if base_n == 0 || k == 0 || allowed_rows == 0 {
+            Vec::new()
+        } else {
+            match plan.backend {
+                SearchBackend::Exact => {
+                    if let Some(sel) = sel_opt {
+                        let nbs = nearest_k(
+                            vec_col,
+                            &NearestK {
+                                vector_col: 2,
+                                query: query.to_vec(),
+                                k,
+                                metric: self.metric,
+                                filter: Some(sel),
+                            },
+                        )?;
+                        nbs.into_iter()
+                            .map(|nb| {
+                                let r = nb.row as usize;
+                                (
+                                    r,
+                                    Hit {
+                                        id: join_id(hi[r], lo[r]),
+                                        distance: nb.distance,
+                                    },
+                                )
+                            })
+                            .collect()
+                    } else {
+                        let tomb_set = tomb_td
+                            .as_ref()
+                            .map(|t| collect_id_set(t.columns[0].as_f64(), t.columns[1].as_f64()))
+                            .unwrap_or_default();
+                        self.search_segment(&td, query, k, None, &tomb_set, 0)?
+                    }
+                }
+                SearchBackend::QuantizedScan { codec } => {
+                    let rerank_k = plan.rerank_k.unwrap_or_else(|| k.saturating_mul(6)).max(k);
+                    let row_filter = match &tomb_bits_opt {
+                        Some((tb, exc)) => RowFilter::ExcludeBitset {
+                            words: tb,
+                            excluded_count: *exc,
+                        },
+                        None => RowFilter::All,
+                    };
+                    let nbs = match codec {
+                        QuantCodec::Sq4 => ann.sq4.as_ref().expect("planned Sq4").search_filtered(
+                            vec_col,
+                            query,
+                            k,
+                            self.metric,
+                            rerank_k,
+                            sel_opt.as_deref(),
+                            row_filter,
+                        )?,
+                        QuantCodec::Sq8 => ann.sq8.as_ref().expect("planned Sq8").search_filtered(
+                            vec_col,
+                            query,
+                            k,
+                            self.metric,
+                            rerank_k,
+                            sel_opt.as_deref(),
+                            row_filter,
+                        )?,
+                    };
+                    nbs.into_iter()
+                        .map(|nb| {
+                            let r = nb.row as usize;
+                            (
+                                r,
+                                Hit {
+                                    id: join_id(hi[r], lo[r]),
+                                    distance: nb.distance,
+                                },
+                            )
+                        })
+                        .collect()
+                }
+                SearchBackend::Hnsw => {
+                    let hnsw = ann.hnsw.as_ref().expect("planned Hnsw");
+                    let ef = plan
+                        .ef
+                        .unwrap_or_else(|| k.saturating_mul(8).clamp(64, 512));
+                    let mut scratch = ann.take_scratch(base_n);
+                    let res = if let Some(sel) = sel_opt {
+                        let mut words = vec![0u64; base_n.div_ceil(64)];
+                        for &r in &sel {
+                            let ri = r as usize;
+                            words[ri >> 6] |= 1u64 << (ri & 63);
+                        }
+                        hnsw.search_filtered_with_scratch(
+                            vec_col,
+                            query,
+                            k,
+                            self.metric,
+                            ef,
+                            RowFilter::IncludeBitset {
+                                words: &words,
+                                allowed_count: sel.len(),
+                            },
+                            &mut scratch,
+                        )
+                    } else if let Some((tb, exc)) = &tomb_bits_opt {
+                        hnsw.search_filtered_with_scratch(
+                            vec_col,
+                            query,
+                            k,
+                            self.metric,
+                            ef,
+                            RowFilter::ExcludeBitset {
+                                words: tb,
+                                excluded_count: *exc,
+                            },
+                            &mut scratch,
+                        )
+                    } else {
+                        hnsw.search_filtered_with_scratch(
+                            vec_col,
+                            query,
+                            k,
+                            self.metric,
+                            ef,
+                            RowFilter::All,
+                            &mut scratch,
+                        )
+                    };
+                    ann.return_scratch(scratch);
+                    res?.into_iter()
+                        .map(|nb| {
+                            let r = nb.row as usize;
+                            (
+                                r,
+                                Hit {
+                                    id: join_id(hi[r], lo[r]),
+                                    distance: nb.distance,
+                                },
+                            )
+                        })
+                        .collect()
+                }
+            }
+        };
+
+        let delta_hits = if let Some(d_td) = delta_td.as_deref().filter(|d| d.rows() > 0) {
+            let empty_tomb = HashSet::new();
+            self.search_segment(d_td, query, k, filter, &empty_tomb, base_n)?
+        } else {
+            Vec::new()
+        };
+
+        Ok(SearchOutcome {
+            hits: merge_segment_hits(base_hits, delta_hits, k),
+            plan,
+            delta_scanned: delta_rows,
+        })
     }
 
     /// Opt-in approximate nearest-neighbour search (issue #102 Slice 3).
@@ -1275,13 +1911,17 @@ impl Collection {
         let td = reader
             .table(self.table)
             .expect("collection table must exist");
-        let hnsw = {
-            let guard = self.base_hnsw.read().unwrap();
-            guard.as_ref().filter(|h| h.is_fresh_for(&td)).cloned()
+        let ann = {
+            let guard = self.base_ann.read().unwrap();
+            guard
+                .as_ref()
+                .filter(|a| a.is_fresh_for(&td) && a.hnsw.is_some())
+                .cloned()
         };
-        let Some(hnsw) = hnsw else {
+        let Some(ann) = ann else {
             return self.search_with_reader(&reader, query, k, filter);
         };
+        let hnsw_idx = ann.hnsw.as_ref().expect("checked is_some");
 
         let delta_td = reader.table(self.delta_table);
         let tomb_td = reader.table(self.tomb_table);
@@ -1303,11 +1943,11 @@ impl Collection {
             }
         }
 
-        let mut scratch = hnsw.take_scratch(base_n);
+        let mut scratch = ann.take_scratch(base_n);
         let base_neighbors = if has_preds {
             let preds = filter.unwrap();
             if base_n == 0 {
-                hnsw.index.search_filtered_with_scratch(
+                hnsw_idx.search_filtered_with_scratch(
                     vec_col,
                     query,
                     k,
@@ -1319,7 +1959,7 @@ impl Collection {
             } else {
                 let mask = self.run_filter_mask(&td, base_n, preds)?;
                 let tomb_bits = if tomb_rows > 0 {
-                    Some(hnsw.tomb_bitset_for(&td, tomb_td.as_ref().unwrap()).0)
+                    Some(ann.tomb_bitset_for(&td, tomb_td.as_ref().unwrap()).0)
                 } else {
                     None
                 };
@@ -1337,7 +1977,7 @@ impl Collection {
                     words[i >> 6] |= 1u64 << (i & 63);
                     allowed += 1;
                 }
-                hnsw.index.search_filtered_with_scratch(
+                hnsw_idx.search_filtered_with_scratch(
                     vec_col,
                     query,
                     k,
@@ -1351,8 +1991,8 @@ impl Collection {
                 )
             }
         } else if tomb_rows > 0 {
-            let (tomb_words, excluded_count) = hnsw.tomb_bitset_for(&td, tomb_td.as_ref().unwrap());
-            hnsw.index.search_filtered_with_scratch(
+            let (tomb_words, excluded_count) = ann.tomb_bitset_for(&td, tomb_td.as_ref().unwrap());
+            hnsw_idx.search_filtered_with_scratch(
                 vec_col,
                 query,
                 k,
@@ -1365,7 +2005,7 @@ impl Collection {
                 &mut scratch,
             )
         } else {
-            hnsw.index.search_filtered_with_scratch(
+            hnsw_idx.search_filtered_with_scratch(
                 vec_col,
                 query,
                 k,
@@ -1375,7 +2015,7 @@ impl Collection {
                 &mut scratch,
             )
         };
-        hnsw.return_scratch(scratch);
+        ann.return_scratch(scratch);
         let base_neighbors = base_neighbors?;
 
         let base_hits: Vec<(usize, Hit)> = base_neighbors

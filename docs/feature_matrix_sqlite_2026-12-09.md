@@ -1,6 +1,6 @@
 # rulite vs SQLite — feature matrix (2026-12-09; refreshed 2026-12-21)
 
-**Last checked 2026-12-21** against `main` @ `47f67df` (SQLite 3.55.0 / `rusqlite 0.44`; Rul v1.3.1 @ `bd5af990`).
+**Last checked 2026-12-21** against `main` @ `7663a88` + Adaptive Quantized ANN (`Sq8Index`/`Sq4Index` + `plan_vector_search`; SQLite 3.55.0 / `rusqlite 0.44`; Rul v1.3.1 @ `bd5af990`).
 
 Status key: ✅ shipped & measured · 🟡 partial / by composition · 📐 designed, not built · ❌ absent.
 
@@ -59,7 +59,7 @@ Pinned start-here roadmap and open gaps: [#143].
 | Scalar/date/string functions | ✅ large library | ❌ no function library; TEXT equality/IN/GROUP BY/point only | [#1] · [#143] |
 | Full-text search | ✅ FTS5 | ✅ F9: token inverted index over dictionary TEXT + `TextMatch` any/all/phrase composing with aggregates; fused Delta→u32 posting decode + tile skip metadata + linear merges ([PR #293]); build-at-load in RAM, not persisted in snapshots | [#12] · [#52] |
 | JSON functions | ✅ | ❌ (JSON is an F7 ingest format, not a query type) | — [#143] |
-| Vector search | ❌ (extension: sqlite-vec) | ✅ F2 exact `NearestK`: f32 vector columns (raw `.vec` & LZ4 `.cvec`), squared-L2 + cosine, filter-then-search, dimension-aware `~2–3 MiB` work-stealing parallel search + L2 early-out ([#51] closed via [PR #332]), zero-copy demand-paged `VecStore::open_mmap` ([#111] closed via [PR #341]), persisted; exact comparisons vs `sqlite-vec` ([#39]), DuckDB VSS ([#40]), and LanceDB ([#53]). 🟡 IVF ([#34] closed) and heuristic-flat HNSW ([#35]) prototypes exist but remain unwired — exact stays the default path | [#9] · [PR #30] · [#34] · [#35] · [#39] · [#40] · [#51] · [#53] · [#111] · [PR #332] · [PR #341] · [IVF check](checks/ivf/README.md) |
+| Vector search | ❌ (extension: sqlite-vec) | ✅ F2 exact `NearestK`: f32 vector columns (raw `.vec` & LZ4 `.cvec`), squared-L2 + cosine, filter-then-search, dimension-aware `~2–3 MiB` work-stealing parallel search + L2 early-out ([#51] closed via [PR #332]), zero-copy demand-paged `VecStore::open_mmap` ([#111] closed via [PR #341]), Slice 2 delta/tombstone/compaction ([PR #347]). ✅ Opt-in ANN & Adaptive Planner (`rulite-index` + `rulite-vec`, [PR #348] + this PR): Direct-SIMD `Sq8Index` (+`128 B/vec` @ 128d) & Split-Nibble `Sq4Index` (+`64 B/vec`) + heuristic-flat `HnswIndex` (`~142 B/vec`) behind `Collection::build_ann` / `search_with_policy` / `explain_search` with explicit `QualityTarget` (`Exact100` / `High99` / `Fast95`) and exact `f64` rerank (bit-identical `Hit.distance`). Measured rotated-interleaved on `1M × 128` uniform `[-1, 1)^128` (Apple M1 Max, `target-cpu=native`): `SQ8 R=32` clears `#9`'s `≥0.95 @ ≥5×` bar on both L2 (`1.000` recall @ `8.33×` exact) and Cosine (`1.000` recall @ `12.24×` exact), plus `100k × 768` (`1.000` recall @ `12.64×–12.80×`). **Caveats:** exact `Collection::search` / `nearest_k` remain default; ANN indexes are additive in-RAM sidecars (not persisted on disk, not yet wired to `MmapCollection`), rebuilt after open / dropped on `compact()`; throughput depends on SIMD/ISA (`target-cpu=native`) | [#9] · [PR #30] · [#34] · [#35] · [#39] · [#40] · [#51] · [#53] · [#102] · [#111] · [PR #332] · [PR #341] · [PR #347] · [PR #348] · [IVF check](checks/ivf/README.md) |
 | Triggers / views | ✅ | ❌ triggers/views proper. 🟡 F3 maintained aggregates via the engine/store API only (no SQL surface) | [#10] |
 | Intra-query parallelism | ❌ (single-thread per query) | ✅ measured: multicore path for ≥4M rows; threaded group-by; dimension-aware `~2–3 MiB` work-stealing parallel `NearestK` ([PR #294], [PR #332]); parallel `Store` column commit & incremental disk-cached `graph_ingest` ([PR #335], [PR #337], [PR #338]) | [parallel + WASM](parallel_and_wasm_2026-12-09.md) · [#51] · [#234] |
 | Multi-client read throughput | 🟡 degrades at 8 clients (measured) | ✅ multi-reader throughput measured; epoch-pinned readers during durable commits (no torn snapshot in the check) | [reader checks](checks/readers/README.md) · [stream check](checks/stream/README.md) · [parallel + WASM](parallel_and_wasm_2026-12-09.md) |
@@ -81,8 +81,8 @@ Pinned start-here roadmap and open gaps: [#143].
 - [test_suites_2026-12-09.md](test_suites_2026-12-09.md) — SQL parity coverage, Non-TPC analytical suite ([#317]), and sqllogictest-format runner harness ([#36]).
 - [Data index](https://aikitllc.github.io/rul-sqlite/#index) — Q1–Q26 Query checks, data files, run history.
 - [mmap_storage_adr.md](mmap_storage_adr.md) — `memmap2` ADR, safety boundary, and 2-way verified `1M × 768` (`2.9 GiB`) mmap benchmarks ([#111]).
-- Shipped on `main` (2026-12-21): [#51] `NearestK` chunk sweep ([PR #332]), [#13] F-small generated columns + TTL ([PR #334]), [#234] P1 incremental cached `graph_ingest` + `--expose-direct-tools` ([PR #335], [PR #337], [PR #338], [PR #339]), [#111] mmap-backed `.col`/`.vec` storage ([PR #341]), and [#229] Slice 1 `AsyncRangeReader` Parquet projection & zone-map pruning ([PR #344]).
-- Open gaps tracked today: [#9] / [#35] ANN recall/speed bar, [#102] `1M × 768` disk-resident vector benchmark bar (unblocked by [#111]), [#83] browser L4 store persistence, [#229] WASM edge budget guard & optional Phase 2 `import-sqlite`; the live list is in [#143].
+- Shipped on `main` (2026-12-21): [#51] `NearestK` chunk sweep ([PR #332]), [#13] F-small generated columns + TTL ([PR #334]), [#234] P1 incremental cached `graph_ingest` + `--expose-direct-tools` ([PR #335], [PR #337], [PR #338], [PR #339]), [#111] mmap-backed `.col`/`.vec` storage ([PR #341]), [#229] Slice 1 `AsyncRangeReader` Parquet projection & zone-map pruning ([PR #344]), [#102] Slice 2 `rulite-vec` delta/tombstones/compaction ([PR #347]), and [#35]/[#102] Slice 3 opt-in HNSW + Adaptive Direct-SIMD Quantized Planner ([PR #348] + this PR).
+- Open gaps tracked today: [#9] Pages / `bench_compare` publish for SQ8/SQ4 ANN bar, [#102] `1M × 768` disk-resident mmap ANN wiring & Slice 4 WASM demo, [#83] browser L4 store persistence, [#229] WASM edge budget guard & optional Phase 2 `import-sqlite`; the live list is in [#143].
 
 [#1]: https://github.com/AIKitLLC/rul-sqlite/issues/1
 [#2]: https://github.com/AIKitLLC/rul-sqlite/issues/2
@@ -139,3 +139,5 @@ Pinned start-here roadmap and open gaps: [#143].
 [PR #339]: https://github.com/AIKitLLC/rul-sqlite/pull/339
 [PR #341]: https://github.com/AIKitLLC/rul-sqlite/pull/341
 [PR #344]: https://github.com/AIKitLLC/rul-sqlite/pull/344
+[PR #347]: https://github.com/AIKitLLC/rul-sqlite/pull/347
+[PR #348]: https://github.com/AIKitLLC/rul-sqlite/pull/348

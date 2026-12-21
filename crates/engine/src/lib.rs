@@ -31,8 +31,10 @@ pub use rulite_index::{
     TileDecision,
 };
 pub use rulite_index::{
-    nearest_k, HnswIndex, HnswParams, HnswSearchScratch, IvfIndex, IvfParams, NearestK, Neighbor,
-    RowFilter, VectorMetric,
+    nearest_k, plan_vector_search, probe_data_shape, AnnPolicy, DataRegime, DataShapeProfile,
+    HnswIndex, HnswParams, HnswSearchScratch, IvfIndex, IvfParams, NearestK, Neighbor, PlanReason,
+    PlannerInput, QualityTarget, QuantCodec, RowFilter, SearchBackend, SearchPlan, Sq4Index,
+    Sq8Index, VectorMetric,
 };
 pub use rulite_index::{tokenize as fts_tokenize, FtsIndex, MatchMode, TextMatch};
 pub use rulite_kernels::{

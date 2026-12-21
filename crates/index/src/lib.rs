@@ -30,6 +30,13 @@ pub mod hnsw;
 pub use hnsw::{HnswIndex, HnswParams, HnswSearchScratch, RowFilter};
 pub mod ivf;
 pub use ivf::{IvfIndex, IvfParams};
+pub mod planner;
+pub use planner::{
+    plan_vector_search, probe_data_shape, AnnPolicy, DataRegime, DataShapeProfile, PlanReason,
+    PlannerInput, QualityTarget, SearchBackend, SearchPlan,
+};
+pub mod quant;
+pub use quant::{QuantCodec, Sq4Index, Sq8Index};
 pub mod vector;
 pub use vector::{
     nearest_k, nearest_k_by_row, nearest_k_le_bytes, Metric as VectorMetric, NearestK, Neighbor,
