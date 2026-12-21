@@ -29,15 +29,23 @@
 5. **WASM consequence:**
    - `wasm32-unknown-unknown` has no OS `mmap`. On `wasm32`, `memmap2` is excluded at Cargo dependency resolution and `Store::open_mmap` falls back cleanly to the materialized reader, producing **bit-identical** column values and query results.
 
-## Measured Proof (`1,000,000 × 768`, `2.9 GiB` store)
+## Measured Proof (`1,000,000 × 768`, `2.9 GiB` store — 2-Way Independent Verification)
 
-Host: Apple M1 Max (10 cores), 32 GiB RAM, macOS arm64, `rustc 1.100.1`, `--release`, `RUSTFLAGS="-C target-cpu=native"`, `cargo run --release -p rulite-vec --example mmap_bench` (median of 7 queries, warm OS page cache, fresh process per mode/op). Exact top-10 `id:distance_bits` digests verified bit-identical on every query.
+Host: Apple M1 Max (10 cores), 32 GiB RAM, macOS arm64, `rustc 1.100.1`, `--release`, `RUSTFLAGS="-C target-cpu=native"`, `cargo run --release -p rulite-vec --example mmap_bench` (fresh process per mode/op, warm OS page cache).
 
-| Operation (`1M × 768`, `2.9 GiB` on disk) | Materialized (`VecStore::open`) | Memory-Mapped (`VecStore::open_mmap`) | Delta / Speedup |
+Verified via **two independent methods**:
+1. **Way 1 (Interleaved A/B + OS kernel `/usr/bin/time -l`):** 3 interleaved rounds (`mat, mmap, mat, mmap, mat, mmap`) measuring wall time alongside kernel-reported `maximum resident set size` (`ru_maxrss`), `peak memory footprint` (dirty/private RAM excluding clean reclaimable page-cache pages), and `page reclaims` (soft page faults).
+2. **Way 2 (Zero-shared-code raw-file Python oracle):** an independent Python script reading `t1_c0_e2.col`, `t1_c1_e2.col`, `t1_c2_e2.vec`, and `t1_c3_e2.col` directly from disk via `struct.unpack` verified **10/10 winning rows bit-exact** (`id`, `bucket == 7.0`, and `f64 distance.to_bits()`) for both 1%-selective filtered search and full-scan search.
+
+| Operation (`1M × 768`, `2.9 GiB` on disk, interleaved median of 3 rounds) | Materialized (`VecStore::open`) | Memory-Mapped (`VecStore::open_mmap`) | Delta / Ratio |
 |---|---:|---:|---:|
-| `open` latency | `5,346.37 ms` | **`0.22 ms`** | **24,302× faster** |
-| `open` RSS | `2,973.0 MiB` | **`2.2 MiB`** | **-99.93% RAM (1,351× less)** |
-| 1%-selective Rul-filtered search (`query_med`) | `4.20 ms` (`5,522.6 ms` end-to-end) | **`3.81 ms`** (`3.99 ms` end-to-end) | **1.10× faster query / 1,384× end-to-end** |
-| 1%-selective Rul-filtered search RSS | `2,977.8 MiB` | **`193.0 MiB`** (`6.5%` of store) | **-93.5% RAM (15.4× less)** |
-| Full-scan warm search (`query_med`) | `175.85 ms` (`6,477.6 ms` end-to-end) | **`146.34 ms`** (`146.71 ms` end-to-end) | **-16.8% faster warm scan / 44.2× end-to-end** |
+| `open` latency | `5,044.88 ms` | **`0.24 ms`** | **21,020× faster** |
+| `open` kernel `ru_maxrss` / `peak memory footprint` | `2,977.8 MiB` / `2,977.7 MiB` (`190,614` reclaims) | **`2.3 MiB`** / **`1.2 MiB`** (`473` reclaims) | **1,295× less RSS / 2,481× smaller dirty footprint** |
+| 1%-selective Rul-filtered search (`query` / end-to-end) | `3.75 ms` / `5,048.6 ms` | **`3.52 ms`** / **`3.77 ms`** | **6.1% faster query / 1,339× faster end-to-end** |
+| 1%-selective kernel `ru_maxrss` / `peak memory footprint` | `2,977.8 MiB` / `2,977.7 MiB` (`190,965` reclaims) | **`192.0 MiB`** (`6.5%` of store) / **`6.0 MiB`** (`12,676` reclaims) | **15.5× less RSS / 496× smaller dirty footprint** |
+| Full-scan search (`query` / end-to-end) | `190.58 ms` / `5,786.8 ms` | `201.45 ms` / **`201.70 ms`** | **+5.7% query (honest interleaved cost of fresh page-table mappings + scalar LE decode) / 28.7× faster end-to-end** |
+| Full-scan kernel `ru_maxrss` / `peak memory footprint` | `2,974.2 MiB` / `2,974.6 MiB` | `2,933.6 MiB` (clean page cache) / **`4.0 MiB`** | **743× smaller dirty footprint** |
+
+> **Honest caveat on full-scan:** An earlier non-interleaved run showed `mmap` slightly ahead on full-scan (`146.34 ms` vs `175.85 ms`). Under strict interleaved A/B fresh-process runs, `mmap` full-scan query is **+5.7% slower** than materialized (`201.45 ms` vs `190.58 ms`) because a fresh `mmap` faults page-table entries across the full `2.9 GiB` file on first scan and decodes unaligned `RULV1` `f32` bytes via `from_le_bytes`, whereas `VecStore::open` already paid `5.6 s` upfront to copy all rows into aligned heap RAM. End-to-end (`open + query`) is still **28.7× faster** and dirty memory footprint drops **743×** (`4.0 MiB` vs `2,974.6 MiB`).
+
 
