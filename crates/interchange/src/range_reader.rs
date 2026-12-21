@@ -375,8 +375,11 @@ impl ChunkReader for SparseChunkReader {
     }
 }
 
-/// Parse Parquet footer metadata using 1 tail Range request (or 2 if the footer
-/// exceeds `footer_prefetch`). Fail-closed on bad magic or truncated objects.
+/// Parse Parquet footer metadata using 1 tail Range request when the prefetch
+/// covers the whole file, plus a 4-byte header-magic check when it does not
+/// (and 1 more Range request if the footer exceeds `footer_prefetch`).
+/// Fail-closed on bad leading/trailing magic, truncated or oversized reads,
+/// or invalid footer lengths.
 pub async fn read_parquet_metadata_async<R: AsyncRangeReader + ?Sized>(
     reader: &R,
     footer_prefetch: usize,
@@ -400,20 +403,40 @@ pub async fn read_parquet_metadata_async<R: AsyncRangeReader + ?Sized>(
     let footer_total = meta_len
         .checked_add(8)
         .ok_or_else(|| fmt_err("parquet metadata length overflow"))?;
-    if footer_total > file_len {
+    if footer_total > file_len - 4 {
         return Err(fmt_err(format!(
-            "parquet footer length {footer_total} exceeds file size {file_len}"
+            "parquet footer length {footer_total} exceeds file size {file_len} (minus 4-byte header magic)"
         )));
+    }
+    // Verify leading 4-byte PAR1 magic (already inside `tail` when `tail_off == 0`).
+    if tail_off == 0 {
+        if &tail[..4] != b"PAR1" {
+            return Err(fmt_err("invalid parquet header magic (expected PAR1)"));
+        }
+    } else {
+        let head = reader.read_range(0, 4).await?;
+        requests += 1;
+        bytes_read += head.len() as u64;
+        if head.len() != 4 || &head[..] != b"PAR1" {
+            return Err(fmt_err("invalid parquet header magic (expected PAR1)"));
+        }
     }
 
     let meta_bytes = if footer_total <= tail_len as u64 {
         let meta_start = tail_len - footer_total as usize;
         tail.slice(meta_start..tail_len - 8)
     } else {
+        let expected_len = meta_len as usize;
         let meta_off = file_len - footer_total;
-        let fetched = reader.read_range(meta_off, meta_len as usize).await?;
+        let fetched = reader.read_range(meta_off, expected_len).await?;
         requests += 1;
         bytes_read += fetched.len() as u64;
+        if fetched.len() != expected_len {
+            return Err(fmt_err(format!(
+                "parquet metadata range length mismatch (expected {expected_len}, got {})",
+                fetched.len()
+            )));
+        }
         fetched
     };
 
@@ -421,11 +444,36 @@ pub async fn read_parquet_metadata_async<R: AsyncRangeReader + ?Sized>(
     Ok((metadata, requests, bytes_read))
 }
 
+/// Soundly convert `i64` to an `f64` lower bound (`out <= v`).
+/// Uses `i128` comparison so `i64::MAX` (whose `as f64` rounds up to `2^63`)
+/// is never masked by saturating `f64 as i64`.
+fn i64_to_f64_floor(v: i64) -> f64 {
+    let f = v as f64;
+    if (f as i128) > (v as i128) {
+        f.next_down()
+    } else {
+        f
+    }
+}
+
+/// Soundly convert `i64` to an `f64` upper bound (`out >= v`).
+fn i64_to_f64_ceil(v: i64) -> f64 {
+    let f = v as f64;
+    if (f as i128) < (v as i128) {
+        f.next_up()
+    } else {
+        f
+    }
+}
+
 fn stats_min_max_f64(stats: &Statistics) -> Option<(f64, f64)> {
     match stats {
         Statistics::Double(s) => Some((*s.min_opt()?, *s.max_opt()?)),
         Statistics::Float(s) => Some((*s.min_opt()? as f64, *s.max_opt()? as f64)),
-        Statistics::Int64(s) => Some((*s.min_opt()? as f64, *s.max_opt()? as f64)),
+        Statistics::Int64(s) => Some((
+            i64_to_f64_floor(*s.min_opt()?),
+            i64_to_f64_ceil(*s.max_opt()?),
+        )),
         Statistics::Int32(s) => Some((*s.min_opt()? as f64, *s.max_opt()? as f64)),
         _ => None,
     }
@@ -639,13 +687,50 @@ pub async fn read_parquet_range_async<R: AsyncRangeReader + ?Sized>(
             InCol::Text(v) => v.len(),
         })
         .unwrap_or(0);
-    let columns: Vec<RangeColumn> = cols
+    let columns_raw: Vec<RangeColumn> = cols
         .into_iter()
         .map(|c| match c {
             InCol::F64(v) => RangeColumn::F64(v),
             InCol::Text(v) => RangeColumn::Text(v),
         })
         .collect();
+    // `ProjectionMask::leaves` returns columns in file/schema order; reorder
+    // back to the caller's requested `proj_indices` order to match the
+    // all-pruned fast path.
+    if defs.len() != proj_indices.len() || columns_raw.len() != proj_indices.len() {
+        return Err(fmt_err(format!(
+            "parquet projection width mismatch: expected {} columns, got {} defs / {} cols",
+            proj_indices.len(),
+            defs.len(),
+            columns_raw.len()
+        )));
+    }
+    let (defs, columns) = if proj_indices.windows(2).all(|w| w[0] < w[1]) {
+        (defs, columns_raw)
+    } else {
+        let mut sorted_proj = proj_indices.clone();
+        sorted_proj.sort_unstable();
+        let mut defs_opt: Vec<Option<ColumnDef>> = defs.into_iter().map(Some).collect();
+        let mut cols_opt: Vec<Option<RangeColumn>> = columns_raw.into_iter().map(Some).collect();
+        let mut out_defs = Vec::with_capacity(proj_indices.len());
+        let mut out_cols = Vec::with_capacity(proj_indices.len());
+        for &ci in &proj_indices {
+            let pos = sorted_proj
+                .binary_search(&ci)
+                .map_err(|_| fmt_err("parquet projection index missing from sorted projection"))?;
+            out_defs.push(
+                defs_opt[pos]
+                    .take()
+                    .ok_or_else(|| fmt_err("duplicate parquet projection index"))?,
+            );
+            out_cols.push(
+                cols_opt[pos]
+                    .take()
+                    .ok_or_else(|| fmt_err("duplicate parquet projection index"))?,
+            );
+        }
+        (out_defs, out_cols)
+    };
 
     Ok(ParquetRangeResult {
         defs,
@@ -738,5 +823,345 @@ pub fn import_parquet_range<R: RangeReader + ?Sized>(
 impl From<std::io::Error> for IxError {
     fn from(e: std::io::Error) -> Self {
         IxError::Format(format!("io: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use parquet::arrow::arrow_writer::ArrowWriter;
+
+    fn build_parquet(ids: Vec<i64>, rg_keys: Vec<f64>, tags: Vec<&str>) -> Bytes {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("rg_key", DataType::Float64, false),
+            Field::new("tag", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(Float64Array::from(rg_keys)),
+                Arc::new(StringArray::from(tags)),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        Bytes::from(buf)
+    }
+
+    struct TamperedRangeReader {
+        inner: BytesRangeReader,
+        head_extra: Option<Vec<u8>>,
+        head_trim: usize,
+        meta_extra: Option<Vec<u8>>,
+        meta_trim: usize,
+    }
+
+    impl AsyncRangeReader for TamperedRangeReader {
+        fn byte_len(&self) -> u64 {
+            RangeReader::byte_len(&self.inner)
+        }
+
+        async fn read_range(&self, offset: u64, len: usize) -> Result<Bytes> {
+            let b = RangeReader::read_range(&self.inner, offset, len)?;
+            let is_head = offset == 0 && len == 4;
+            let is_tail = offset + len as u64 == RangeReader::byte_len(&self.inner);
+            if is_head {
+                if self.head_trim > 0 {
+                    return Ok(b.slice(..b.len().saturating_sub(self.head_trim)));
+                }
+                if let Some(extra) = &self.head_extra {
+                    let mut v = b.to_vec();
+                    v.extend_from_slice(extra);
+                    return Ok(Bytes::from(v));
+                }
+            }
+            if !is_head && !is_tail {
+                if self.meta_trim > 0 {
+                    return Ok(b.slice(..b.len().saturating_sub(self.meta_trim)));
+                }
+                if let Some(extra) = &self.meta_extra {
+                    let mut v = b.to_vec();
+                    v.extend_from_slice(extra);
+                    return Ok(Bytes::from(v));
+                }
+            }
+            Ok(b)
+        }
+    }
+
+    #[test]
+    fn rejects_corrupt_leading_parquet_magic_full_and_small_prefetch() {
+        let small = build_parquet(vec![1, 2], vec![10.0, 20.0], vec!["a", "b"]);
+        assert!(small.len() < DEFAULT_FOOTER_PREFETCH);
+
+        // Valid small file fits in 1 tail prefetch: header magic checked with 0 extra requests.
+        let ok_res = read_parquet_range(
+            &BytesRangeReader::new(small.clone()),
+            &ParquetRangeOptions {
+                filters: &[RowGroupFilter {
+                    column: "rg_key".into(),
+                    pred: RangePred::Gt(100.0),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_res.rows, 0);
+        assert_eq!(ok_res.stats.range_requests, 1);
+
+        // Corrupt leading magic on small file (`tail_off == 0`).
+        let mut bad_small = small.to_vec();
+        bad_small[0] = b'X';
+        assert!(read_parquet_range(
+            &BytesRangeReader::new(Bytes::from(bad_small)),
+            &ParquetRangeOptions::default()
+        )
+        .is_err());
+
+        // Large file (> DEFAULT_FOOTER_PREFETCH) so `tail_off > 0` even at default prefetch.
+        let n = 12_000usize;
+        let large = build_parquet(
+            (0..n as i64).collect(),
+            (0..n).map(|i| i as f64).collect(),
+            vec!["payload_tag_value"; n],
+        );
+        assert!(large.len() > DEFAULT_FOOTER_PREFETCH);
+
+        let mut bad_large = large.to_vec();
+        bad_large[3] = b'9';
+        let bad_large = Bytes::from(bad_large);
+        for prefetch in [DEFAULT_FOOTER_PREFETCH, 16] {
+            let err = read_parquet_range(
+                &BytesRangeReader::new(bad_large.clone()),
+                &ParquetRangeOptions {
+                    footer_prefetch: prefetch,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("header magic"),
+                "prefetch={prefetch} unexpected error: {err}"
+            );
+        }
+
+        // Overlapping footer length (`meta_len == file_len - 8`) must fail closed.
+        let mut overlap = small.to_vec();
+        let len = overlap.len();
+        let bogus_meta = (len as u32 - 8).to_le_bytes();
+        overlap[len - 8..len - 4].copy_from_slice(&bogus_meta);
+        assert!(read_parquet_range(
+            &BytesRangeReader::new(Bytes::from(overlap)),
+            &ParquetRangeOptions::default()
+        )
+        .is_err());
+
+        // Short or oversized header-magic reads must fail closed.
+        let short_head = TamperedRangeReader {
+            inner: BytesRangeReader::new(large.clone()),
+            head_extra: None,
+            head_trim: 1,
+            meta_extra: None,
+            meta_trim: 0,
+        };
+        assert!(poll_ready(read_parquet_metadata_async(&short_head, 16)).is_err());
+        let long_head = TamperedRangeReader {
+            inner: BytesRangeReader::new(large),
+            head_extra: Some(vec![0]),
+            head_trim: 0,
+            meta_extra: None,
+            meta_trim: 0,
+        };
+        assert!(poll_ready(read_parquet_metadata_async(&long_head, 16)).is_err());
+    }
+
+    #[test]
+    fn rejects_mismatched_second_footer_fetch_length() {
+        let pq = build_parquet(vec![1, 2, 3], vec![1.0, 2.0, 3.0], vec!["x", "y", "z"]);
+        // Exact prefetch=16 guarantees footer_total > 16, triggering the 2nd footer fetch.
+        assert!(poll_ready(read_parquet_metadata_async(
+            &BytesRangeReader::new(pq.clone()),
+            16
+        ))
+        .is_ok());
+
+        let oversized = TamperedRangeReader {
+            inner: BytesRangeReader::new(pq.clone()),
+            head_extra: None,
+            head_trim: 0,
+            meta_extra: Some(vec![0xAA]),
+            meta_trim: 0,
+        };
+        let err = poll_ready(read_parquet_metadata_async(&oversized, 16)).unwrap_err();
+        assert!(
+            err.to_string().contains("length mismatch"),
+            "unexpected error: {err}"
+        );
+
+        let truncated = TamperedRangeReader {
+            inner: BytesRangeReader::new(pq),
+            head_extra: None,
+            head_trim: 0,
+            meta_extra: None,
+            meta_trim: 1,
+        };
+        let err = poll_ready(read_parquet_metadata_async(&truncated, 16)).unwrap_err();
+        assert!(
+            err.to_string().contains("length mismatch"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn int64_bounds_never_false_prune_above_2_pow_53() {
+        let two_53 = 1i64 << 53;
+        let samples = [
+            i64::MIN,
+            i64::MIN + 1,
+            -two_53 - 3,
+            -two_53 - 1,
+            -two_53,
+            -1,
+            0,
+            1,
+            two_53 - 1,
+            two_53,
+            two_53 + 1,
+            two_53 + 3,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        for v in samples {
+            let lo = i64_to_f64_floor(v);
+            let hi = i64_to_f64_ceil(v);
+            assert!(
+                (lo as i128) <= (v as i128) && (v as i128) <= (hi as i128),
+                "v={v} not enclosed by [{lo}, {hi}]"
+            );
+            if (v as f64) as i128 == v as i128 {
+                assert_eq!(lo, v as f64);
+                assert_eq!(hi, v as f64);
+            } else {
+                assert_eq!(lo.next_up(), hi, "v={v} bounds not tight: [{lo}, {hi}]");
+            }
+        }
+
+        // Positive > 2^53: (2^53 + 1) must NOT be pruned by Gt(2^53).
+        let pos_pq = build_parquet(vec![two_53 + 1, two_53 + 1], vec![0.0, 0.0], vec!["a", "b"]);
+        let kept_pos = read_parquet_range(
+            &BytesRangeReader::new(pos_pq.clone()),
+            &ParquetRangeOptions {
+                filters: &[RowGroupFilter {
+                    column: "id".into(),
+                    pred: RangePred::Gt(two_53 as f64),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(kept_pos.stats.kept_row_groups, 1);
+        assert_eq!(kept_pos.rows, 2);
+        let pruned_pos = read_parquet_range(
+            &BytesRangeReader::new(pos_pq),
+            &ParquetRangeOptions {
+                filters: &[RowGroupFilter {
+                    column: "id".into(),
+                    pred: RangePred::Lt(two_53 as f64),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pruned_pos.stats.kept_row_groups, 0);
+
+        // Negative < -2^53: (-2^53 - 1) must NOT be pruned by Lt(-2^53).
+        let neg_pq = build_parquet(vec![-two_53 - 1], vec![0.0], vec!["a"]);
+        let kept_neg = read_parquet_range(
+            &BytesRangeReader::new(neg_pq),
+            &ParquetRangeOptions {
+                filters: &[RowGroupFilter {
+                    column: "id".into(),
+                    pred: RangePred::Lt((-two_53) as f64),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(kept_neg.stats.kept_row_groups, 1);
+
+        // i64::MAX (2^63 - 1) must NOT be pruned by Lt(2^63).
+        let max_pq = build_parquet(vec![i64::MAX], vec![0.0], vec!["a"]);
+        let kept_max = read_parquet_range(
+            &BytesRangeReader::new(max_pq),
+            &ParquetRangeOptions {
+                filters: &[RowGroupFilter {
+                    column: "id".into(),
+                    pred: RangePred::Lt(9_223_372_036_854_775_808.0),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(kept_max.stats.kept_row_groups, 1);
+    }
+
+    #[test]
+    fn projection_column_order_matches_between_kept_and_all_pruned() {
+        let pq = build_parquet(vec![10, 20], vec![1.0, 2.0], vec!["alpha", "beta"]);
+        let reader = BytesRangeReader::new(pq);
+
+        for proj in [&["tag", "id"][..], &["tag", "id", "tag"][..]] {
+            let kept = read_parquet_range(
+                &reader,
+                &ParquetRangeOptions {
+                    columns: Some(proj),
+                    filters: &[RowGroupFilter {
+                        column: "rg_key".into(),
+                        pred: RangePred::Between(1.0, 2.0),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let pruned = read_parquet_range(
+                &reader,
+                &ParquetRangeOptions {
+                    columns: Some(proj),
+                    filters: &[RowGroupFilter {
+                        column: "rg_key".into(),
+                        pred: RangePred::Gt(99.0),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            let kept_schema: Vec<(&str, ColKind)> = kept
+                .defs
+                .iter()
+                .map(|d| (d.name.as_str(), d.kind))
+                .collect();
+            let pruned_schema: Vec<(&str, ColKind)> = pruned
+                .defs
+                .iter()
+                .map(|d| (d.name.as_str(), d.kind))
+                .collect();
+            assert_eq!(
+                kept_schema,
+                vec![("tag", ColKind::Text), ("id", ColKind::F64)]
+            );
+            assert_eq!(kept_schema, pruned_schema);
+            assert_eq!(kept.columns[0].as_text().unwrap(), &["alpha", "beta"]);
+            assert_eq!(kept.columns[1].as_f64().unwrap(), &[10.0, 20.0]);
+            assert_eq!(pruned.columns[0].as_text().unwrap(), &[] as &[String]);
+            assert_eq!(pruned.columns[1].as_f64().unwrap(), &[] as &[f64]);
+        }
     }
 }
