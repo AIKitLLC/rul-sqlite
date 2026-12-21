@@ -49,6 +49,7 @@ use arrow_array::{Array, ArrayRef, DictionaryArray, Float64Array, RecordBatch, S
 use arrow_schema::{DataType, Field, Schema};
 use rulite_store::{ColKind, Column, ColumnBatch, ColumnDef, Store, TableData};
 
+pub mod ask;
 pub mod tsv;
 pub use tsv::{ingest_tsv_file, ingest_tsv_str};
 
