@@ -444,6 +444,52 @@ pub fn probe_data_shape(col: &VectorColumn, metric: Metric) -> DataShapeProfile 
     }
 }
 
+/// Deterministic `O(1)`-in-`N` geometric probe directly over a raw little-endian
+/// `f32` byte slice (e.g. a zero-copy `mmap`-ed `.vec` file). Touches only the
+/// `<= 2,048` strided reference rows and produces results bit-identical to
+/// [`probe_data_shape`].
+pub fn probe_data_shape_le_bytes(
+    n: usize,
+    dim: usize,
+    raw_bytes: &[u8],
+    metric: Metric,
+) -> DataShapeProfile {
+    let expected = n.checked_mul(dim).and_then(|v| v.checked_mul(4));
+    if n < 64 || dim == 0 || expected.is_none_or(|e| raw_bytes.len() != e) {
+        return DataShapeProfile {
+            sample_rows: n.min(2_048),
+            probe_queries: 0,
+            cluster_contrast: 1.0,
+            contrast_p25: 1.0,
+            est_lid: dim as f64,
+            outlier_ratio: 1.0,
+            regime: DataRegime::UniformHighDim,
+        };
+    }
+    let r_n = n.min(2_048);
+    let row_stride = dim * 4;
+    let mut flat = Vec::with_capacity(r_n * dim);
+    for i in 0..r_n {
+        let r = ((i as u64 * n as u64) / r_n as u64) as usize;
+        let off = r * row_stride;
+        for &c in raw_bytes[off..off + row_stride].as_chunks::<4>().0 {
+            flat.push(f32::from_le_bytes(c));
+        }
+    }
+    match VectorColumn::from_flat(dim, flat) {
+        Ok(sampled) => probe_data_shape(&sampled, metric),
+        Err(_) => DataShapeProfile {
+            sample_rows: r_n,
+            probe_queries: 0,
+            cluster_contrast: 1.0,
+            contrast_p25: 1.0,
+            est_lid: dim as f64,
+            outlier_ratio: 1.0,
+            regime: DataRegime::UniformHighDim,
+        },
+    }
+}
+
 /// Pure, deterministic adaptive router choosing between `Exact`,
 /// `QuantizedScan(Sq4 | Sq8)`, and `Hnsw` from dataset scale, geometry,
 /// filter selectivity, and explicit [`QualityTarget`].

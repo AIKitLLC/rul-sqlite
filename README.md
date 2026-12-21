@@ -87,9 +87,11 @@ arithmetic range bounds. On Rul v1.3.1 GA, general cached programs also
 verify once into `VerifiedHandle` (`rul::engine::VerifiedProgram`) and
 execute with `telemetry.verify_ns == 0` across `PlanCache`, `Engine`,
 `AmountGt`, `RulHost`, `Bm25Index`/`FrozenBm25`, `rulite-vec`, and WASM.
-IVF and HNSW are experimental (#9). The default vector
-search remains exact. Generated columns and snapshot TTL are tracked
-in #13. L4 uses its own format and cannot open SQLite database files.
+Opt-in ANN (Direct-SIMD `Sq8Index`/`Sq4Index` + `HnswIndex` behind the adaptive
+planner, including zero-copy `MmapCollection` ANN on `1M × 768` stores) clears
+the `#9` recall/speed bar (`docs/bench_compare_2026-12-21_ann.md`); the default
+vector search remains exact. Generated columns and snapshot TTL shipped in #13.
+L4 uses its own format and cannot open SQLite database files.
 Full capability matrix vs SQLite:
 [`docs/feature_matrix_sqlite_2026-12-09.md`](docs/feature_matrix_sqlite_2026-12-09.md).
 

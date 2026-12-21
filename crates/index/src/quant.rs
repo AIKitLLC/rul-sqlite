@@ -29,7 +29,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rulite_columns::{VectorColumn, VectorError};
 
 use crate::hnsw::RowFilter;
-use crate::vector::{distance, nearest_k, validate, Metric, NearestK, Neighbor};
+use crate::vector::{
+    distance, distance_le_bytes, nearest_k, nearest_k_le_bytes, validate, Metric, NearestK,
+    Neighbor,
+};
 
 /// Quantized codec variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +133,103 @@ fn compute_quant_bounds(col: &VectorColumn, metric: Metric) -> (f64, f64) {
     } else {
         (exact_min, exact_max)
     }
+}
+
+/// Identical to [`compute_quant_bounds`] over a raw little-endian `f32` byte
+/// slice (e.g. a zero-copy `mmap`-ed `.vec` payload), avoiding any heap copy
+/// of the vector column.
+fn compute_quant_bounds_le_bytes(
+    n: usize,
+    dim: usize,
+    raw_bytes: &[u8],
+    metric: Metric,
+) -> (f64, f64) {
+    if n == 0 || dim == 0 {
+        return (-1.0, 1.0);
+    }
+    let row_stride = dim * 4;
+    let sample_n = n.min(4_096);
+    let mut vals = Vec::with_capacity(sample_n * dim.min(64));
+    let d_stride = (dim / 64).max(1);
+    let mut exact_min = f64::INFINITY;
+    let mut exact_max = f64::NEG_INFINITY;
+
+    for s in 0..sample_n {
+        let r = ((s as u64 * n as u64) / sample_n as u64) as usize;
+        let off = r * row_stride;
+        let chunks = raw_bytes[off..off + row_stride].as_chunks::<4>().0;
+        let scale = match metric {
+            Metric::L2Squared => 1.0f64,
+            Metric::Cosine => {
+                let mut n2 = 0.0f64;
+                for &c in chunks {
+                    let xf = f32::from_le_bytes(c) as f64;
+                    n2 += xf * xf;
+                }
+                if n2 == 0.0 {
+                    continue;
+                }
+                1.0 / n2.sqrt()
+            }
+        };
+        let mut d = 0usize;
+        while d < dim {
+            let v = f32::from_le_bytes(chunks[d]) as f64 * scale;
+            if v.is_finite() {
+                if v < exact_min {
+                    exact_min = v;
+                }
+                if v > exact_max {
+                    exact_max = v;
+                }
+                vals.push(v);
+            }
+            d += d_stride;
+        }
+    }
+    if vals.is_empty() || !exact_min.is_finite() || !exact_max.is_finite() {
+        return (-1.0, 1.0);
+    }
+    if exact_max <= exact_min {
+        let pad = exact_min.abs().max(1.0);
+        return (exact_min - pad, exact_max + pad);
+    }
+
+    let len = vals.len();
+    let lo_idx = len / 200;
+    let hi_idx = len.saturating_sub(1 + len / 200);
+    let (_, lo_val, _) = vals.select_nth_unstable_by(lo_idx, |a, b| a.total_cmp(b));
+    let p_lo = *lo_val;
+    let (_, hi_val, _) = vals.select_nth_unstable_by(hi_idx, |a, b| a.total_cmp(b));
+    let p_hi = *hi_val;
+
+    let full_span = exact_max - exact_min;
+    let clip_span = p_hi - p_lo;
+    if clip_span > 1e-12 && full_span > clip_span * 1.8 {
+        (p_lo, p_hi)
+    } else {
+        (exact_min, exact_max)
+    }
+}
+
+fn validate_raw_le_bytes(n: usize, dim: usize, raw_bytes: &[u8]) -> Result<(), VectorError> {
+    if dim == 0 {
+        return Err(VectorError::ZeroDim);
+    }
+    let expected =
+        n.checked_mul(dim)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or(VectorError::DimMismatch {
+                expected: usize::MAX,
+                got: raw_bytes.len(),
+            })?;
+    if raw_bytes.len() != expected {
+        return Err(VectorError::DimMismatch {
+            expected,
+            got: raw_bytes.len(),
+        });
+    }
+    Ok(())
 }
 
 /// Quantize a scalar `v` into `0..=max_level` given `[lo, inv_span]` in `f64`
@@ -246,6 +346,186 @@ impl Sq4Index {
             has_zero_norm,
             zero_norm_qdist,
         })
+    }
+
+    /// Build a deterministic Split-Nibble SQ4 index directly from a raw
+    /// little-endian `f32` byte slice (e.g. a zero-copy `mmap`-ed `.vec` file),
+    /// producing byte-for-byte identical codes to [`Sq4Index::build`] without
+    /// materializing the `f32` vector column on the heap.
+    pub fn build_from_le_bytes(
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        metric: Metric,
+    ) -> Result<Self, VectorError> {
+        validate_raw_le_bytes(n, dim, raw_bytes)?;
+        let half = dim.div_ceil(2);
+        let (lo, hi) = compute_quant_bounds_le_bytes(n, dim, raw_bytes, metric);
+        let inv_span = 1.0 / (hi - lo);
+
+        let mut codes = vec![0u8; n * half];
+        let mut zero_norm_bits = match metric {
+            Metric::L2Squared => Vec::new(),
+            Metric::Cosine => vec![0u64; n.div_ceil(64)],
+        };
+
+        let avail = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1);
+        let threads = avail.min(6);
+
+        let non_finite_idx = AtomicUsize::new(usize::MAX);
+        if threads <= 1 || n.saturating_mul(dim) < 2_000_000 {
+            encode_sq4_range_le_bytes(
+                raw_bytes,
+                metric,
+                lo,
+                inv_span,
+                dim,
+                half,
+                0,
+                &mut codes,
+                if metric == Metric::Cosine {
+                    Some(&mut zero_norm_bits)
+                } else {
+                    None
+                },
+                &non_finite_idx,
+            );
+        } else {
+            let chunk_rows = (n.div_ceil(threads).div_ceil(64) * 64).max(64);
+            std::thread::scope(|s| {
+                let mut code_rest = codes.as_mut_slice();
+                let mut z_rest = zero_norm_bits.as_mut_slice();
+                let mut row_start = 0usize;
+                let nf = &non_finite_idx;
+                while row_start < n {
+                    let take = chunk_rows.min(n - row_start);
+                    let (c_chunk, c_tail) = code_rest.split_at_mut(take * half);
+                    code_rest = c_tail;
+                    let z_chunk = if metric == Metric::Cosine {
+                        let w_take = take.div_ceil(64).min(z_rest.len());
+                        let (zw, zt) = z_rest.split_at_mut(w_take);
+                        z_rest = zt;
+                        Some(zw)
+                    } else {
+                        None
+                    };
+                    let rs = row_start;
+                    s.spawn(move || {
+                        encode_sq4_range_le_bytes(
+                            raw_bytes, metric, lo, inv_span, dim, half, rs, c_chunk, z_chunk, nf,
+                        );
+                    });
+                    row_start += take;
+                }
+            });
+        }
+        let bad = non_finite_idx.load(Ordering::Relaxed);
+        if bad != usize::MAX {
+            return Err(VectorError::NonFinite { index: bad });
+        }
+
+        let has_zero_norm = zero_norm_bits.iter().any(|&w| w != 0);
+        let zero_norm_qdist = cosine_zero_norm_qdist(inv_span, 240.0);
+        Ok(Self {
+            n,
+            dim,
+            half,
+            metric,
+            lo,
+            inv_span,
+            codes,
+            zero_norm_bits,
+            has_zero_norm,
+            zero_norm_qdist,
+        })
+    }
+
+    /// Filtered search reranking top-`rerank_k` candidates directly from a raw
+    /// little-endian `f32` byte slice (demand-paging only `<= rerank_k` rows
+    /// from an `mmap`-ed `.vec` file).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_filtered_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows_opt: Option<&[u32]>,
+        filter: RowFilter<'_>,
+    ) -> Result<Vec<Neighbor>, VectorError> {
+        validate_raw_le_bytes(n, dim, raw_bytes)?;
+        if query.len() != dim {
+            return Err(VectorError::DimMismatch {
+                expected: dim,
+                got: query.len(),
+            });
+        }
+        for (i, &v) in query.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(VectorError::NonFinite { index: i });
+            }
+        }
+        if dim != self.dim {
+            return Err(VectorError::DimMismatch {
+                expected: self.dim,
+                got: dim,
+            });
+        }
+        if metric != self.metric {
+            return Err(VectorError::DimMismatch {
+                expected: self.metric as usize,
+                got: metric as usize,
+            });
+        }
+        if n != self.n {
+            return Err(VectorError::DimMismatch {
+                expected: self.n,
+                got: n,
+            });
+        }
+        if let Some(rows) = rows_opt {
+            for &r in rows {
+                if (r as usize) >= self.n {
+                    return Err(VectorError::DimMismatch {
+                        expected: self.n,
+                        got: r as usize,
+                    });
+                }
+            }
+        }
+        if k == 0 || self.n == 0 {
+            return Ok(Vec::new());
+        }
+        let Some((q_lo, q_hi)) = self.encode_query(query) else {
+            let sel = materialize_rows(self.n, rows_opt, filter);
+            return nearest_k_le_bytes(
+                self.n,
+                self.dim,
+                raw_bytes,
+                &NearestK {
+                    vector_col: 0,
+                    query: query.to_vec(),
+                    k,
+                    metric: self.metric,
+                    filter: sel,
+                },
+            );
+        };
+        let r_k = rerank_k.max(k).min(self.n);
+        let cands = self.scan_candidates(&q_lo, &q_hi, r_k, rows_opt, filter);
+        Ok(rerank_exact_f64_le_bytes(
+            raw_bytes,
+            self.dim,
+            query,
+            self.metric,
+            k,
+            cands,
+        ))
     }
 
     pub fn len(&self) -> usize {
@@ -663,6 +943,74 @@ fn encode_sq4_range(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn encode_sq4_range_le_bytes(
+    raw_bytes: &[u8],
+    metric: Metric,
+    lo: f64,
+    inv_span: f64,
+    dim: usize,
+    half: usize,
+    row_start: usize,
+    out_codes: &mut [u8],
+    mut out_zbits: Option<&mut [u64]>,
+    non_finite_idx: &AtomicUsize,
+) {
+    let rows = out_codes.len() / half;
+    let row_stride = dim * 4;
+    for local_r in 0..rows {
+        let r = row_start + local_r;
+        let off = r * row_stride;
+        let chunks = raw_bytes[off..off + row_stride].as_chunks::<4>().0;
+        let dst = &mut out_codes[local_r * half..(local_r + 1) * half];
+        let scale = match metric {
+            Metric::L2Squared => 1.0f64,
+            Metric::Cosine => {
+                let mut n2 = 0.0f64;
+                for (d, &c) in chunks.iter().enumerate() {
+                    let x = f32::from_le_bytes(c);
+                    if !x.is_finite() {
+                        non_finite_idx.fetch_min(r * dim + d, Ordering::Relaxed);
+                        return;
+                    }
+                    let xf = x as f64;
+                    n2 += xf * xf;
+                }
+                if n2 == 0.0 {
+                    if let Some(zb) = out_zbits.as_deref_mut() {
+                        zb[local_r >> 6] |= 1u64 << (local_r & 63);
+                    }
+                    dst.fill(0);
+                    continue;
+                }
+                1.0 / n2.sqrt()
+            }
+        };
+        for i in 0..half {
+            let x_lo = f32::from_le_bytes(chunks[i]);
+            if metric == Metric::L2Squared && !x_lo.is_finite() {
+                non_finite_idx.fetch_min(r * dim + i, Ordering::Relaxed);
+                return;
+            }
+            let v_lo = x_lo as f64 * scale;
+            let q_lo = quant_level(v_lo, lo, inv_span, 15.0);
+            let hi_idx = i + half;
+            let q_hi = if hi_idx < dim {
+                let x_hi = f32::from_le_bytes(chunks[hi_idx]);
+                if metric == Metric::L2Squared && !x_hi.is_finite() {
+                    non_finite_idx.fetch_min(r * dim + hi_idx, Ordering::Relaxed);
+                    return;
+                }
+                let v_hi = x_hi as f64 * scale;
+                quant_level(v_hi, lo, inv_span, 15.0)
+            } else {
+                0
+            };
+            dst[i] = (q_hi << 4) | (q_lo & 0x0F);
+        }
+    }
+}
+
 fn cosine_zero_norm_qdist(inv_span: f64, q_scale: f64) -> u64 {
     let s = q_scale * inv_span;
     let d = 2.0 * s * s;
@@ -856,6 +1204,183 @@ impl Sq8Index {
             has_zero_norm,
             zero_norm_qdist,
         })
+    }
+
+    /// Build a deterministic SQ8 index directly from a raw little-endian `f32`
+    /// byte slice (e.g. a zero-copy `mmap`-ed `.vec` file), producing
+    /// byte-for-byte identical codes to [`Sq8Index::build`] without
+    /// materializing the `f32` vector column on the heap.
+    pub fn build_from_le_bytes(
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        metric: Metric,
+    ) -> Result<Self, VectorError> {
+        validate_raw_le_bytes(n, dim, raw_bytes)?;
+        let (lo, hi) = compute_quant_bounds_le_bytes(n, dim, raw_bytes, metric);
+        let inv_span = 1.0 / (hi - lo);
+
+        let mut codes = vec![0u8; n * dim];
+        let mut zero_norm_bits = match metric {
+            Metric::L2Squared => Vec::new(),
+            Metric::Cosine => vec![0u64; n.div_ceil(64)],
+        };
+
+        let avail = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1);
+        let threads = avail.min(6);
+
+        let non_finite_idx = AtomicUsize::new(usize::MAX);
+        if threads <= 1 || n.saturating_mul(dim) < 2_000_000 {
+            encode_sq8_range_le_bytes(
+                raw_bytes,
+                metric,
+                lo,
+                inv_span,
+                dim,
+                0,
+                &mut codes,
+                if metric == Metric::Cosine {
+                    Some(&mut zero_norm_bits)
+                } else {
+                    None
+                },
+                &non_finite_idx,
+            );
+        } else {
+            let chunk_rows = (n.div_ceil(threads).div_ceil(64) * 64).max(64);
+            std::thread::scope(|s| {
+                let mut code_rest = codes.as_mut_slice();
+                let mut z_rest = zero_norm_bits.as_mut_slice();
+                let mut row_start = 0usize;
+                let nf = &non_finite_idx;
+                while row_start < n {
+                    let take = chunk_rows.min(n - row_start);
+                    let (c_chunk, c_tail) = code_rest.split_at_mut(take * dim);
+                    code_rest = c_tail;
+                    let z_chunk = if metric == Metric::Cosine {
+                        let w_take = take.div_ceil(64).min(z_rest.len());
+                        let (zw, zt) = z_rest.split_at_mut(w_take);
+                        z_rest = zt;
+                        Some(zw)
+                    } else {
+                        None
+                    };
+                    let rs = row_start;
+                    s.spawn(move || {
+                        encode_sq8_range_le_bytes(
+                            raw_bytes, metric, lo, inv_span, dim, rs, c_chunk, z_chunk, nf,
+                        );
+                    });
+                    row_start += take;
+                }
+            });
+        }
+        let bad = non_finite_idx.load(Ordering::Relaxed);
+        if bad != usize::MAX {
+            return Err(VectorError::NonFinite { index: bad });
+        }
+
+        let has_zero_norm = zero_norm_bits.iter().any(|&w| w != 0);
+        let zero_norm_qdist = cosine_zero_norm_qdist(inv_span, 255.0);
+        Ok(Self {
+            n,
+            dim,
+            metric,
+            lo,
+            inv_span,
+            codes,
+            zero_norm_bits,
+            has_zero_norm,
+            zero_norm_qdist,
+        })
+    }
+
+    /// Filtered search reranking top-`rerank_k` candidates directly from a raw
+    /// little-endian `f32` byte slice (demand-paging only `<= rerank_k` rows
+    /// from an `mmap`-ed `.vec` file).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_filtered_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows_opt: Option<&[u32]>,
+        filter: RowFilter<'_>,
+    ) -> Result<Vec<Neighbor>, VectorError> {
+        validate_raw_le_bytes(n, dim, raw_bytes)?;
+        if query.len() != dim {
+            return Err(VectorError::DimMismatch {
+                expected: dim,
+                got: query.len(),
+            });
+        }
+        for (i, &v) in query.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(VectorError::NonFinite { index: i });
+            }
+        }
+        if dim != self.dim {
+            return Err(VectorError::DimMismatch {
+                expected: self.dim,
+                got: dim,
+            });
+        }
+        if metric != self.metric {
+            return Err(VectorError::DimMismatch {
+                expected: self.metric as usize,
+                got: metric as usize,
+            });
+        }
+        if n != self.n {
+            return Err(VectorError::DimMismatch {
+                expected: self.n,
+                got: n,
+            });
+        }
+        if let Some(rows) = rows_opt {
+            for &r in rows {
+                if (r as usize) >= self.n {
+                    return Err(VectorError::DimMismatch {
+                        expected: self.n,
+                        got: r as usize,
+                    });
+                }
+            }
+        }
+        if k == 0 || self.n == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(q_u8) = self.encode_query(query) else {
+            let sel = materialize_rows(self.n, rows_opt, filter);
+            return nearest_k_le_bytes(
+                self.n,
+                self.dim,
+                raw_bytes,
+                &NearestK {
+                    vector_col: 0,
+                    query: query.to_vec(),
+                    k,
+                    metric: self.metric,
+                    filter: sel,
+                },
+            );
+        };
+        let r_k = rerank_k.max(k).min(self.n);
+        let cands = self.scan_candidates(&q_u8, r_k, rows_opt, filter);
+        Ok(rerank_exact_f64_le_bytes(
+            raw_bytes,
+            self.dim,
+            query,
+            self.metric,
+            k,
+            cands,
+        ))
     }
 
     pub fn len(&self) -> usize {
@@ -1244,6 +1769,59 @@ fn encode_sq8_range(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn encode_sq8_range_le_bytes(
+    raw_bytes: &[u8],
+    metric: Metric,
+    lo: f64,
+    inv_span: f64,
+    dim: usize,
+    row_start: usize,
+    out_codes: &mut [u8],
+    mut out_zbits: Option<&mut [u64]>,
+    non_finite_idx: &AtomicUsize,
+) {
+    let rows = out_codes.len() / dim;
+    let row_stride = dim * 4;
+    for local_r in 0..rows {
+        let r = row_start + local_r;
+        let off = r * row_stride;
+        let chunks = raw_bytes[off..off + row_stride].as_chunks::<4>().0;
+        let dst = &mut out_codes[local_r * dim..(local_r + 1) * dim];
+        let scale = match metric {
+            Metric::L2Squared => 1.0f64,
+            Metric::Cosine => {
+                let mut n2 = 0.0f64;
+                for (d, &c) in chunks.iter().enumerate() {
+                    let x = f32::from_le_bytes(c);
+                    if !x.is_finite() {
+                        non_finite_idx.fetch_min(r * dim + d, Ordering::Relaxed);
+                        return;
+                    }
+                    let xf = x as f64;
+                    n2 += xf * xf;
+                }
+                if n2 == 0.0 {
+                    if let Some(zb) = out_zbits.as_deref_mut() {
+                        zb[local_r >> 6] |= 1u64 << (local_r & 63);
+                    }
+                    dst.fill(0);
+                    continue;
+                }
+                1.0 / n2.sqrt()
+            }
+        };
+        for i in 0..dim {
+            let x = f32::from_le_bytes(chunks[i]);
+            if metric == Metric::L2Squared && !x.is_finite() {
+                non_finite_idx.fetch_min(r * dim + i, Ordering::Relaxed);
+                return;
+            }
+            dst[i] = quant_level(x as f64 * scale, lo, inv_span, 255.0);
+        }
+    }
+}
+
 #[inline]
 fn sq8_l2_u8(code: &[u8], q: &[u8]) -> u64 {
     let mut acc = 0u64;
@@ -1347,6 +1925,36 @@ fn rerank_exact_f64(
     let mut heap: BinaryHeap<Reverse<ExactCand>> = BinaryHeap::with_capacity(cands.len());
     for row in cands {
         let d = distance(metric, col.row(row as usize), query);
+        heap.push(Reverse(ExactCand { dist: d, row }));
+    }
+    let mut out = Vec::with_capacity(k.min(heap.len()));
+    while out.len() < k {
+        let Some(Reverse(c)) = heap.pop() else {
+            break;
+        };
+        out.push(Neighbor {
+            row: c.row,
+            distance: c.dist,
+        });
+    }
+    out
+}
+
+fn rerank_exact_f64_le_bytes(
+    raw_bytes: &[u8],
+    dim: usize,
+    query: &[f32],
+    metric: Metric,
+    k: usize,
+    mut cands: Vec<u32>,
+) -> Vec<Neighbor> {
+    cands.sort_unstable();
+    cands.dedup();
+    let row_stride = dim * 4;
+    let mut heap: BinaryHeap<Reverse<ExactCand>> = BinaryHeap::with_capacity(cands.len());
+    for row in cands {
+        let off = (row as usize) * row_stride;
+        let d = distance_le_bytes(metric, &raw_bytes[off..off + row_stride], query);
         heap.push(Reverse(ExactCand { dist: d, row }));
     }
     let mut out = Vec::with_capacity(k.min(heap.len()));
@@ -1559,5 +2167,89 @@ mod tests {
             assert_eq!(uniq.len(), 5, "duplicate row leaked from rows_opt");
             assert_eq!(res[0].row, 5);
         }
+    }
+
+    #[test]
+    fn le_bytes_build_and_search_are_byte_identical_to_vector_column() {
+        let col = gen_embeddings(2_000, 65, EMBED_SEED ^ 0x4444);
+        let queries = gen_embeddings(6, 65, EMBED_SEED ^ 0x9999);
+        let mut raw = Vec::with_capacity(col.len() * col.dim() * 4);
+        for &v in col.as_slice() {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let sel: Vec<u32> = (0..col.len() as u32).filter(|r| r % 7 == 3).collect();
+        for metric in [Metric::L2Squared, Metric::Cosine] {
+            let p_vec = crate::planner::probe_data_shape(&col, metric);
+            let p_raw =
+                crate::planner::probe_data_shape_le_bytes(col.len(), col.dim(), &raw, metric);
+            assert_eq!(
+                p_vec, p_raw,
+                "probe_data_shape_le_bytes must be bit-identical"
+            );
+
+            let sq4_v = Sq4Index::build(&col, metric).unwrap();
+            let sq4_r = Sq4Index::build_from_le_bytes(col.len(), col.dim(), &raw, metric).unwrap();
+            assert_eq!(
+                sq4_v, sq4_r,
+                "Sq4Index::build_from_le_bytes must equal build"
+            );
+
+            let sq8_v = Sq8Index::build(&col, metric).unwrap();
+            let sq8_r = Sq8Index::build_from_le_bytes(col.len(), col.dim(), &raw, metric).unwrap();
+            assert_eq!(
+                sq8_v, sq8_r,
+                "Sq8Index::build_from_le_bytes must equal build"
+            );
+
+            for qi in 0..6 {
+                let q = queries.row(qi);
+                let r4_v = sq4_v
+                    .search_filtered(&col, q, 10, metric, 48, None, RowFilter::All)
+                    .unwrap();
+                let r4_r = sq4_r
+                    .search_filtered_le_bytes(
+                        col.len(),
+                        col.dim(),
+                        &raw,
+                        q,
+                        10,
+                        metric,
+                        48,
+                        None,
+                        RowFilter::All,
+                    )
+                    .unwrap();
+                assert_eq!(r4_v, r4_r);
+
+                let r8_v = sq8_v
+                    .search_filtered(&col, q, 10, metric, 32, Some(&sel), RowFilter::All)
+                    .unwrap();
+                let r8_r = sq8_r
+                    .search_filtered_le_bytes(
+                        col.len(),
+                        col.dim(),
+                        &raw,
+                        q,
+                        10,
+                        metric,
+                        32,
+                        Some(&sel),
+                        RowFilter::All,
+                    )
+                    .unwrap();
+                assert_eq!(r8_v, r8_r);
+            }
+        }
+        // Corrupt non-finite byte in raw_bytes MUST be rejected with VectorError::NonFinite.
+        let mut corrupt = raw.clone();
+        corrupt[13 * 4..14 * 4].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+        assert_eq!(
+            Sq4Index::build_from_le_bytes(col.len(), col.dim(), &corrupt, Metric::L2Squared),
+            Err(VectorError::NonFinite { index: 13 })
+        );
+        assert_eq!(
+            Sq8Index::build_from_le_bytes(col.len(), col.dim(), &corrupt, Metric::Cosine),
+            Err(VectorError::NonFinite { index: 13 })
+        );
     }
 }

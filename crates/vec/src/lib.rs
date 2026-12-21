@@ -82,8 +82,8 @@ use rulite_columns::{SplitMix64, VectorColumn, VectorError};
 use rulite_frames::Pred;
 use rulite_index::{
     nearest_k, nearest_k_by_row, nearest_k_le_bytes, plan_vector_search, probe_data_shape,
-    HnswIndex, HnswParams, HnswSearchScratch, NearestK, PlannerInput, RowFilter, Sq4Index,
-    Sq8Index,
+    probe_data_shape_le_bytes, HnswIndex, HnswParams, HnswSearchScratch, NearestK, PlannerInput,
+    RowFilter, Sq4Index, Sq8Index,
 };
 use rulite_store::{ColKind, ColumnDef, MmapSnapshot, Store, StoreError};
 
@@ -2448,6 +2448,7 @@ impl MmapVecStore {
                     metric,
                     meta_names,
                     programs: Mutex::new(HashMap::new()),
+                    mmap_ann: RwLock::new(None),
                 }),
             );
         }
@@ -2478,6 +2479,21 @@ impl MmapVecStore {
     }
 }
 
+struct MmapBaseAnn {
+    shape: DataShapeProfile,
+    sq4: Option<Arc<Sq4Index>>,
+    sq8: Option<Arc<Sq8Index>>,
+    /// Pre-built tombstone bitset over the immutable mmap base snapshot (zero
+    /// per-query lock contention).
+    tomb_bits: Option<(Arc<Vec<u64>>, usize)>,
+}
+
+impl MmapBaseAnn {
+    fn has_any_index(&self) -> bool {
+        self.sq4.is_some() || self.sq8.is_some()
+    }
+}
+
 /// Read-only memory-mapped collection inside [`MmapVecStore`].
 pub struct MmapCollection {
     snapshot: Arc<MmapSnapshot>,
@@ -2489,6 +2505,8 @@ pub struct MmapCollection {
     metric: Metric,
     meta_names: Vec<String>,
     programs: Mutex<HashMap<String, Arc<rulite_rul::VerifiedHandle>>>,
+    /// Opt-in zero-copy mmap quantized ANN bundle (`Sq8`/`Sq4` + `DataShapeProfile`).
+    mmap_ann: RwLock<Option<Arc<MmapBaseAnn>>>,
 }
 
 impl MmapCollection {
@@ -2524,6 +2542,494 @@ impl MmapCollection {
             .table(self.table)
             .and_then(|t| t.columns[2].as_vector())
             .is_some_and(|v| v.is_mapped())
+    }
+
+    /// Build opt-in Direct-SIMD quantized ANN indexes (`Sq8`/`Sq4`) directly
+    /// over the memory-mapped `.vec` file WITHOUT materializing the raw `f32`
+    /// `VectorColumn` on the heap (issues #9, #102, #111).
+    ///
+    /// At `1M × 768` (`2,929.7 MiB` = `2.86 GiB` on disk), `QuantBuildMode::Sq8Only`
+    /// holds only `732.4 MiB` (`Sq4Only`: `366.2 MiB`) in anonymous heap RAM and
+    /// demand-pages only `<= rerank_k` rows (`~96 KiB`) from the mmap'd `.vec` during search.
+    pub fn build_ann(&self, quant: QuantBuildMode) -> Result<AnnBuildStats> {
+        let t_total = Instant::now();
+        let mt = self
+            .snapshot
+            .table(self.table)
+            .expect("collection table must exist");
+        let vec_col = mt.columns[2].as_vector().expect("layout checked at open");
+        let n = mt.rows();
+
+        let t_probe = Instant::now();
+        let shape = if let Some(raw_bytes) = vec_col.raw_le_bytes() {
+            probe_data_shape_le_bytes(n, self.dim, raw_bytes, self.metric)
+        } else if let Some(owned) = vec_col.as_owned() {
+            probe_data_shape(owned, self.metric)
+        } else {
+            let owned = vec_col.to_vector_column()?;
+            probe_data_shape(&owned, self.metric)
+        };
+        let probe_ms = t_probe.elapsed().as_secs_f64() * 1000.0;
+
+        let t_quant = Instant::now();
+        let (sq4, sq8) = if let Some(raw_bytes) = vec_col.raw_le_bytes() {
+            let sq4 = match quant {
+                QuantBuildMode::Sq4Only | QuantBuildMode::Sq4AndSq8 => Some(Arc::new(
+                    Sq4Index::build_from_le_bytes(n, self.dim, raw_bytes, self.metric)?,
+                )),
+                QuantBuildMode::Sq8Only | QuantBuildMode::None => None,
+            };
+            let sq8 = match quant {
+                QuantBuildMode::Sq8Only | QuantBuildMode::Sq4AndSq8 => Some(Arc::new(
+                    Sq8Index::build_from_le_bytes(n, self.dim, raw_bytes, self.metric)?,
+                )),
+                QuantBuildMode::Sq4Only | QuantBuildMode::None => None,
+            };
+            (sq4, sq8)
+        } else {
+            let owned_ref;
+            let owned = if let Some(o) = vec_col.as_owned() {
+                o
+            } else {
+                owned_ref = vec_col.to_vector_column()?;
+                &owned_ref
+            };
+            let sq4 = match quant {
+                QuantBuildMode::Sq4Only | QuantBuildMode::Sq4AndSq8 => {
+                    Some(Arc::new(Sq4Index::build(owned, self.metric)?))
+                }
+                QuantBuildMode::Sq8Only | QuantBuildMode::None => None,
+            };
+            let sq8 = match quant {
+                QuantBuildMode::Sq8Only | QuantBuildMode::Sq4AndSq8 => {
+                    Some(Arc::new(Sq8Index::build(owned, self.metric)?))
+                }
+                QuantBuildMode::Sq4Only | QuantBuildMode::None => None,
+            };
+            (sq4, sq8)
+        };
+        let quant_ms = t_quant.elapsed().as_secs_f64() * 1000.0;
+
+        let tomb_mt = self.tomb_table.and_then(|id| self.snapshot.table(id));
+        let tomb_bits = if let Some(t_mt) = tomb_mt.filter(|t| t.rows() > 0) {
+            let tomb_ids = collect_id_set(t_mt.columns[0].as_f64(), t_mt.columns[1].as_f64());
+            let hi = mt.columns[0].as_f64();
+            let lo = mt.columns[1].as_f64();
+            let mut words = vec![0u64; n.div_ceil(64)];
+            let mut count = 0usize;
+            for i in 0..n {
+                if tomb_ids.contains(&join_id(hi[i], lo[i])) {
+                    words[i >> 6] |= 1u64 << (i & 63);
+                    count += 1;
+                }
+            }
+            Some((Arc::new(words), count))
+        } else {
+            None
+        };
+
+        let sq4_bytes = sq4.as_ref().map_or(0, |s| s.memory_bytes());
+        let sq8_bytes = sq8.as_ref().map_or(0, |s| s.memory_bytes());
+        let total_bytes = sq4_bytes + sq8_bytes;
+
+        *self.mmap_ann.write().unwrap() = Some(Arc::new(MmapBaseAnn {
+            shape,
+            sq4,
+            sq8,
+            tomb_bits,
+        }));
+
+        Ok(AnnBuildStats {
+            nodes: n,
+            shape,
+            sq4_bytes,
+            sq8_bytes,
+            hnsw_bytes: 0,
+            total_bytes,
+            probe_ms,
+            quant_ms,
+            hnsw_ms: 0.0,
+            total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Drop any built in-RAM quantized ANN indexes on this mmap collection.
+    pub fn drop_ann(&self) {
+        *self.mmap_ann.write().unwrap() = None;
+    }
+
+    /// Returns `true` iff a quantized ANN index is currently built on this mmap collection.
+    pub fn has_fresh_ann(&self) -> bool {
+        self.mmap_ann
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|a| a.has_any_index())
+    }
+
+    /// Cached [`DataShapeProfile`] from [`MmapCollection::build_ann`], if built.
+    pub fn data_shape(&self) -> Option<DataShapeProfile> {
+        self.mmap_ann.read().unwrap().as_ref().map(|a| a.shape)
+    }
+
+    /// Preview the deterministic [`SearchPlan`] that [`MmapCollection::search_with_policy`]
+    /// would execute for `(k, policy, selectivity_hint)`.
+    pub fn explain_search(
+        &self,
+        k: usize,
+        policy: AnnPolicy,
+        selectivity_hint: Option<f64>,
+    ) -> SearchPlan {
+        let base_n = self.snapshot.rows(self.table).unwrap_or(0);
+        let tomb_rows = self
+            .tomb_table
+            .and_then(|id| self.snapshot.rows(id))
+            .unwrap_or(0);
+        let live_base = base_n.saturating_sub(tomb_rows);
+        let sel = selectivity_hint
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        let allowed_rows = ((live_base as f64) * sel).round() as usize;
+        let ann = self.mmap_ann.read().unwrap().clone();
+        plan_vector_search(&PlannerInput {
+            total_rows: base_n,
+            allowed_rows: allowed_rows.min(live_base),
+            dim: self.dim,
+            k,
+            policy,
+            shape: ann.as_ref().map(|a| a.shape),
+            has_sq4: ann.as_ref().is_some_and(|a| a.sq4.is_some()),
+            has_sq8: ann.as_ref().is_some_and(|a| a.sq8.is_some()),
+            has_hnsw: false,
+            hnsw_m: 16,
+        })
+    }
+
+    /// Adaptive, explainable vector search over this memory-mapped collection
+    /// (issues #9, #102, #111).
+    ///
+    /// - Evaluates metadata filters ONCE through Rul `VerifiedHandle::execute_mask`.
+    /// - Routes via [`plan_vector_search`] between exact mmap scan and zero-copy
+    ///   Direct-SIMD `QuantizedScan(Sq8|Sq4)` (which demand-pages ONLY `<= rerank_k`
+    ///   rows from the `.vec` file for bit-exact `f64` reranking).
+    /// - Always scans `delta` exact and merges under normative `(distance, logical_pos)`.
+    pub fn search_with_policy(
+        &self,
+        query: &[f32],
+        k: usize,
+        policy: AnnPolicy,
+        filter: Option<&[MetaFilter]>,
+    ) -> Result<SearchOutcome> {
+        if query.len() != self.dim {
+            return Err(VecError::Vector(VectorError::DimMismatch {
+                expected: self.dim,
+                got: query.len(),
+            }));
+        }
+        for (i, &v) in query.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(VecError::Vector(VectorError::NonFinite { index: i }));
+            }
+        }
+        let has_preds = filter.is_some_and(|p| !p.is_empty());
+        if let Some(preds) = filter.filter(|p| !p.is_empty()) {
+            for p in preds {
+                if !self.meta_names.iter().any(|m| m == &p.column) {
+                    return Err(VecError::UnknownMetaColumn(p.column.clone()));
+                }
+            }
+        }
+
+        let mt = self
+            .snapshot
+            .table(self.table)
+            .expect("collection table must exist");
+        let delta_mt = self.delta_table.and_then(|id| self.snapshot.table(id));
+        let tomb_mt = self.tomb_table.and_then(|id| self.snapshot.table(id));
+        let base_n = mt.rows();
+        let delta_rows = delta_mt.map_or(0, |d| d.rows());
+        let tomb_rows = tomb_mt.map_or(0, |t| t.rows());
+
+        let ann = self.mmap_ann.read().unwrap().clone();
+
+        if policy.quality == QualityTarget::Exact100
+            || ann.as_ref().is_none_or(|a| !a.has_any_index())
+        {
+            let allowed_rows = if has_preds && base_n > 0 {
+                let tomb_set = tomb_mt
+                    .map(|t| collect_id_set(t.columns[0].as_f64(), t.columns[1].as_f64()))
+                    .unwrap_or_default();
+                let tomb_opt = (!tomb_set.is_empty()).then_some(&tomb_set);
+                let sel = self.run_filter(mt, base_n, filter.unwrap(), tomb_opt)?;
+                let allowed = sel.len();
+                let plan = plan_vector_search(&PlannerInput {
+                    total_rows: base_n,
+                    allowed_rows: allowed,
+                    dim: self.dim,
+                    k,
+                    policy,
+                    shape: ann.as_ref().map(|a| a.shape),
+                    has_sq4: ann.as_ref().is_some_and(|a| a.sq4.is_some()),
+                    has_sq8: ann.as_ref().is_some_and(|a| a.sq8.is_some()),
+                    has_hnsw: false,
+                    hnsw_m: 16,
+                });
+                let vec_col = mt.columns[2].as_vector().expect("base vec");
+                let hi = mt.columns[0].as_f64();
+                let lo = mt.columns[1].as_f64();
+                let req = NearestK {
+                    vector_col: 2,
+                    query: query.to_vec(),
+                    k,
+                    metric: self.metric,
+                    filter: Some(sel),
+                };
+                let base_nbs = self.run_mmap_nearest(vec_col, base_n, &req)?;
+                let base_hits: Vec<(usize, Hit)> = base_nbs
+                    .into_iter()
+                    .map(|nb| {
+                        let r = nb.row as usize;
+                        (
+                            r,
+                            Hit {
+                                id: join_id(hi[r], lo[r]),
+                                distance: nb.distance,
+                            },
+                        )
+                    })
+                    .collect();
+                let delta_hits = if let Some(d_mt) = delta_mt.filter(|d| d.rows() > 0) {
+                    let empty = HashSet::new();
+                    self.search_segment(d_mt, query, k, filter, &empty, base_n)?
+                } else {
+                    Vec::new()
+                };
+                return Ok(SearchOutcome {
+                    hits: merge_segment_hits(base_hits, delta_hits, k),
+                    plan,
+                    delta_scanned: delta_rows,
+                });
+            } else {
+                base_n.saturating_sub(tomb_rows)
+            };
+            let plan = plan_vector_search(&PlannerInput {
+                total_rows: base_n,
+                allowed_rows,
+                dim: self.dim,
+                k,
+                policy,
+                shape: ann.as_ref().map(|a| a.shape),
+                has_sq4: ann.as_ref().is_some_and(|a| a.sq4.is_some()),
+                has_sq8: ann.as_ref().is_some_and(|a| a.sq8.is_some()),
+                has_hnsw: false,
+                hnsw_m: 16,
+            });
+            let hits = self.search(query, k, filter)?;
+            return Ok(SearchOutcome {
+                hits,
+                plan,
+                delta_scanned: delta_rows,
+            });
+        }
+
+        let ann = ann.unwrap();
+        let vec_col = mt.columns[2].as_vector().expect("layout checked at open");
+        let hi = mt.columns[0].as_f64();
+        let lo = mt.columns[1].as_f64();
+
+        let (sel_opt, allowed_rows) = if has_preds && base_n > 0 {
+            let mask = self.run_filter_mask(mt, base_n, filter.unwrap())?;
+            let tomb_words = ann.tomb_bits.as_ref().map(|(w, _)| w.as_slice());
+            let mut sel = Vec::new();
+            for (i, &m) in mask.iter().enumerate() {
+                if !m {
+                    continue;
+                }
+                if let Some(tb) = tomb_words {
+                    if (tb[i >> 6] & (1u64 << (i & 63))) != 0 {
+                        continue;
+                    }
+                }
+                sel.push(i as u32);
+            }
+            let allowed = sel.len();
+            (Some(sel), allowed)
+        } else if let Some((_, exc)) = &ann.tomb_bits {
+            (None, base_n.saturating_sub(*exc))
+        } else {
+            (None, base_n)
+        };
+
+        let plan = plan_vector_search(&PlannerInput {
+            total_rows: base_n,
+            allowed_rows,
+            dim: self.dim,
+            k,
+            policy,
+            shape: Some(ann.shape),
+            has_sq4: ann.sq4.is_some(),
+            has_sq8: ann.sq8.is_some(),
+            has_hnsw: false,
+            hnsw_m: 16,
+        });
+
+        let base_hits: Vec<(usize, Hit)> = if base_n == 0 || k == 0 || allowed_rows == 0 {
+            Vec::new()
+        } else {
+            match plan.backend {
+                SearchBackend::Exact => {
+                    if let Some(sel) = sel_opt {
+                        let req = NearestK {
+                            vector_col: 2,
+                            query: query.to_vec(),
+                            k,
+                            metric: self.metric,
+                            filter: Some(sel),
+                        };
+                        self.run_mmap_nearest(vec_col, base_n, &req)?
+                            .into_iter()
+                            .map(|nb| {
+                                let r = nb.row as usize;
+                                (
+                                    r,
+                                    Hit {
+                                        id: join_id(hi[r], lo[r]),
+                                        distance: nb.distance,
+                                    },
+                                )
+                            })
+                            .collect()
+                    } else {
+                        let tomb_set = tomb_mt
+                            .map(|t| collect_id_set(t.columns[0].as_f64(), t.columns[1].as_f64()))
+                            .unwrap_or_default();
+                        self.search_segment(mt, query, k, None, &tomb_set, 0)?
+                    }
+                }
+                SearchBackend::QuantizedScan { codec } => {
+                    let rerank_k = plan.rerank_k.unwrap_or_else(|| k.saturating_mul(6)).max(k);
+                    let row_filter = match (&sel_opt, &ann.tomb_bits) {
+                        (None, Some((tb, exc))) => RowFilter::ExcludeBitset {
+                            words: tb,
+                            excluded_count: *exc,
+                        },
+                        _ => RowFilter::All,
+                    };
+                    let nbs = if let Some(raw_bytes) = vec_col.raw_le_bytes() {
+                        match codec {
+                            QuantCodec::Sq4 => ann
+                                .sq4
+                                .as_ref()
+                                .expect("planned Sq4")
+                                .search_filtered_le_bytes(
+                                    base_n,
+                                    self.dim,
+                                    raw_bytes,
+                                    query,
+                                    k,
+                                    self.metric,
+                                    rerank_k,
+                                    sel_opt.as_deref(),
+                                    row_filter,
+                                )?,
+                            QuantCodec::Sq8 => ann
+                                .sq8
+                                .as_ref()
+                                .expect("planned Sq8")
+                                .search_filtered_le_bytes(
+                                    base_n,
+                                    self.dim,
+                                    raw_bytes,
+                                    query,
+                                    k,
+                                    self.metric,
+                                    rerank_k,
+                                    sel_opt.as_deref(),
+                                    row_filter,
+                                )?,
+                        }
+                    } else if let Some(owned) = vec_col.as_owned() {
+                        match codec {
+                            QuantCodec::Sq4 => {
+                                ann.sq4.as_ref().expect("planned Sq4").search_filtered(
+                                    owned,
+                                    query,
+                                    k,
+                                    self.metric,
+                                    rerank_k,
+                                    sel_opt.as_deref(),
+                                    row_filter,
+                                )?
+                            }
+                            QuantCodec::Sq8 => {
+                                ann.sq8.as_ref().expect("planned Sq8").search_filtered(
+                                    owned,
+                                    query,
+                                    k,
+                                    self.metric,
+                                    rerank_k,
+                                    sel_opt.as_deref(),
+                                    row_filter,
+                                )?
+                            }
+                        }
+                    } else {
+                        let owned = vec_col.to_vector_column()?;
+                        match codec {
+                            QuantCodec::Sq4 => {
+                                ann.sq4.as_ref().expect("planned Sq4").search_filtered(
+                                    &owned,
+                                    query,
+                                    k,
+                                    self.metric,
+                                    rerank_k,
+                                    sel_opt.as_deref(),
+                                    row_filter,
+                                )?
+                            }
+                            QuantCodec::Sq8 => {
+                                ann.sq8.as_ref().expect("planned Sq8").search_filtered(
+                                    &owned,
+                                    query,
+                                    k,
+                                    self.metric,
+                                    rerank_k,
+                                    sel_opt.as_deref(),
+                                    row_filter,
+                                )?
+                            }
+                        }
+                    };
+                    nbs.into_iter()
+                        .map(|nb| {
+                            let r = nb.row as usize;
+                            (
+                                r,
+                                Hit {
+                                    id: join_id(hi[r], lo[r]),
+                                    distance: nb.distance,
+                                },
+                            )
+                        })
+                        .collect()
+                }
+                SearchBackend::Hnsw => unreachable!("MmapCollection sets has_hnsw=false"),
+            }
+        };
+
+        let delta_hits = if let Some(d_mt) = delta_mt.filter(|d| d.rows() > 0) {
+            let empty_tomb = HashSet::new();
+            self.search_segment(d_mt, query, k, filter, &empty_tomb, base_n)?
+        } else {
+            Vec::new()
+        };
+
+        Ok(SearchOutcome {
+            hits: merge_segment_hits(base_hits, delta_hits, k),
+            plan,
+            delta_scanned: delta_rows,
+        })
     }
 
     /// Exact top-k search directly over memory-mapped columns (including
@@ -2749,13 +3255,12 @@ impl MmapCollection {
             .collect())
     }
 
-    fn run_filter(
+    fn run_filter_mask(
         &self,
         mt: &rulite_store::MmapTable,
         n: usize,
         preds: &[MetaFilter],
-        tomb_set: Option<&HashSet<u64>>,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<Vec<bool>> {
         let mut layout_cols: Vec<usize> = Vec::new();
         let mut resolved: Vec<(usize, Pred, f64)> = Vec::with_capacity(preds.len());
         for p in preds {
@@ -2803,6 +3308,17 @@ impl MmapCollection {
                 mask.len()
             )));
         }
+        Ok(mask)
+    }
+
+    fn run_filter(
+        &self,
+        mt: &rulite_store::MmapTable,
+        n: usize,
+        preds: &[MetaFilter],
+        tomb_set: Option<&HashSet<u64>>,
+    ) -> Result<Vec<u32>> {
+        let mask = self.run_filter_mask(mt, n, preds)?;
         match tomb_set {
             None => Ok(mask
                 .iter()

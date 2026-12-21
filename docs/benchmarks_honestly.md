@@ -1,6 +1,6 @@
 # Benchmarks, honestly
 
-**Last refreshed 2026-12-21** against `main` @ `1d45f43` (published snapshot [`benchmark.json`](benchmark.json) @ `05a08355`, SQLite 3.55.0 / `rusqlite 0.44`, Rul v1.3.1 @ `bd5af990`).
+**Last refreshed 2026-12-21** against `main` @ `2a87691` + disk-resident mmap ANN (published SQLite snapshot [`benchmark.json`](benchmark.json) @ `05a08355`, SQLite 3.55.0 / `rusqlite 0.44`, Rul v1.3.1 @ `bd5af990`; F2 ANN & `1M × 768` mmap report in [`bench_compare_2026-12-21_ann.md`](bench_compare_2026-12-21_ann.md)).
 
 The standalone statement of this project's claim discipline: what a
 number on the [Pages site](index.html) means, what it does not mean,
@@ -107,10 +107,7 @@ that the caveats and losses ship beside the numbers:
   (972 ns paired median, 156 ns handle-only on the post-merge Linux run
   that closed #8) — there is still **no general sub-microsecond SQL,
   storage, or WASM guarantee**.
-- **Vector ANN (#9 / #34 / #35):** IVF (#34 closed) and heuristic-flat
-  HNSW (#35) prototypes exist but remain unwired because exact
-  `NearestK` stays the default path until ANN clears the recall/speed
-  bar. Ecosystem comparisons print recall and speed together:
+- **Vector ANN (#9 / #34 / #35 / #102 / #111):** exact `NearestK` / `Collection::search` / `MmapCollection::search` remain the default and oracle. Opt-in Direct-SIMD `Sq8Index` / `Sq4Index` + `HnswIndex` behind the adaptive planner (`probe_data_shape` + `plan_vector_search`) clear `#9`'s `≥0.95 @ ≥5×` bar on rotated-interleaved `1M × 128` uniform (`8.33×` L2 / `12.24×` Cosine @ `recall@10 = 1.000`) and disk-resident `1M × 768` mmap (`16.38×` L2 / `13.17×` Cosine @ `recall@10 = 1.000` with `744.1 MiB` dirty heap vs `2,978 MiB` materialized) on Apple M1 Max with `-C target-cpu=native` — full tables & caveats in [`bench_compare_2026-12-21_ann.md`](bench_compare_2026-12-21_ann.md). Ecosystem comparisons print recall and speed together:
   [`../examples/sqlite-vec-compare`](../examples/sqlite-vec-compare) (#39),
   [`../examples/duckdb-vss-compare`](../examples/duckdb-vss-compare) (#40),
   [`../examples/lancedb-compare`](../examples/lancedb-compare) (#53),

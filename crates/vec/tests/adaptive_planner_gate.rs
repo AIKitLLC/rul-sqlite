@@ -599,3 +599,213 @@ fn adaptive_probe_handles_extreme_f32_and_constant_columns_without_nan() {
     assert!(stats.shape.outlier_ratio.is_finite());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mmap_collection_quantized_ann_parity_with_delta_tombstones_and_filters() {
+    let n = 10_000usize;
+    let dim = 64usize;
+    let vecs: Vec<Vec<f32>> = (0..n)
+        .map(|i| splitmix_vector(0x000B_0000 + i as u64, dim))
+        .collect();
+    let queries: Vec<Vec<f32>> = (0..8)
+        .map(|i| splitmix_vector(0x000C_0000 + i as u64, dim))
+        .collect();
+
+    for metric in [Metric::L2Squared, Metric::Cosine] {
+        let tag = match metric {
+            Metric::L2Squared => "mmap-l2",
+            Metric::Cosine => "mmap-cos",
+        };
+        let dir = test_dir(tag);
+        let exact0;
+        let mut deleted = HashSet::new();
+        let exact_clone_id = 888_888_888u64;
+        {
+            let mut store = VecStore::open(&dir).unwrap();
+            let col = store
+                .create_collection("disk", dim, metric, &["grp", "rare"])
+                .unwrap();
+            for (i, v) in vecs.iter().enumerate() {
+                col.insert((i as u64) + 1, v, &[(i % 4) as f64, (i % 100) as f64])
+                    .unwrap();
+            }
+            col.flush().unwrap();
+
+            // Mutate after base flush: delete top-4 exact hits, upsert rank 4..6, add distance-0 delta row.
+            exact0 = col.search(&queries[0], 10, None).unwrap();
+            for h in exact0.iter().take(4) {
+                assert!(col.delete(h.id).unwrap());
+                deleted.insert(h.id);
+            }
+            let far = vec![42.0f32; dim];
+            for h in exact0.iter().skip(4).take(2) {
+                col.upsert(h.id, &far, &[3.0, 99.0]).unwrap();
+            }
+            col.insert(exact_clone_id, &queries[0], &[1.0, 0.0])
+                .unwrap();
+            col.flush().unwrap();
+        }
+
+        // Reopen via zero-copy VecStore::open_mmap!
+        let mstore = VecStore::open_mmap(&dir).unwrap();
+        let mcol = mstore.collection("disk").unwrap();
+        assert!(mcol.is_vec_mapped(), "base .vec must be memory-mapped");
+        assert!(!mcol.has_fresh_ann());
+
+        // Before build_ann: search_with_policy falls back safely to bit-exact mmap search.
+        let pre_ex = mcol.search(&queries[0], 10, None).unwrap();
+        let pre_pol = mcol
+            .search_with_policy(&queries[0], 10, AnnPolicy::fast_95(), None)
+            .unwrap();
+        assert_eq!(pre_pol.plan.backend, SearchBackend::Exact);
+        assert_eq!(pre_pol.hits, pre_ex);
+
+        // Build Sq4AndSq8 directly from mmap'd .vec bytes (zero VectorColumn heap copy).
+        let stats = mcol.build_ann(QuantBuildMode::Sq4AndSq8).unwrap();
+        assert_eq!(stats.nodes, n);
+        assert_eq!(stats.hnsw_bytes, 0);
+        assert!(stats.sq4_bytes > 0 && stats.sq8_bytes > 0);
+        assert!(mcol.has_fresh_ann());
+        assert_eq!(mcol.data_shape(), Some(stats.shape));
+
+        // explain_search must match SearchOutcome.plan!
+        let exp = mcol.explain_search(10, AnnPolicy::fast_95(), None);
+        assert_eq!(
+            exp.backend,
+            SearchBackend::QuantizedScan {
+                codec: QuantCodec::Sq8
+            }
+        );
+
+        let (mut hits_sq8, mut hits_sq4) = (0usize, 0usize);
+        for (qi, q) in queries.iter().enumerate() {
+            let exact = mcol.search(q, 10, None).unwrap();
+            let out_ex = mcol
+                .search_with_policy(q, 10, AnnPolicy::exact(), None)
+                .unwrap();
+            assert_eq!(out_ex.hits, exact);
+            assert_eq!(out_ex.plan.backend, SearchBackend::Exact);
+
+            let out_sq8 = mcol
+                .search_with_policy(q, 10, AnnPolicy::fast_95(), None)
+                .unwrap();
+            assert_eq!(out_sq8.plan, exp);
+            assert_eq!(out_sq8.delta_scanned, 3);
+            assert_eq!(out_sq8.hits.len(), 10);
+
+            let out_sq4 = mcol
+                .search_with_policy(
+                    q,
+                    10,
+                    AnnPolicy::fast_95().force(SearchBackend::QuantizedScan {
+                        codec: QuantCodec::Sq4,
+                    }),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                out_sq4.plan.backend,
+                SearchBackend::QuantizedScan {
+                    codec: QuantCodec::Sq4
+                }
+            );
+            assert_eq!(out_sq4.hits.len(), 10);
+
+            if qi == 0 {
+                assert_eq!(out_sq8.hits[0].id, exact_clone_id);
+                assert_eq!(out_sq4.hits[0].id, exact_clone_id);
+                assert!(out_sq8.hits[0].distance <= 1e-12);
+                assert!(out_sq4.hits[0].distance <= 1e-12);
+            }
+            for h in out_sq8.hits.iter().chain(out_sq4.hits.iter()) {
+                assert!(!deleted.contains(&h.id), "tombstoned id leaked on mmap ANN");
+                let vec_src = if h.id == exact_clone_id {
+                    &queries[0]
+                } else {
+                    &vecs[(h.id - 1) as usize]
+                };
+                if !exact0.iter().skip(4).take(2).any(|e| e.id == h.id) {
+                    let d = exact_dist(metric, vec_src, q);
+                    assert_eq!(
+                        h.distance.to_bits(),
+                        d.to_bits(),
+                        "mmap ANN Hit.distance must be bit-identical f64"
+                    );
+                }
+            }
+            let want: HashSet<u64> = exact.iter().map(|h| h.id).collect();
+            hits_sq8 += out_sq8.hits.iter().filter(|h| want.contains(&h.id)).count();
+            hits_sq4 += out_sq4.hits.iter().filter(|h| want.contains(&h.id)).count();
+        }
+        let rec8 = hits_sq8 as f64 / (queries.len() * 10) as f64;
+        let rec4 = hits_sq4 as f64 / (queries.len() * 10) as f64;
+        assert!(
+            rec8 >= 0.99,
+            "mmap SQ8 {metric:?} recall@10={rec8:.3} < 0.99"
+        );
+        assert!(
+            rec4 >= 0.95,
+            "mmap SQ4 {metric:?} recall@10={rec4:.3} < 0.95"
+        );
+
+        // Rul metadata filter on mmap ANN: `grp == 1` selects 2,500 rows (`2,500 * 64 = 160k < 524k`)
+        // -> unforced Fast95 MUST route to Exact bit-for-bit, AND forced Sq8 with filter works accurately!
+        let f_grp = [MetaFilter {
+            column: "grp".into(),
+            pred: Predicate::Eq,
+            threshold: 1.0,
+        }];
+        let ex_f = mcol.search(&queries[0], 10, Some(&f_grp)).unwrap();
+        let out_f_auto = mcol
+            .search_with_policy(&queries[0], 10, AnnPolicy::fast_95(), Some(&f_grp))
+            .unwrap();
+        assert_eq!(out_f_auto.plan.backend, SearchBackend::Exact);
+        assert_eq!(out_f_auto.hits, ex_f);
+
+        let out_f = mcol
+            .search_with_policy(
+                &queries[0],
+                10,
+                AnnPolicy::fast_95().force(SearchBackend::QuantizedScan {
+                    codec: QuantCodec::Sq8,
+                }),
+                Some(&f_grp),
+            )
+            .unwrap();
+        assert_eq!(out_f.hits[0].id, exact_clone_id);
+        assert!(out_f.hits.iter().all(|h| !deleted.contains(&h.id)));
+        let want_f: HashSet<u64> = ex_f.iter().map(|h| h.id).collect();
+        let ov_f = out_f.hits.iter().filter(|h| want_f.contains(&h.id)).count();
+        assert!(ov_f >= 9, "mmap filtered SQ8 overlap {ov_f}/10 < 9");
+
+        // Multi-threaded concurrent read + build_ann/drop_ann lifecycle stress over MmapCollection.
+        let mut hs = Vec::new();
+        for q in queries.iter().take(4) {
+            let mc = Arc::clone(&mcol);
+            let qv = q.clone();
+            hs.push(thread::spawn(move || {
+                for it in 0..24 {
+                    let pol = if it % 2 == 0 {
+                        AnnPolicy::fast_95()
+                    } else {
+                        AnnPolicy::high_99()
+                    };
+                    let out = mc.search_with_policy(&qv, 10, pol, None).unwrap();
+                    assert_eq!(out.hits.len(), 10);
+                }
+            }));
+        }
+        mcol.drop_ann();
+        let _ = mcol.build_ann(QuantBuildMode::Sq8Only).unwrap();
+        for h in hs {
+            h.join().unwrap();
+        }
+
+        // drop_ann releases indexes cleanly.
+        mcol.drop_ann();
+        assert!(!mcol.has_fresh_ann());
+        assert_eq!(mcol.data_shape(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

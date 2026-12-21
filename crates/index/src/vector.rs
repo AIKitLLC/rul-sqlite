@@ -538,7 +538,7 @@ pub fn nearest_k_by_row(
 }
 
 #[inline]
-fn distance_le_bytes(metric: Metric, row_bytes: &[u8], query: &[f32]) -> f64 {
+pub(crate) fn distance_le_bytes(metric: Metric, row_bytes: &[u8], query: &[f32]) -> f64 {
     let chunks = row_bytes.as_chunks::<4>().0;
     match metric {
         Metric::L2Squared => {
