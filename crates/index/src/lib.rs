@@ -32,8 +32,8 @@ pub mod ivf;
 pub use ivf::{IvfIndex, IvfParams};
 pub mod planner;
 pub use planner::{
-    plan_vector_search, probe_data_shape, AnnPolicy, DataRegime, DataShapeProfile, PlanReason,
-    PlannerInput, QualityTarget, SearchBackend, SearchPlan,
+    plan_vector_search, probe_data_shape, probe_data_shape_le_bytes, AnnPolicy, DataRegime,
+    DataShapeProfile, PlanReason, PlannerInput, QualityTarget, SearchBackend, SearchPlan,
 };
 pub mod quant;
 pub use quant::{QuantCodec, Sq4Index, Sq8Index};
