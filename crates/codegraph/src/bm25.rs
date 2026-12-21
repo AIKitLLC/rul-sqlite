@@ -104,6 +104,9 @@ impl Bm25Index {
 }
 const GROUP: usize = 128;
 const ADD: &str = include_str!("../rul/bm25_add.rl");
+const ADD4: &str = include_str!("../rul/bm25_add4.rl");
+const ADD8: &str = include_str!("../rul/bm25_add8.rl");
+const ADD16: &str = include_str!("../rul/bm25_add16.rl");
 
 /// Read-only BM25 snapshot. Impacts depend on all rows, so appending requires a rebuild.
 pub struct FrozenBm25 {
@@ -111,6 +114,8 @@ pub struct FrozenBm25 {
     groups: usize,
     add: VerifiedHandle,
     add4: VerifiedHandle,
+    add8: VerifiedHandle,
+    add16: VerifiedHandle,
 }
 
 struct Impacts {
@@ -276,10 +281,10 @@ impl Bm25Index {
         Ok(FrozenBm25 {
             terms,
             groups: self.lengths.len().div_ceil(GROUP),
-            add4: VerifiedHandle::assemble(
-                &include_str!("../rul/bm25_add4.rl").replace("__N__", &BLOCK.to_string()),
-            )?,
             add: VerifiedHandle::assemble(&ADD.replace("__N__", &BLOCK.to_string()))?,
+            add4: VerifiedHandle::assemble(&ADD4.replace("__N__", &BLOCK.to_string()))?,
+            add8: VerifiedHandle::assemble(&ADD8.replace("__N__", &BLOCK.to_string()))?,
+            add16: VerifiedHandle::assemble(&ADD16.replace("__N__", &BLOCK.to_string()))?,
         })
     }
 }
@@ -295,8 +300,8 @@ impl FrozenBm25 {
         self.terms.values().map(Impacts::payload_bytes).sum()
     }
 
-    // Keep the accumulator in the first arena. Each full Add4 call
-    // replaces three verified Add calls without changing summation order.
+    // Keep the accumulator in the first arena. Greedily fuse up to 15, 7, or 3
+    // additional columns per verified Rul invocation without changing left-fold order.
     fn accumulate(
         &self,
         lists: &[&Impacts],
@@ -309,39 +314,41 @@ impl FrozenBm25 {
         if lists.len() == 1 {
             return Ok(sum);
         }
-        let mut scratch = vec![0.; size * 3.min(lists.len() - 1)];
-        for batch in lists[1..].chunks(3) {
-            scratch.fill(0.);
-            for (list, col) in batch.iter().zip(scratch.chunks_mut(size)) {
+        let max_batch = 15.min(lists.len() - 1);
+        let mut scratch = vec![0.; size * max_batch];
+        let mut rest = &lists[1..];
+        while !rest.is_empty() {
+            let (prog, take) = if rest.len() >= 15 {
+                (&self.add16, 15)
+            } else if rest.len() >= 7 {
+                (&self.add8, 7)
+            } else if rest.len() >= 3 {
+                (&self.add4, 3)
+            } else {
+                (&self.add, 1)
+            };
+            let batch = &rest[..take];
+            let active = &mut scratch[..size * take];
+            active.fill(0.);
+            for (list, col) in batch.iter().zip(active.chunks_mut(size)) {
                 fill(list, col);
             }
             for (i, col) in sum.chunks_mut(BLOCK).enumerate() {
-                let lane = |j: usize| {
+                let mut inputs: [&[f64]; 16] = [&[]; 16];
+                inputs[0] = col;
+                for (j, slot) in inputs[1..=take].iter_mut().enumerate() {
                     let start = j * size + i * BLOCK;
-                    &scratch[start..start + BLOCK]
-                };
-                if batch.len() == 3 {
-                    #[cfg(test)]
-                    ADD_CALLS.set(ADD_CALLS.get() + 1);
-                    let out = self
-                        .add4
-                        .execute_column(&[col, lane(0), lane(1), lane(2)])?;
-                    if out.len() != BLOCK {
-                        return Err("unexpected BM25 sum length".into());
-                    }
-                    col.copy_from_slice(&out);
-                } else {
-                    for j in 0..batch.len() {
-                        #[cfg(test)]
-                        ADD_CALLS.set(ADD_CALLS.get() + 1);
-                        let out = self.add.execute_column(&[col, lane(j)])?;
-                        if out.len() != BLOCK {
-                            return Err("unexpected BM25 sum length".into());
-                        }
-                        col.copy_from_slice(&out);
-                    }
+                    *slot = &active[start..start + BLOCK];
                 }
+                #[cfg(test)]
+                ADD_CALLS.set(ADD_CALLS.get() + 1);
+                let out = prog.execute_column(&inputs[..=take])?;
+                if out.len() != BLOCK {
+                    return Err("unexpected BM25 sum length".into());
+                }
+                col.copy_from_slice(&out);
             }
+            rest = &rest[take..];
         }
         Ok(sum)
     }
@@ -637,6 +644,38 @@ mod tests {
         ADD_CALLS.set(0);
         assert!(frozen.search("absent", 10).unwrap().is_empty());
         assert_eq!(ADD_CALLS.get(), 0);
+    }
+
+    #[test]
+    fn gate_fused_add8_and_add16_single_call_exact_parity() {
+        let mut index = Bm25Index::new().unwrap();
+        let terms: Vec<_> = (0..16).map(|i| format!("tok{i:02}")).collect();
+        let all_terms = terms.join(" ");
+        let padded = format!("{all_terms} pad pad pad pad");
+        for i in 0..(16 * BLOCK) {
+            index
+                .push("", if i < 10 { &all_terms } else { &padded })
+                .unwrap();
+        }
+        let q8 = terms[..8].join(" ");
+        let q16 = terms.join(" ");
+        let exp8 = index.search(&q8, 10).unwrap();
+        let exp16 = index.search(&q16, 10).unwrap();
+        let frozen = index.freeze().unwrap();
+
+        ADD_CALLS.set(0);
+        let got8 = frozen.search(&q8, 10).unwrap();
+        assert_eq!(got8, exp8);
+        assert_eq!(ADD_CALLS.get(), 2, "8 terms: 1 add8 bounds + 1 add8 batch");
+
+        ADD_CALLS.set(0);
+        let got16 = frozen.search(&q16, 10).unwrap();
+        assert_eq!(got16, exp16);
+        assert_eq!(
+            ADD_CALLS.get(),
+            2,
+            "16 terms: 1 add16 bounds + 1 add16 batch"
+        );
     }
 
     #[test]
