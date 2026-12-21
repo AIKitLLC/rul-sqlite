@@ -51,12 +51,13 @@ pub fn ingest_dir_for_lang(root: &Path, lang: &str) -> io::Result<CodeGraph> {
         "c" => crate::ingest_c_cpp::ingest_c_dir(root),
         "cpp" | "c++" | "cxx" => crate::ingest_c_cpp::ingest_cpp_dir(root),
         "php" => crate::ingest_php::ingest_php_dir(root),
+        "wasm" | "wit" | "wat" => crate::ingest_wasm::ingest_wasm_dir(root),
         "scip" => crate::ingest_scip::ingest_scip_path(root),
         "auto" => crate::ingest_auto::ingest_auto_dir(root),
         other => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "unknown lang {other:?} (expected rust|ts|jvm|kotlin|java|python|py|go|c|cpp|c++|cxx|php|scip|auto)"
+                "unknown lang {other:?} (expected rust|ts|jvm|kotlin|java|python|py|go|c|cpp|c++|cxx|php|wasm|wit|wat|scip|auto)"
             ),
         )),
     }
@@ -78,6 +79,7 @@ pub fn ingest_memory_files(files: &[(String, String)], lang: &str) -> CodeGraph 
         "go" | "golang" => crate::ingest_go::ingest_go_files(files),
         "c" | "cpp" | "c++" | "cxx" => crate::ingest_c_cpp::ingest_c_cpp_files(files),
         "php" => crate::ingest_php::ingest_php_files(files),
+        "wasm" | "wit" | "wat" => crate::ingest_wasm::ingest_wasm_files(files),
         _ => crate::ingest_auto::ingest_auto_files(files),
     }
 }
