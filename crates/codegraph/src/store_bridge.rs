@@ -151,20 +151,28 @@ fn load_dict(r: &rulite_store::Reader, id: u64) -> Result<Dictionary, StoreError
     let t = r
         .table(id)
         .ok_or_else(|| StoreError::Schema(format!("missing dictionary table {id}")))?;
-    let mut d = Dictionary::new();
     match &t.columns[0] {
         Column::Text(tc) => {
+            // Fast path: dict_table stores codes as 0..dict.len(), so tc.dict
+            // already holds the exact dictionary in code order without
+            // allocating Vec<String> or re-hashing every entry.
+            if tc.codes.len() == tc.dict.len()
+                && tc.codes.iter().enumerate().all(|(i, &c)| c == i as f64)
+            {
+                return Ok(tc.dict.clone());
+            }
+            let mut d = Dictionary::new();
             for s in tc.decode_all() {
                 d.intern(&s);
             }
+            Ok(d)
         }
-        _ => return Err(StoreError::Schema(format!("table {id} is not Text"))),
+        _ => Err(StoreError::Schema(format!("table {id} is not Text"))),
     }
-    Ok(d)
 }
 
-fn f64s(t: &rulite_store::TableData, col: usize) -> Vec<f64> {
-    t.columns[col].as_f64().to_vec()
+fn f64s(t: &rulite_store::TableData, col: usize) -> &[f64] {
+    t.columns[col].as_f64()
 }
 
 /// Load the graph saved by [`save_graph`] or [`save_graph_replace`], or
@@ -262,8 +270,20 @@ pub fn load_graph_from_reader(r: &rulite_store::Reader) -> Result<Option<CodeGra
         })
         .collect();
 
-    let mut out_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nodes.len()];
-    let mut in_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nodes.len()];
+    let mut out_deg = vec![0u32; nodes.len()];
+    let mut in_deg = vec![0u32; nodes.len()];
+    for e in &edges {
+        out_deg[e.src as usize] += 1;
+        in_deg[e.dst as usize] += 1;
+    }
+    let mut out_adj: Vec<Vec<(u32, u32)>> = out_deg
+        .iter()
+        .map(|&d| Vec::with_capacity(d as usize))
+        .collect();
+    let mut in_adj: Vec<Vec<(u32, u32)>> = in_deg
+        .iter()
+        .map(|&d| Vec::with_capacity(d as usize))
+        .collect();
     for e in &edges {
         out_adj[e.src as usize].push((e.kind, e.dst));
         in_adj[e.dst as usize].push((e.kind, e.src));

@@ -95,6 +95,85 @@ impl McpServer {
         ]))
     }
 
+    /// Disk-cached incremental `graph_ingest` (#234 P1-1): reuses a Compact
+    /// Store v3 snapshot keyed by `(path, lang)` and file tree fingerprint.
+    pub fn graph_ingest_cached(
+        &self,
+        path: &str,
+        lang: &str,
+        cache_dir: Option<&str>,
+    ) -> Result<Value, String> {
+        let root = Path::new(path);
+        let dir = match cache_dir {
+            Some(d) => std::path::PathBuf::from(d),
+            None => rulite_codegraph::incremental::default_cache_dir(root, lang),
+        };
+        let res = rulite_codegraph::incremental::ingest_dir_cached(root, lang, &dir)
+            .map_err(|e| format!("ingest_cached {path:?}: {e}"))?;
+        let graph = res.graph;
+        let nodes = graph.node_count();
+        let edges = graph.edge_count();
+        let by_kind: Vec<Value> = [
+            NodeKind::File,
+            NodeKind::Module,
+            NodeKind::Function,
+            NodeKind::Type,
+            NodeKind::Trait,
+        ]
+        .iter()
+        .map(|k| {
+            json::obj(vec![
+                ("kind", Value::Str(k.as_str().to_string())),
+                ("count", json::num(graph.count_kind(*k) as f64)),
+            ])
+        })
+        .collect();
+        let mut reg = self.graphs.borrow_mut();
+        reg.next_id += 1;
+        reg.epoch += 1;
+        let handle = format!("g{}", reg.next_id);
+        let epoch = reg.epoch;
+        reg.entries.insert(
+            handle.clone(),
+            GraphEntry {
+                graph,
+                host: RulHost::new(),
+                root: path.to_string(),
+                epoch,
+                cached_report: None,
+                cached_report_json: None,
+                cached_summary_json: None,
+                name_index: None,
+                cached_scc: None,
+            },
+        );
+        let mut fields = vec![
+            ("handle", Value::Str(handle)),
+            ("root", Value::Str(path.to_string())),
+            ("graph_epoch", json::num(epoch as f64)),
+            ("nodes", json::num(nodes as f64)),
+            ("edges", json::num(edges as f64)),
+            ("nodes_by_kind", Value::Arr(by_kind)),
+            ("cache_hit", Value::Bool(res.cache_hit)),
+            (
+                "cache_dir",
+                Value::Str(res.cache_dir.to_string_lossy().into_owned()),
+            ),
+            ("tracked_files", json::num(res.tracked_files as f64)),
+            ("added_files", json::num(res.added_files as f64)),
+            ("changed_files", json::num(res.changed_files as f64)),
+            ("removed_files", json::num(res.removed_files as f64)),
+            (
+                "elapsed_ms",
+                json::num((res.elapsed_ms * 100.0).round() / 100.0),
+            ),
+        ];
+        if let Some(head) = res.git_head {
+            fields.push(("git_head", Value::Str(head)));
+        }
+        Ok(json::obj(fields))
+    }
+
     pub(crate) fn with_graph<R>(
         &self,
         handle: &str,
