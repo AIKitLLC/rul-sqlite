@@ -182,3 +182,20 @@ engine during this session.
 2. With confirmation, the remaining work is bounded: Python SLT runner
    on `libsqlite3built.so` → run select1–5 + evidence/index subsets →
    shape-matching scan for rul-sqlite coverage with real counts.
+
+## 7. SLT-format runner harness (#36, 2026-12-21)
+
+A sqllogictest-format runner now exists in-repo, independent of the
+blocked upstream corpus above: `crates/sql/tests/slt_runner.rs`
+parses `.test` files (`statement ok` / `statement error` / `query …`
+with `----` expected blocks and `rowsort`/`valuesort` directives),
+executes through `rulite-sql`, and tallies out-of-subset statements
+as UNSUPPORTED-skips per file (never as passes). Seed files in
+`crates/sql/tests/slt/` (`basic`, `join_group`, `errors`) ship
+**53 passing statements/queries + 4 unsupported-skips**; their
+expected blocks are cross-checked against real SQLite (rusqlite)
+in the same test file, and a corrupted-block negative test proves
+the harness can fail. Publishable wording: "a sqllogictest-format
+runner exists and passes 53 self-generated statements". **No
+corpus numbers are claimed** — running the real sqllogictest corpus
+remains gated on the owner's separate confirmation (Blocker 1).
