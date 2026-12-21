@@ -170,6 +170,21 @@ impl McpServer {
                     "nodes",
                     Value::Arr(br.nodes.iter().map(|&id| json::num(id as f64)).collect()),
                 ),
+                (
+                    "node_symbols",
+                    Value::Arr(
+                        br.nodes
+                            .iter()
+                            .map(|&id| {
+                                json::obj(vec![
+                                    ("node", json::num(id as f64)),
+                                    ("module", Value::Str(e.graph.module_of(id))),
+                                    ("fqn", Value::Str(e.graph.fqn_of(id))),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
                 ("node_count", json::num(br.nodes.len() as f64)),
             ]))
         })

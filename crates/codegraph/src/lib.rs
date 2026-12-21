@@ -889,7 +889,8 @@ pub(crate) fn assemble_graph_with_resolution(
     // - `node_is_leaf`: cached `is_rust_leaf_target` per node id
     let mut by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len());
     let mut fns_by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len() / 2);
-    let mut type_or_mod_files: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut type_or_trait_files: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut mod_files: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut node_modules: Vec<String> = Vec::with_capacity(keys.len());
     let mut node_is_leaf: Vec<bool> = Vec::with_capacity(keys.len());
     for (i, key) in keys.iter().enumerate() {
@@ -899,8 +900,14 @@ pub(crate) fn assemble_graph_with_resolution(
             NodeKind::Function => {
                 fns_by_name.entry(key.2.as_str()).or_default().push(id);
             }
-            NodeKind::Type | NodeKind::Module | NodeKind::Trait => {
-                type_or_mod_files
+            NodeKind::Type | NodeKind::Trait => {
+                type_or_trait_files
+                    .entry(key.2.as_str())
+                    .or_default()
+                    .insert(key.0.as_str());
+            }
+            NodeKind::Module => {
+                mod_files
                     .entry(key.2.as_str())
                     .or_default()
                     .insert(key.0.as_str());
@@ -910,6 +917,53 @@ pub(crate) fn assemble_graph_with_resolution(
         node_modules.push(module_of_path(&key.0));
         node_is_leaf.push(is_rust_leaf_target(&key.0));
     }
+
+    // Inheritance adjacency keyed by (path, type_name) -> Vec<(parent_path, parent_name)>
+    // so `self.base_method()` / `this.baseMethod()` resolves strictly along explicit
+    // `EdgeKind::Inherits` edges without crossing into unrelated sibling types (#314 Phase 4).
+    let mut inherits_parents: HashMap<(&str, &str), Vec<(&str, &str)>> = HashMap::new();
+    for (src_key, kind, dst_key) in &extra_edges {
+        if *kind == EdgeKind::Inherits
+            && matches!(src_key.1, NodeKind::Type | NodeKind::Trait)
+            && matches!(dst_key.1, NodeKind::Type | NodeKind::Trait)
+        {
+            inherits_parents
+                .entry((src_key.0.as_str(), src_key.2.as_str()))
+                .or_default()
+                .push((dst_key.0.as_str(), dst_key.2.as_str()));
+        }
+    }
+    let find_inherited_same_scope = |fns: &[u32], src: u32, caller: &NodeKey| -> Option<u32> {
+        let start_base = base_scope(&caller.3);
+        if start_base.is_empty() || inherits_parents.is_empty() {
+            return None;
+        }
+        let mut visited: HashSet<(&str, &str)> = HashSet::new();
+        let mut queue: VecDeque<(&str, &str)> = VecDeque::new();
+        visited.insert((caller.0.as_str(), start_base));
+        if let Some(parents) = inherits_parents.get(&(caller.0.as_str(), start_base)) {
+            for &p in parents {
+                if visited.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+        while let Some((pp, pn)) = queue.pop_front() {
+            if let Some(hit) = fns.iter().copied().find(|&c| {
+                c != src && keys[c as usize].0 == pp && base_scope(&keys[c as usize].3) == pn
+            }) {
+                return Some(hit);
+            }
+            if let Some(parents) = inherits_parents.get(&(pp, pn)) {
+                for &p in parents {
+                    if visited.insert(p) {
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+        None
+    };
 
     let is_target_callable = |src_path: &str, dst: u32| -> bool {
         if src_path == keys[dst as usize].0.as_str() {
@@ -1036,21 +1090,32 @@ pub(crate) fn assemble_graph_with_resolution(
                         && keys[c as usize].0 == src_path
                         && base_scope(&keys[c as usize].3) == base_scope(&caller.3)
                 })
+                .or_else(|| find_inherited_same_scope(fns, src, caller))
                 .or_else(|| (call.name == caller.2).then_some(src))
         } else if let Some(qual) = call.qualifier.as_deref() {
-            // Qualified call (`Prefix::func()`): resolve against matching crate/module/file/type.
+            // Qualified call (`Prefix::func()` / `Type.method()`): prefer exact type scope
+            // match before module/file-stem fallback so `TypeB::m()` never resolves to
+            // `TypeA::m()` declared in the same file (#314 Phase 4).
             let mapped_mod = ctx
                 .and_then(|c| c.crate_ident_to_module)
                 .and_then(|m| m.get(qual))
                 .map(String::as_str);
             let qual_lower = qual.to_ascii_lowercase();
-            let qual_files = type_or_mod_files.get(qual);
+            let qual_type_files = type_or_trait_files.get(qual);
+            let qual_mod_files = mod_files.get(qual);
+
+            let matches_exact_scope =
+                |c: u32| -> bool { is_legal(c) && base_scope(&keys[c as usize].3) == qual };
 
             let matches_qual = |c: u32| -> bool {
                 if !is_legal(c) {
                     return false;
                 }
                 let p = keys[c as usize].0.as_str();
+                let c_base = base_scope(&keys[c as usize].3);
+                if c_base == qual {
+                    return true;
+                }
                 if let Some(tm) = mapped_mod {
                     if node_modules[c as usize] == tm {
                         return true;
@@ -1063,23 +1128,48 @@ pub(crate) fn assemble_graph_with_resolution(
                 {
                     return true;
                 }
-                if let Some(files_set) = qual_files {
+                if let Some(files_set) = qual_mod_files {
                     if files_set.contains(p) {
                         return true;
+                    }
+                }
+                if let Some(files_set) = qual_type_files {
+                    // A type/trait qualifier in the same file only matches that type's scope
+                    // (handled above), never a sibling type's method or unrelated free function.
+                    if files_set.contains(p) {
+                        return false;
                     }
                 }
                 let stem = p
                     .rsplit('/')
                     .next()
                     .unwrap_or(p)
-                    .strip_suffix(".rs")
-                    .unwrap_or(p);
-                stem.eq_ignore_ascii_case(&qual_lower)
+                    .rsplit_once('.')
+                    .map_or(p, |(b, _)| b);
+                stem.eq_ignore_ascii_case(&qual_lower) && c_base.is_empty()
             };
 
             fns.iter()
                 .copied()
-                .find(|&c| keys[c as usize].0 == src_path && matches_qual(c))
+                .find(|&c| keys[c as usize].0 == src_path && matches_exact_scope(c))
+                .or_else(|| {
+                    let mut it = fns
+                        .iter()
+                        .copied()
+                        .filter(|&c| node_modules[c as usize] == src_mod && matches_exact_scope(c));
+                    let first = it.next()?;
+                    it.next().is_none().then_some(first)
+                })
+                .or_else(|| {
+                    let mut it = fns.iter().copied().filter(|&c| matches_exact_scope(c));
+                    let first = it.next()?;
+                    it.next().is_none().then_some(first)
+                })
+                .or_else(|| {
+                    fns.iter()
+                        .copied()
+                        .find(|&c| keys[c as usize].0 == src_path && matches_qual(c))
+                })
                 .or_else(|| {
                     let mut same_mod_iter = fns
                         .iter()
@@ -1103,17 +1193,22 @@ pub(crate) fn assemble_graph_with_resolution(
                 })
         } else {
             // Unqualified bare call or non-stdlib method call.
-            // 1. Same-file candidate wins (scope-safe, #314 Phase 3):
-            //    - `self.method()` stays strictly within the caller's base type scope.
+            // 1. Same-file candidate wins (scope-safe, #314 Phase 3/4):
+            //    - `self.method()` / `this.method()` stays strictly within the caller's
+            //      base type scope or its explicit `Inherits` ancestor chain.
             //    - Non-`self` receiver calls (`self.field.m()`, `other.m()`) MUST NOT
             //      jump across distinct same-file types or self-loop onto the caller.
-            //    - Bare calls prefer exact scope, then same base scope, then unscoped free fns.
+            //    - Bare calls prefer exact scope, then same base scope, then inherited
+            //      ancestor scope, then unscoped free fns.
             let same_file_hit = if call.same_scope_only {
-                fns.iter().copied().find(|&c| {
-                    c != src
-                        && keys[c as usize].0 == src_path
-                        && base_scope(&keys[c as usize].3) == base_scope(&caller.3)
-                })
+                fns.iter()
+                    .copied()
+                    .find(|&c| {
+                        c != src
+                            && keys[c as usize].0 == src_path
+                            && base_scope(&keys[c as usize].3) == base_scope(&caller.3)
+                    })
+                    .or_else(|| find_inherited_same_scope(fns, src, caller))
             } else if call.is_other_receiver {
                 None
             } else {
@@ -1132,6 +1227,7 @@ pub(crate) fn assemble_graph_with_resolution(
                             })
                         })?
                     })
+                    .or_else(|| find_inherited_same_scope(fns, src, caller))
                     .or_else(|| {
                         fns.iter().copied().find(|&c| {
                             c != src
@@ -1170,37 +1266,71 @@ pub(crate) fn assemble_graph_with_resolution(
                 Some(c)
             } else {
                 // 3. Unique same-module candidate.
-                //    Non-`self` receiver calls (`self.field.m()`, `other.m()`) must not fall
-                //    back to another same-file type's same-named method when imported-file
-                //    affinity does not uniquely resolve (#314 Phase 3b). Distinct-name intra-file
-                //    delegation (e.g. `self.builder.emit_const()` from `eval_expr`) is preserved
-                //    until field-type tracking lands.
-                let is_legal_fallback = |c: u32| -> bool {
-                    is_legal(c)
-                        && !(call.is_other_receiver
-                            && keys[c as usize].0 == src_path
-                            && call.name == caller.2)
+                //    Non-`self` receiver calls (`self.field.m()`, `other.m()`) must not:
+                //    - fall back when multiple candidates exist in the module (checked BEFORE
+                //      excluding caller's own type or self, so `A::run` calling `other.sample()`
+                //      never picks `B::sample` simply because `A::sample` was filtered out);
+                //    - fall back to caller's own base type scope or another same-file type's
+                //      same-named method (#314 Phase 3b/4);
+                //    - fall back across module boundaries to an unimported scoped method.
+                //    Distinct-name intra-file delegation (`self.helper.normalize()`) is preserved.
+                let caller_base = base_scope(&caller.3);
+                let raw_same_mod_count = if call.is_other_receiver {
+                    fns.iter()
+                        .copied()
+                        .filter(|&c| {
+                            is_target_callable(src_path, c)
+                                && is_module_allowed(src_mod, &node_modules[c as usize])
+                                && node_modules[c as usize] == src_mod
+                        })
+                        .count()
+                } else {
+                    0
                 };
-                let mut same_mod_iter = fns
-                    .iter()
-                    .copied()
-                    .filter(|&c| is_legal_fallback(c) && node_modules[c as usize] == src_mod);
-                let first_same = same_mod_iter.next();
-                let second_same = same_mod_iter.next();
-                if let (Some(c), None) = (first_same, second_same) {
-                    Some(c)
-                } else if first_same.is_some()
-                    || GENERIC_CROSS_MODULE_CALLS.contains(&call.name.as_str())
-                {
+                let is_legal_fallback = |c: u32| -> bool {
+                    if !is_legal(c) {
+                        return false;
+                    }
+                    if call.is_other_receiver {
+                        if keys[c as usize].0 == src_path && call.name == caller.2 {
+                            return false;
+                        }
+                        if keys[c as usize].0 == src_path
+                            && !caller_base.is_empty()
+                            && base_scope(&keys[c as usize].3) == caller_base
+                        {
+                            return false;
+                        }
+                        if node_modules[c as usize] != src_mod && !keys[c as usize].3.is_empty() {
+                            return false;
+                        }
+                    }
+                    true
+                };
+                if call.is_other_receiver && raw_same_mod_count > 1 {
                     None
                 } else {
-                    // 4. Globally unique legal cross-module candidate.
-                    let mut legal_iter = fns.iter().copied().filter(|&c| is_legal_fallback(c));
-                    let first_legal = legal_iter.next();
-                    let second_legal = legal_iter.next();
-                    match (first_legal, second_legal) {
-                        (Some(c), None) => Some(c),
-                        _ => None,
+                    let mut same_mod_iter = fns
+                        .iter()
+                        .copied()
+                        .filter(|&c| is_legal_fallback(c) && node_modules[c as usize] == src_mod);
+                    let first_same = same_mod_iter.next();
+                    let second_same = same_mod_iter.next();
+                    if let (Some(c), None) = (first_same, second_same) {
+                        Some(c)
+                    } else if first_same.is_some()
+                        || GENERIC_CROSS_MODULE_CALLS.contains(&call.name.as_str())
+                    {
+                        None
+                    } else {
+                        // 4. Globally unique legal cross-module candidate.
+                        let mut legal_iter = fns.iter().copied().filter(|&c| is_legal_fallback(c));
+                        let first_legal = legal_iter.next();
+                        let second_legal = legal_iter.next();
+                        match (first_legal, second_legal) {
+                            (Some(c), None) => Some(c),
+                            _ => None,
+                        }
                     }
                 }
             }

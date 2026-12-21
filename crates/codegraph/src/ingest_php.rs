@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
 use crate::{
-    assemble_graph, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode,
+    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
+    RawNode, ResolvedCall,
 };
 
 const NOT_CALLS: &[&str] = &[
@@ -346,7 +347,7 @@ fn extract_php_function(trimmed: &str) -> Option<String> {
     None
 }
 
-fn extract_php_calls_and_news(line: &str) -> (Vec<String>, Vec<String>) {
+fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
     let mut calls = Vec::new();
     let mut uses = Vec::new();
     let bytes = line.as_bytes();
@@ -377,7 +378,94 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<String>, Vec<String>) {
                 continue;
             }
             if j < bytes.len() && bytes[j] == b'(' && !NOT_CALLS.contains(&ident) {
-                calls.push(ident.to_string());
+                let mut p = start;
+                while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                    p -= 1;
+                }
+                let call = if p >= 2 && bytes[p - 1] == b'>' && bytes[p - 2] == b'-' {
+                    let mut r = p - 2;
+                    if r > 0 && bytes[r - 1] == b'?' {
+                        r -= 1;
+                    }
+                    while r > 0 && bytes[r - 1].is_ascii_whitespace() {
+                        r -= 1;
+                    }
+                    let r_end = r;
+                    while r > 0 && is_ident_char(bytes[r - 1]) {
+                        r -= 1;
+                    }
+                    let has_dollar = r > 0 && bytes[r - 1] == b'$';
+                    let r_tok = if has_dollar { r - 1 } else { r };
+                    let recv = &line[r_tok..r_end];
+                    let mut before_recv = r_tok;
+                    while before_recv > 0 && bytes[before_recv - 1].is_ascii_whitespace() {
+                        before_recv -= 1;
+                    }
+                    let chained = before_recv >= 2
+                        && bytes[before_recv - 1] == b'>'
+                        && bytes[before_recv - 2] == b'-';
+                    if !chained && recv == "$this" {
+                        ResolvedCall {
+                            name: ident.to_string(),
+                            qualifier: None,
+                            same_file_only: false,
+                            same_scope_only: true,
+                            is_other_receiver: false,
+                        }
+                    } else {
+                        ResolvedCall {
+                            name: ident.to_string(),
+                            qualifier: None,
+                            same_file_only: false,
+                            same_scope_only: false,
+                            is_other_receiver: true,
+                        }
+                    }
+                } else if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
+                    let mut r = p - 2;
+                    while r > 0 && bytes[r - 1].is_ascii_whitespace() {
+                        r -= 1;
+                    }
+                    let r_end = r;
+                    while r > 0 && is_ident_char(bytes[r - 1]) {
+                        r -= 1;
+                    }
+                    let qual = &line[r..r_end];
+                    if matches!(qual, "self" | "static" | "parent") {
+                        ResolvedCall {
+                            name: ident.to_string(),
+                            qualifier: None,
+                            same_file_only: false,
+                            same_scope_only: true,
+                            is_other_receiver: false,
+                        }
+                    } else if is_valid_ident(qual) {
+                        ResolvedCall {
+                            name: ident.to_string(),
+                            qualifier: Some(qual.to_string()),
+                            same_file_only: false,
+                            same_scope_only: false,
+                            is_other_receiver: true,
+                        }
+                    } else {
+                        ResolvedCall {
+                            name: ident.to_string(),
+                            qualifier: None,
+                            same_file_only: false,
+                            same_scope_only: false,
+                            is_other_receiver: false,
+                        }
+                    }
+                } else {
+                    ResolvedCall {
+                        name: ident.to_string(),
+                        qualifier: None,
+                        same_file_only: false,
+                        same_scope_only: false,
+                        is_other_receiver: false,
+                    }
+                };
+                calls.push(call);
             }
         } else {
             i += 1;
@@ -396,7 +484,7 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
     sorted_files.sort_by(|a, b| a.0.cmp(b.0));
 
     let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
-    let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_calls: Vec<(NodeKey, ResolvedCall)> = Vec::new();
     let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
     let mut pending_requires: Vec<(NodeKey, String, String)> = Vec::new();
     let mut pending_inherits: Vec<(NodeKey, String)> = Vec::new();
@@ -762,7 +850,7 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
         }
     }
 
-    assemble_graph(raw, pending_calls, pending_imports, extra_edges)
+    assemble_graph_with_resolution(raw, pending_calls, pending_imports, extra_edges, None)
 }
 
 /// Ingest a directory tree of PHP (`.php`) sources into a [`CodeGraph`].

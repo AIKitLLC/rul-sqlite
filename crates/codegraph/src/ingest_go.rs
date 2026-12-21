@@ -10,12 +10,13 @@
 //! - embedded struct/interface types -> `EdgeKind::Inherits`;
 //! - call-shaped identifiers inside function bodies -> `EdgeKind::Calls`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
 use crate::{
-    assemble_graph, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode,
+    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
+    RawNode, ResolvedCall,
 };
 
 const SKIP_DIRS: &[&str] = &["vendor", "node_modules", "target", "dist", "build"];
@@ -192,7 +193,7 @@ fn brace_delta(line: &str) -> (i32, i32) {
     (opens, closes)
 }
 
-fn go_call_names(line: &str) -> Vec<String> {
+fn go_calls(line: &str, recv_var: &str, imported_pkgs: &BTreeSet<String>) -> Vec<ResolvedCall> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -208,7 +209,63 @@ fn go_call_names(line: &str) -> Vec<String> {
                 j += 1;
             }
             if j < bytes.len() && bytes[j] == b'(' && !NOT_CALLS.contains(&word) {
-                out.push(word.to_string());
+                let mut p = start;
+                while p > 0 && bytes[p - 1] == b' ' {
+                    p -= 1;
+                }
+                let call = if p > 0 && bytes[p - 1] == b'.' {
+                    let mut r = p - 1;
+                    while r > 0 && bytes[r - 1] == b' ' {
+                        r -= 1;
+                    }
+                    let r_end = r;
+                    while r > 0 && (bytes[r - 1].is_ascii_alphanumeric() || bytes[r - 1] == b'_') {
+                        r -= 1;
+                    }
+                    let recv = &line[r..r_end];
+                    let mut before_recv = r;
+                    while before_recv > 0 && bytes[before_recv - 1] == b' ' {
+                        before_recv -= 1;
+                    }
+                    let chained = before_recv > 0 && bytes[before_recv - 1] == b'.';
+                    if !chained && !recv_var.is_empty() && recv == recv_var {
+                        ResolvedCall {
+                            name: word.to_string(),
+                            qualifier: None,
+                            same_file_only: false,
+                            same_scope_only: true,
+                            is_other_receiver: false,
+                        }
+                    } else if !chained
+                        && (imported_pkgs.contains(recv)
+                            || recv.chars().next().is_some_and(char::is_uppercase))
+                    {
+                        ResolvedCall {
+                            name: word.to_string(),
+                            qualifier: Some(recv.to_string()),
+                            same_file_only: false,
+                            same_scope_only: false,
+                            is_other_receiver: true,
+                        }
+                    } else {
+                        ResolvedCall {
+                            name: word.to_string(),
+                            qualifier: None,
+                            same_file_only: false,
+                            same_scope_only: false,
+                            is_other_receiver: true,
+                        }
+                    }
+                } else {
+                    ResolvedCall {
+                        name: word.to_string(),
+                        qualifier: None,
+                        same_file_only: false,
+                        same_scope_only: false,
+                        is_other_receiver: false,
+                    }
+                };
+                out.push(call);
             }
         } else {
             i += 1;
@@ -217,14 +274,19 @@ fn go_call_names(line: &str) -> Vec<String> {
     out
 }
 
-fn parse_go_func(trimmed: &str) -> Option<(String, String)> {
+fn parse_go_func(trimmed: &str) -> Option<(String, String, String)> {
     let mut rest = trimmed.strip_prefix("func ")?.trim();
+    let mut recv_var = String::new();
     let mut recv_scope = String::new();
-    // Extract optional receiver type `(r *Receiver)` -> scope "Receiver"
+    // Extract optional receiver `(r *Receiver)` -> recv_var "r", scope "Receiver"
     if let Some(after_lparen) = rest.strip_prefix('(') {
         let close = after_lparen.find(')')?;
         let recv_spec = after_lparen[..close].trim();
-        if let Some(raw_ty) = recv_spec.split_whitespace().last() {
+        let parts: Vec<&str> = recv_spec.split_whitespace().collect();
+        if parts.len() >= 2 && is_valid_ident(parts[0]) {
+            recv_var = parts[0].to_string();
+        }
+        if let Some(raw_ty) = parts.last() {
             let cleaned = raw_ty
                 .trim_start_matches('*')
                 .split('[')
@@ -242,7 +304,7 @@ fn parse_go_func(trimmed: &str) -> Option<(String, String)> {
         .unwrap_or(rest.len());
     let name = &rest[..end];
     if is_valid_ident(name) {
-        Some((recv_scope, name.to_string()))
+        Some((recv_var, recv_scope, name.to_string()))
     } else {
         None
     }
@@ -322,7 +384,8 @@ pub fn ingest_go_dir(root: &Path) -> std::io::Result<CodeGraph> {
 /// Pure in-memory, WASM-safe Go ingest over `(relative_path, source_text)` pairs.
 pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
     let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
-    let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_calls: Vec<(NodeKey, ResolvedCall)> = Vec::new();
+    let mut fn_recv_vars: BTreeMap<NodeKey, String> = BTreeMap::new();
     let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
     let mut pending_inherits: Vec<(NodeKey, String)> = Vec::new();
 
@@ -346,6 +409,7 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
         let mut depth = 0i32;
         let mut stack: Vec<(NodeKey, i32)> = Vec::new();
         let mut fn_trackers: Vec<(NodeKey, CStyleFnTracker)> = Vec::new();
+        let mut imported_pkgs: BTreeSet<String> = BTreeSet::new();
 
         for (line_idx, raw_line) in src.lines().enumerate() {
             let line_no = (line_idx + 1) as u32;
@@ -360,6 +424,7 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                 if trimmed.starts_with(')') {
                     in_import_block = false;
                 } else if let Some(pkg) = extract_quoted_import(trimmed) {
+                    imported_pkgs.insert(pkg.clone());
                     pending_imports.push((file_key.clone(), pkg));
                 }
                 continue;
@@ -371,6 +436,7 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
             }
             if trimmed.starts_with("import ") {
                 if let Some(pkg) = extract_quoted_import(trimmed) {
+                    imported_pkgs.insert(pkg.clone());
                     pending_imports.push((file_key.clone(), pkg));
                 }
                 continue;
@@ -396,8 +462,11 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
             let (opens, closes) = brace_delta(trimmed);
 
             if depth == 0 {
-                if let Some((scope, fn_name)) = parse_go_func(trimmed) {
+                if let Some((recv_var, scope, fn_name)) = parse_go_func(trimmed) {
                     let key: NodeKey = (rel.clone(), NodeKind::Function, fn_name.clone(), scope);
+                    if !recv_var.is_empty() {
+                        fn_recv_vars.insert(key.clone(), recv_var.clone());
+                    }
                     raw.entry(key.clone()).or_insert_with(|| RawNode {
                         tokens: tokenize(&fn_name),
                         line: line_no,
@@ -419,7 +488,7 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                         }
                         if let Some(body_off) = trimmed.find('{') {
                             let body = &trimmed[body_off + 1..];
-                            for callee in go_call_names(body) {
+                            for callee in go_calls(body, &recv_var, &imported_pkgs) {
                                 pending_calls.push((key.clone(), callee));
                             }
                             if let Some(node) = raw.get_mut(&key) {
@@ -470,7 +539,8 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                 .find(|(k, _)| k.1 == NodeKind::Function)
                 .map(|(k, _)| k.clone());
             if let Some(caller) = current_fn {
-                for callee in go_call_names(trimmed) {
+                let rv = fn_recv_vars.get(&caller).map_or("", String::as_str);
+                for callee in go_calls(trimmed, rv, &imported_pkgs) {
                     pending_calls.push((caller.clone(), callee));
                 }
                 if let Some(node) = raw.get_mut(&caller) {
@@ -532,7 +602,7 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
         }
     }
 
-    assemble_graph(raw, pending_calls, pending_imports, extra_edges)
+    assemble_graph_with_resolution(raw, pending_calls, pending_imports, extra_edges, None)
 }
 
 #[cfg(test)]

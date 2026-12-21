@@ -1,6 +1,69 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn git_path(workspace_root: &Path, spec: &str) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--git-path", spec])
+        .current_dir(workspace_root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    Some(if p.is_absolute() {
+        p
+    } else {
+        workspace_root.join(p)
+    })
+}
+
+fn emit_rerun_if_exists(path: &Path) {
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+}
+
+fn watch_git_head(workspace_root: &Path) {
+    let head_path = git_path(workspace_root, "HEAD")
+        .unwrap_or_else(|| workspace_root.join(".git").join("HEAD"));
+    if !head_path.exists() {
+        return;
+    }
+    emit_rerun_if_exists(&head_path);
+
+    if let Some(packed_refs) = git_path(workspace_root, "packed-refs") {
+        emit_rerun_if_exists(&packed_refs);
+    }
+
+    if let Ok(head_text) = fs::read_to_string(&head_path) {
+        if let Some(ref_name) = head_text.trim().strip_prefix("ref: ") {
+            let ref_name = ref_name.trim();
+            if !ref_name.is_empty() {
+                if let Some(resolved_ref) = git_path(workspace_root, ref_name) {
+                    if resolved_ref.exists() {
+                        emit_rerun_if_exists(&resolved_ref);
+                    } else if let Some(parent) = resolved_ref.parent() {
+                        // Packed or unborn branch ref: watch parent dir so creating the loose
+                        // ref file on commit triggers a build.rs rerun without watching a
+                        // nonexistent file (which forces unconditional rebuilds).
+                        emit_rerun_if_exists(parent);
+                    }
+                }
+            }
+        }
+    }
+
+    // Per-worktree HEAD reflog updates on commits/resets/checkouts even when refs are packed.
+    if let Some(logs_head) = git_path(workspace_root, "logs/HEAD") {
+        emit_rerun_if_exists(&logs_head);
+    }
+}
 
 fn git_short_sha(workspace_root: &Path) -> String {
     if let Ok(v) = std::env::var("RULITE_GIT_SHA") {
@@ -59,18 +122,7 @@ fn main() {
     if cargo_toml.exists() {
         println!("cargo:rerun-if-changed={}", cargo_toml.display());
     }
-    let git_head = workspace_root.join(".git/HEAD");
-    if git_head.exists() {
-        println!("cargo:rerun-if-changed={}", git_head.display());
-        if let Ok(head_text) = fs::read_to_string(&git_head) {
-            if let Some(ref_path) = head_text.trim().strip_prefix("ref: ") {
-                let full_ref = workspace_root.join(".git").join(ref_path.trim());
-                if full_ref.exists() {
-                    println!("cargo:rerun-if-changed={}", full_ref.display());
-                }
-            }
-        }
-    }
+    watch_git_head(workspace_root);
 
     let git_sha = git_short_sha(workspace_root);
     let rul_rev = rul_rev_from_workspace_toml(workspace_root);

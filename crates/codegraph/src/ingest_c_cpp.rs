@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
 use crate::{
-    assemble_graph, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode,
+    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
+    RawNode, ResolvedCall,
 };
 
 const C_EXTS: &[&str] = &["c", "h"];
@@ -455,23 +456,25 @@ fn extract_fn_name(
     if !has_body {
         return None;
     }
-    // Extract final identifier (supports `Class::method` and pointer/ref prefixes `*foo`, `&foo`).
-    let candidate = before
-        .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .next()?;
-    if !is_valid_ident(candidate) || NOT_CALLS.contains(&candidate) {
+    // Extract final identifier or qualified `Class::method` (supports `*foo`, `&foo`, `ns::Class::method`).
+    let qstart = before
+        .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+        .map_or(0, |idx| idx + 1);
+    let candidate = before[qstart..].trim_start_matches(':');
+    let leaf = candidate.rsplit("::").next().unwrap_or(candidate);
+    if !is_valid_ident(leaf) || NOT_CALLS.contains(&leaf) {
         return None;
     }
     // Require a return type or qualifier token before the function name (or `Class::method`),
     // EXCEPT inside a class/struct body where constructors (`Widget() { ... }`) have no return type.
-    let has_prefix = before.len() > candidate.len();
+    let has_prefix = before.len() > candidate.len() || candidate.contains("::");
     if !has_prefix && !in_type_scope {
         return None;
     }
     Some(candidate.to_string())
 }
 
-fn extract_calls(line: &str) -> Vec<String> {
+fn extract_calls(line: &str) -> Vec<ResolvedCall> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -488,7 +491,84 @@ fn extract_calls(line: &str) -> Vec<String> {
                 j += 1;
             }
             if j < bytes.len() && bytes[j] == b'(' && !NOT_CALLS.contains(&ident) {
-                out.push(ident.to_string());
+                let mut p = start;
+                while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                    p -= 1;
+                }
+                let call = if p > 0 && bytes[p - 1] == b'.'
+                    || (p >= 2 && bytes[p - 1] == b'>' && bytes[p - 2] == b'-')
+                {
+                    let mut r = if bytes[p - 1] == b'.' { p - 1 } else { p - 2 };
+                    while r > 0 && bytes[r - 1].is_ascii_whitespace() {
+                        r -= 1;
+                    }
+                    let r_end = r;
+                    while r > 0 && is_ident_char(bytes[r - 1]) {
+                        r -= 1;
+                    }
+                    let recv = &line[r..r_end];
+                    let mut before_recv = r;
+                    while before_recv > 0 && bytes[before_recv - 1].is_ascii_whitespace() {
+                        before_recv -= 1;
+                    }
+                    let chained = (before_recv > 0 && bytes[before_recv - 1] == b'.')
+                        || (before_recv >= 2
+                            && bytes[before_recv - 1] == b'>'
+                            && bytes[before_recv - 2] == b'-');
+                    if !chained && recv == "this" {
+                        ResolvedCall {
+                            name: ident.to_string(),
+                            qualifier: None,
+                            same_file_only: false,
+                            same_scope_only: true,
+                            is_other_receiver: false,
+                        }
+                    } else {
+                        ResolvedCall {
+                            name: ident.to_string(),
+                            qualifier: None,
+                            same_file_only: false,
+                            same_scope_only: false,
+                            is_other_receiver: true,
+                        }
+                    }
+                } else if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
+                    let mut r = p - 2;
+                    while r > 0 && bytes[r - 1].is_ascii_whitespace() {
+                        r -= 1;
+                    }
+                    let r_end = r;
+                    while r > 0 && is_ident_char(bytes[r - 1]) {
+                        r -= 1;
+                    }
+                    let qual = &line[r..r_end];
+                    if is_valid_ident(qual) {
+                        ResolvedCall {
+                            name: ident.to_string(),
+                            qualifier: Some(qual.to_string()),
+                            same_file_only: false,
+                            same_scope_only: false,
+                            is_other_receiver: true,
+                        }
+                    } else {
+                        ResolvedCall {
+                            name: ident.to_string(),
+                            qualifier: None,
+                            same_file_only: false,
+                            same_scope_only: false,
+                            is_other_receiver: false,
+                        }
+                    }
+                } else {
+                    ResolvedCall {
+                        name: ident.to_string(),
+                        qualifier: None,
+                        same_file_only: false,
+                        same_scope_only: false,
+                        is_other_receiver: false,
+                    }
+                };
+                out.push(call);
             }
         } else {
             i += 1;
@@ -507,7 +587,7 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
     sorted_files.sort_by(|a, b| a.0.cmp(b.0));
 
     let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
-    let mut pending_calls: Vec<(NodeKey, String)> = Vec::new();
+    let mut pending_calls: Vec<(NodeKey, ResolvedCall)> = Vec::new();
     let mut pending_includes: Vec<(NodeKey, String, String)> = Vec::new();
     let mut pending_inherits: Vec<(NodeKey, String)> = Vec::new();
     let mut file_set: HashMap<String, NodeKey> = HashMap::new();
@@ -609,7 +689,8 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
                     extract_fn_name(trimmed, next_starts_with_brace, in_type_scope)
                 {
                     let (scope, bare_name) = if let Some((s, m)) = name.rsplit_once("::") {
-                        (s.to_string(), m.to_string())
+                        let scope_leaf = s.rsplit("::").next().unwrap_or(s);
+                        (scope_leaf.to_string(), m.to_string())
                     } else {
                         let s = stack
                             .iter()
@@ -757,7 +838,7 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
         }
     }
 
-    assemble_graph(raw, pending_calls, Vec::new(), extra_edges)
+    assemble_graph_with_resolution(raw, pending_calls, Vec::new(), extra_edges, None)
 }
 
 fn ingest_with_exts(root: &Path, exts: &[&str]) -> std::io::Result<CodeGraph> {
