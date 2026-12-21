@@ -78,6 +78,7 @@ pub mod ingest_py;
 mod ingest_rust;
 pub mod ingest_scip;
 pub mod ingest_ts;
+pub mod ingest_wasm;
 pub mod metrics;
 pub mod recover;
 pub mod rul_host;

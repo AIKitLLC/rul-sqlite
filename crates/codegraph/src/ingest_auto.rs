@@ -34,6 +34,7 @@ struct LangFlags {
     go: bool,
     cpp: bool,
     php: bool,
+    wasm: bool,
 }
 
 fn is_ts_declaration_path(path: &str) -> bool {
@@ -58,6 +59,7 @@ fn detect_languages(root: &Path) -> std::io::Result<LangFlags> {
             "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "cu"
             | "cuh" => flags.cpp = true,
             "php" => flags.php = true,
+            "wit" | "wat" => flags.wasm = true,
             _ => {}
         }
     }
@@ -420,6 +422,9 @@ pub fn ingest_auto_dir(root: &Path) -> std::io::Result<CodeGraph> {
     if flags.php {
         graphs.push(crate::ingest_php::ingest_php_dir(root)?);
     }
+    if flags.wasm {
+        graphs.push(crate::ingest_wasm::ingest_wasm_dir(root)?);
+    }
     let base = if graphs.is_empty() {
         crate::assemble_graph(BTreeMap::new(), Vec::new(), Vec::new(), Vec::new())
     } else {
@@ -448,6 +453,7 @@ pub fn ingest_auto_files(files: &[(String, String)]) -> CodeGraph {
     let mut go_files = Vec::new();
     let mut cpp_files = Vec::new();
     let mut php_files = Vec::new();
+    let mut wasm_files = Vec::new();
 
     for (raw_path, content) in files {
         let norm = raw_path.replace('\\', "/");
@@ -471,6 +477,7 @@ pub fn ingest_auto_files(files: &[(String, String)]) -> CodeGraph {
                 | "cuh",
             ) => cpp_files.push((norm, content.clone())),
             Some("php") => php_files.push((norm, content.clone())),
+            Some("wit" | "wat") => wasm_files.push((norm, content.clone())),
             _ => {}
         }
     }
@@ -496,6 +503,9 @@ pub fn ingest_auto_files(files: &[(String, String)]) -> CodeGraph {
     }
     if !php_files.is_empty() {
         graphs.push(crate::ingest_php::ingest_php_files(&php_files));
+    }
+    if !wasm_files.is_empty() {
+        graphs.push(crate::ingest_wasm::ingest_wasm_files(&wasm_files));
     }
     if graphs.is_empty() {
         return crate::assemble_graph(BTreeMap::new(), Vec::new(), Vec::new(), Vec::new());

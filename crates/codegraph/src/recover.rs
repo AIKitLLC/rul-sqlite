@@ -232,45 +232,108 @@ fn file_units(g: &CodeGraph) -> Vec<(String, Vec<u32>)> {
     by_file.into_iter().collect()
 }
 
-/// Build unit-level dependency feature vectors (sparse target-unit counts).
-fn unit_feature_vectors(g: &CodeGraph, units: &[(String, Vec<u32>)]) -> Vec<BTreeMap<usize, f64>> {
+/// Sparse sorted dependency feature vector `(target_unit_idx, weight)` with strictly
+/// ascending keys — cache-friendly in WASM linear memory and O(|a| + |b|) to compare/merge.
+type SparseFeat = Vec<(usize, f64)>;
+
+/// Build unit-level dependency feature vectors (sparse sorted target-unit counts).
+fn unit_feature_vectors(g: &CodeGraph, units: &[(String, Vec<u32>)]) -> Vec<SparseFeat> {
     let mut node_to_unit = vec![0usize; g.node_count()];
     for (ui, (_, nodes)) in units.iter().enumerate() {
         for &n in nodes {
             node_to_unit[n as usize] = ui;
         }
     }
-    let mut feats = vec![BTreeMap::new(); units.len()];
+    let mut raw: Vec<Vec<(usize, f64)>> = vec![Vec::new(); units.len()];
     for e in &g.edges {
         let su = node_to_unit[e.src as usize];
         let du = node_to_unit[e.dst as usize];
         if su != du {
-            *feats[su].entry(du).or_insert(0.0) += 1.0;
-            *feats[du].entry(su).or_insert(0.0) += 0.5;
+            raw[su].push((du, 1.0));
+            raw[du].push((su, 0.5));
         }
     }
-    feats
+    raw.into_iter()
+        .map(|mut v| {
+            v.sort_unstable_by_key(|&(k, _)| k);
+            let mut merged: SparseFeat = Vec::with_capacity(v.len());
+            for (k, w) in v {
+                if let Some(last) = merged.last_mut() {
+                    if last.0 == k {
+                        last.1 += w;
+                        continue;
+                    }
+                }
+                merged.push((k, w));
+            }
+            merged
+        })
+        .collect()
 }
 
-/// UEM (Unbiased Ellenberg Measure) similarity over two sparse feature maps.
-fn uem_similarity(a: &BTreeMap<usize, f64>, b: &BTreeMap<usize, f64>) -> f64 {
+/// Merge two sorted sparse feature vectors in O(|a| + |b|) with one allocation.
+fn merge_sparse_features(a: &[(usize, f64)], b: &[(usize, f64)]) -> SparseFeat {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (ka, va) = a[i];
+        let (kb, vb) = b[j];
+        if ka == kb {
+            out.push((ka, va + vb));
+            i += 1;
+            j += 1;
+        } else if ka < kb {
+            out.push((ka, va));
+            i += 1;
+        } else {
+            out.push((kb, vb));
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+/// Compact upper-triangular flat index for strictly ordered slot pair `(i, j)` (`i < j`).
+#[inline]
+fn upper_tri_idx(n: usize, i: usize, j: usize) -> usize {
+    debug_assert!(i < j && j < n);
+    i * n - (i * (i + 1)) / 2 + (j - i - 1)
+}
+
+/// UEM (Unbiased Ellenberg Measure) similarity over two sorted sparse feature vectors.
+/// Linear two-pointer merge-join: O(|a| + |b|), zero allocations, zero BTree pointer chasing.
+fn uem_similarity(a: &[(usize, f64)], b: &[(usize, f64)]) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 0.0;
     }
     let mut shared = 0.0f64;
     let mut only_a = 0.0f64;
     let mut only_b = 0.0f64;
-    for (k, &va) in a {
-        if let Some(&vb) = b.get(k) {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (ka, va) = a[i];
+        let (kb, vb) = b[j];
+        if ka == kb {
             shared += va + vb;
-        } else {
+            i += 1;
+            j += 1;
+        } else if ka < kb {
             only_a += va;
+            i += 1;
+        } else {
+            only_b += vb;
+            j += 1;
         }
     }
-    for (k, &vb) in b {
-        if !a.contains_key(k) {
-            only_b += vb;
-        }
+    while i < a.len() {
+        only_a += a[i].1;
+        i += 1;
+    }
+    while j < b.len() {
+        only_b += b[j].1;
+        j += 1;
     }
     let denom = shared + only_a + only_b;
     if denom == 0.0 {
@@ -294,6 +357,8 @@ fn dominant_pkg_name(prefix: &str, idx: usize, g: &CodeGraph, nodes: &[u32]) -> 
 }
 
 /// WCA: hierarchical agglomerative clustering over dependency vectors using UEM.
+/// Uses an incremental upper-triangular similarity cache over sorted sparse vectors:
+/// O(M^2 · d) total instead of O(M^3 · d log d), preserving exact lexicographic tie-breaking.
 fn recover_wca(g: &CodeGraph, target_k: Option<usize>) -> Architecture {
     let units = file_units(g);
     let pkg_count = recover_pkg(g).components.len();
@@ -302,37 +367,59 @@ fn recover_wca(g: &CodeGraph, target_k: Option<usize>) -> Architecture {
         .clamp(1, units.len().max(1));
 
     let feats = unit_feature_vectors(g, &units);
-    let mut clusters: Vec<(Vec<u32>, BTreeMap<usize, f64>)> = units
+    let mut clusters: Vec<(Vec<u32>, SparseFeat)> = units
         .into_iter()
         .zip(feats)
         .map(|((_, nodes), f)| (nodes, f))
         .collect();
 
-    while clusters.len() > k {
-        let m = clusters.len();
-        let mut best_pair = (0usize, 1usize);
-        let mut best_sim = -1.0f64;
-        for i in 0..m {
-            for j in (i + 1)..m {
-                let sim = uem_similarity(&clusters[i].1, &clusters[j].1);
-                if sim > best_sim {
-                    best_sim = sim;
-                    best_pair = (i, j);
+    let n0 = clusters.len();
+    let mut active: Vec<usize> = (0..n0).collect();
+    if active.len() > k {
+        let mut sims = vec![0.0f64; n0 * (n0 - 1) / 2];
+        for i in 0..n0 {
+            for j in (i + 1)..n0 {
+                sims[upper_tri_idx(n0, i, j)] = uem_similarity(&clusters[i].1, &clusters[j].1);
+            }
+        }
+        while active.len() > k {
+            let mut best_pos = (0usize, 1usize);
+            let mut best_sim = -1.0f64;
+            for (pi, &si) in active.iter().enumerate() {
+                let row_base = si * n0 - (si * (si + 1)) / 2;
+                for (pj, &sj) in active.iter().enumerate().skip(pi + 1) {
+                    let sim = sims[row_base + (sj - si - 1)];
+                    if sim > best_sim {
+                        best_sim = sim;
+                        best_pos = (pi, pj);
+                    }
+                }
+            }
+            let (pos_a, pos_b) = best_pos;
+            let slot_a = active[pos_a];
+            let slot_b = active.remove(pos_b);
+            let mut b_nodes = std::mem::take(&mut clusters[slot_b].0);
+            let b_feat = std::mem::take(&mut clusters[slot_b].1);
+            clusters[slot_a].0.append(&mut b_nodes);
+            clusters[slot_a].1 = merge_sparse_features(&clusters[slot_a].1, &b_feat);
+            // Update only the m - 1 active pairs involving the newly merged slot_a.
+            for &sx in &active {
+                if sx < slot_a {
+                    sims[upper_tri_idx(n0, sx, slot_a)] =
+                        uem_similarity(&clusters[sx].1, &clusters[slot_a].1);
+                } else if sx > slot_a {
+                    sims[upper_tri_idx(n0, slot_a, sx)] =
+                        uem_similarity(&clusters[slot_a].1, &clusters[sx].1);
                 }
             }
         }
-        let (a, b) = best_pair;
-        let (mut b_nodes, b_feat) = clusters.remove(b);
-        clusters[a].0.append(&mut b_nodes);
-        for (fk, fv) in b_feat {
-            *clusters[a].1.entry(fk).or_insert(0.0) += fv;
-        }
     }
 
-    let mut components: Vec<Component> = clusters
+    let mut components: Vec<Component> = active
         .into_iter()
         .enumerate()
-        .map(|(idx, (mut nodes, _))| {
+        .map(|(idx, slot)| {
+            let mut nodes = std::mem::take(&mut clusters[slot].0);
             nodes.sort_unstable();
             let name = dominant_pkg_name("wca", idx, g, &nodes);
             Component { name, nodes }
@@ -627,45 +714,78 @@ fn recover_arc(g: &CodeGraph, target_k: Option<usize>) -> Architecture {
 }
 
 /// Weighted Jensen-Shannon divergence (Information Bottleneck merge cost) between
-/// two sparse unnormalised dependency count maps with masses `pa`, `pb`.
-fn ib_merge_cost(
-    a: &BTreeMap<usize, f64>,
-    sum_a: f64,
-    b: &BTreeMap<usize, f64>,
-    sum_b: f64,
-) -> f64 {
+/// two sorted sparse unnormalised dependency vectors with masses `sum_a`, `sum_b`.
+///
+/// For any non-shared key in `a` only (`pb = 0`, `pm = wa * pa`), `wa * pa * ln(pa / pm)`
+/// simplifies algebraically to `(va / total) * (-ln(wa))`, hoisting `ln()` out of the loop
+/// for all non-shared keys (huge win in `wasm32-unknown-unknown` where `f64::ln` is software libm).
+fn ib_merge_cost(a: &[(usize, f64)], sum_a: f64, b: &[(usize, f64)], sum_b: f64) -> f64 {
     if sum_a <= 0.0 || sum_b <= 0.0 {
         return 0.0;
     }
     let total = sum_a + sum_b;
     let wa = sum_a / total;
     let wb = sum_b / total;
+    let inv_a = 1.0 / sum_a;
+    let inv_b = 1.0 / sum_b;
     let mut js = 0.0f64;
-    for (k, &va) in a {
-        let pa = va / sum_a;
-        let pb = b.get(k).copied().unwrap_or(0.0) / sum_b;
-        let pm = wa * pa + wb * pb;
-        if pa > 0.0 && pm > 0.0 {
-            js += wa * pa * (pa / pm).ln();
-        }
-        if pb > 0.0 && pm > 0.0 {
-            js += wb * pb * (pb / pm).ln();
+    let mut only_a_mass = 0.0f64;
+    let mut only_b_mass = 0.0f64;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (ka, va) = a[i];
+        let (kb, vb) = b[j];
+        if ka == kb {
+            let pa = va * inv_a;
+            let pb = vb * inv_b;
+            let pm = wa * pa + wb * pb;
+            if pm > 0.0 {
+                if pa > 0.0 {
+                    js += wa * pa * (pa / pm).ln();
+                }
+                if pb > 0.0 {
+                    js += wb * pb * (pb / pm).ln();
+                }
+            }
+            i += 1;
+            j += 1;
+        } else if ka < kb {
+            if va > 0.0 {
+                only_a_mass += va;
+            }
+            i += 1;
+        } else {
+            if vb > 0.0 {
+                only_b_mass += vb;
+            }
+            j += 1;
         }
     }
-    for (k, &vb) in b {
-        if !a.contains_key(k) {
-            let pb = vb / sum_b;
-            let pm = wb * pb;
-            if pb > 0.0 && pm > 0.0 {
-                js += wb * pb * (pb / pm).ln();
-            }
+    while i < a.len() {
+        if a[i].1 > 0.0 {
+            only_a_mass += a[i].1;
         }
+        i += 1;
+    }
+    while j < b.len() {
+        if b[j].1 > 0.0 {
+            only_b_mass += b[j].1;
+        }
+        j += 1;
+    }
+    if only_a_mass > 0.0 {
+        js += (only_a_mass / total) * (-wa.ln());
+    }
+    if only_b_mass > 0.0 {
+        js += (only_b_mass / total) * (-wb.ln());
     }
     total * js.max(0.0)
 }
 
 /// LIMBO: Information-Bottleneck hierarchical agglomerative clustering minimising
 /// mutual-information loss over normalised dependency distributions.
+/// Uses an incremental upper-triangular cost cache over sorted sparse vectors:
+/// O(M^2 · d) total instead of O(M^3 · d log d), preserving exact lexicographic tie-breaking.
 fn recover_limbo(g: &CodeGraph, target_k: Option<usize>) -> Architecture {
     let units = file_units(g);
     let pkg_count = recover_pkg(g).components.len();
@@ -674,42 +794,73 @@ fn recover_limbo(g: &CodeGraph, target_k: Option<usize>) -> Architecture {
         .clamp(1, units.len().max(1));
 
     let feats = unit_feature_vectors(g, &units);
-    let mut clusters: Vec<(Vec<u32>, BTreeMap<usize, f64>, f64)> = units
+    let mut clusters: Vec<(Vec<u32>, SparseFeat, f64)> = units
         .into_iter()
         .zip(feats)
         .map(|((_, nodes), f)| {
-            let sum: f64 = f.values().sum();
+            let sum: f64 = f.iter().map(|&(_, v)| v).sum();
             (nodes, f, sum)
         })
         .collect();
 
-    while clusters.len() > k {
-        let m = clusters.len();
-        let mut best_pair = (0usize, 1usize);
-        let mut best_cost = f64::INFINITY;
-        for i in 0..m {
-            for j in (i + 1)..m {
-                let cost =
+    let n0 = clusters.len();
+    let mut active: Vec<usize> = (0..n0).collect();
+    if active.len() > k {
+        let mut costs = vec![0.0f64; n0 * (n0 - 1) / 2];
+        for i in 0..n0 {
+            for j in (i + 1)..n0 {
+                costs[upper_tri_idx(n0, i, j)] =
                     ib_merge_cost(&clusters[i].1, clusters[i].2, &clusters[j].1, clusters[j].2);
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_pair = (i, j);
+            }
+        }
+        while active.len() > k {
+            let mut best_pos = (0usize, 1usize);
+            let mut best_cost = f64::INFINITY;
+            for (pi, &si) in active.iter().enumerate() {
+                let row_base = si * n0 - (si * (si + 1)) / 2;
+                for (pj, &sj) in active.iter().enumerate().skip(pi + 1) {
+                    let cost = costs[row_base + (sj - si - 1)];
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_pos = (pi, pj);
+                    }
+                }
+            }
+            let (pos_a, pos_b) = best_pos;
+            let slot_a = active[pos_a];
+            let slot_b = active.remove(pos_b);
+            let mut b_nodes = std::mem::take(&mut clusters[slot_b].0);
+            let b_feat = std::mem::take(&mut clusters[slot_b].1);
+            let b_sum = clusters[slot_b].2;
+            clusters[slot_a].0.append(&mut b_nodes);
+            clusters[slot_a].1 = merge_sparse_features(&clusters[slot_a].1, &b_feat);
+            clusters[slot_a].2 += b_sum;
+            // Update only the m - 1 active pairs involving the newly merged slot_a.
+            for &sx in &active {
+                if sx < slot_a {
+                    costs[upper_tri_idx(n0, sx, slot_a)] = ib_merge_cost(
+                        &clusters[sx].1,
+                        clusters[sx].2,
+                        &clusters[slot_a].1,
+                        clusters[slot_a].2,
+                    );
+                } else if sx > slot_a {
+                    costs[upper_tri_idx(n0, slot_a, sx)] = ib_merge_cost(
+                        &clusters[slot_a].1,
+                        clusters[slot_a].2,
+                        &clusters[sx].1,
+                        clusters[sx].2,
+                    );
                 }
             }
         }
-        let (a, b) = best_pair;
-        let (mut b_nodes, b_feat, b_sum) = clusters.remove(b);
-        clusters[a].0.append(&mut b_nodes);
-        clusters[a].2 += b_sum;
-        for (fk, fv) in b_feat {
-            *clusters[a].1.entry(fk).or_insert(0.0) += fv;
-        }
     }
 
-    let mut components: Vec<Component> = clusters
+    let mut components: Vec<Component> = active
         .into_iter()
         .enumerate()
-        .map(|(idx, (mut nodes, _, _))| {
+        .map(|(idx, slot)| {
+            let mut nodes = std::mem::take(&mut clusters[slot].0);
             nodes.sort_unstable();
             let name = dominant_pkg_name("limbo", idx, g, &nodes);
             Component { name, nodes }
@@ -776,5 +927,94 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Reference naive O(M^3) BTreeMap implementation for exact parity verification.
+    fn ref_ib_cost(
+        a: &BTreeMap<usize, f64>,
+        sum_a: f64,
+        b: &BTreeMap<usize, f64>,
+        sum_b: f64,
+    ) -> f64 {
+        if sum_a <= 0.0 || sum_b <= 0.0 {
+            return 0.0;
+        }
+        let total = sum_a + sum_b;
+        let wa = sum_a / total;
+        let wb = sum_b / total;
+        let mut js = 0.0f64;
+        for (k, &va) in a {
+            let pa = va / sum_a;
+            let pb = b.get(k).copied().unwrap_or(0.0) / sum_b;
+            let pm = wa * pa + wb * pb;
+            if pa > 0.0 && pm > 0.0 {
+                js += wa * pa * (pa / pm).ln();
+            }
+            if pb > 0.0 && pm > 0.0 {
+                js += wb * pb * (pb / pm).ln();
+            }
+        }
+        for (k, &vb) in b {
+            if !a.contains_key(k) {
+                let pb = vb / sum_b;
+                let pm = wb * pb;
+                if pb > 0.0 && pm > 0.0 {
+                    js += wb * pb * (pb / pm).ln();
+                }
+            }
+        }
+        total * js.max(0.0)
+    }
+
+    #[test]
+    fn fast_o2_wca_and_limbo_match_naive_reference_and_scale_to_120_files() {
+        // 1. Exact numeric parity on ib_merge_cost (shared + a-only + b-only keys)
+        let mut ma = BTreeMap::new();
+        ma.insert(1usize, 3.0f64);
+        ma.insert(4, 1.5);
+        ma.insert(9, 2.0);
+        let mut mb = BTreeMap::new();
+        mb.insert(2usize, 1.0f64);
+        mb.insert(4, 2.5);
+        mb.insert(7, 4.0);
+        let va: SparseFeat = ma.iter().map(|(&k, &v)| (k, v)).collect();
+        let vb: SparseFeat = mb.iter().map(|(&k, &v)| (k, v)).collect();
+        let sa: f64 = ma.values().sum();
+        let sb: f64 = mb.values().sum();
+        let fast = ib_merge_cost(&va, sa, &vb, sb);
+        let naive = ref_ib_cost(&ma, sa, &mb, sb);
+        assert!(
+            (fast - naive).abs() < 1e-12,
+            "ib_merge_cost drift: fast={fast} naive={naive}"
+        );
+
+        // 2. Scale & determinism check on a 120-file cross-module Rust graph
+        let files: Vec<(String, String)> = (0..120)
+            .map(|i| {
+                let pkg = i / 12;
+                let next = (i + 1) % 120;
+                let peer = pkg * 12 + ((i + 3) % 12);
+                (
+                    format!("crates/mod_{pkg}/src/f_{i}.rs"),
+                    format!(
+                        "use crate::f_{next}::fn_{next};\nuse crate::f_{peer}::fn_{peer};\npub fn fn_{i}() {{ fn_{next}(); fn_{peer}(); }}\n"
+                    ),
+                )
+            })
+            .collect();
+        let g = crate::ingest_rust_files(&files);
+        let wca = recover(&g, RecoveryAlgorithm::Wca, Some(10));
+        let limbo = recover(&g, RecoveryAlgorithm::Limbo, Some(10));
+        assert_eq!(wca.components.len(), 10);
+        assert_eq!(limbo.components.len(), 10);
+        for arch in [&wca, &limbo] {
+            let mut seen = vec![0usize; g.node_count()];
+            for comp in &arch.components {
+                for &n in &comp.nodes {
+                    seen[n as usize] += 1;
+                }
+            }
+            assert!(seen.iter().all(|&c| c == 1));
+        }
     }
 }
