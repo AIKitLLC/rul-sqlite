@@ -93,6 +93,21 @@ in #13. L4 uses its own format and cannot open SQLite database files.
 Full capability matrix vs SQLite:
 [`docs/feature_matrix_sqlite_2026-12-09.md`](docs/feature_matrix_sqlite_2026-12-09.md).
 
+## Out of scope (including native SQLite `.db` files)
+
+rulite is **not** a SQLite replacement at the file level: the L4 store
+uses its own snapshot format and **cannot open native SQLite `.db`
+files** — `.db` file-format compatibility was decided as a separate
+question in issue #4 (closed) and is not implied by L4 persistence.
+Issue #229 tracks a proposed feature-gated bulk *importer* for
+external formats, which is not native `.db` runtime compatibility.
+Likewise, SQL outside the documented L3 subset (subqueries, CTEs,
+`OR`/`NOT`/`LIKE`/`IS NULL`/`HAVING`, outer/cross/multi-way/
+non-equality joins, window functions, `NULL` literals) returns a
+typed `UNSUPPORTED (L3 subset): …` error naming the construct —
+never a silent wrong result (error matrix pinned by
+`crates/sql/tests/quality.rs`, issue #319).
+
 **Update roadmap, expectations & hard challenges:** tracked in pinned issue
 [#143](https://github.com/AIKitLLC/rul-sqlite/issues/143) (Phase R1–R3
 milestones, exact-equality/≤3% regression/ANN `#9`/ClickBench `#38` gates,
