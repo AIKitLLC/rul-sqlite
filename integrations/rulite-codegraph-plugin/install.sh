@@ -114,6 +114,17 @@ cp "$SCRIPT_DIR/plugin.json" "$TARGET_DIR/plugin.json"
 cp "$SCRIPT_DIR/README.md" "$TARGET_DIR/README.md"
 cp "$SCRIPT_DIR/skills/rulite-codegraph/SKILL.md" "$TARGET_DIR/skills/rulite-codegraph/SKILL.md"
 cp "$SCRIPT_DIR/rules/AGENTS.md" "$TARGET_DIR/rules/AGENTS.md"
+cp "$SCRIPT_DIR/best-practices.template.json" "$TARGET_DIR/best-practices.template.json"
+
+BP_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/rulite-mcp"
+BP_FILE="$BP_DIR/best-practices.json"
+mkdir -p "$BP_DIR"
+if [[ ! -f "$BP_FILE" ]]; then
+  cp "$SCRIPT_DIR/best-practices.template.json" "$BP_FILE"
+  echo "Initialized external best-practices overlay -> $BP_FILE"
+else
+  echo "Preserved existing external best-practices overlay -> $BP_FILE"
+fi
 
 cat > "$TARGET_DIR/mcp_config.json" <<JSON
 {

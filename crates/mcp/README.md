@@ -22,10 +22,24 @@ one MCP tool shape across AI Kit):
 
 Built-in operations cover the core frame engine (`describe`,
 `run_frame`, `run_rul`) and the SQL / vector / graph (`rust` / `ts` / `jvm` / `python` / `go` / `c` / `cpp` / `php` / `scip` / `auto`) / doc
-(`doc_ingest`, `doc_search`) channels over in-process snapshots and ingested handles. Issue #141 adds the **external
+(`doc_ingest`, `doc_search`, `bp_search`, `bp_upsert`, `bp_template`) channels over in-process snapshots and ingested handles. Issue #141 adds the **external
 snapshot loader**: verified rulite-store snapshots the server did
 not create — the Offline WASM data packs — served read-only
 through the same two meta-tools.
+
+## Vitals Best Practices & External Overlay
+
+`rulite-mcp` embeds 15 built-in 20-vital 7-axis best practices (`crates/mcp/best-practices.builtin.json`) and merges them with an external, human-editable JSON overlay template (`integrations/rulite-codegraph-plugin/best-practices.template.json`):
+
+```sh
+rulite-mcp --best-practices ~/.config/rulite-mcp/best-practices.json
+# or via env:
+RULITE_BEST_PRACTICES=/path/to/best-practices.json rulite-mcp
+```
+
+- `bp_search` — hybrid RRF (`bm25` + `F9 FTS` + `F2 vector`) search over merged built-in + user/override rules; hot-reloads on external file edit without restart and never writes to disk.
+- `bp_upsert` — atomically add custom user rules, partially override built-in rules, toggle `disabled`, or record `applied_delta`/`success_delta` outcome feedback with fail-closed safety filtering.
+- `bp_template` — inspect or initialize (`init: true`) the starter overlay JSON without overwriting existing user changes.
 
 ## Running
 

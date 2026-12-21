@@ -192,7 +192,7 @@ fn full_mcp_flow_on_this_repo() {
         .iter()
         .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
         .collect();
-    assert_eq!(ops.len(), 24, "full catalog: {ops:?}");
+    assert_eq!(ops.len(), 27, "full catalog: {ops:?}");
     for op in [
         "context",
         "describe",
@@ -218,6 +218,9 @@ fn full_mcp_flow_on_this_repo() {
         "arcade_changelog",
         "doc_ingest",
         "doc_search",
+        "bp_search",
+        "bp_upsert",
+        "bp_template",
     ] {
         assert!(ops.contains(&op), "catalog missing {op}: {ops:?}");
     }
