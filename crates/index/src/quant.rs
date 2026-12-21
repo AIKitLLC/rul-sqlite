@@ -44,9 +44,9 @@ pub enum QuantCodec {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct QCand {
-    dist: u64,
-    row: u32,
+pub(crate) struct QCand {
+    pub(crate) dist: u64,
+    pub(crate) row: u32,
 }
 
 impl Ord for QCand {
@@ -212,7 +212,11 @@ fn compute_quant_bounds_le_bytes(
     }
 }
 
-fn validate_raw_le_bytes(n: usize, dim: usize, raw_bytes: &[u8]) -> Result<(), VectorError> {
+pub(crate) fn validate_raw_le_bytes(
+    n: usize,
+    dim: usize,
+    raw_bytes: &[u8],
+) -> Result<(), VectorError> {
     if dim == 0 {
         return Err(VectorError::ZeroDim);
     }
@@ -235,7 +239,7 @@ fn validate_raw_le_bytes(n: usize, dim: usize, raw_bytes: &[u8]) -> Result<(), V
 /// Quantize a scalar `v` into `0..=max_level` given `[lo, inv_span]` in `f64`
 /// (overflow-safe even across `[f32::MIN, f32::MAX]`).
 #[inline]
-fn quant_level(v: f64, lo: f64, inv_span: f64, max_level: f64) -> u8 {
+pub(crate) fn quant_level(v: f64, lo: f64, inv_span: f64, max_level: f64) -> u8 {
     let t = ((v - lo) * inv_span).clamp(0.0, 1.0);
     (t * max_level + 0.5) as u8
 }
@@ -550,6 +554,27 @@ impl Sq4Index {
             self.memory_bytes() as f64 / self.n as f64
         }
     }
+    pub(crate) fn half(&self) -> usize {
+        self.half
+    }
+    pub(crate) fn lo(&self) -> f64 {
+        self.lo
+    }
+    pub(crate) fn inv_span(&self) -> f64 {
+        self.inv_span
+    }
+    pub(crate) fn codes(&self) -> &[u8] {
+        &self.codes
+    }
+    pub(crate) fn zero_norm_bits(&self) -> &[u64] {
+        &self.zero_norm_bits
+    }
+    pub(crate) fn has_zero_norm(&self) -> bool {
+        self.has_zero_norm
+    }
+    pub(crate) fn zero_norm_qdist(&self) -> u64 {
+        self.zero_norm_qdist
+    }
 
     /// Encode query into asymmetric `0..=240` `u8` halves (`q_lo[0..half]`, `q_hi[0..half]`).
     /// Stored 4-bit nibbles `0..=15` scale via `(b & 0x0F) << 4` and `b & 0xF0` to
@@ -710,123 +735,87 @@ impl Sq4Index {
         rows_opt: Option<&[u32]>,
         filter: RowFilter<'_>,
     ) -> Vec<u32> {
-        let half = self.half;
-        let is_cos = self.metric == Metric::Cosine && self.has_zero_norm;
-        let zero_qdist = self.zero_norm_qdist;
-        let avail = std::thread::available_parallelism()
-            .map(|v| v.get())
-            .unwrap_or(1);
-        let threads = avail.min(6);
+        scan_sq4_candidates_slice(
+            self.n,
+            self.half,
+            self.metric,
+            self.has_zero_norm,
+            self.zero_norm_qdist,
+            &self.codes,
+            &self.zero_norm_bits,
+            q_lo,
+            q_hi,
+            r_k,
+            rows_opt,
+            filter,
+        )
+    }
+}
 
-        if let Some(rows_raw) = rows_opt {
-            if rows_raw.is_empty() {
-                return Vec::new();
-            }
-            // Fast path: already strictly sorted unique & RowFilter::All -> zero copy.
-            let owned_filtered: Option<Vec<u32>> =
-                if matches!(filter, RowFilter::All) && rows_raw.windows(2).all(|w| w[0] < w[1]) {
-                    None
-                } else {
-                    let mut v: Vec<u32> = rows_raw
-                        .iter()
-                        .copied()
-                        .filter(|&r| filter.allows(r))
-                        .collect();
-                    v.sort_unstable();
-                    v.dedup();
-                    Some(v)
-                };
-            let rows = owned_filtered.as_deref().unwrap_or(rows_raw);
-            if rows.is_empty() {
-                return Vec::new();
-            }
-            if threads <= 1 || rows.len().saturating_mul(half) < 262_144 {
-                return scan_sq4_rows(
-                    &self.codes,
-                    &self.zero_norm_bits,
-                    is_cos,
-                    zero_qdist,
-                    half,
-                    q_lo,
-                    q_hi,
-                    r_k,
-                    rows,
-                );
-            }
-            let chunk = rows.len().div_ceil(threads).clamp(512, 4_096);
-            let n_chunks = rows.len().div_ceil(chunk);
-            let workers = threads.min(n_chunks);
-            let next = AtomicUsize::new(0);
-            let parts: Vec<Vec<QCand>> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    let nx = &next;
-                    let codes = &self.codes;
-                    let zbits = &self.zero_norm_bits;
-                    handles.push(s.spawn(move || {
-                        let mut heap: BinaryHeap<QCand> = BinaryHeap::with_capacity(r_k + 1);
-                        let mut cutoff = u64::MAX;
-                        loop {
-                            let ci = nx.fetch_add(1, Ordering::Relaxed);
-                            if ci >= n_chunks {
-                                break;
-                            }
-                            let lo = ci * chunk;
-                            let hi = (lo + chunk).min(rows.len());
-                            for &r in &rows[lo..hi] {
-                                let d = sq4_row_dist(
-                                    codes, zbits, is_cos, zero_qdist, half, r as usize, q_lo, q_hi,
-                                );
-                                if d <= cutoff {
-                                    push_qcand(&mut heap, &mut cutoff, r_k, d, r);
-                                }
-                            }
-                        }
-                        heap.into_vec()
-                    }));
-                }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            return merge_qcands(parts, r_k);
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_sq4_candidates_slice(
+    n: usize,
+    half: usize,
+    metric: Metric,
+    has_zero_norm: bool,
+    zero_norm_qdist: u64,
+    codes: &[u8],
+    zero_norm_bits: &[u64],
+    q_lo: &[u8],
+    q_hi: &[u8],
+    r_k: usize,
+    rows_opt: Option<&[u32]>,
+    filter: RowFilter<'_>,
+) -> Vec<u32> {
+    let is_cos = metric == Metric::Cosine && has_zero_norm;
+    let zero_qdist = zero_norm_qdist;
+    let avail = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1);
+    let threads = avail.min(6);
+
+    if let Some(rows_raw) = rows_opt {
+        if rows_raw.is_empty() {
+            return Vec::new();
         }
-
-        // Full-range scan (with optional O(1) RowFilter bitset).
-        if threads <= 1 || self.n.saturating_mul(half) < 262_144 {
-            let mut heap: BinaryHeap<QCand> = BinaryHeap::with_capacity(r_k + 1);
-            let mut cutoff = u64::MAX;
-            for r in 0..self.n as u32 {
-                if !filter.allows(r) {
-                    continue;
-                }
-                let d = sq4_row_dist(
-                    &self.codes,
-                    &self.zero_norm_bits,
-                    is_cos,
-                    zero_qdist,
-                    half,
-                    r as usize,
-                    q_lo,
-                    q_hi,
-                );
-                if d <= cutoff {
-                    push_qcand(&mut heap, &mut cutoff, r_k, d, r);
-                }
-            }
-            return heap.into_iter().map(|c| c.row).collect();
+        let owned_filtered: Option<Vec<u32>> =
+            if matches!(filter, RowFilter::All) && rows_raw.windows(2).all(|w| w[0] < w[1]) {
+                None
+            } else {
+                let mut v: Vec<u32> = rows_raw
+                    .iter()
+                    .copied()
+                    .filter(|&r| filter.allows(r))
+                    .collect();
+                v.sort_unstable();
+                v.dedup();
+                Some(v)
+            };
+        let rows = owned_filtered.as_deref().unwrap_or(rows_raw);
+        if rows.is_empty() {
+            return Vec::new();
         }
-
-        // Work-stealing 4,096-vec (~256 KiB @ 128d) chunks across up to 6 threads.
-        let chunk = (262_144 / half.max(1)).clamp(1_024, 8_192);
-        let n_chunks = self.n.div_ceil(chunk);
+        if threads <= 1 || rows.len().saturating_mul(half) < 262_144 {
+            return scan_sq4_rows(
+                codes,
+                zero_norm_bits,
+                is_cos,
+                zero_qdist,
+                half,
+                q_lo,
+                q_hi,
+                r_k,
+                rows,
+            );
+        }
+        let chunk = rows.len().div_ceil(threads).clamp(512, 4_096);
+        let n_chunks = rows.len().div_ceil(chunk);
         let workers = threads.min(n_chunks);
         let next = AtomicUsize::new(0);
         let parts: Vec<Vec<QCand>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(workers);
             for _ in 0..workers {
                 let nx = &next;
-                let codes = &self.codes;
-                let zbits = &self.zero_norm_bits;
-                let n = self.n;
                 handles.push(s.spawn(move || {
                     let mut heap: BinaryHeap<QCand> = BinaryHeap::with_capacity(r_k + 1);
                     let mut cutoff = u64::MAX;
@@ -836,51 +825,20 @@ impl Sq4Index {
                             break;
                         }
                         let lo = ci * chunk;
-                        let hi = (lo + chunk).min(n);
-                        if matches!(filter, RowFilter::All) && !is_cos {
-                            // Unfiltered L2/Cosine(no zero-norm) hot path: zero per-row branch, 4-row unrolled.
-                            let mut r = lo;
-                            while r + 4 <= hi {
-                                let off = r * half;
-                                let d0 = sq4_l2_u8(&codes[off..off + half], q_lo, q_hi);
-                                let d1 = sq4_l2_u8(&codes[off + half..off + 2 * half], q_lo, q_hi);
-                                let d2 =
-                                    sq4_l2_u8(&codes[off + 2 * half..off + 3 * half], q_lo, q_hi);
-                                let d3 =
-                                    sq4_l2_u8(&codes[off + 3 * half..off + 4 * half], q_lo, q_hi);
-                                if d0 <= cutoff {
-                                    push_qcand(&mut heap, &mut cutoff, r_k, d0, r as u32);
-                                }
-                                if d1 <= cutoff {
-                                    push_qcand(&mut heap, &mut cutoff, r_k, d1, (r + 1) as u32);
-                                }
-                                if d2 <= cutoff {
-                                    push_qcand(&mut heap, &mut cutoff, r_k, d2, (r + 2) as u32);
-                                }
-                                if d3 <= cutoff {
-                                    push_qcand(&mut heap, &mut cutoff, r_k, d3, (r + 3) as u32);
-                                }
-                                r += 4;
-                            }
-                            while r < hi {
-                                let off = r * half;
-                                let d = sq4_l2_u8(&codes[off..off + half], q_lo, q_hi);
-                                if d <= cutoff {
-                                    push_qcand(&mut heap, &mut cutoff, r_k, d, r as u32);
-                                }
-                                r += 1;
-                            }
-                        } else {
-                            for r in lo..hi {
-                                if !filter.allows(r as u32) {
-                                    continue;
-                                }
-                                let d = sq4_row_dist(
-                                    codes, zbits, is_cos, zero_qdist, half, r, q_lo, q_hi,
-                                );
-                                if d <= cutoff {
-                                    push_qcand(&mut heap, &mut cutoff, r_k, d, r as u32);
-                                }
+                        let hi = (lo + chunk).min(rows.len());
+                        for &r in &rows[lo..hi] {
+                            let d = sq4_row_dist(
+                                codes,
+                                zero_norm_bits,
+                                is_cos,
+                                zero_qdist,
+                                half,
+                                r as usize,
+                                q_lo,
+                                q_hi,
+                            );
+                            if d <= cutoff {
+                                push_qcand(&mut heap, &mut cutoff, r_k, d, r);
                             }
                         }
                     }
@@ -889,8 +847,108 @@ impl Sq4Index {
             }
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        merge_qcands(parts, r_k)
+        return merge_qcands(parts, r_k);
     }
+
+    if threads <= 1 || n.saturating_mul(half) < 262_144 {
+        let mut heap: BinaryHeap<QCand> = BinaryHeap::with_capacity(r_k + 1);
+        let mut cutoff = u64::MAX;
+        for r in 0..n as u32 {
+            if !filter.allows(r) {
+                continue;
+            }
+            let d = sq4_row_dist(
+                codes,
+                zero_norm_bits,
+                is_cos,
+                zero_qdist,
+                half,
+                r as usize,
+                q_lo,
+                q_hi,
+            );
+            if d <= cutoff {
+                push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+            }
+        }
+        return heap.into_iter().map(|c| c.row).collect();
+    }
+
+    let chunk = (262_144 / half.max(1)).clamp(1_024, 8_192);
+    let n_chunks = n.div_ceil(chunk);
+    let workers = threads.min(n_chunks);
+    let next = AtomicUsize::new(0);
+    let parts: Vec<Vec<QCand>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let nx = &next;
+            handles.push(s.spawn(move || {
+                let mut heap: BinaryHeap<QCand> = BinaryHeap::with_capacity(r_k + 1);
+                let mut cutoff = u64::MAX;
+                loop {
+                    let ci = nx.fetch_add(1, Ordering::Relaxed);
+                    if ci >= n_chunks {
+                        break;
+                    }
+                    let lo = ci * chunk;
+                    let hi = (lo + chunk).min(n);
+                    if matches!(filter, RowFilter::All) && !is_cos {
+                        let mut r = lo;
+                        while r + 4 <= hi {
+                            let off = r * half;
+                            let d0 = sq4_l2_u8(&codes[off..off + half], q_lo, q_hi);
+                            let d1 = sq4_l2_u8(&codes[off + half..off + 2 * half], q_lo, q_hi);
+                            let d2 = sq4_l2_u8(&codes[off + 2 * half..off + 3 * half], q_lo, q_hi);
+                            let d3 = sq4_l2_u8(&codes[off + 3 * half..off + 4 * half], q_lo, q_hi);
+                            if d0 <= cutoff {
+                                push_qcand(&mut heap, &mut cutoff, r_k, d0, r as u32);
+                            }
+                            if d1 <= cutoff {
+                                push_qcand(&mut heap, &mut cutoff, r_k, d1, (r + 1) as u32);
+                            }
+                            if d2 <= cutoff {
+                                push_qcand(&mut heap, &mut cutoff, r_k, d2, (r + 2) as u32);
+                            }
+                            if d3 <= cutoff {
+                                push_qcand(&mut heap, &mut cutoff, r_k, d3, (r + 3) as u32);
+                            }
+                            r += 4;
+                        }
+                        while r < hi {
+                            let off = r * half;
+                            let d = sq4_l2_u8(&codes[off..off + half], q_lo, q_hi);
+                            if d <= cutoff {
+                                push_qcand(&mut heap, &mut cutoff, r_k, d, r as u32);
+                            }
+                            r += 1;
+                        }
+                    } else {
+                        for r in lo..hi {
+                            if !filter.allows(r as u32) {
+                                continue;
+                            }
+                            let d = sq4_row_dist(
+                                codes,
+                                zero_norm_bits,
+                                is_cos,
+                                zero_qdist,
+                                half,
+                                r,
+                                q_lo,
+                                q_hi,
+                            );
+                            if d <= cutoff {
+                                push_qcand(&mut heap, &mut cutoff, r_k, d, r as u32);
+                            }
+                        }
+                    }
+                }
+                heap.into_vec()
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    merge_qcands(parts, r_k)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1026,7 +1084,7 @@ fn cosine_zero_norm_qdist(inv_span: f64, q_scale: f64) -> u64 {
 /// `UABD + UDOT` / x86 AVX2 widening integer multiply-accumulate with zero
 /// lookup table; outer accumulator is `u64` (zero overflow at arbitrary `dim`).
 #[inline]
-fn sq4_l2_u8(code: &[u8], q_lo: &[u8], q_hi: &[u8]) -> u64 {
+pub(crate) fn sq4_l2_u8(code: &[u8], q_lo: &[u8], q_hi: &[u8]) -> u64 {
     let mut acc = 0u64;
     let (c_chunks, c_rem) = code.as_chunks::<16>();
     let (lo_chunks, lo_rem) = q_lo.as_chunks::<16>();
@@ -1058,7 +1116,7 @@ fn sq4_l2_u8(code: &[u8], q_lo: &[u8], q_hi: &[u8]) -> u64 {
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn sq4_row_dist(
+pub(crate) fn sq4_row_dist(
     codes: &[u8],
     zero_norm_bits: &[u64],
     is_cos: bool,
@@ -1405,6 +1463,24 @@ impl Sq8Index {
             self.memory_bytes() as f64 / self.n as f64
         }
     }
+    pub(crate) fn lo(&self) -> f64 {
+        self.lo
+    }
+    pub(crate) fn inv_span(&self) -> f64 {
+        self.inv_span
+    }
+    pub(crate) fn codes(&self) -> &[u8] {
+        &self.codes
+    }
+    pub(crate) fn zero_norm_bits(&self) -> &[u64] {
+        &self.zero_norm_bits
+    }
+    pub(crate) fn has_zero_norm(&self) -> bool {
+        self.has_zero_norm
+    }
+    pub(crate) fn zero_norm_qdist(&self) -> u64 {
+        self.zero_norm_qdist
+    }
 
     fn encode_query(&self, query: &[f32]) -> Option<Vec<u8>> {
         let scale = match self.metric {
@@ -1548,101 +1624,71 @@ impl Sq8Index {
         rows_opt: Option<&[u32]>,
         filter: RowFilter<'_>,
     ) -> Vec<u32> {
-        let dim = self.dim;
-        let is_cos = self.metric == Metric::Cosine && self.has_zero_norm;
-        let zero_qdist = self.zero_norm_qdist;
-        let avail = std::thread::available_parallelism()
-            .map(|v| v.get())
-            .unwrap_or(1);
-        let threads = avail.min(6);
+        scan_sq8_candidates_slice(
+            self.n,
+            self.dim,
+            self.metric,
+            self.has_zero_norm,
+            self.zero_norm_qdist,
+            &self.codes,
+            &self.zero_norm_bits,
+            q_u8,
+            r_k,
+            rows_opt,
+            filter,
+        )
+    }
+}
 
-        if let Some(rows_raw) = rows_opt {
-            if rows_raw.is_empty() {
-                return Vec::new();
-            }
-            let owned_filtered: Option<Vec<u32>> =
-                if matches!(filter, RowFilter::All) && rows_raw.windows(2).all(|w| w[0] < w[1]) {
-                    None
-                } else {
-                    let mut v: Vec<u32> = rows_raw
-                        .iter()
-                        .copied()
-                        .filter(|&r| filter.allows(r))
-                        .collect();
-                    v.sort_unstable();
-                    v.dedup();
-                    Some(v)
-                };
-            let rows = owned_filtered.as_deref().unwrap_or(rows_raw);
-            if rows.is_empty() {
-                return Vec::new();
-            }
-            if threads <= 1 || rows.len().saturating_mul(dim) < 524_288 {
-                let mut heap: BinaryHeap<QCand> = BinaryHeap::with_capacity(r_k + 1);
-                let mut cutoff = u64::MAX;
-                for &r in rows {
-                    let d = sq8_row_dist(
-                        &self.codes,
-                        &self.zero_norm_bits,
-                        is_cos,
-                        zero_qdist,
-                        dim,
-                        r as usize,
-                        q_u8,
-                    );
-                    if d <= cutoff {
-                        push_qcand(&mut heap, &mut cutoff, r_k, d, r);
-                    }
-                }
-                return heap.into_iter().map(|c| c.row).collect();
-            }
-            let chunk = rows.len().div_ceil(threads).clamp(512, 4_096);
-            let n_chunks = rows.len().div_ceil(chunk);
-            let workers = threads.min(n_chunks);
-            let next = AtomicUsize::new(0);
-            let parts: Vec<Vec<QCand>> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    let nx = &next;
-                    let codes = &self.codes;
-                    let zbits = &self.zero_norm_bits;
-                    handles.push(s.spawn(move || {
-                        let mut heap: BinaryHeap<QCand> = BinaryHeap::with_capacity(r_k + 1);
-                        let mut cutoff = u64::MAX;
-                        loop {
-                            let ci = nx.fetch_add(1, Ordering::Relaxed);
-                            if ci >= n_chunks {
-                                break;
-                            }
-                            let lo = ci * chunk;
-                            let hi = (lo + chunk).min(rows.len());
-                            for &r in &rows[lo..hi] {
-                                let d = sq8_row_dist(
-                                    codes, zbits, is_cos, zero_qdist, dim, r as usize, q_u8,
-                                );
-                                if d <= cutoff {
-                                    push_qcand(&mut heap, &mut cutoff, r_k, d, r);
-                                }
-                            }
-                        }
-                        heap.into_vec()
-                    }));
-                }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            return merge_qcands(parts, r_k);
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_sq8_candidates_slice(
+    n: usize,
+    dim: usize,
+    metric: Metric,
+    has_zero_norm: bool,
+    zero_norm_qdist: u64,
+    codes: &[u8],
+    zero_norm_bits: &[u64],
+    q_u8: &[u8],
+    r_k: usize,
+    rows_opt: Option<&[u32]>,
+    filter: RowFilter<'_>,
+) -> Vec<u32> {
+    let is_cos = metric == Metric::Cosine && has_zero_norm;
+    let zero_qdist = zero_norm_qdist;
+    let avail = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1);
+    let threads = avail.min(6);
+
+    if let Some(rows_raw) = rows_opt {
+        if rows_raw.is_empty() {
+            return Vec::new();
         }
-
-        if threads <= 1 || self.n.saturating_mul(dim) < 524_288 {
+        let owned_filtered: Option<Vec<u32>> =
+            if matches!(filter, RowFilter::All) && rows_raw.windows(2).all(|w| w[0] < w[1]) {
+                None
+            } else {
+                let mut v: Vec<u32> = rows_raw
+                    .iter()
+                    .copied()
+                    .filter(|&r| filter.allows(r))
+                    .collect();
+                v.sort_unstable();
+                v.dedup();
+                Some(v)
+            };
+        let rows = owned_filtered.as_deref().unwrap_or(rows_raw);
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        if threads <= 1 || rows.len().saturating_mul(dim) < 524_288 {
             let mut heap: BinaryHeap<QCand> = BinaryHeap::with_capacity(r_k + 1);
             let mut cutoff = u64::MAX;
-            for r in 0..self.n as u32 {
-                if !filter.allows(r) {
-                    continue;
-                }
+            for &r in rows {
                 let d = sq8_row_dist(
-                    &self.codes,
-                    &self.zero_norm_bits,
+                    codes,
+                    zero_norm_bits,
                     is_cos,
                     zero_qdist,
                     dim,
@@ -1655,18 +1701,14 @@ impl Sq8Index {
             }
             return heap.into_iter().map(|c| c.row).collect();
         }
-
-        let chunk = (524_288 / dim.max(1)).clamp(1_024, 8_192);
-        let n_chunks = self.n.div_ceil(chunk);
+        let chunk = rows.len().div_ceil(threads).clamp(512, 4_096);
+        let n_chunks = rows.len().div_ceil(chunk);
         let workers = threads.min(n_chunks);
         let next = AtomicUsize::new(0);
         let parts: Vec<Vec<QCand>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(workers);
             for _ in 0..workers {
                 let nx = &next;
-                let codes = &self.codes;
-                let zbits = &self.zero_norm_bits;
-                let n = self.n;
                 handles.push(s.spawn(move || {
                     let mut heap: BinaryHeap<QCand> = BinaryHeap::with_capacity(r_k + 1);
                     let mut cutoff = u64::MAX;
@@ -1676,47 +1718,19 @@ impl Sq8Index {
                             break;
                         }
                         let lo = ci * chunk;
-                        let hi = (lo + chunk).min(n);
-                        if matches!(filter, RowFilter::All) && !is_cos {
-                            let mut r = lo;
-                            while r + 4 <= hi {
-                                let off = r * dim;
-                                let d0 = sq8_l2_u8(&codes[off..off + dim], q_u8);
-                                let d1 = sq8_l2_u8(&codes[off + dim..off + 2 * dim], q_u8);
-                                let d2 = sq8_l2_u8(&codes[off + 2 * dim..off + 3 * dim], q_u8);
-                                let d3 = sq8_l2_u8(&codes[off + 3 * dim..off + 4 * dim], q_u8);
-                                if d0 <= cutoff {
-                                    push_qcand(&mut heap, &mut cutoff, r_k, d0, r as u32);
-                                }
-                                if d1 <= cutoff {
-                                    push_qcand(&mut heap, &mut cutoff, r_k, d1, (r + 1) as u32);
-                                }
-                                if d2 <= cutoff {
-                                    push_qcand(&mut heap, &mut cutoff, r_k, d2, (r + 2) as u32);
-                                }
-                                if d3 <= cutoff {
-                                    push_qcand(&mut heap, &mut cutoff, r_k, d3, (r + 3) as u32);
-                                }
-                                r += 4;
-                            }
-                            while r < hi {
-                                let off = r * dim;
-                                let d = sq8_l2_u8(&codes[off..off + dim], q_u8);
-                                if d <= cutoff {
-                                    push_qcand(&mut heap, &mut cutoff, r_k, d, r as u32);
-                                }
-                                r += 1;
-                            }
-                        } else {
-                            for r in lo..hi {
-                                if !filter.allows(r as u32) {
-                                    continue;
-                                }
-                                let d =
-                                    sq8_row_dist(codes, zbits, is_cos, zero_qdist, dim, r, q_u8);
-                                if d <= cutoff {
-                                    push_qcand(&mut heap, &mut cutoff, r_k, d, r as u32);
-                                }
+                        let hi = (lo + chunk).min(rows.len());
+                        for &r in &rows[lo..hi] {
+                            let d = sq8_row_dist(
+                                codes,
+                                zero_norm_bits,
+                                is_cos,
+                                zero_qdist,
+                                dim,
+                                r as usize,
+                                q_u8,
+                            );
+                            if d <= cutoff {
+                                push_qcand(&mut heap, &mut cutoff, r_k, d, r);
                             }
                         }
                     }
@@ -1725,8 +1739,106 @@ impl Sq8Index {
             }
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        merge_qcands(parts, r_k)
+        return merge_qcands(parts, r_k);
     }
+
+    if threads <= 1 || n.saturating_mul(dim) < 524_288 {
+        let mut heap: BinaryHeap<QCand> = BinaryHeap::with_capacity(r_k + 1);
+        let mut cutoff = u64::MAX;
+        for r in 0..n as u32 {
+            if !filter.allows(r) {
+                continue;
+            }
+            let d = sq8_row_dist(
+                codes,
+                zero_norm_bits,
+                is_cos,
+                zero_qdist,
+                dim,
+                r as usize,
+                q_u8,
+            );
+            if d <= cutoff {
+                push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+            }
+        }
+        return heap.into_iter().map(|c| c.row).collect();
+    }
+
+    let chunk = (524_288 / dim.max(1)).clamp(1_024, 8_192);
+    let n_chunks = n.div_ceil(chunk);
+    let workers = threads.min(n_chunks);
+    let next = AtomicUsize::new(0);
+    let parts: Vec<Vec<QCand>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let nx = &next;
+            handles.push(s.spawn(move || {
+                let mut heap: BinaryHeap<QCand> = BinaryHeap::with_capacity(r_k + 1);
+                let mut cutoff = u64::MAX;
+                loop {
+                    let ci = nx.fetch_add(1, Ordering::Relaxed);
+                    if ci >= n_chunks {
+                        break;
+                    }
+                    let lo = ci * chunk;
+                    let hi = (lo + chunk).min(n);
+                    if matches!(filter, RowFilter::All) && !is_cos {
+                        let mut r = lo;
+                        while r + 4 <= hi {
+                            let off = r * dim;
+                            let d0 = sq8_l2_u8(&codes[off..off + dim], q_u8);
+                            let d1 = sq8_l2_u8(&codes[off + dim..off + 2 * dim], q_u8);
+                            let d2 = sq8_l2_u8(&codes[off + 2 * dim..off + 3 * dim], q_u8);
+                            let d3 = sq8_l2_u8(&codes[off + 3 * dim..off + 4 * dim], q_u8);
+                            if d0 <= cutoff {
+                                push_qcand(&mut heap, &mut cutoff, r_k, d0, r as u32);
+                            }
+                            if d1 <= cutoff {
+                                push_qcand(&mut heap, &mut cutoff, r_k, d1, (r + 1) as u32);
+                            }
+                            if d2 <= cutoff {
+                                push_qcand(&mut heap, &mut cutoff, r_k, d2, (r + 2) as u32);
+                            }
+                            if d3 <= cutoff {
+                                push_qcand(&mut heap, &mut cutoff, r_k, d3, (r + 3) as u32);
+                            }
+                            r += 4;
+                        }
+                        while r < hi {
+                            let off = r * dim;
+                            let d = sq8_l2_u8(&codes[off..off + dim], q_u8);
+                            if d <= cutoff {
+                                push_qcand(&mut heap, &mut cutoff, r_k, d, r as u32);
+                            }
+                            r += 1;
+                        }
+                    } else {
+                        for r in lo..hi {
+                            if !filter.allows(r as u32) {
+                                continue;
+                            }
+                            let d = sq8_row_dist(
+                                codes,
+                                zero_norm_bits,
+                                is_cos,
+                                zero_qdist,
+                                dim,
+                                r,
+                                q_u8,
+                            );
+                            if d <= cutoff {
+                                push_qcand(&mut heap, &mut cutoff, r_k, d, r as u32);
+                            }
+                        }
+                    }
+                }
+                heap.into_vec()
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    merge_qcands(parts, r_k)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1823,7 +1935,7 @@ fn encode_sq8_range_le_bytes(
 }
 
 #[inline]
-fn sq8_l2_u8(code: &[u8], q: &[u8]) -> u64 {
+pub(crate) fn sq8_l2_u8(code: &[u8], q: &[u8]) -> u64 {
     let mut acc = 0u64;
     let (c_chunks, c_rem) = code.as_chunks::<16>();
     let (q_chunks, q_rem) = q.as_chunks::<16>();
@@ -1844,7 +1956,7 @@ fn sq8_l2_u8(code: &[u8], q: &[u8]) -> u64 {
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn sq8_row_dist(
+pub(crate) fn sq8_row_dist(
     codes: &[u8],
     zero_norm_bits: &[u64],
     is_cos: bool,
@@ -1861,7 +1973,13 @@ fn sq8_row_dist(
 }
 
 #[inline]
-fn push_qcand(heap: &mut BinaryHeap<QCand>, cutoff: &mut u64, r_k: usize, dist: u64, row: u32) {
+pub(crate) fn push_qcand(
+    heap: &mut BinaryHeap<QCand>,
+    cutoff: &mut u64,
+    r_k: usize,
+    dist: u64,
+    row: u32,
+) {
     let c = QCand { dist, row };
     if heap.len() < r_k {
         heap.push(c);
@@ -1891,7 +2009,11 @@ fn merge_qcands(parts: Vec<Vec<QCand>>, r_k: usize) -> Vec<u32> {
     all.into_iter().map(|c| c.row).collect()
 }
 
-fn materialize_rows(n: usize, rows_opt: Option<&[u32]>, filter: RowFilter<'_>) -> Option<Vec<u32>> {
+pub(crate) fn materialize_rows(
+    n: usize,
+    rows_opt: Option<&[u32]>,
+    filter: RowFilter<'_>,
+) -> Option<Vec<u32>> {
     if let Some(rows) = rows_opt {
         let mut out: Vec<u32> = rows.iter().copied().filter(|&r| filter.allows(r)).collect();
         out.sort_unstable();
@@ -1913,7 +2035,7 @@ fn materialize_rows(n: usize, rows_opt: Option<&[u32]>, filter: RowFilter<'_>) -
 /// Sort candidate `row_id`s ascending for DRAM row-buffer locality, then
 /// rerank with exact `f64` [`distance`] so returned `Neighbor.distance` is
 /// bit-identical to [`nearest_k`].
-fn rerank_exact_f64(
+pub(crate) fn rerank_exact_f64(
     col: &VectorColumn,
     query: &[f32],
     metric: Metric,
@@ -1940,7 +2062,7 @@ fn rerank_exact_f64(
     out
 }
 
-fn rerank_exact_f64_le_bytes(
+pub(crate) fn rerank_exact_f64_le_bytes(
     raw_bytes: &[u8],
     dim: usize,
     query: &[f32],
@@ -1971,9 +2093,9 @@ fn rerank_exact_f64_le_bytes(
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct ExactCand {
-    dist: f64,
-    row: u32,
+pub(crate) struct ExactCand {
+    pub(crate) dist: f64,
+    pub(crate) row: u32,
 }
 impl Eq for ExactCand {}
 impl PartialOrd for ExactCand {

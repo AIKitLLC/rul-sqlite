@@ -15,10 +15,17 @@
 /// sketch). Everything in this module is APPROXIMATE by design and
 /// firewalled from the exact kernels below — see `approx` module docs.
 pub mod approx;
+/// Zero-lookahead point-in-time `ASOF JOIN` and fixed-point TCA kernels
+/// (issue #357 — High-Speed Quant & Trading Primitives).
+pub mod asof;
 
 pub use approx::{
     approx_count_distinct, approx_quantile, HyperLogLog, QuantileSketch, HLL_PRECISION,
     HLL_REGISTERS, HLL_STATE_BYTES, TDIGEST_MAX_CENTROIDS, TDIGEST_MAX_STATE_BYTES,
+};
+pub use asof::{
+    asof_join_backward_by_key_sorted, asof_join_backward_interleaved, asof_join_backward_single,
+    tca_half_tick_slippage, AsofError, AsofScratch, TcaTickSummary, ASOF_NO_MATCH,
 };
 
 /// The group-by category column as u8 codes, built once by the caller

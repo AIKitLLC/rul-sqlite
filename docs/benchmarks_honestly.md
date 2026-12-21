@@ -1,6 +1,6 @@
 # Benchmarks, honestly
 
-**Last refreshed 2026-12-21** against `main` @ `2a87691` + disk-resident mmap ANN (published SQLite snapshot [`benchmark.json`](benchmark.json) @ `05a08355`, SQLite 3.55.0 / `rusqlite 0.44`, Rul v1.3.1 @ `bd5af990`; F2 ANN & `1M × 768` mmap report in [`bench_compare_2026-12-21_ann.md`](bench_compare_2026-12-21_ann.md)).
+**Last refreshed 2026-12-21** against `main` @ `226b654` + persisted `RULQ1` mmap ANN & high-speed trading primitives (published SQLite snapshot [`benchmark.json`](benchmark.json) @ `05a08355`, SQLite 3.55.0 / `rusqlite 0.44`, Rul v1.3.1 @ `bd5af990`; F2 ANN & `1M × 768` mmap report in [`bench_compare_2026-12-21_ann.md`](bench_compare_2026-12-21_ann.md); Quality+Speed trading & persisted mmap report in [`bench_trading_2026-12-21.md`](bench_trading_2026-12-21.md)).
 
 The standalone statement of this project's claim discipline: what a
 number on the [Pages site](index.html) means, what it does not mean,

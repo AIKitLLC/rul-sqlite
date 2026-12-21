@@ -107,7 +107,10 @@ pub mod f_small;
 pub mod mmap;
 use f_small::{eval_generated_range, parse_gen_tokens, render_gen_line, validate_generated_expr};
 pub use f_small::{GenPredOp, GeneratedCol, GeneratedExpr, TableTtl};
-pub use mmap::{MmapColumn, MmapF64Column, MmapSnapshot, MmapTable, MmapVecColumn};
+pub use mmap::{
+    write_atomic_bytes_with, MmapBytes, MmapColumn, MmapF64Column, MmapSnapshot, MmapTable,
+    MmapVecColumn,
+};
 
 // ---------------------------------------------------------------------------
 // Types

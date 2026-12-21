@@ -37,6 +37,10 @@ pub use planner::{
 };
 pub mod quant;
 pub use quant::{QuantCodec, Sq4Index, Sq8Index};
+pub mod quant_io;
+pub use quant_io::{
+    MappedSq4, MappedSq8, QuantScratch, QuantSidecarError, RULQ_HEADER_LEN, RULQ_MAGIC,
+};
 pub mod vector;
 pub use vector::{
     nearest_k, nearest_k_by_row, nearest_k_le_bytes, Metric as VectorMetric, NearestK, Neighbor,
