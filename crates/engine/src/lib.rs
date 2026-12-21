@@ -31,7 +31,8 @@ pub use rulite_index::{
     TileDecision,
 };
 pub use rulite_index::{
-    nearest_k, HnswIndex, HnswParams, IvfIndex, IvfParams, NearestK, Neighbor, VectorMetric,
+    nearest_k, HnswIndex, HnswParams, HnswSearchScratch, IvfIndex, IvfParams, NearestK, Neighbor,
+    RowFilter, VectorMetric,
 };
 pub use rulite_index::{tokenize as fts_tokenize, FtsIndex, MatchMode, TextMatch};
 pub use rulite_kernels::{
