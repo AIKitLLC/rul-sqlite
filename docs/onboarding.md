@@ -23,6 +23,30 @@ for `target/` + the generated `data/` (friction 3). DuckDB CLI and a
 Polars python are **optional** — the compare script reports SKIP for
 a missing competitor, never a silent drop (friction 2).
 
+## Fast contributor path (package-scoped)
+
+The full path above builds the whole workspace, including the heavy
+`arrow`/`parquet` crates in `crates/interchange/` (the 723 s stage
+below). For a first contribution, scope the run to the package you
+need — every command below was executed verbatim from this checkout
+(issue #318):
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"        # friction 1
+export RUSTFLAGS="-C target-cpu=native"     # REQUIRED (see friction 5)
+python3 scripts/check --guards-only         # fast local guards (<1s)
+cargo test -p rulite-sql                    # L3 SQL parity suite, no interchange build
+cargo build --release -p rulite-bench       # harness binary only
+RULITE_N=10000 ./target/release/rul-sqlite  # smoke: 10k rows, exact-equality gates
+./target/release/rul-sqlite                 # full: 1M rows, deterministic splitmix64
+                                            # (seed 0xA17_5EED_0000_0001, see
+                                            # bench_compare_2026-12-09.md / glossary.md)
+```
+
+Use the full workspace build only when the change needs it — e.g.
+`crates/interchange/` (Parquet/Arrow) work, or the final pre-PR
+full-workspace check (`python3 scripts/check`).
+
 ## Timed verification run (2026-12-10, this project's shared VM)
 
 Machine class: shared VM, AMD EPYC 9D25, ~1.5 effective vCPUs —
