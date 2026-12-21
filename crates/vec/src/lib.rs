@@ -1,16 +1,28 @@
 //! rulite-vec — an embeddable vector database on rulite
-//! (issue #102, Slice 1: crate + exact path).
+//! (issue #102, Slice 1: crate + exact path; Slice 2: delta segment,
+//! tombstones, upsert/delete, and atomic compaction).
 //!
 //! A [`VecStore`] is a directory managed by `rulite-store` (the L4
 //! snapshot store: immutable column files + one atomic MANIFEST
-//! publish per commit). Each collection is one store table:
+//! publish per commit). Each collection uses up to three native store
+//! tables sharing one atomic epoch:
 //!
 //! ```text
-//! columns: [0] id_hi : f64   ┐ external u64 id, split into two
-//!          [1] id_lo : f64   ┘ exact f64 halves (see ADR-001)
-//!          [2] vec   : Vector(dim)   row-major f32, rulite_columns
-//!          [3..]     : f64 metadata columns, in schema order
+//! base  `vec_<l2|cos>_<name>`:  [0] id_hi : f64, [1] id_lo : f64,
+//!                               [2] vec   : Vector(dim), [3..] metadata : f64
+//! delta `vecd_<l2|cos>_<name>`: same layout (created lazily on first mutation)
+//! tomb  `vect_<l2|cos>_<name>`: [0] id_hi : f64, [1] id_lo : f64 (dead/superseded base ids)
 //! ```
+//!
+//! **Disjoint live-row invariant (Slice 2):** every live id resides in
+//! either `(base \ tombstones)` or `delta`, never both, and
+//! `tombstones ⊆ base_ids`. Flushing mutations onto a non-empty base
+//! writes only `delta` + `tombstones` in one atomic `commit_tables`
+//! epoch (O(|delta| + |staged|), never rewriting `base`). Compaction
+//! (`Collection::compact`) merges `(base \ tombstones) ∪ delta` into a
+//! fresh `base` and clears `delta` + `tombstones` in one atomic epoch,
+//! reclaiming tombstones while preserving exact `(distance, logical_pos)`
+//! tie-breaking.
 //!
 //! The table name encodes what the store schema cannot: metric and
 //! collection name as `vec_<l2|cos>_<name>` (the store's name
@@ -58,12 +70,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rulite_columns::{SplitMix64, VectorColumn, VectorError};
 use rulite_frames::Pred;
 use rulite_index::{nearest_k, nearest_k_by_row, nearest_k_le_bytes, NearestK};
-use rulite_store::{ColKind, ColumnBatch, ColumnDef, MmapSnapshot, Store, StoreError};
+use rulite_store::{ColKind, ColumnDef, MmapSnapshot, Store, StoreError};
 
 pub use rulite_frames::Pred as Predicate;
 pub use rulite_index::VectorMetric as Metric;
@@ -188,6 +201,7 @@ pub fn gen_row(g: u64, dim: usize) -> (u64, Vec<f32>, f64) {
 /// collections discovered in it.
 pub struct VecStore {
     store: Arc<Store>,
+    next_tid: Arc<AtomicU64>,
     collections: HashMap<String, Arc<Collection>>,
 }
 
@@ -195,10 +209,31 @@ impl VecStore {
     /// Open (or create) the store at `dir` and discover every
     /// collection in it. O(total rows · (D + M)) — the store
     /// verifies and loads every column file it references, and
-    /// each collection's id set is rebuilt from its id columns.
+    /// each collection's id sets are rebuilt from its id columns.
     pub fn open(dir: impl AsRef<Path>) -> Result<VecStore> {
         let store = Arc::new(Store::open(dir.as_ref())?);
         let reader = store.reader();
+        let max_tid = store.table_ids().into_iter().max().unwrap_or(0);
+        let next_tid = Arc::new(AtomicU64::new(max_tid + 1));
+
+        // First pass: index optional Slice 2 delta (`vecd_`) and tombstone (`vect_`) tables.
+        let mut delta_tables: HashMap<(&'static str, String), u64> = HashMap::new();
+        let mut tomb_tables: HashMap<(&'static str, String), u64> = HashMap::new();
+        for table_id in store.table_ids() {
+            let Some(td) = reader.table(table_id) else {
+                continue;
+            };
+            if let Some((m, n)) = parse_prefixed_table_name(&td.name, "vecd_") {
+                if has_vec_layout(&td.defs) {
+                    delta_tables.insert((metric_tag(m), n), table_id);
+                }
+            } else if let Some((m, n)) = parse_prefixed_table_name(&td.name, "vect_") {
+                if has_tomb_layout(&td.defs) {
+                    tomb_tables.insert((metric_tag(m), n), table_id);
+                }
+            }
+        }
+
         let mut collections = HashMap::new();
         for table_id in store.table_ids() {
             let Some(td) = reader.table(table_id) else {
@@ -215,18 +250,36 @@ impl VecStore {
                 _ => continue,
             };
             let meta_names: Vec<String> = td.defs[3..].iter().map(|d| d.name.clone()).collect();
+            let delta_id = delta_tables
+                .get(&(metric_tag(metric), name.clone()))
+                .copied()
+                .unwrap_or_else(|| next_tid.fetch_add(1, Ordering::Relaxed));
+            let tomb_id = tomb_tables
+                .get(&(metric_tag(metric), name.clone()))
+                .copied()
+                .unwrap_or_else(|| next_tid.fetch_add(1, Ordering::Relaxed));
+            let delta_td = reader.table(delta_id);
+            let tomb_td = reader.table(tomb_id);
             let col = Collection::from_snapshot(
                 store.clone(),
                 table_id,
+                delta_id,
+                tomb_id,
                 name.clone(),
                 dim,
                 metric,
                 meta_names,
                 &td,
+                delta_td.as_deref(),
+                tomb_td.as_deref(),
             );
             collections.insert(name, Arc::new(col));
         }
-        Ok(VecStore { store, collections })
+        Ok(VecStore {
+            store,
+            next_tid,
+            collections,
+        })
     }
 
     /// Open an existing store directory read-only using memory-mapped `.col`
@@ -293,13 +346,17 @@ impl VecStore {
                 kind: ColKind::F64,
             });
         }
-        let table_id = self.store.table_ids().into_iter().max().unwrap_or(0) + 1;
+        let table_id = self.next_tid.fetch_add(1, Ordering::Relaxed);
+        let delta_table = self.next_tid.fetch_add(1, Ordering::Relaxed);
+        let tomb_table = self.next_tid.fetch_add(1, Ordering::Relaxed);
         let table_name = format!("vec_{}_{}", metric_tag(metric), name);
         self.store
             .create_table(table_id, &table_name, defs, Vec::new())?;
         let col = Collection::empty(
             self.store.clone(),
             table_id,
+            delta_table,
+            tomb_table,
             name.to_string(),
             dim,
             metric,
@@ -328,8 +385,8 @@ impl VecStore {
     }
 }
 
-fn parse_table_name(name: &str) -> Option<(Metric, String)> {
-    let rest = name.strip_prefix("vec_")?;
+fn parse_prefixed_table_name(name: &str, prefix: &str) -> Option<(Metric, String)> {
+    let rest = name.strip_prefix(prefix)?;
     let (tag, coll) = rest.split_once('_')?;
     let metric = match tag {
         "l2" => Metric::L2Squared,
@@ -340,6 +397,10 @@ fn parse_table_name(name: &str) -> Option<(Metric, String)> {
         return None;
     }
     Some((metric, coll.to_string()))
+}
+
+fn parse_table_name(name: &str) -> Option<(Metric, String)> {
+    parse_prefixed_table_name(name, "vec_")
 }
 
 fn has_vec_layout(defs: &[ColumnDef]) -> bool {
@@ -353,6 +414,74 @@ fn has_vec_layout(defs: &[ColumnDef]) -> bool {
         && defs[3..].iter().all(|d| d.kind == ColKind::F64)
 }
 
+fn has_tomb_layout(defs: &[ColumnDef]) -> bool {
+    defs.len() == 2
+        && defs[0].name == COL_ID_HI
+        && defs[0].kind == ColKind::F64
+        && defs[1].name == COL_ID_LO
+        && defs[1].kind == ColKind::F64
+}
+
+fn tomb_defs() -> Vec<ColumnDef> {
+    vec![
+        ColumnDef {
+            name: COL_ID_HI.to_string(),
+            kind: ColKind::F64,
+        },
+        ColumnDef {
+            name: COL_ID_LO.to_string(),
+            kind: ColKind::F64,
+        },
+    ]
+}
+
+fn collect_id_set(hi: &[f64], lo: &[f64]) -> HashSet<u64> {
+    let mut set = HashSet::with_capacity(hi.len());
+    for i in 0..hi.len() {
+        set.insert(join_id(hi[i], lo[i]));
+    }
+    set
+}
+
+fn build_tomb_table(
+    id: u64,
+    metric: Metric,
+    name: &str,
+    ids: &HashSet<u64>,
+) -> rulite_store::TableData {
+    let mut sorted: Vec<u64> = ids.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut hi = Vec::with_capacity(sorted.len());
+    let mut lo = Vec::with_capacity(sorted.len());
+    for uid in sorted {
+        let (h, l) = split_id(uid);
+        hi.push(h);
+        lo.push(l);
+    }
+    rulite_store::TableData {
+        id,
+        name: format!("vect_{}_{}", metric_tag(metric), name),
+        defs: tomb_defs(),
+        fks: Vec::new(),
+        columns: vec![rulite_store::Column::F64(hi), rulite_store::Column::F64(lo)],
+        aggs: Vec::new(),
+    }
+}
+
+/// Merge base hits (logical pos `0..base_rows`) and delta hits (logical pos
+/// `base_rows..base_rows + delta_rows`) under the normative `(distance, pos)`
+/// total order.
+fn merge_segment_hits(
+    mut base_hits: Vec<(usize, Hit)>,
+    delta_hits: Vec<(usize, Hit)>,
+    k: usize,
+) -> Vec<Hit> {
+    base_hits.extend(delta_hits);
+    base_hits.sort_by(|a, b| a.1.distance.total_cmp(&b.1.distance).then(a.0.cmp(&b.0)));
+    base_hits.truncate(k);
+    base_hits.into_iter().map(|(_, h)| h).collect()
+}
+
 /// Staging is COLUMNAR — one flat f32 buffer for the vectors, one
 /// f64 buffer per metadata column, one u64 buffer for the ids —
 /// i.e. exactly the segment layout. A flush therefore MOVES the
@@ -364,13 +493,84 @@ fn has_vec_layout(defs: &[ColumnDef]) -> bool {
 #[derive(Default)]
 struct Inner {
     staged_ids: Vec<u64>,
+    staged_alive: Vec<bool>,
     staged_flat: Vec<f32>,
     staged_meta: Vec<Vec<f64>>,
-    ids: HashSet<u64>,
+    staged_pos: HashMap<u64, usize>,
+    staged_deletes: HashSet<u64>,
+    committed_base_ids: HashSet<u64>,
+    committed_tomb_ids: HashSet<u64>,
+    committed_delta_ids: HashSet<u64>,
     /// Assembled, pre-verified (gate-passed) filter programs, keyed by
     /// (row count, resolved predicates). Programs are rebuilt when
     /// N changes because rul arenas carry the row count.
     programs: HashMap<String, Arc<rulite_rul::VerifiedHandle>>,
+}
+
+impl Inner {
+    fn is_committed_live(&self, id: u64) -> bool {
+        (self.committed_base_ids.contains(&id) && !self.committed_tomb_ids.contains(&id))
+            || self.committed_delta_ids.contains(&id)
+    }
+
+    fn is_live(&self, id: u64) -> bool {
+        if self.staged_pos.contains_key(&id) {
+            true
+        } else if self.staged_deletes.contains(&id) {
+            false
+        } else {
+            self.is_committed_live(id)
+        }
+    }
+
+    fn reset_staging(&mut self, meta_count: usize) {
+        self.staged_ids.clear();
+        self.staged_alive.clear();
+        self.staged_flat.clear();
+        self.staged_meta = (0..meta_count).map(|_| Vec::new()).collect();
+        self.staged_pos.clear();
+        self.staged_deletes.clear();
+    }
+
+    /// Take all live staged rows in insertion order. Uses zero-copy
+    /// `std::mem::take` when no staged slots were overwritten or deleted.
+    fn take_live_staged(
+        &mut self,
+        dim: usize,
+        meta_count: usize,
+    ) -> (Vec<u64>, Vec<f32>, Vec<Vec<f64>>) {
+        let live_count = self.staged_pos.len();
+        if live_count == self.staged_ids.len() {
+            let ids = std::mem::take(&mut self.staged_ids);
+            let flat = std::mem::take(&mut self.staged_flat);
+            let meta = std::mem::take(&mut self.staged_meta);
+            self.staged_alive.clear();
+            self.staged_pos.clear();
+            self.staged_meta = (0..meta_count).map(|_| Vec::new()).collect();
+            return (ids, flat, meta);
+        }
+        let mut ids = Vec::with_capacity(live_count);
+        let mut flat = Vec::with_capacity(live_count * dim);
+        let mut meta: Vec<Vec<f64>> = (0..meta_count)
+            .map(|_| Vec::with_capacity(live_count))
+            .collect();
+        for (slot, &alive) in self.staged_alive.iter().enumerate() {
+            if !alive {
+                continue;
+            }
+            ids.push(self.staged_ids[slot]);
+            flat.extend_from_slice(&self.staged_flat[slot * dim..(slot + 1) * dim]);
+            for (j, mc) in meta.iter_mut().enumerate() {
+                mc.push(self.staged_meta[j][slot]);
+            }
+        }
+        self.staged_ids.clear();
+        self.staged_alive.clear();
+        self.staged_flat.clear();
+        self.staged_meta = (0..meta_count).map(|_| Vec::new()).collect();
+        self.staged_pos.clear();
+        (ids, flat, meta)
+    }
 }
 
 /// One collection: a fixed dimension + metric, a set of named f64
@@ -383,6 +583,8 @@ struct Inner {
 pub struct Collection {
     store: Arc<Store>,
     table: u64,
+    delta_table: u64,
+    tomb_table: u64,
     name: String,
     dim: usize,
     metric: Metric,
@@ -391,9 +593,12 @@ pub struct Collection {
 }
 
 impl Collection {
+    #[allow(clippy::too_many_arguments)]
     fn empty(
         store: Arc<Store>,
         table: u64,
+        delta_table: u64,
+        tomb_table: u64,
         name: String,
         dim: usize,
         metric: Metric,
@@ -403,6 +608,8 @@ impl Collection {
         Collection {
             store,
             table,
+            delta_table,
+            tomb_table,
             name,
             dim,
             metric,
@@ -414,35 +621,44 @@ impl Collection {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_snapshot(
         store: Arc<Store>,
         table: u64,
+        delta_table: u64,
+        tomb_table: u64,
         name: String,
         dim: usize,
         metric: Metric,
         meta_names: Vec<String>,
-        td: &rulite_store::TableData,
+        base_td: &rulite_store::TableData,
+        delta_td: Option<&rulite_store::TableData>,
+        tomb_td: Option<&rulite_store::TableData>,
     ) -> Collection {
-        let mut ids = HashSet::with_capacity(td.rows());
-        let hi = td.columns[0].as_f64();
-        let lo = td.columns[1].as_f64();
-        for i in 0..td.rows() {
-            ids.insert(join_id(hi[i], lo[i]));
-        }
+        let committed_base_ids =
+            collect_id_set(base_td.columns[0].as_f64(), base_td.columns[1].as_f64());
+        let committed_delta_ids = delta_td
+            .map(|d| collect_id_set(d.columns[0].as_f64(), d.columns[1].as_f64()))
+            .unwrap_or_default();
+        let committed_tomb_ids = tomb_td
+            .map(|t| collect_id_set(t.columns[0].as_f64(), t.columns[1].as_f64()))
+            .unwrap_or_default();
         let staged_meta = meta_names.iter().map(|_| Vec::new()).collect();
         Collection {
             store,
             table,
+            delta_table,
+            tomb_table,
             name,
             dim,
             metric,
             meta_names,
             inner: Mutex::new(Inner {
-                staged_ids: Vec::new(),
-                staged_flat: Vec::new(),
                 staged_meta,
-                ids,
-                programs: HashMap::new(),
+                committed_base_ids,
+                committed_tomb_ids,
+                committed_delta_ids,
+                ..Inner::default()
             }),
         }
     }
@@ -460,26 +676,46 @@ impl Collection {
         &self.meta_names
     }
 
-    /// Rows in the flushed snapshot (staged rows not included).
-    /// O(1) beyond pinning the reader.
+    /// Live committed rows in the flushed snapshot (`(base - tombstones) + delta`).
+    /// Staged (unflushed) mutations are not included. O(1) beyond pinning the reader.
     pub fn len(&self) -> usize {
-        self.store.reader().rows(self.table).unwrap_or(0)
+        let r = self.store.reader();
+        let base = r.rows(self.table).unwrap_or(0);
+        let delta = r.rows(self.delta_table).unwrap_or(0);
+        let tomb = r.rows(self.tomb_table).unwrap_or(0);
+        base.saturating_sub(tomb) + delta
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Rows staged but not yet flushed.
-    pub fn staged_len(&self) -> usize {
-        self.inner.lock().unwrap().staged_ids.len()
+    /// Physical rows in the base segment (including tombstoned rows until [`Self::compact`]).
+    pub fn base_len(&self) -> usize {
+        self.store.reader().rows(self.table).unwrap_or(0)
     }
 
-    /// Stage one row. Validates dimension, finiteness (vector and
-    /// metadata), metadata arity, and id uniqueness against both
-    /// staged and flushed rows. The row becomes searchable only
-    /// after [`Collection::flush`]. O(D + M).
-    pub fn insert(&self, id: u64, vector: &[f32], meta: &[f64]) -> Result<()> {
+    /// Live rows currently stored in the delta segment (reclaimed into base on [`Self::compact`]).
+    pub fn delta_len(&self) -> usize {
+        self.store.reader().rows(self.delta_table).unwrap_or(0)
+    }
+
+    /// Tombstoned (deleted or superseded) base-segment ids waiting for [`Self::compact`].
+    pub fn tombstone_len(&self) -> usize {
+        self.store.reader().rows(self.tomb_table).unwrap_or(0)
+    }
+
+    /// Live insert/upsert rows staged but not yet flushed.
+    pub fn staged_len(&self) -> usize {
+        self.inner.lock().unwrap().staged_pos.len()
+    }
+
+    /// Delete operations staged but not yet flushed.
+    pub fn staged_deletes_len(&self) -> usize {
+        self.inner.lock().unwrap().staged_deletes.len()
+    }
+
+    fn validate_row(&self, vector: &[f32], meta: &[f64]) -> Result<()> {
         if vector.len() != self.dim {
             return Err(VecError::Vector(VectorError::DimMismatch {
                 expected: self.dim,
@@ -503,60 +739,112 @@ impl Collection {
                 return Err(VecError::Schema("metadata values must be finite".into()));
             }
         }
+        Ok(())
+    }
+
+    /// Stage one new row. Validates dimension, finiteness (vector and
+    /// metadata), metadata arity, and id uniqueness against currently
+    /// live (staged + committed) rows. Re-inserting a previously deleted
+    /// id is allowed. The row becomes searchable only after [`Collection::flush`].
+    /// O(D + M).
+    pub fn insert(&self, id: u64, vector: &[f32], meta: &[f64]) -> Result<()> {
+        self.validate_row(vector, meta)?;
         let mut inner = self.inner.lock().unwrap();
-        if !inner.ids.insert(id) {
+        if inner.is_live(id) {
             return Err(VecError::DuplicateId(id));
         }
+        inner.staged_deletes.remove(&id);
+        let slot = inner.staged_ids.len();
         inner.staged_ids.push(id);
+        inner.staged_alive.push(true);
         inner.staged_flat.extend_from_slice(vector);
         for (j, &v) in meta.iter().enumerate() {
             inner.staged_meta[j].push(v);
         }
+        inner.staged_pos.insert(id, slot);
         Ok(())
     }
 
-    /// Publish all staged rows as one new store epoch and return
-    /// that epoch. An empty flush is a no-op returning the current
-    /// epoch. All-or-nothing: if the store rejects the commit, the
-    /// batch is discarded (its ids are released), the snapshot
-    /// stays at the previous epoch, and the error is returned.
+    /// Stage an insert-or-replace for `id` (issue #102 Slice 2).
+    /// If `id` is already live (staged, in delta, or in base), the new
+    /// vector and metadata replace it atomically on [`Collection::flush`].
+    /// O(D + M).
+    pub fn upsert(&self, id: u64, vector: &[f32], meta: &[f64]) -> Result<()> {
+        self.validate_row(vector, meta)?;
+        let mut inner = self.inner.lock().unwrap();
+        inner.staged_deletes.remove(&id);
+        if let Some(old_slot) = inner.staged_pos.remove(&id) {
+            inner.staged_alive[old_slot] = false;
+        }
+        let slot = inner.staged_ids.len();
+        inner.staged_ids.push(id);
+        inner.staged_alive.push(true);
+        inner.staged_flat.extend_from_slice(vector);
+        for (j, &v) in meta.iter().enumerate() {
+            inner.staged_meta[j].push(v);
+        }
+        inner.staged_pos.insert(id, slot);
+        Ok(())
+    }
+
+    /// Stage deletion of `id` (issue #102 Slice 2).
+    /// Returns `Ok(true)` if `id` was live (staged or committed) and is now
+    /// marked for deletion; returns `Ok(false)` if `id` was not live.
+    /// Becomes visible to searches atomically on [`Collection::flush`];
+    /// base-segment space is reclaimed on [`Collection::compact`]. O(1).
+    pub fn delete(&self, id: u64) -> Result<bool> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.is_live(id) {
+            return Ok(false);
+        }
+        if let Some(old_slot) = inner.staged_pos.remove(&id) {
+            inner.staged_alive[old_slot] = false;
+        }
+        if inner.is_committed_live(id) {
+            inner.staged_deletes.insert(id);
+        }
+        Ok(true)
+    }
+
+    /// Publish all staged inserts, upserts, and deletes as one new atomic
+    /// store epoch and return that epoch. An empty flush is a no-op returning
+    /// the current epoch.
     ///
-    /// Onto an EMPTY snapshot this takes the bulk path: the batch
-    /// is built as one `TableData` and committed with
-    /// `commit_tables`, so the batch buffer MOVES into the snapshot
-    /// (no clone of existing data — there is none). Onto a
-    /// non-empty snapshot it uses the store's append, whose
-    /// snapshot clone is bottleneck #1 in ADR-001. Either way the
-    /// publish is the store's single atomic MANIFEST rename: a
-    /// crash mid-flush reopens at the previous committed epoch.
+    /// - **Bulk path (empty base, no delta, no staged deletes):** writes
+    ///   directly into the base segment (zero-copy move, identical to Slice 1).
+    /// - **Delta path (non-empty base or deletes):** updates ONLY the delta
+    ///   (`vecd_`) and tombstone (`vect_`) tables in one atomic `commit_tables`
+    ///   epoch — O(|delta| + |staged|), never rewriting the base segment.
     ///
-    /// Memory: staging is already columnar (see [`Inner`]), so the
-    /// batch buffers are MOVED out of staging, not copied — the
-    /// flush peak is O(batch) on top of the existing snapshot, not
-    /// O(staged + batch).
+    /// All-or-nothing: a crash or error mid-flush leaves the store at the
+    /// previous committed epoch.
     pub fn flush(&self) -> Result<u64> {
         let mut inner = self.inner.lock().unwrap();
-        if inner.staged_ids.is_empty() {
+        if inner.staged_pos.is_empty() && inner.staged_deletes.is_empty() {
+            inner.reset_staging(self.meta_names.len());
             return Ok(self.store.epoch());
         }
-        let batch_ids = std::mem::take(&mut inner.staged_ids);
-        let flat = std::mem::take(&mut inner.staged_flat);
-        let meta_cols = std::mem::take(&mut inner.staged_meta);
-        let b = batch_ids.len();
-        let mut id_hi = Vec::with_capacity(b);
-        let mut id_lo = Vec::with_capacity(b);
-        for &id in &batch_ids {
-            let (hi, lo) = split_id(id);
-            id_hi.push(hi);
-            id_lo.push(lo);
-        }
-        let cur = self
-            .store
-            .reader()
+        let reader = self.store.reader();
+        let cur_base = reader
             .table(self.table)
             .expect("collection table must exist");
-        let committed = if cur.rows() == 0 {
-            // Bulk path: replace the empty snapshot wholesale.
+        let cur_delta = reader.table(self.delta_table);
+
+        // Bulk path onto empty base with no prior delta and no staged deletes.
+        if cur_base.rows() == 0
+            && cur_delta.as_ref().is_none_or(|d| d.rows() == 0)
+            && inner.staged_deletes.is_empty()
+        {
+            let (batch_ids, flat, meta_cols) =
+                inner.take_live_staged(self.dim, self.meta_names.len());
+            let b = batch_ids.len();
+            let mut id_hi = Vec::with_capacity(b);
+            let mut id_lo = Vec::with_capacity(b);
+            for &id in &batch_ids {
+                let (hi, lo) = split_id(id);
+                id_hi.push(hi);
+                id_lo.push(lo);
+            }
             let mut columns = Vec::with_capacity(3 + meta_cols.len());
             columns.push(rulite_store::Column::F64(id_hi));
             columns.push(rulite_store::Column::F64(id_lo));
@@ -567,44 +855,223 @@ impl Collection {
                 columns.push(rulite_store::Column::F64(mc));
             }
             let td = rulite_store::TableData {
-                id: cur.id,
-                name: cur.name.clone(),
-                defs: cur.defs.clone(),
-                fks: cur.fks.clone(),
+                id: cur_base.id,
+                name: cur_base.name.clone(),
+                defs: cur_base.defs.clone(),
+                fks: cur_base.fks.clone(),
                 columns,
-                aggs: cur.aggs.clone(),
+                aggs: cur_base.aggs.clone(),
             };
-            self.store.commit_tables(vec![td])
-        } else {
-            let mut batch = vec![
-                ColumnBatch::F64(id_hi),
-                ColumnBatch::F64(id_lo),
-                ColumnBatch::Vector(flat),
-            ];
-            for mc in meta_cols {
-                batch.push(ColumnBatch::F64(mc));
-            }
-            self.store.append(self.table, batch)
-        };
-        // Whatever happened, staging restarts empty with one
-        // buffer per metadata column (the taken buffers are gone:
-        // committed into the snapshot, or discarded on failure).
-        inner.staged_meta = self.meta_names.iter().map(|_| Vec::new()).collect();
-        match committed {
-            Ok(epoch) => Ok(epoch),
-            Err(e) => {
-                for id in batch_ids {
-                    inner.ids.remove(&id);
+            return match self.store.commit_tables(vec![td]) {
+                Ok(epoch) => {
+                    inner.committed_base_ids.extend(batch_ids);
+                    Ok(epoch)
                 }
-                Err(e.into())
+                Err(e) => Err(e.into()),
+            };
+        }
+
+        // Delta + tombstones incremental path (never rewrites base!).
+        let deleted_ids = std::mem::take(&mut inner.staged_deletes);
+        let (batch_ids, batch_flat, batch_meta) =
+            inner.take_live_staged(self.dim, self.meta_names.len());
+        let written_set: HashSet<u64> = batch_ids.iter().copied().collect();
+
+        // Update tombstones: any deleted or overwritten base id is tombstoned.
+        let mut new_tomb_ids = inner.committed_tomb_ids.clone();
+        for &id in deleted_ids.iter().chain(written_set.iter()) {
+            if inner.committed_base_ids.contains(&id) {
+                new_tomb_ids.insert(id);
             }
+        }
+
+        // Build new delta = surviving old delta rows (in order) + new staged rows (in order).
+        let old_delta_rows = cur_delta.as_ref().map_or(0, |d| d.rows());
+        let cap = old_delta_rows + batch_ids.len();
+        let mut d_hi = Vec::with_capacity(cap);
+        let mut d_lo = Vec::with_capacity(cap);
+        let mut d_flat = Vec::with_capacity(cap * self.dim);
+        let mut d_meta: Vec<Vec<f64>> = (0..self.meta_names.len())
+            .map(|_| Vec::with_capacity(cap))
+            .collect();
+        let mut new_delta_ids = HashSet::with_capacity(cap);
+
+        if let Some(old_d) = &cur_delta {
+            let o_hi = old_d.columns[0].as_f64();
+            let o_lo = old_d.columns[1].as_f64();
+            let o_vec = old_d.columns[2].as_vector().expect("delta vec column");
+            for i in 0..old_d.rows() {
+                let id = join_id(o_hi[i], o_lo[i]);
+                if deleted_ids.contains(&id) || written_set.contains(&id) {
+                    continue;
+                }
+                d_hi.push(o_hi[i]);
+                d_lo.push(o_lo[i]);
+                d_flat.extend_from_slice(o_vec.row(i));
+                for (j, mc) in d_meta.iter_mut().enumerate() {
+                    mc.push(old_d.columns[3 + j].as_f64()[i]);
+                }
+                new_delta_ids.insert(id);
+            }
+        }
+        for (idx, &id) in batch_ids.iter().enumerate() {
+            let (hi, lo) = split_id(id);
+            d_hi.push(hi);
+            d_lo.push(lo);
+            d_flat.extend_from_slice(&batch_flat[idx * self.dim..(idx + 1) * self.dim]);
+            for (j, mc) in d_meta.iter_mut().enumerate() {
+                mc.push(batch_meta[j][idx]);
+            }
+            new_delta_ids.insert(id);
+        }
+
+        let mut delta_cols = Vec::with_capacity(3 + d_meta.len());
+        delta_cols.push(rulite_store::Column::F64(d_hi));
+        delta_cols.push(rulite_store::Column::F64(d_lo));
+        delta_cols.push(rulite_store::Column::Vector(VectorColumn::from_flat(
+            self.dim, d_flat,
+        )?));
+        for mc in d_meta {
+            delta_cols.push(rulite_store::Column::F64(mc));
+        }
+        let delta_td = rulite_store::TableData {
+            id: self.delta_table,
+            name: format!("vecd_{}_{}", metric_tag(self.metric), self.name),
+            defs: cur_base.defs.clone(),
+            fks: Vec::new(),
+            columns: delta_cols,
+            aggs: Vec::new(),
+        };
+        let tomb_td = build_tomb_table(self.tomb_table, self.metric, &self.name, &new_tomb_ids);
+
+        match self.store.commit_tables(vec![delta_td, tomb_td]) {
+            Ok(epoch) => {
+                inner.committed_tomb_ids = new_tomb_ids;
+                inner.committed_delta_ids = new_delta_ids;
+                Ok(epoch)
+            }
+            Err(e) => Err(e.into()),
         }
     }
 
-    /// Exact top-k search over the flushed snapshot, optionally
-    /// filtered by metadata predicates (filter-then-search, one
-    /// pinned epoch). See the crate docs for the Rul-first split
-    /// and the complexity table.
+    /// Compact committed segments into a single clean base segment
+    /// (issue #102 Slice 2): merges `(base \ tombstones) ∪ delta` in exact
+    /// logical row order, clears `delta` and `tombstones`, and publishes all
+    /// three tables in one atomic epoch. Reclaims all tombstones and
+    /// superseded rows. Staged (unflushed) mutations remain staged and intact.
+    /// No-op returning the current epoch when delta and tombstones are empty.
+    pub fn compact(&self) -> Result<u64> {
+        let mut inner = self.inner.lock().unwrap();
+        let reader = self.store.reader();
+        let cur_base = reader
+            .table(self.table)
+            .expect("collection table must exist");
+        let cur_delta = reader.table(self.delta_table);
+        let cur_tomb = reader.table(self.tomb_table);
+
+        let delta_rows = cur_delta.as_ref().map_or(0, |d| d.rows());
+        let tomb_rows = cur_tomb.as_ref().map_or(0, |t| t.rows());
+        if delta_rows == 0 && tomb_rows == 0 {
+            return Ok(self.store.epoch());
+        }
+
+        let live_cap = cur_base.rows().saturating_sub(tomb_rows) + delta_rows;
+        let mut hi = Vec::with_capacity(live_cap);
+        let mut lo = Vec::with_capacity(live_cap);
+        let mut flat = Vec::with_capacity(live_cap * self.dim);
+        let mut meta: Vec<Vec<f64>> = (0..self.meta_names.len())
+            .map(|_| Vec::with_capacity(live_cap))
+            .collect();
+        let mut new_base_ids = HashSet::with_capacity(live_cap);
+
+        let b_hi = cur_base.columns[0].as_f64();
+        let b_lo = cur_base.columns[1].as_f64();
+        let b_vec = cur_base.columns[2].as_vector().expect("base vec column");
+        for i in 0..cur_base.rows() {
+            let id = join_id(b_hi[i], b_lo[i]);
+            if inner.committed_tomb_ids.contains(&id) {
+                continue;
+            }
+            hi.push(b_hi[i]);
+            lo.push(b_lo[i]);
+            flat.extend_from_slice(b_vec.row(i));
+            for (j, mc) in meta.iter_mut().enumerate() {
+                mc.push(cur_base.columns[3 + j].as_f64()[i]);
+            }
+            new_base_ids.insert(id);
+        }
+
+        if let Some(d) = &cur_delta {
+            let d_hi = d.columns[0].as_f64();
+            let d_lo = d.columns[1].as_f64();
+            let d_vec = d.columns[2].as_vector().expect("delta vec column");
+            for i in 0..d.rows() {
+                let id = join_id(d_hi[i], d_lo[i]);
+                hi.push(d_hi[i]);
+                lo.push(d_lo[i]);
+                flat.extend_from_slice(d_vec.row(i));
+                for (j, mc) in meta.iter_mut().enumerate() {
+                    mc.push(d.columns[3 + j].as_f64()[i]);
+                }
+                new_base_ids.insert(id);
+            }
+        }
+
+        let mut base_cols = Vec::with_capacity(3 + meta.len());
+        base_cols.push(rulite_store::Column::F64(hi));
+        base_cols.push(rulite_store::Column::F64(lo));
+        base_cols.push(rulite_store::Column::Vector(VectorColumn::from_flat(
+            self.dim, flat,
+        )?));
+        for mc in meta {
+            base_cols.push(rulite_store::Column::F64(mc));
+        }
+        let new_base = rulite_store::TableData {
+            id: cur_base.id,
+            name: cur_base.name.clone(),
+            defs: cur_base.defs.clone(),
+            fks: cur_base.fks.clone(),
+            columns: base_cols,
+            aggs: cur_base.aggs.clone(),
+        };
+
+        let mut empty_delta_cols = vec![
+            rulite_store::Column::F64(Vec::new()),
+            rulite_store::Column::F64(Vec::new()),
+            rulite_store::Column::Vector(VectorColumn::from_flat(self.dim, Vec::new())?),
+        ];
+        for _ in 0..self.meta_names.len() {
+            empty_delta_cols.push(rulite_store::Column::F64(Vec::new()));
+        }
+        let empty_delta = rulite_store::TableData {
+            id: self.delta_table,
+            name: format!("vecd_{}_{}", metric_tag(self.metric), self.name),
+            defs: cur_base.defs.clone(),
+            fks: Vec::new(),
+            columns: empty_delta_cols,
+            aggs: Vec::new(),
+        };
+        let empty_tomb =
+            build_tomb_table(self.tomb_table, self.metric, &self.name, &HashSet::new());
+
+        match self
+            .store
+            .commit_tables(vec![new_base, empty_delta, empty_tomb])
+        {
+            Ok(epoch) => {
+                inner.committed_base_ids = new_base_ids;
+                inner.committed_tomb_ids.clear();
+                inner.committed_delta_ids.clear();
+                Ok(epoch)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Exact top-k search over the flushed snapshot (merging base minus
+    /// tombstones with delta under one pinned epoch), optionally filtered
+    /// by metadata predicates (filter-then-search). Produces results
+    /// bit-identical before and after [`Collection::compact`].
     pub fn search(
         &self,
         query: &[f32],
@@ -615,16 +1082,208 @@ impl Collection {
         let td = reader
             .table(self.table)
             .expect("collection table must exist");
+        let delta_td = reader.table(self.delta_table);
+        let tomb_td = reader.table(self.tomb_table);
+
+        let delta_rows = delta_td.as_ref().map_or(0, |d| d.rows());
+        let tomb_rows = tomb_td.as_ref().map_or(0, |t| t.rows());
+
+        // Fast path: single immutable segment (no delta, no tombstones — Slice 1 parity).
+        if delta_rows == 0 && tomb_rows == 0 {
+            let vec_col = td.columns[2]
+                .as_vector()
+                .expect("layout checked at open/create");
+            let n = td.rows();
+            let selection: Option<Vec<u32>> = match filter {
+                None | Some([]) => None,
+                Some(preds) => Some(self.run_filter(&td, n, preds, None)?),
+            };
+            let neighbours = nearest_k(
+                vec_col,
+                &NearestK {
+                    vector_col: 2,
+                    query: query.to_vec(),
+                    k,
+                    metric: self.metric,
+                    filter: selection,
+                },
+            )?;
+            let hi = td.columns[0].as_f64();
+            let lo = td.columns[1].as_f64();
+            return Ok(neighbours
+                .iter()
+                .map(|nb| Hit {
+                    id: join_id(hi[nb.row as usize], lo[nb.row as usize]),
+                    distance: nb.distance,
+                })
+                .collect());
+        }
+
+        let tomb_set: HashSet<u64> = tomb_td
+            .as_ref()
+            .map(|t| collect_id_set(t.columns[0].as_f64(), t.columns[1].as_f64()))
+            .unwrap_or_default();
+
+        // 1. Search base segment (excluding tombstoned ids).
+        let base_n = td.rows();
+        let base_hits = self.search_segment(&td, query, k, filter, &tomb_set, 0)?;
+
+        // 2. Search delta segment (all rows live; logical positions start at `base_n`).
+        let delta_hits = if let Some(d_td) = delta_td.as_deref().filter(|d| d.rows() > 0) {
+            let empty_tomb = HashSet::new();
+            self.search_segment(d_td, query, k, filter, &empty_tomb, base_n)?
+        } else {
+            Vec::new()
+        };
+
+        Ok(merge_segment_hits(base_hits, delta_hits, k))
+    }
+
+    fn search_segment(
+        &self,
+        td: &rulite_store::TableData,
+        query: &[f32],
+        k: usize,
+        filter: Option<&[MetaFilter]>,
+        tomb_set: &HashSet<u64>,
+        pos_offset: usize,
+    ) -> Result<Vec<(usize, Hit)>> {
         let vec_col = td.columns[2]
             .as_vector()
             .expect("layout checked at open/create");
         let n = td.rows();
+        let hi = td.columns[0].as_f64();
+        let lo = td.columns[1].as_f64();
 
-        let selection: Option<Vec<u32>> = match filter {
-            None | Some([]) => None,
-            Some(preds) => Some(self.run_filter(&td, n, preds)?),
-        };
+        // Validate query & filter even on empty segments so error contracts hold.
+        let has_preds = filter.is_some_and(|p| !p.is_empty());
+        if n == 0 {
+            if let Some(preds) = filter.filter(|p| !p.is_empty()) {
+                for p in preds {
+                    if !self.meta_names.iter().any(|m| m == &p.column) {
+                        return Err(VecError::UnknownMetaColumn(p.column.clone()));
+                    }
+                }
+            }
+            let _ = nearest_k(
+                vec_col,
+                &NearestK {
+                    vector_col: 2,
+                    query: query.to_vec(),
+                    k,
+                    metric: self.metric,
+                    filter: None,
+                },
+            )?;
+            return Ok(Vec::new());
+        }
 
+        if has_preds {
+            let preds = filter.unwrap();
+            let tomb_opt = (!tomb_set.is_empty()).then_some(tomb_set);
+            let sel = self.run_filter(td, n, preds, tomb_opt)?;
+            let neighbours = nearest_k(
+                vec_col,
+                &NearestK {
+                    vector_col: 2,
+                    query: query.to_vec(),
+                    k,
+                    metric: self.metric,
+                    filter: Some(sel),
+                },
+            )?;
+            return Ok(neighbours
+                .into_iter()
+                .map(|nb| {
+                    let row = nb.row as usize;
+                    (
+                        pos_offset + row,
+                        Hit {
+                            id: join_id(hi[row], lo[row]),
+                            distance: nb.distance,
+                        },
+                    )
+                })
+                .collect());
+        }
+
+        // Unfiltered segment search.
+        let tomb_n = tomb_set.len();
+        if tomb_n == 0 {
+            let neighbours = nearest_k(
+                vec_col,
+                &NearestK {
+                    vector_col: 2,
+                    query: query.to_vec(),
+                    k,
+                    metric: self.metric,
+                    filter: None,
+                },
+            )?;
+            return Ok(neighbours
+                .into_iter()
+                .map(|nb| {
+                    let row = nb.row as usize;
+                    (
+                        pos_offset + row,
+                        Hit {
+                            id: join_id(hi[row], lo[row]),
+                            distance: nb.distance,
+                        },
+                    )
+                })
+                .collect());
+        }
+
+        // Adaptive exact pigeonhole overscan: fetch `k_try = k + min(tomb_n, max(k, 16))`
+        // first so the L2 early-out heap stays tiny. If >= k live rows survive,
+        // they are mathematically guaranteed bit-exact (every unreturned row is >=
+        // the m-th row >= the k-th live row). Only if fewer than k survive (e.g.
+        // adversarial deletion of the exact nearest neighbors) fall back to the
+        // exact live-row gather below.
+        let k_try = k.saturating_add(tomb_n.min(k.max(16)));
+        if tomb_n.saturating_mul(4) < n && k_try <= 2_048 {
+            let neighbours = nearest_k(
+                vec_col,
+                &NearestK {
+                    vector_col: 2,
+                    query: query.to_vec(),
+                    k: k_try,
+                    metric: self.metric,
+                    filter: None,
+                },
+            )?;
+            let mut out = Vec::with_capacity(k.min(neighbours.len()));
+            for nb in &neighbours {
+                let row = nb.row as usize;
+                let id = join_id(hi[row], lo[row]);
+                if tomb_set.contains(&id) {
+                    continue;
+                }
+                out.push((
+                    pos_offset + row,
+                    Hit {
+                        id,
+                        distance: nb.distance,
+                    },
+                ));
+                if out.len() == k {
+                    return Ok(out);
+                }
+            }
+            if neighbours.len() < k_try {
+                // Exhausted the entire segment; `out` already contains all live rows.
+                return Ok(out);
+            }
+        }
+
+        // Larger tombstone ratio: gather live rows up front so dead rows skip distance work.
+        let mut live = Vec::with_capacity(n.saturating_sub(tomb_n));
+        for i in 0..n {
+            if !tomb_set.contains(&join_id(hi[i], lo[i])) {
+                live.push(i as u32);
+            }
+        }
         let neighbours = nearest_k(
             vec_col,
             &NearestK {
@@ -632,16 +1291,20 @@ impl Collection {
                 query: query.to_vec(),
                 k,
                 metric: self.metric,
-                filter: selection,
+                filter: Some(live),
             },
         )?;
-        let hi = td.columns[0].as_f64();
-        let lo = td.columns[1].as_f64();
         Ok(neighbours
-            .iter()
-            .map(|nb| Hit {
-                id: join_id(hi[nb.row as usize], lo[nb.row as usize]),
-                distance: nb.distance,
+            .into_iter()
+            .map(|nb| {
+                let row = nb.row as usize;
+                (
+                    pos_offset + row,
+                    Hit {
+                        id: join_id(hi[row], lo[row]),
+                        distance: nb.distance,
+                    },
+                )
             })
             .collect())
     }
@@ -649,13 +1312,14 @@ impl Collection {
     /// The filter half of a filtered search: compile the
     /// predicates to a Rul mask program (cached per (N, preds)),
     /// gate it through `VerifiedHandle::assemble`, run it with
-    /// `verify_ns == 0`, and materialise the mask as row ids.
+    /// `verify_ns == 0`, and materialise the mask as live row ids.
     /// O(N·P) program work + O(N) gather.
     fn run_filter(
         &self,
         td: &rulite_store::TableData,
         n: usize,
         preds: &[MetaFilter],
+        tomb_set: Option<&HashSet<u64>>,
     ) -> Result<Vec<u32>> {
         // Resolve names to table column indices (3 + schema ordinal).
         let mut layout_cols: Vec<usize> = Vec::new();
@@ -705,11 +1369,24 @@ impl Collection {
                 mask.len()
             )));
         }
-        Ok(mask
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &m)| m.then_some(i as u32))
-            .collect())
+        match tomb_set {
+            None => Ok(mask
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &m)| m.then_some(i as u32))
+                .collect()),
+            Some(tombs) => {
+                let hi = td.columns[0].as_f64();
+                let lo = td.columns[1].as_f64();
+                Ok(mask
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &m)| {
+                        (m && !tombs.contains(&join_id(hi[i], lo[i]))).then_some(i as u32)
+                    })
+                    .collect())
+            }
+        }
     }
 }
 
@@ -724,6 +1401,23 @@ pub struct MmapVecStore {
 impl MmapVecStore {
     pub fn open(dir: impl AsRef<Path>) -> Result<MmapVecStore> {
         let snapshot = Arc::new(Store::open_mmap(dir.as_ref())?);
+        let mut delta_tables: HashMap<(&'static str, String), u64> = HashMap::new();
+        let mut tomb_tables: HashMap<(&'static str, String), u64> = HashMap::new();
+        for table_id in snapshot.table_ids() {
+            let Some(mt) = snapshot.table(table_id) else {
+                continue;
+            };
+            if let Some((m, n)) = parse_prefixed_table_name(&mt.name, "vecd_") {
+                if has_vec_layout(&mt.defs) {
+                    delta_tables.insert((metric_tag(m), n), table_id);
+                }
+            } else if let Some((m, n)) = parse_prefixed_table_name(&mt.name, "vect_") {
+                if has_tomb_layout(&mt.defs) {
+                    tomb_tables.insert((metric_tag(m), n), table_id);
+                }
+            }
+        }
+
         let mut collections = HashMap::new();
         for table_id in snapshot.table_ids() {
             let Some(mt) = snapshot.table(table_id) else {
@@ -740,11 +1434,19 @@ impl MmapVecStore {
                 _ => continue,
             };
             let meta_names: Vec<String> = mt.defs[3..].iter().map(|d| d.name.clone()).collect();
+            let delta_table = delta_tables
+                .get(&(metric_tag(metric), name.clone()))
+                .copied();
+            let tomb_table = tomb_tables
+                .get(&(metric_tag(metric), name.clone()))
+                .copied();
             collections.insert(
                 name.clone(),
                 Arc::new(MmapCollection {
                     snapshot: Arc::clone(&snapshot),
                     table: table_id,
+                    delta_table,
+                    tomb_table,
                     name,
                     dim,
                     metric,
@@ -784,6 +1486,8 @@ impl MmapVecStore {
 pub struct MmapCollection {
     snapshot: Arc<MmapSnapshot>,
     table: u64,
+    delta_table: Option<u64>,
+    tomb_table: Option<u64>,
     name: String,
     dim: usize,
     metric: Metric,
@@ -805,7 +1509,16 @@ impl MmapCollection {
         &self.meta_names
     }
     pub fn len(&self) -> usize {
-        self.snapshot.rows(self.table).unwrap_or(0)
+        let base = self.snapshot.rows(self.table).unwrap_or(0);
+        let delta = self
+            .delta_table
+            .and_then(|id| self.snapshot.rows(id))
+            .unwrap_or(0);
+        let tomb = self
+            .tomb_table
+            .and_then(|id| self.snapshot.rows(id))
+            .unwrap_or(0);
+        base.saturating_sub(tomb) + delta
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -817,8 +1530,9 @@ impl MmapCollection {
             .is_some_and(|v| v.is_mapped())
     }
 
-    /// Exact top-k search directly over memory-mapped columns, returning
-    /// results bit-identical to [`Collection::search`].
+    /// Exact top-k search directly over memory-mapped columns (including
+    /// any Slice 2 delta + tombstone segments), returning results bit-identical
+    /// to [`Collection::search`].
     pub fn search(
         &self,
         query: &[f32],
@@ -829,38 +1543,212 @@ impl MmapCollection {
             .snapshot
             .table(self.table)
             .expect("collection table must exist");
+        let delta_mt = self.delta_table.and_then(|id| self.snapshot.table(id));
+        let tomb_mt = self.tomb_table.and_then(|id| self.snapshot.table(id));
+        let delta_rows = delta_mt.map_or(0, |d| d.rows());
+        let tomb_rows = tomb_mt.map_or(0, |t| t.rows());
+
+        if delta_rows == 0 && tomb_rows == 0 {
+            let vec_col = mt.columns[2].as_vector().expect("layout checked at open");
+            let n = mt.rows();
+            let selection: Option<Vec<u32>> = match filter {
+                None | Some([]) => None,
+                Some(preds) => Some(self.run_filter(mt, n, preds, None)?),
+            };
+            let req = NearestK {
+                vector_col: 2,
+                query: query.to_vec(),
+                k,
+                metric: self.metric,
+                filter: selection,
+            };
+            let neighbours = self.run_mmap_nearest(vec_col, n, &req)?;
+            let hi = mt.columns[0].as_f64();
+            let lo = mt.columns[1].as_f64();
+            return Ok(neighbours
+                .iter()
+                .map(|nb| Hit {
+                    id: join_id(hi[nb.row as usize], lo[nb.row as usize]),
+                    distance: nb.distance,
+                })
+                .collect());
+        }
+
+        let tomb_set: HashSet<u64> = tomb_mt
+            .map(|t| collect_id_set(t.columns[0].as_f64(), t.columns[1].as_f64()))
+            .unwrap_or_default();
+        let base_n = mt.rows();
+        let base_hits = self.search_segment(mt, query, k, filter, &tomb_set, 0)?;
+        let delta_hits = if let Some(d_mt) = delta_mt.filter(|d| d.rows() > 0) {
+            let empty_tomb = HashSet::new();
+            self.search_segment(d_mt, query, k, filter, &empty_tomb, base_n)?
+        } else {
+            Vec::new()
+        };
+        Ok(merge_segment_hits(base_hits, delta_hits, k))
+    }
+
+    fn run_mmap_nearest(
+        &self,
+        vec_col: &rulite_store::MmapVecColumn,
+        n: usize,
+        req: &NearestK,
+    ) -> Result<Vec<rulite_index::Neighbor>> {
+        if let Some(raw_bytes) = vec_col.raw_le_bytes() {
+            Ok(nearest_k_le_bytes(n, self.dim, raw_bytes, req)?)
+        } else if let Some(owned) = vec_col.as_owned() {
+            Ok(nearest_k(owned, req)?)
+        } else {
+            Ok(nearest_k_by_row(n, self.dim, req, |row, dst| {
+                vec_col.read_row_into(row, dst)
+            })?)
+        }
+    }
+
+    fn search_segment(
+        &self,
+        mt: &rulite_store::MmapTable,
+        query: &[f32],
+        k: usize,
+        filter: Option<&[MetaFilter]>,
+        tomb_set: &HashSet<u64>,
+        pos_offset: usize,
+    ) -> Result<Vec<(usize, Hit)>> {
         let vec_col = mt.columns[2].as_vector().expect("layout checked at open");
         let n = mt.rows();
+        let hi = mt.columns[0].as_f64();
+        let lo = mt.columns[1].as_f64();
 
-        let selection: Option<Vec<u32>> = match filter {
-            None | Some([]) => None,
-            Some(preds) => Some(self.run_filter(mt, n, preds)?),
-        };
+        let has_preds = filter.is_some_and(|p| !p.is_empty());
+        if n == 0 {
+            if let Some(preds) = filter.filter(|p| !p.is_empty()) {
+                for p in preds {
+                    if !self.meta_names.iter().any(|m| m == &p.column) {
+                        return Err(VecError::UnknownMetaColumn(p.column.clone()));
+                    }
+                }
+            }
+            let req = NearestK {
+                vector_col: 2,
+                query: query.to_vec(),
+                k,
+                metric: self.metric,
+                filter: None,
+            };
+            let _ = self.run_mmap_nearest(vec_col, 0, &req)?;
+            return Ok(Vec::new());
+        }
 
+        if has_preds {
+            let preds = filter.unwrap();
+            let tomb_opt = (!tomb_set.is_empty()).then_some(tomb_set);
+            let sel = self.run_filter(mt, n, preds, tomb_opt)?;
+            let req = NearestK {
+                vector_col: 2,
+                query: query.to_vec(),
+                k,
+                metric: self.metric,
+                filter: Some(sel),
+            };
+            let neighbours = self.run_mmap_nearest(vec_col, n, &req)?;
+            return Ok(neighbours
+                .into_iter()
+                .map(|nb| {
+                    let row = nb.row as usize;
+                    (
+                        pos_offset + row,
+                        Hit {
+                            id: join_id(hi[row], lo[row]),
+                            distance: nb.distance,
+                        },
+                    )
+                })
+                .collect());
+        }
+
+        let tomb_n = tomb_set.len();
+        if tomb_n == 0 {
+            let req = NearestK {
+                vector_col: 2,
+                query: query.to_vec(),
+                k,
+                metric: self.metric,
+                filter: None,
+            };
+            let neighbours = self.run_mmap_nearest(vec_col, n, &req)?;
+            return Ok(neighbours
+                .into_iter()
+                .map(|nb| {
+                    let row = nb.row as usize;
+                    (
+                        pos_offset + row,
+                        Hit {
+                            id: join_id(hi[row], lo[row]),
+                            distance: nb.distance,
+                        },
+                    )
+                })
+                .collect());
+        }
+
+        let k_try = k.saturating_add(tomb_n.min(k.max(16)));
+        if tomb_n.saturating_mul(4) < n && k_try <= 2_048 {
+            let req = NearestK {
+                vector_col: 2,
+                query: query.to_vec(),
+                k: k_try,
+                metric: self.metric,
+                filter: None,
+            };
+            let neighbours = self.run_mmap_nearest(vec_col, n, &req)?;
+            let mut out = Vec::with_capacity(k.min(neighbours.len()));
+            for nb in &neighbours {
+                let row = nb.row as usize;
+                let id = join_id(hi[row], lo[row]);
+                if tomb_set.contains(&id) {
+                    continue;
+                }
+                out.push((
+                    pos_offset + row,
+                    Hit {
+                        id,
+                        distance: nb.distance,
+                    },
+                ));
+                if out.len() == k {
+                    return Ok(out);
+                }
+            }
+            if neighbours.len() < k_try {
+                return Ok(out);
+            }
+        }
+
+        let mut live = Vec::with_capacity(n.saturating_sub(tomb_n));
+        for i in 0..n {
+            if !tomb_set.contains(&join_id(hi[i], lo[i])) {
+                live.push(i as u32);
+            }
+        }
         let req = NearestK {
             vector_col: 2,
             query: query.to_vec(),
             k,
             metric: self.metric,
-            filter: selection,
+            filter: Some(live),
         };
-        let neighbours = if let Some(raw_bytes) = vec_col.raw_le_bytes() {
-            nearest_k_le_bytes(n, self.dim, raw_bytes, &req)?
-        } else if let Some(owned) = vec_col.as_owned() {
-            nearest_k(owned, &req)?
-        } else {
-            nearest_k_by_row(n, self.dim, &req, |row, dst| {
-                vec_col.read_row_into(row, dst)
-            })?
-        };
-
-        let hi = mt.columns[0].as_f64();
-        let lo = mt.columns[1].as_f64();
+        let neighbours = self.run_mmap_nearest(vec_col, n, &req)?;
         Ok(neighbours
-            .iter()
-            .map(|nb| Hit {
-                id: join_id(hi[nb.row as usize], lo[nb.row as usize]),
-                distance: nb.distance,
+            .into_iter()
+            .map(|nb| {
+                let row = nb.row as usize;
+                (
+                    pos_offset + row,
+                    Hit {
+                        id: join_id(hi[row], lo[row]),
+                        distance: nb.distance,
+                    },
+                )
             })
             .collect())
     }
@@ -870,6 +1758,7 @@ impl MmapCollection {
         mt: &rulite_store::MmapTable,
         n: usize,
         preds: &[MetaFilter],
+        tomb_set: Option<&HashSet<u64>>,
     ) -> Result<Vec<u32>> {
         let mut layout_cols: Vec<usize> = Vec::new();
         let mut resolved: Vec<(usize, Pred, f64)> = Vec::with_capacity(preds.len());
@@ -918,10 +1807,23 @@ impl MmapCollection {
                 mask.len()
             )));
         }
-        Ok(mask
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &m)| m.then_some(i as u32))
-            .collect())
+        match tomb_set {
+            None => Ok(mask
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &m)| m.then_some(i as u32))
+                .collect()),
+            Some(tombs) => {
+                let hi = mt.columns[0].as_f64();
+                let lo = mt.columns[1].as_f64();
+                Ok(mask
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &m)| {
+                        (m && !tombs.contains(&join_id(hi[i], lo[i]))).then_some(i as u32)
+                    })
+                    .collect())
+            }
+        }
     }
 }
