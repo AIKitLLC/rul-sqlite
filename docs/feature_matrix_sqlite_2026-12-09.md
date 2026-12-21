@@ -25,7 +25,7 @@ Pinned start-here roadmap and open gaps: [#143].
 
 | Capability | SQLite | rulite today | Source of truth |
 |---|---|---|---|
-| Durable on-disk database | ✅ single .db file, ACID | ✅ L4: per-table column files + MANIFEST (schema, row counts, epoch, checksums); crash-safe commit (temp → fsync → atomic manifest rename → dir fsync); recovery-on-open verifies every file; streaming `.ccol`/dict/agg I/O + 1 MiB chunked checksums + zero-copy append ([PR #291]; mmap-backed columns still open in [#111]); atomic multi-generation swap via `commit_tables` ([#304]). Mixed OLTP write workloads honestly compared vs SQLite ([#61], where SQLite wins) | [#4] · [#61] · [#111] · [#304] · Q18 |
+| Durable on-disk database | ✅ single .db file, ACID | ✅ L4: per-table column files + MANIFEST (schema, row counts, epoch, checksums); crash-safe commit (temp → fsync → atomic manifest rename → dir fsync); recovery-on-open verifies every file; streaming `.ccol`/dict/agg I/O + 1 MiB chunked checksums + zero-copy append ([PR #291]; mmap-backed columns still open in [#111]); atomic multi-generation swap via `commit_tables` ([#304]); F-small commit-time generated columns + snapshot/table TTL ([#13], MANIFEST v5). Mixed OLTP write workloads honestly compared vs SQLite ([#61], where SQLite wins) | [#4] · [#13] · [#61] · [#111] · [#304] · Q18 |
 | Transactions / rollback | ✅ full ACID | 🟡 L4: atomic epoch commits (single- and multi-table), a failed commit is not published; no rollback/abort API | [#4] |
 | WAL / crash recovery | ✅ | 🟡 no WAL — immutable epoch files + atomic manifest rename + pinned-reader snapshot isolation ([#304]); kill -9 recovery gate | [#4] · [#304] · [crash gate](issue_checks.md) |
 | Data types | ✅ INTEGER/REAL/TEXT/BLOB/NULL + type affinity | 🟡 f64 numeric + dictionary-encoded TEXT + f32 vector columns; no i64, NULL or BLOB | [#1] · [#9] |
@@ -80,7 +80,7 @@ Pinned start-here roadmap and open gaps: [#143].
 - [benchmarks_honestly.md](benchmarks_honestly.md) — what a number means, and the claim rules (current benchmark baseline: SQLite 3.55.0 in [`benchmark.json`](benchmark.json) / [`reference.json`](reference.json)).
 - [test_suites_2026-12-09.md](test_suites_2026-12-09.md) — SQL parity coverage, Non-TPC analytical suite ([#317]), and sqllogictest-format runner harness ([#36]).
 - [Data index](https://aikitllc.github.io/rul-sqlite/#index) — Q1–Q26 Query checks, data files, run history.
-- Open gaps tracked today: [#9] / [#35] ANN, [#13] generated columns + snapshot TTL, [#111] disk-delegated store (streaming I/O landed in [PR #291]; mmap-backed columns remain open), [#83] browser L4 store persistence; [#50] verify-once is now closed; the live list is in [#143].
+- Open gaps tracked today: [#9] / [#35] ANN, [#111] disk-delegated store (streaming I/O landed in [PR #291]; mmap-backed columns remain open), [#83] browser L4 store persistence; [#13] F-small and [#50] verify-once are now closed; the live list is in [#143].
 
 [#1]: https://github.com/AIKitLLC/rul-sqlite/issues/1
 [#2]: https://github.com/AIKitLLC/rul-sqlite/issues/2
