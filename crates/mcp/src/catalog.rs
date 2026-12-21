@@ -215,13 +215,25 @@ pub fn catalog() -> Vec<OpDef> {
         OpDef {
             name: "graph_ingest",
             channel: "graph",
-            description: "Graph channel: ingest a repo directory (or .scip compiler index) into a code graph (rulite-codegraph). lang selects the frontend: rust (default, .rs), ts (.ts/.tsx/.js/.jsx via oxc AST), jvm/kotlin/java (.kt/.java), python/py (.py), go (.go), c (.c/.h), cpp/c++/cxx (.c/.h/.cpp/.hpp/.cc/.cxx/.cu), php (.php), scip (.scip compiler-resolved index), or auto (polyglot). Returns a handle naming the immutable graph + its ingest epoch.",
+            description: "Graph channel: ingest a repo directory (or .scip compiler index) into a code graph (rulite-codegraph). lang selects the frontend: rust (default, .rs), ts (.ts/.tsx/.js/.jsx via oxc AST), jvm/kotlin/java (.kt/.java), python/py (.py), go (.go), c (.c/.h), cpp/c++/cxx (.c/.h/.cpp/.hpp/.cc/.cxx/.cu), php (.php), scip (.scip compiler-resolved index), or auto (polyglot). Pass cache: true (or cache_dir) for disk-cached incremental ingest via Compact Store v3. Returns a handle naming the immutable graph + its ingest epoch.",
             properties: vec![
                 ("path", str_prop("path to a repo directory or .scip file")),
                 (
                     "lang",
                     str_prop(
                         "ingest frontend: rust | ts | jvm | python | go | c | cpp | php | scip | auto (default rust)",
+                    ),
+                ),
+                (
+                    "cache",
+                    bool_prop(
+                        "optional: reuse/refresh a disk-cached Compact Store v3 snapshot keyed by file mtime/size (default false)",
+                    ),
+                ),
+                (
+                    "cache_dir",
+                    str_prop(
+                        "optional: explicit disk cache directory (implies cache: true); defaults outside the repo under RULITE_CACHE_DIR / ~/.cache",
                     ),
                 ),
             ],
@@ -802,7 +814,20 @@ pub fn execute(server: &McpServer, op_name: &str, args: &Value) -> Result<Dispat
         "graph_ingest" => {
             let path = channels::arg_str(args, "path")?;
             let lang = args.get("lang").and_then(Value::as_str).unwrap_or("rust");
-            payload(server.graph_ingest(path, lang)?)
+            let cache_dir = args.get("cache_dir").and_then(Value::as_str);
+            let use_cache = cache_dir.is_some()
+                || args
+                    .get("cache")
+                    .and_then(|v| match v {
+                        Value::Bool(b) => Some(*b),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+            if use_cache {
+                payload(server.graph_ingest_cached(path, lang, cache_dir)?)
+            } else {
+                payload(server.graph_ingest(path, lang)?)
+            }
         }
         "graph_federate" => {
             let manifest_path = channels::arg_str(args, "manifest_path")?;

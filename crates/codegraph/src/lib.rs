@@ -69,6 +69,7 @@ pub mod delta;
 pub mod dep_impact;
 pub mod explore;
 pub mod federate;
+pub mod incremental;
 pub mod ingest_auto;
 pub mod ingest_c_cpp;
 pub mod ingest_go;
