@@ -103,6 +103,8 @@ pub struct McpServer {
     /// External snapshots loaded + verified via [`packs`]
     /// (issue #141). Empty in demo-only mode.
     packs: Vec<packs::LoadedPack>,
+    /// Optional direct tool exposure alongside `rulite.search`/`rulite.execute` (#234 P1-3).
+    direct_tools: catalog::DirectToolsMode,
 }
 
 impl McpServer {
@@ -125,7 +127,19 @@ impl McpServer {
             graphs: RefCell::new(GraphRegistry::default()),
             docs: RefCell::new(DocRegistry::default()),
             packs,
+            direct_tools: catalog::DirectToolsMode::Off,
         }
+    }
+
+    /// Enable or configure direct MCP tool exposure alongside `rulite.search`
+    /// and `rulite.execute` (`--expose-direct-tools`, issue #234 P1-3).
+    pub fn with_direct_tools(mut self, mode: catalog::DirectToolsMode) -> Self {
+        self.direct_tools = mode;
+        self
+    }
+
+    pub fn direct_tools_mode(&self) -> catalog::DirectToolsMode {
+        self.direct_tools
     }
 
     /// Materialize the deterministic demo only on the first data access.
@@ -403,7 +417,7 @@ impl McpServer {
                 ("serverInfo", info()),
             ])),
             "ping" if !modern => Ok(json::obj(vec![])),
-            "tools/list" => Ok(json::obj(vec![("tools", Value::Arr(tool_defs()))])),
+            "tools/list" => Ok(json::obj(vec![("tools", Value::Arr(self.tool_defs()))])),
             "tools/call" => self.tools_call(req.get("params")),
             _ => Err((-32601.0, format!("method not found: {method}"))),
         }
@@ -504,6 +518,7 @@ impl McpServer {
                 let op_args = args.get("arguments").unwrap_or(&empty);
                 catalog::execute(self, op, op_args)
             })(),
+            other if self.direct_tools.allows_direct(other) => catalog::execute(self, other, args),
             other => return Err((-32602.0, format!("unknown tool: {other}"))),
         };
         Ok(match out {
@@ -533,6 +548,17 @@ impl McpServer {
             ]),
             Err(msg) => wrap_tool_error(msg),
         })
+    }
+    fn tool_defs(&self) -> Vec<Value> {
+        let mut defs = meta_tool_defs();
+        for op in self.direct_tools.direct_ops() {
+            defs.push(json::obj(vec![
+                ("name", Value::Str(op.name.to_string())),
+                ("description", Value::Str(op.description.to_string())),
+                ("inputSchema", op.schema()),
+            ]));
+        }
+        defs
     }
 }
 
@@ -564,9 +590,8 @@ fn wrap_tool_error(msg: String) -> Value {
     ])
 }
 
-/// `tools/list`: exactly the two meta-tools. The operations they
-/// expose live in [`catalog::catalog`].
-fn tool_defs() -> Vec<Value> {
+/// Base `tools/list`: the two meta-tools (`rulite.search` and `rulite.execute`).
+fn meta_tool_defs() -> Vec<Value> {
     let tool = |name: &str, desc: &str, props: Vec<(&str, Value)>, required: Vec<&str>| {
         json::obj(vec![
             ("name", Value::Str(name.to_string())),
