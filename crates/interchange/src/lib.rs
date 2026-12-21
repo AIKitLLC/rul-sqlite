@@ -50,7 +50,14 @@ use arrow_schema::{DataType, Field, Schema};
 use rulite_store::{ColKind, Column, ColumnBatch, ColumnDef, Store, TableData};
 
 pub mod ask;
+pub mod range_reader;
 pub mod tsv;
+pub use range_reader::{
+    import_parquet_range, import_parquet_range_async, read_parquet_metadata_async,
+    read_parquet_range, read_parquet_range_async, AsyncRangeReader, BytesRangeReader,
+    CountingRangeReader, FileRangeReader, ParquetRangeOptions, ParquetRangeResult, RangeColumn,
+    RangePred, RangeReadStats, RangeReader, RowGroupFilter, SyncRangeAdapter,
+};
 pub use tsv::{ingest_tsv_file, ingest_tsv_str};
 
 // ---------------------------------------------------------------------------
