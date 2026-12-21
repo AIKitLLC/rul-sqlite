@@ -679,18 +679,7 @@ pub fn decode_delta_prefix_u32_scratch(
 pub fn try_decode_tile(codec: CodecId, data: &[u8], len: usize, out: &mut Vec<f64>) -> Option<()> {
     out.clear();
     match codec {
-        CodecId::Raw => {
-            if data.len() != len.checked_mul(8)? {
-                return None;
-            }
-            out.extend(
-                data.as_chunks::<8>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(f64::from_le_bytes),
-            );
-        }
+        CodecId::Raw => decode_raw_le_bytes(data, len, out)?,
         CodecId::Delta | CodecId::DoubleDelta => {
             if len == 0 {
                 return data.is_empty().then_some(());
@@ -759,6 +748,21 @@ fn raw_bytes(chunk: &[f64]) -> Vec<u8> {
     b
 }
 
+fn decode_raw_le_bytes(data: &[u8], len: usize, out: &mut Vec<f64>) -> Option<()> {
+    if data.len() != len.checked_mul(8)? {
+        return None;
+    }
+    out.clear();
+    out.extend(
+        data.as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(f64::from_le_bytes),
+    );
+    Some(())
+}
+
 fn encode_raw(chunk: &[f64]) -> Vec<u8> {
     raw_bytes(chunk)
 }
@@ -783,14 +787,16 @@ mod zstd_codec {
 
     pub(super) fn encode(src: &[u8]) -> Vec<u8> {
         COMP.with(|c| {
-            c.borrow_mut()
-                .compress(src)
-                .expect("zstd tile compression failed")
+            let mut guard = c.borrow_mut();
+            zstd::bulk::Compressor::compress(&mut guard, src).expect("zstd tile compression failed")
         })
     }
 
     pub(super) fn decode_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
-        DECOMP.with(|d| d.borrow_mut().decompress_to_buffer(src, dst).ok())
+        DECOMP.with(|d| {
+            let mut guard = d.borrow_mut();
+            zstd::bulk::Decompressor::decompress_to_buffer(&mut guard, src, dst).ok()
+        })
     }
 }
 
@@ -829,7 +835,7 @@ fn decode_zstd(data: &[u8], len: usize, out: &mut Vec<f64>) -> Option<()> {
         if n != expected {
             return None;
         }
-        try_decode_tile(CodecId::Raw, &raw, len, out)
+        decode_raw_le_bytes(&raw, len, out)
     }
 }
 
