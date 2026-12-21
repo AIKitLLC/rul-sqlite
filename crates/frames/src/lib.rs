@@ -309,11 +309,26 @@ impl Frame {
     }
 }
 
+/// Sentinel `pred` byte for canonical empty `MultiFilterAgg` and
+/// `GroupMulti` frames. Valid `Pred::code()` values are `0..=4`, and
+/// `0xFE` stays distinct from common `0xFF` invalid-pred probes.
+const EMPTY_SENTINEL_PRED: u8 = 0xFE;
+
 fn count_aux(count: bool) -> f32 {
     if count {
         1.0
     } else {
         0.0
+    }
+}
+
+/// Strict bit-exact boolean `aux` decoder: accepts only `+0.0` (`false`)
+/// and `1.0` (`true`), rejecting `-0.0`, `NaN`, `Inf`, and any other value.
+fn parse_bool_aux(aux: f32) -> Option<bool> {
+    match aux.to_bits() {
+        b if b == 0.0f32.to_bits() => Some(false),
+        b if b == 1.0f32.to_bits() => Some(true),
+        _ => None,
     }
 }
 
@@ -406,17 +421,31 @@ impl Query {
                 threshold: *thr,
                 aux: agg.code(),
             }],
-            Query::MultiFilterAgg { preds, agg } => preds
-                .iter()
-                .map(|&(col, pred, thr)| Frame {
-                    kind: KIND_MULTI_FILTER,
-                    value_col: COL_AMOUNT as u8,
-                    filter_col: col as u8,
-                    pred: pred.code(),
-                    threshold: thr,
-                    aux: agg.code(),
-                })
-                .collect(),
+            Query::MultiFilterAgg { preds, agg } => {
+                if preds.is_empty() {
+                    // Empty AND predicate lists still need a decodable
+                    // frame sequence carrying `agg`.
+                    return vec![Frame {
+                        kind: KIND_MULTI_FILTER,
+                        value_col: COL_AMOUNT as u8,
+                        filter_col: 0,
+                        pred: EMPTY_SENTINEL_PRED,
+                        threshold: 0.0,
+                        aux: agg.code(),
+                    }];
+                }
+                preds
+                    .iter()
+                    .map(|&(col, pred, thr)| Frame {
+                        kind: KIND_MULTI_FILTER,
+                        value_col: COL_AMOUNT as u8,
+                        filter_col: col as u8,
+                        pred: pred.code(),
+                        threshold: thr,
+                        aux: agg.code(),
+                    })
+                    .collect()
+            }
             Query::CountDistinct { col } => vec![Frame {
                 kind: KIND_COUNT_DISTINCT,
                 value_col: *col as u8,
@@ -425,17 +454,31 @@ impl Query {
                 threshold: 0.0,
                 aux: 0.0,
             }],
-            Query::GroupMulti { group_cols } => group_cols
-                .iter()
-                .map(|&col| Frame {
-                    kind: KIND_GROUP_MULTI,
-                    value_col: COL_AMOUNT as u8,
-                    filter_col: col as u8,
-                    pred: Pred::Eq.code(),
-                    threshold: 0.0,
-                    aux: 0.0,
-                })
-                .collect(),
+            Query::GroupMulti { group_cols } => {
+                if group_cols.is_empty() {
+                    // Sentinel lives in `pred` so all 0..=255 column bytes
+                    // remain encodable without collision.
+                    return vec![Frame {
+                        kind: KIND_GROUP_MULTI,
+                        value_col: COL_AMOUNT as u8,
+                        filter_col: 0,
+                        pred: EMPTY_SENTINEL_PRED,
+                        threshold: 0.0,
+                        aux: 0.0,
+                    }];
+                }
+                group_cols
+                    .iter()
+                    .map(|&col| Frame {
+                        kind: KIND_GROUP_MULTI,
+                        value_col: COL_AMOUNT as u8,
+                        filter_col: col as u8,
+                        pred: Pred::Eq.code(),
+                        threshold: 0.0,
+                        aux: 0.0,
+                    })
+                    .collect()
+            }
             Query::TextEqAgg {
                 text_col,
                 code,
@@ -518,7 +561,6 @@ impl Query {
     /// unknown frame sequences — never a silently wrong query.
     pub fn decode(frames: &[Frame]) -> Option<Query> {
         let f = frames.first()?;
-        let count = f.aux != 0.0;
         match f.kind {
             KIND_SUM if frames.len() == 1 => Some(Query::SumAll {
                 value_col: f.value_col as usize,
@@ -527,32 +569,35 @@ impl Query {
                 filter_col: f.filter_col as usize,
                 pred: Pred::from_code(f.pred)?,
                 thr: f.threshold,
-                count,
+                count: parse_bool_aux(f.aux)?,
             }),
             KIND_RANGE if frames.len() == 2 => {
                 let (lo_f, hi_f) = (frames[0], frames[1]);
                 if lo_f.pred != Pred::Gt.code()
                     || hi_f.pred != Pred::Lt.code()
                     || hi_f.kind != KIND_RANGE
+                    || lo_f.aux.to_bits() != hi_f.aux.to_bits()
+                    || lo_f.value_col != hi_f.value_col
+                    || lo_f.filter_col != hi_f.filter_col
                 {
                     return None;
                 }
                 Some(Query::RangeAgg {
                     lo: lo_f.threshold,
                     hi: hi_f.threshold,
-                    count,
+                    count: parse_bool_aux(lo_f.aux)?,
                 })
             }
             KIND_GROUP if frames.len() == 1 => Some(Query::GroupAgg {
                 group: f.threshold,
-                count,
+                count: parse_bool_aux(f.aux)?,
             }),
             KIND_POINT if frames.len() == 1 => Some(Query::PointLookup {
                 target_id: f.threshold,
             }),
             KIND_MINMAX if frames.len() == 1 => Some(Query::MinMaxAll {
                 value_col: f.value_col as usize,
-                max: f.aux != 0.0,
+                max: parse_bool_aux(f.aux)?,
             }),
             KIND_AVG if frames.len() == 1 => Some(Query::AvgAll {
                 value_col: f.value_col as usize,
@@ -568,8 +613,17 @@ impl Query {
                     return None;
                 }
                 let agg = Agg::from_code(f.aux)?;
-                if frames.iter().any(|x| x.aux != f.aux) {
+                if frames.iter().any(|x| x.aux.to_bits() != f.aux.to_bits()) {
                     return None; // agg code must agree on every frame
+                }
+                if frames.len() == 1 && f.pred == EMPTY_SENTINEL_PRED {
+                    if f.value_col != COL_AMOUNT as u8
+                        || f.filter_col != 0
+                        || f.threshold.to_bits() != 0.0f64.to_bits()
+                    {
+                        return None;
+                    }
+                    return Some(Query::MultiFilterAgg { preds: vec![], agg });
                 }
                 let mut preds = Vec::with_capacity(frames.len());
                 for x in frames {
@@ -582,6 +636,19 @@ impl Query {
             }),
             KIND_GROUP_MULTI => {
                 if frames.is_empty() || frames.iter().any(|x| x.kind != KIND_GROUP_MULTI) {
+                    return None;
+                }
+                if frames.len() == 1 && f.pred == EMPTY_SENTINEL_PRED {
+                    if f.value_col != COL_AMOUNT as u8
+                        || f.filter_col != 0
+                        || f.threshold.to_bits() != 0.0f64.to_bits()
+                        || f.aux.to_bits() != 0.0f32.to_bits()
+                    {
+                        return None;
+                    }
+                    return Some(Query::GroupMulti { group_cols: vec![] });
+                }
+                if frames.iter().any(|x| x.pred == EMPTY_SENTINEL_PRED) {
                     return None;
                 }
                 Some(Query::GroupMulti {
@@ -600,18 +667,29 @@ impl Query {
                 let agg = Agg::from_code(f.aux)?;
                 if frames
                     .iter()
-                    .any(|x| x.aux != f.aux || x.filter_col != f.filter_col)
+                    .any(|x| x.aux.to_bits() != f.aux.to_bits() || x.filter_col != f.filter_col)
                 {
                     return None; // agg and column must agree on every frame
                 }
-                // negative thresholds are the empty-IN sentinel (see
-                // encode) and any other out-of-dictionary marker:
-                // they match no row, so they decode away.
-                let codes: Vec<f64> = frames
-                    .iter()
-                    .map(|x| x.threshold)
-                    .filter(|&c| c >= 0.0)
-                    .collect();
+                // Only finite non-negative codes are valid, except the single
+                // canonical `-1.0` empty-IN sentinel emitted by `encode`.
+                let mut codes = Vec::with_capacity(frames.len());
+                for x in frames {
+                    let c = x.threshold;
+                    if !c.is_finite() {
+                        return None;
+                    }
+                    if c == -1.0 {
+                        if frames.len() == 1 {
+                            continue;
+                        }
+                        return None;
+                    }
+                    if c < 0.0 {
+                        return None;
+                    }
+                    codes.push(c);
+                }
                 Some(Query::TextInAgg {
                     text_col: f.filter_col as usize,
                     codes,
@@ -1045,5 +1123,181 @@ mod tests {
         };
         assert_eq!(arena_of(&q, COL_CATEGORY), 0);
         assert_eq!(arena_of(&q, COL_AMOUNT), 1);
+    }
+
+    #[test]
+    fn empty_multi_filter_and_group_multi_roundtrip() {
+        for agg in [Agg::Count, Agg::Sum, Agg::Min, Agg::Max, Agg::Avg] {
+            roundtrip(Query::MultiFilterAgg { preds: vec![], agg });
+        }
+        roundtrip(Query::GroupMulti { group_cols: vec![] });
+        roundtrip(Query::GroupMulti {
+            group_cols: vec![u8::MAX as usize],
+        });
+        assert_eq!(Query::decode(&[]), None);
+
+        // Non-canonical sentinel frames must still be rejected.
+        let mut bad_mf = Query::MultiFilterAgg {
+            preds: vec![],
+            agg: Agg::Count,
+        }
+        .encode();
+        bad_mf[0].filter_col = 1;
+        assert_eq!(Query::decode(&bad_mf), None);
+        bad_mf[0].filter_col = 0;
+        bad_mf[0].threshold = 1.0;
+        assert_eq!(Query::decode(&bad_mf), None);
+        bad_mf[0].threshold = 0.0;
+        bad_mf[0].value_col = 0;
+        assert_eq!(Query::decode(&bad_mf), None);
+
+        let mut bad_gm = Query::GroupMulti { group_cols: vec![] }.encode();
+        bad_gm[0].aux = 1.0;
+        assert_eq!(Query::decode(&bad_gm), None);
+        bad_gm[0].aux = 0.0;
+        bad_gm[0].filter_col = 2;
+        assert_eq!(Query::decode(&bad_gm), None);
+
+        // Sentinel frame mixed into a multi-frame GroupMulti sequence is invalid.
+        let gm_valid = Query::GroupMulti {
+            group_cols: vec![COL_CATEGORY],
+        }
+        .encode();
+        let gm_empty = Query::GroupMulti { group_cols: vec![] }.encode();
+        assert_eq!(Query::decode(&[gm_valid[0], gm_empty[0]]), None);
+    }
+
+    #[test]
+    fn range_decode_rejects_mismatched_pair_metadata() {
+        let base = Query::RangeAgg {
+            lo: 1.0,
+            hi: 10.0,
+            count: false,
+        }
+        .encode();
+
+        let mut bad_aux = base.clone();
+        bad_aux[1].aux = 1.0;
+        assert_eq!(Query::decode(&bad_aux), None);
+
+        let mut signed_zero_aux = base.clone();
+        signed_zero_aux[1].aux = -0.0;
+        assert_eq!(Query::decode(&signed_zero_aux), None);
+
+        let mut bad_val_col = base.clone();
+        bad_val_col[1].value_col = COL_ID as u8;
+        assert_eq!(Query::decode(&bad_val_col), None);
+
+        let mut bad_filter_col = base.clone();
+        bad_filter_col[1].filter_col = COL_CATEGORY as u8;
+        assert_eq!(Query::decode(&bad_filter_col), None);
+    }
+
+    #[test]
+    fn text_in_decode_rejects_nan_non_finite_and_invalid_negatives() {
+        for bad_code in [
+            f64::NAN,
+            f64::from_bits(0x7FF8_0000_0000_0042),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -2.0,
+            -100.0,
+            -f64::from_bits(1),
+        ] {
+            let frames = Query::TextInAgg {
+                text_col: COL_CITY,
+                codes: vec![bad_code],
+                agg: Agg::Count,
+            }
+            .encode();
+            assert_eq!(
+                Query::decode(&frames),
+                None,
+                "must reject code {bad_code:?}"
+            );
+        }
+
+        // Empty-IN sentinel must not appear inside a multi-frame sequence.
+        let mixed = Query::TextInAgg {
+            text_col: COL_CITY,
+            codes: vec![-1.0, 5.0],
+            agg: Agg::Sum,
+        }
+        .encode();
+        assert_eq!(Query::decode(&mixed), None);
+
+        // Single `-1.0` sentinel round-trips to empty codes; valid ±0.0 stays bit-exact.
+        roundtrip(Query::TextInAgg {
+            text_col: COL_CITY,
+            codes: vec![],
+            agg: Agg::Count,
+        });
+        let zeros = Query::TextInAgg {
+            text_col: COL_STATUS,
+            codes: vec![0.0, -0.0, 7.0],
+            agg: Agg::Sum,
+        }
+        .encode();
+        match Query::decode(&zeros) {
+            Some(Query::TextInAgg { codes, .. }) => {
+                let bits: Vec<u64> = codes.into_iter().map(f64::to_bits).collect();
+                assert_eq!(
+                    bits,
+                    vec![0.0f64.to_bits(), (-0.0f64).to_bits(), 7.0f64.to_bits()]
+                );
+            }
+            other => panic!("unexpected decode {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bool_aux_accepts_only_exact_zero_or_one() {
+        let bad_aux_values = [
+            -0.0f32,
+            f32::NAN,
+            f32::from_bits(0x7FC0_0042),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            2.0,
+            -1.0,
+            0.5,
+        ];
+        for bad in bad_aux_values {
+            let mut f = Query::FilterAgg {
+                filter_col: COL_AMOUNT,
+                pred: Pred::Gt,
+                thr: 0.0,
+                count: false,
+            }
+            .encode();
+            f[0].aux = bad;
+            assert_eq!(Query::decode(&f), None, "FilterAgg aux={bad:?}");
+
+            let mut r = Query::RangeAgg {
+                lo: 1.0,
+                hi: 2.0,
+                count: false,
+            }
+            .encode();
+            r[0].aux = bad;
+            r[1].aux = bad;
+            assert_eq!(Query::decode(&r), None, "RangeAgg aux={bad:?}");
+
+            let mut g = Query::GroupAgg {
+                group: 1.0,
+                count: false,
+            }
+            .encode();
+            g[0].aux = bad;
+            assert_eq!(Query::decode(&g), None, "GroupAgg aux={bad:?}");
+
+            let mut m = Query::MinMaxAll {
+                value_col: COL_AMOUNT,
+                max: false,
+            }
+            .encode();
+            m[0].aux = bad;
+            assert_eq!(Query::decode(&m), None, "MinMaxAll aux={bad:?}");
+        }
     }
 }

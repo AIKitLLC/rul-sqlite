@@ -285,8 +285,10 @@ impl TraceSnapshot {
 //
 // Missing numeric fields default to 0, missing strings to "" — a
 // monitor that cannot fill a field omits it rather than inventing a
-// value. Malformed lines are hard errors with the line number: a
-// silently dropped event would corrupt every downstream exact gate.
+// value. Malformed lines and present-but-invalid numeric fields
+// (negative values for unsigned `seq`/`vc`, overflow, non-integer or
+// non-numeric tokens) are hard errors with the line number: a
+// silently dropped or coerced event would corrupt downstream gates.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
@@ -339,14 +341,14 @@ pub fn parse_jsonl(input: &str) -> Result<Trace, LoadError> {
                 run_id: get_string(line, "run").ok_or_else(|| err("event line missing \"run\""))?,
                 test_id: get_string(line, "test")
                     .ok_or_else(|| err("event line missing \"test\""))?,
-                thread_id: get_i64(line, "thread").unwrap_or(0),
-                logical_seq: get_i64(line, "seq").unwrap_or(0) as u64,
+                thread_id: parse_i64_field(line, "thread", lineno)?,
+                logical_seq: parse_u64_field(line, "seq", lineno)?,
                 event_kind: get_string(line, "kind").unwrap_or_default(),
-                object_id: get_i64(line, "object").unwrap_or(0),
-                field_id: get_i64(line, "field").unwrap_or(0),
+                object_id: parse_i64_field(line, "object", lineno)?,
+                field_id: parse_i64_field(line, "field", lineno)?,
                 location_id: get_string(line, "loc").unwrap_or_default(),
-                vc_hash: get_u64(line, "vc").unwrap_or(0),
-                payload_i64: get_i64(line, "payload").unwrap_or(0),
+                vc_hash: parse_u64_field(line, "vc", lineno)?,
+                payload_i64: parse_i64_field(line, "payload", lineno)?,
             });
         }
     }
@@ -389,40 +391,161 @@ fn get_string(line: &str, key: &str) -> Option<String> {
     }
 }
 
-/// Find `"key"` and parse its value as u64. `vc_hash` is a full
-/// 64-bit hash: routing it through i64/f64 (as an earlier version of
-/// this loader did) clamps every hash above i64::MAX and silently
-/// corrupts the trace — the round-trip gate caught exactly that.
-fn get_u64(line: &str, key: &str) -> Option<u64> {
+/// Locate `"key":` in a flat JSON object and return the trimmed slice
+/// starting at its value, or `None` if the key is absent.
+fn find_field_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let pat = format!("\"{key}\"");
     let at = line.find(&pat)? + pat.len();
     let rest = line[at..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if num.is_empty() {
-        return None;
-    }
-    num.parse::<u64>().ok()
+    Some(rest.strip_prefix(':')?.trim_start())
 }
 
-/// Find `"key"` and parse its integer value (JSON numbers in traces
-/// are integers; a fractional value is truncated toward zero by the
-/// `as` cast, which no well-formed trace should rely on).
-fn get_i64(line: &str, key: &str) -> Option<i64> {
-    let pat = format!("\"{key}\"");
-    let at = line.find(&pat)? + pat.len();
-    let rest = line[at..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let num: String = rest
-        .chars()
-        .take_while(|c| {
-            c.is_ascii_digit() || *c == '-' || *c == '.' || *c == 'e' || *c == 'E' || *c == '+'
-        })
-        .collect();
-    if num.is_empty() {
-        return None;
+/// Extract a raw scalar token immediately after `"key":`, verifying it
+/// ends cleanly at `,` or `}` (after optional whitespace).
+fn extract_number_token<'a>(rest: &'a str, key: &str, line: usize) -> Result<&'a str, LoadError> {
+    let err = |message: String| LoadError { line, message };
+    let end = rest
+        .find(|c: char| c == ',' || c == '}' || c.is_ascii_whitespace())
+        .unwrap_or(rest.len());
+    let token = &rest[..end];
+    if token.is_empty() {
+        return Err(err(format!("empty numeric value for \"{key}\"")));
     }
-    num.parse::<i64>()
-        .ok()
-        .or_else(|| num.parse::<f64>().ok().map(|v| v as i64))
+    let after = rest[end..].trim_start();
+    if !after.starts_with(',') && !after.starts_with('}') {
+        return Err(err(format!(
+            "malformed trailing characters after \"{key}\" value {token:?}"
+        )));
+    }
+    Ok(token)
+}
+
+/// Find `"key"` and parse its value strictly as `u64`. Missing keys
+/// default to `0`; present-but-invalid values (negative, overflow,
+/// float, string, non-numeric) return [`LoadError`]. `vc_hash` and
+/// `logical_seq` are full 64-bit unsigned integers: routing either
+/// through `i64`/`f64` clamps values above `i64::MAX` or wraps
+/// negatives silently.
+fn parse_u64_field(line: &str, key: &str, lineno: usize) -> Result<u64, LoadError> {
+    let Some(rest) = find_field_value(line, key) else {
+        return Ok(0);
+    };
+    let token = extract_number_token(rest, key, lineno)?;
+    if !token.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(LoadError {
+            line: lineno,
+            message: format!("invalid u64 value {token:?} for \"{key}\""),
+        });
+    }
+    token.parse::<u64>().map_err(|_| LoadError {
+        line: lineno,
+        message: format!("u64 overflow {token:?} for \"{key}\""),
+    })
+}
+
+/// Find `"key"` and parse its value strictly as `i64`. Missing keys
+/// default to `0`; present-but-invalid values (overflow, float,
+/// exponent, leading `+`, string, non-numeric) return [`LoadError`].
+fn parse_i64_field(line: &str, key: &str, lineno: usize) -> Result<i64, LoadError> {
+    let Some(rest) = find_field_value(line, key) else {
+        return Ok(0);
+    };
+    let token = extract_number_token(rest, key, lineno)?;
+    let digits = token.strip_prefix('-').unwrap_or(token);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(LoadError {
+            line: lineno,
+            message: format!("invalid i64 value {token:?} for \"{key}\""),
+        });
+    }
+    token.parse::<i64>().map_err(|_| LoadError {
+        line: lineno,
+        message: format!("i64 overflow {token:?} for \"{key}\""),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gen::to_jsonl;
+
+    fn sample_event(seq: u64, vc_hash: u64) -> Event {
+        Event {
+            run_id: "r1".into(),
+            test_id: "com.x.Foo#bar".into(),
+            thread_id: 1,
+            logical_seq: seq,
+            event_kind: "FIELD_WRITE".into(),
+            object_id: 42,
+            field_id: 7,
+            location_id: "Foo.java:10".into(),
+            vc_hash,
+            payload_i64: -9,
+        }
+    }
+
+    #[test]
+    fn parse_jsonl_preserves_full_u64_seq_and_vc() {
+        for seq in [0u64, 1, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            let trace = Trace {
+                events: vec![sample_event(seq, u64::MAX)],
+                results: vec![],
+            };
+            let parsed = parse_jsonl(&to_jsonl(&trace)).expect("valid u64 trace");
+            assert_eq!(parsed.events[0].logical_seq, seq);
+            assert_eq!(parsed.events[0].vc_hash, u64::MAX);
+        }
+    }
+
+    #[test]
+    fn parse_jsonl_preserves_i64_extremes_and_missing_defaults() {
+        let line = format!(
+            "{{\"run\":\"r1\",\"test\":\"t1\",\"thread\":{},\"object\":{},\"field\":{},\"payload\":{}}}",
+            i64::MIN,
+            i64::MAX,
+            -1,
+            i64::MIN
+        );
+        let parsed = parse_jsonl(&line).expect("valid i64 extremes");
+        let e = &parsed.events[0];
+        assert_eq!(e.thread_id, i64::MIN);
+        assert_eq!(e.logical_seq, 0);
+        assert_eq!(e.object_id, i64::MAX);
+        assert_eq!(e.field_id, -1);
+        assert_eq!(e.vc_hash, 0);
+        assert_eq!(e.payload_i64, i64::MIN);
+    }
+
+    #[test]
+    fn parse_jsonl_rejects_negative_seq_and_malformed_numeric_fields() {
+        let bad_lines = [
+            "{\"run\":\"r1\",\"test\":\"t1\",\"seq\":-5}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"seq\":-1}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"seq\":18446744073709551616}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"seq\":\"oops\"}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"seq\":1.5}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"seq\":+1}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"seq\":null}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"seq\":true}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"seq\":}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"seq\":12abc}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"seq\":1 \"vc\":2}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"vc\":-1}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"vc\":18446744073709551616}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"vc\":\"bad\"}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"thread\":1.5}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"thread\":\"bad\"}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"thread\":9223372036854775808}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"object\":-9223372036854775809}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"field\":+1}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"payload\":1e2}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"payload\":NaN}",
+            "{\"run\":\"r1\",\"test\":\"t1\",\"payload\":null}",
+        ];
+        for bad in bad_lines {
+            let input = format!("{{\"run\":\"ok\",\"test\":\"t0\"}}\n{bad}\n");
+            let err = parse_jsonl(&input).expect_err(&format!("must reject {bad}"));
+            assert_eq!(err.line, 2, "expected line 2 error for {bad}");
+        }
+    }
 }
