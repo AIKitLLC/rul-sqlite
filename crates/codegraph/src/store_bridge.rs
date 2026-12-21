@@ -175,6 +175,161 @@ fn f64s(t: &rulite_store::TableData, col: usize) -> &[f64] {
     t.columns[col].as_f64()
 }
 
+fn take_dict(
+    tables: &mut std::collections::BTreeMap<u64, TableData>,
+    id: u64,
+) -> Result<Dictionary, StoreError> {
+    let mut t = tables
+        .remove(&id)
+        .ok_or_else(|| StoreError::Schema(format!("missing dictionary table {id}")))?;
+    if t.columns.is_empty() {
+        return Err(StoreError::Schema(format!(
+            "dictionary table {id} has no columns"
+        )));
+    }
+    match t.columns.swap_remove(0) {
+        Column::Text(tc) => {
+            if tc.codes.len() == tc.dict.len()
+                && tc.codes.iter().enumerate().all(|(i, &c)| c == i as f64)
+            {
+                return Ok(tc.dict);
+            }
+            let mut d = Dictionary::with_capacity(tc.codes.len());
+            for s in tc.decode_all() {
+                d.intern(&s);
+            }
+            Ok(d)
+        }
+        _ => Err(StoreError::Schema(format!("table {id} is not Text"))),
+    }
+}
+
+/// Consume `store` and load the persisted [`CodeGraph`] without cloning the
+/// embedding matrix or dictionaries when no other reader holds a snapshot.
+pub fn load_graph_owned(store: Store) -> Result<Option<CodeGraph>, StoreError> {
+    let mut tables = store.into_tables();
+    let Some(mut nodes_t) = tables.remove(&T_NODES) else {
+        return Ok(None);
+    };
+    if nodes_t.rows() == 0 {
+        return Ok(None);
+    }
+    let edges_t = tables
+        .remove(&T_EDGES)
+        .ok_or_else(|| StoreError::Schema("cg_nodes present but cg_edges missing".to_string()))?;
+
+    let kind_dict = take_dict(&mut tables, T_DICT_KIND)?;
+    let name_dict = take_dict(&mut tables, T_DICT_NAME)?;
+    let path_dict = take_dict(&mut tables, T_DICT_PATH)?;
+    let edge_kind_dict = take_dict(&mut tables, T_DICT_EDGE_KIND)?;
+    let (scope_dict, has_scope) =
+        if nodes_t.columns.len() >= 10 && tables.contains_key(&T_DICT_SCOPE) {
+            (take_dict(&mut tables, T_DICT_SCOPE)?, true)
+        } else {
+            let mut d = Dictionary::new();
+            d.intern("");
+            (d, false)
+        };
+
+    let kinds = f64s(&nodes_t, 0);
+    let names = f64s(&nodes_t, 1);
+    let paths = f64s(&nodes_t, 2);
+    let lines = if nodes_t.columns.len() >= 5 {
+        Some(f64s(&nodes_t, 4))
+    } else {
+        None
+    };
+    let complexity_cols = if nodes_t.columns.len() >= 9 {
+        Some((
+            f64s(&nodes_t, 5),
+            f64s(&nodes_t, 6),
+            f64s(&nodes_t, 7),
+            f64s(&nodes_t, 8),
+        ))
+    } else {
+        None
+    };
+    let scope_col = if has_scope {
+        Some(f64s(&nodes_t, 9))
+    } else {
+        None
+    };
+    let nodes: Vec<Node> = (0..nodes_t.rows())
+        .map(|i| Node {
+            kind: kinds[i] as u32,
+            name: names[i] as u32,
+            path: paths[i] as u32,
+            scope: scope_col.as_ref().map_or(0, |s| s[i] as u32),
+            line: lines.as_ref().map_or(0, |l| l[i] as u32),
+            cyclomatic: complexity_cols
+                .as_ref()
+                .map_or(0, |(c, _, _, _)| c[i] as u16),
+            cognitive: complexity_cols
+                .as_ref()
+                .map_or(0, |(_, cog, _, _)| cog[i] as u16),
+            max_loop_depth: complexity_cols
+                .as_ref()
+                .map_or(0, |(_, _, ld, _)| ld[i] as u8),
+            loc: complexity_cols
+                .as_ref()
+                .map_or(0, |(_, _, _, loc)| loc[i] as u32),
+        })
+        .collect();
+
+    let embeddings: VectorColumn =
+        match std::mem::replace(&mut nodes_t.columns[3], Column::F64(Vec::new())) {
+            Column::Vector(v) => v,
+            _ => {
+                return Err(StoreError::Schema(
+                    "cg_nodes.embedding is not a Vector column".to_string(),
+                ))
+            }
+        };
+
+    let srcs = f64s(&edges_t, 0);
+    let ekinds = f64s(&edges_t, 1);
+    let dsts = f64s(&edges_t, 2);
+    let edges: Vec<Edge> = (0..edges_t.rows())
+        .map(|i| Edge {
+            src: srcs[i] as u32,
+            kind: ekinds[i] as u32,
+            dst: dsts[i] as u32,
+        })
+        .collect();
+
+    let mut out_deg = vec![0u32; nodes.len()];
+    let mut in_deg = vec![0u32; nodes.len()];
+    for e in &edges {
+        out_deg[e.src as usize] += 1;
+        in_deg[e.dst as usize] += 1;
+    }
+    let mut out_adj: Vec<Vec<(u32, u32)>> = out_deg
+        .iter()
+        .map(|&d| Vec::with_capacity(d as usize))
+        .collect();
+    let mut in_adj: Vec<Vec<(u32, u32)>> = in_deg
+        .iter()
+        .map(|&d| Vec::with_capacity(d as usize))
+        .collect();
+    for e in &edges {
+        out_adj[e.src as usize].push((e.kind, e.dst));
+        in_adj[e.dst as usize].push((e.kind, e.src));
+    }
+
+    Ok(Some(CodeGraph {
+        kind_dict,
+        name_dict,
+        path_dict,
+        scope_dict,
+        edge_kind_dict,
+        nodes,
+        edges,
+        embeddings,
+        out_adj,
+        in_adj,
+    }))
+}
+
 /// Load the graph saved by [`save_graph`] or [`save_graph_replace`], or
 /// `Ok(None)` if the store holds no code graph. Captures ONE pinned
 /// [`rulite_store::Reader`] snapshot so all 6 tables are guaranteed to come
@@ -927,5 +1082,32 @@ mod tests {
         assert_eq!(loaded_g2, g2);
         let reopened = Store::open(&dir).unwrap();
         assert_eq!(load_graph(&reopened).unwrap().unwrap(), g2);
+    }
+
+    #[test]
+    fn load_graph_owned_matches_load_graph_structurally() {
+        let src_dir = tmp("owned_src");
+        gen_tree(&src_dir, 20);
+        let g = ingest_dir(&src_dir).unwrap();
+        let store_dir = tmp("owned_store");
+        let st = Store::open_compressed(&store_dir).unwrap();
+        save_graph(&st, &g).unwrap();
+        drop(st);
+
+        let st_ref = Store::open_compressed(&store_dir).unwrap();
+        let g_ref = load_graph(&st_ref).unwrap().unwrap();
+        drop(st_ref);
+
+        let st_owned = Store::open_compressed(&store_dir).unwrap();
+        let g_owned = load_graph_owned(st_owned).unwrap().unwrap();
+
+        assert_eq!(g_owned, g);
+        assert_eq!(g_owned, g_ref);
+        assert_eq!(
+            crate::build_report(&g_owned).to_json(),
+            crate::build_report(&g).to_json()
+        );
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&store_dir);
     }
 }

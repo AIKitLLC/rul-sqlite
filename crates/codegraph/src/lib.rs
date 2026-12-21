@@ -533,6 +533,29 @@ fn fnv1a(token: &str) -> u64 {
     h ^ (h >> 31)
 }
 
+/// Fill `out` (length `EMBED_DIM`) with the deterministic L2-normalised
+/// hashing embedding of `tokens`. Zero heap allocations.
+pub fn embed_tokens_into(tokens: &[String], out: &mut [f32]) {
+    debug_assert_eq!(out.len(), EMBED_DIM);
+    out.fill(0.0);
+    for t in tokens {
+        let h = fnv1a(t);
+        let idx = (h % EMBED_DIM as u64) as usize;
+        let sign = if (h >> 63) == 1 { -1.0f32 } else { 1.0f32 };
+        out[idx] += sign;
+    }
+    let norm = out
+        .iter()
+        .map(|&x| (x as f64) * (x as f64))
+        .sum::<f64>()
+        .sqrt();
+    if norm > 0.0 {
+        for x in out.iter_mut() {
+            *x = (*x as f64 / norm) as f32;
+        }
+    }
+}
+
 /// Hashing embedding: each token votes ±1 (sign from the hash) in
 /// one dimension (index from the hash), weighted; the result is
 /// L2-normalised (a zero-token text yields the zero vector, whose
@@ -541,22 +564,7 @@ fn fnv1a(token: &str) -> u64 {
 /// (accumulation is over the token SEQUENCE, in order).
 pub fn embed_tokens(tokens: &[String]) -> Vec<f32> {
     let mut v = vec![0.0f32; EMBED_DIM];
-    for t in tokens {
-        let h = fnv1a(t);
-        let idx = (h % EMBED_DIM as u64) as usize;
-        let sign = if (h >> 63) == 1 { -1.0f32 } else { 1.0f32 };
-        v[idx] += sign;
-    }
-    let norm = v
-        .iter()
-        .map(|&x| (x as f64) * (x as f64))
-        .sum::<f64>()
-        .sqrt();
-    if norm > 0.0 {
-        for x in v.iter_mut() {
-            *x = (*x as f64 / norm) as f32;
-        }
-    }
+    embed_tokens_into(tokens, &mut v);
     v
 }
 
@@ -735,30 +743,66 @@ pub fn ingest_dir_with_policy(root: &Path, policy: DecodePolicy) -> std::io::Res
     let mut skipped = Vec::new();
     let mut loaded: Vec<(String, String)> = Vec::with_capacity(files.len());
 
-    for file in &files {
+    let read_one = |file: &Path| -> std::io::Result<Result<(String, String), InvalidUtf8>> {
         let rel = file
             .strip_prefix(root)
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
         let bytes = std::fs::read(file)?;
-        let text = match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(e) if policy == DecodePolicy::SkipInvalidUtf8 => {
-                skipped.push(InvalidUtf8 {
-                    path: file.strip_prefix(root).unwrap_or(file).to_owned(),
-                    valid_up_to: e.utf8_error().valid_up_to(),
-                });
-                continue;
-            }
-            Err(e) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{rel}: {}", e.utf8_error()),
-                ))
-            }
-        };
-        loaded.push((rel, text));
+        match String::from_utf8(bytes) {
+            Ok(text) => Ok(Ok((rel, text))),
+            Err(e) if policy == DecodePolicy::SkipInvalidUtf8 => Ok(Err(InvalidUtf8 {
+                path: file.strip_prefix(root).unwrap_or(file).to_owned(),
+                valid_up_to: e.utf8_error().valid_up_to(),
+            })),
+            Err(e) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{rel}: {}", e.utf8_error()),
+            )),
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let results: Vec<std::io::Result<Result<(String, String), InvalidUtf8>>> = {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        if files.len() >= 16 && workers > 1 {
+            let chunk_size = files.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = files
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        let read_ref = &read_one;
+                        s.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|f| read_ref(f))
+                                .collect::<Vec<std::io::Result<_>>>()
+                        })
+                    })
+                    .collect();
+                let mut all = Vec::with_capacity(files.len());
+                for h in handles {
+                    all.extend(h.join().expect("rust file reader thread panicked"));
+                }
+                all
+            })
+        } else {
+            files.iter().map(|f| read_one(f)).collect()
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let results: Vec<std::io::Result<Result<(String, String), InvalidUtf8>>> =
+        files.iter().map(|f| read_one(f)).collect();
+
+    for res in results {
+        match res? {
+            Ok(pair) => loaded.push(pair),
+            Err(inv) => skipped.push(inv),
+        }
     }
 
     let deps_opt = if workspace_deps.allowed_deps.is_empty() {
@@ -832,7 +876,12 @@ pub(crate) fn assemble_graph_with_resolution(
     ctx: Option<&ResolutionContext<'_>>,
 ) -> CodeGraph {
     // --- assign ids in sorted key order; build dictionaries ---
-    let keys: Vec<NodeKey> = raw.keys().cloned().collect();
+    let mut keys: Vec<NodeKey> = Vec::with_capacity(raw.len());
+    let mut raw_nodes: Vec<RawNode> = Vec::with_capacity(raw.len());
+    for (k, v) in raw {
+        keys.push(k);
+        raw_nodes.push(v);
+    }
     let id_of: HashMap<NodeKey, u32> = keys
         .iter()
         .enumerate()
@@ -840,15 +889,15 @@ pub(crate) fn assemble_graph_with_resolution(
         .collect();
     // Shared dictionary type (#108 P2): interning in key order
     // reproduces the exact code assignment the private tables had.
-    let mut name_dict = Dictionary::new();
-    let mut path_dict = Dictionary::new();
-    let mut scope_dict = Dictionary::new();
+    let mut name_dict = Dictionary::with_capacity(keys.len());
+    let mut path_dict = Dictionary::with_capacity(keys.len() / 4 + 16);
+    let mut scope_dict = Dictionary::with_capacity(keys.len() / 4 + 16);
     scope_dict.intern("");
-    let mut kind_dict = Dictionary::new();
+    let mut kind_dict = Dictionary::with_capacity(5);
     for k in ["file", "module", "function", "type", "trait"] {
         kind_dict.intern(k);
     }
-    let mut edge_kind_dict = Dictionary::new();
+    let mut edge_kind_dict = Dictionary::with_capacity(4);
     for k in ["calls", "imports", "uses", "inherits"] {
         edge_kind_dict.intern(k);
     }
@@ -856,12 +905,10 @@ pub(crate) fn assemble_graph_with_resolution(
     let edge_kind_id = |k: EdgeKind| k as u32;
 
     let mut nodes: Vec<Node> = Vec::with_capacity(keys.len());
-    let mut embeddings = VectorColumn::new(EMBED_DIM).expect("EMBED_DIM >= 1");
-    for key in &keys {
+    for (key, raw_node) in keys.iter().zip(raw_nodes.iter()) {
         let name = name_dict.intern(&key.2);
         let path = path_dict.intern(&key.0);
         let scope = scope_dict.intern(&key.3);
-        let raw_node = &raw[key];
         let c = if key.1 == NodeKind::Function {
             raw_node.complexity
         } else {
@@ -878,10 +925,54 @@ pub(crate) fn assemble_graph_with_resolution(
             max_loop_depth: c.max_loop_depth,
             loc: c.loc,
         });
-        embeddings
-            .push_row(&embed_tokens(&raw_node.tokens))
-            .expect("embedding rows are finite and dim-aligned");
     }
+
+    // Compute L2-normalised hashing embeddings directly into one flat buffer
+    // (zero per-node Vec allocations, parallelised across chunks on native).
+    let mut flat_emb = vec![0.0f32; keys.len() * EMBED_DIM];
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        if raw_nodes.len() >= 256 && workers > 1 {
+            let chunk_nodes = raw_nodes.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                for (rn_chunk, emb_chunk) in raw_nodes
+                    .chunks(chunk_nodes)
+                    .zip(flat_emb.chunks_mut(chunk_nodes * EMBED_DIM))
+                {
+                    s.spawn(move || {
+                        for (rn, slot) in rn_chunk
+                            .iter()
+                            .zip(emb_chunk.as_chunks_mut::<EMBED_DIM>().0)
+                        {
+                            embed_tokens_into(&rn.tokens, slot);
+                        }
+                    });
+                }
+            });
+        } else {
+            for (rn, slot) in raw_nodes
+                .iter()
+                .zip(flat_emb.as_chunks_mut::<EMBED_DIM>().0)
+            {
+                embed_tokens_into(&rn.tokens, slot);
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        for (rn, slot) in raw_nodes
+            .iter()
+            .zip(flat_emb.as_chunks_mut::<EMBED_DIM>().0)
+        {
+            embed_tokens_into(&rn.tokens, slot);
+        }
+    }
+    let embeddings = VectorColumn::from_flat(EMBED_DIM, flat_emb)
+        .expect("embedding rows are finite and dim-aligned");
 
     // Pre-index candidates ONCE (zero per-call heap allocations):
     // - `by_name`: all node ids with that symbol name
