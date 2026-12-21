@@ -55,12 +55,16 @@
 //!
 //! | operation | time | extra space |
 //! |---|---|---|
-//! | insert (staged) | O(D + M) | O(D + M) per row until flush |
-//! | flush onto empty collection (bulk path) | O(B·D + B·M) | O(B·D) — batch moves into the snapshot, no clone of existing data |
-//! | flush onto non-empty collection | O((N+B)·(D+M)) | O((N+B)·D) transient — the store's append clones the snapshot (bottleneck #1, ADR-001) |
-//! | search, unfiltered | O(N·D) kernel scan + O(k log k) | O(k) beyond the snapshot |
-//! | search, filtered | O(N·P) Rul mask + O(N) gather + O(S·D) kernel | O(N) mask + O(S) selection |
-//! | open / reopen | O(N·(D+M)) — the store verifies + loads every column | the snapshot itself |
+//! | insert / upsert (staged) | O(D + M) | O(D + M) per row until flush |
+//! | delete (staged) | O(1) | O(1) per id until flush |
+//! | flush onto empty base (bulk path) | O(B·D + B·M) | O(B·D) — buffers move, nothing cloned |
+//! | flush onto non-empty base (delta + tombstones) | O((|delta| + B)·(D + M)) | O((|delta| + B)·D) — base never rewritten |
+//! | compact (`(base \ tomb) ∪ delta → base`) | O(N·(D + M)) | O(N·D) transient |
+//! | search exact, unfiltered | O(N·D) kernel scan + O(k log k) | O(k) beyond the snapshot |
+//! | search exact, filtered | O(N·P) Rul mask + O(N) gather + O(S·D) kernel | O(N) mask + O(S) selection |
+//! | build_hnsw (opt-in Slice 3) | O(N · ef_c · log N · D) | ~142 B/vec at M=16 in RAM |
+//! | search_ann (opt-in Slice 3) | O(ef · log N · D) + O(|delta|·D) | O(|visited|) dirty-word scratch |
+//! | open / reopen (materialized / mmap) | O(N·(D+M)) / O(columns) | snapshot / ~0 payload RSS |
 //! | on-disk size | — | O(N·(4D + 8·(M+2))) bytes per live snapshot |
 //!
 //! Search always reads exactly one store epoch: the reader is
@@ -71,15 +75,48 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Instant;
 
 use rulite_columns::{SplitMix64, VectorColumn, VectorError};
 use rulite_frames::Pred;
-use rulite_index::{nearest_k, nearest_k_by_row, nearest_k_le_bytes, NearestK};
+use rulite_index::{
+    nearest_k, nearest_k_by_row, nearest_k_le_bytes, HnswIndex, HnswParams, HnswSearchScratch,
+    NearestK, RowFilter,
+};
 use rulite_store::{ColKind, ColumnDef, MmapSnapshot, Store, StoreError};
 
 pub use rulite_frames::Pred as Predicate;
 pub use rulite_index::VectorMetric as Metric;
+
+/// Opt-in HNSW configuration for [`Collection::build_hnsw`] (issue #102 Slice 3).
+/// The distance metric is inherited from the collection so a metric mismatch
+/// cannot occur by construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HnswConfig {
+    pub m: usize,
+    pub ef_construction: usize,
+    pub seed: u64,
+}
+
+impl Default for HnswConfig {
+    fn default() -> Self {
+        Self {
+            m: 16,
+            ef_construction: 200,
+            seed: 0x4E57_5EED,
+        }
+    }
+}
+
+/// Summary returned by [`Collection::build_hnsw`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HnswBuildStats {
+    pub nodes: usize,
+    pub memory_bytes: usize,
+    pub bytes_per_vector: f64,
+    pub build_ms: f64,
+}
 
 /// One metadata predicate: `column <pred> threshold`, ANDed with
 /// the other predicates of the same search. Predicates evaluate in
@@ -573,6 +610,78 @@ impl Inner {
     }
 }
 
+struct CachedTombBitset {
+    tomb_td: Weak<rulite_store::TableData>,
+    words: Arc<Vec<u64>>,
+    count: usize,
+}
+
+struct BaseHnsw {
+    base_td: Weak<rulite_store::TableData>,
+    index: HnswIndex,
+    tomb_cache: Mutex<Option<CachedTombBitset>>,
+    scratch_pool: Mutex<Vec<HnswSearchScratch>>,
+}
+
+impl BaseHnsw {
+    fn is_fresh_for(&self, td: &Arc<rulite_store::TableData>) -> bool {
+        self.base_td.upgrade().is_some_and(|b| Arc::ptr_eq(&b, td))
+    }
+
+    fn take_scratch(&self, n: usize) -> HnswSearchScratch {
+        self.scratch_pool
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| HnswSearchScratch::new(n))
+    }
+
+    fn return_scratch(&self, scratch: HnswSearchScratch) {
+        let mut pool = self.scratch_pool.lock().unwrap();
+        if pool.len() < 16 {
+            pool.push(scratch);
+        }
+    }
+
+    /// Return cached zero-copy `(Arc<Vec<u64>>, excluded_count)` bitset over
+    /// base rows for `tomb_td`, rebuilding at most once per tombstone epoch.
+    fn tomb_bitset_for(
+        &self,
+        base_td: &rulite_store::TableData,
+        tomb_td: &Arc<rulite_store::TableData>,
+    ) -> (Arc<Vec<u64>>, usize) {
+        let mut guard = self.tomb_cache.lock().unwrap();
+        if let Some(cached) = guard.as_ref() {
+            if cached
+                .tomb_td
+                .upgrade()
+                .is_some_and(|t| Arc::ptr_eq(&t, tomb_td))
+            {
+                return (Arc::clone(&cached.words), cached.count);
+            }
+        }
+        let tomb_ids = collect_id_set(tomb_td.columns[0].as_f64(), tomb_td.columns[1].as_f64());
+        let n = base_td.rows();
+        let hi = base_td.columns[0].as_f64();
+        let lo = base_td.columns[1].as_f64();
+        let mut words = vec![0u64; n.div_ceil(64)];
+        let mut count = 0usize;
+        for i in 0..n {
+            if tomb_ids.contains(&join_id(hi[i], lo[i])) {
+                words[i >> 6] |= 1u64 << (i & 63);
+                count += 1;
+            }
+        }
+        let words = Arc::new(words);
+        *guard = Some(CachedTombBitset {
+            tomb_td: Arc::downgrade(tomb_td),
+            words: Arc::clone(&words),
+            count,
+        });
+        (words, count)
+    }
+}
+
 /// One collection: a fixed dimension + metric, a set of named f64
 /// metadata columns, and rows keyed by external u64 ids.
 ///
@@ -590,6 +699,9 @@ pub struct Collection {
     metric: Metric,
     meta_names: Vec<String>,
     inner: Mutex<Inner>,
+    /// Opt-in HNSW index bound to the committed base `TableData` (#102 Slice 3).
+    /// Separate `RwLock` so concurrent `search_ann` calls never contend with staging.
+    base_hnsw: RwLock<Option<Arc<BaseHnsw>>>,
 }
 
 impl Collection {
@@ -618,6 +730,7 @@ impl Collection {
                 staged_meta,
                 ..Inner::default()
             }),
+            base_hnsw: RwLock::new(None),
         }
     }
 
@@ -660,6 +773,7 @@ impl Collection {
                 committed_delta_ids,
                 ..Inner::default()
             }),
+            base_hnsw: RwLock::new(None),
         }
     }
 
@@ -865,6 +979,7 @@ impl Collection {
             return match self.store.commit_tables(vec![td]) {
                 Ok(epoch) => {
                     inner.committed_base_ids.extend(batch_ids);
+                    *self.base_hnsw.write().unwrap() = None;
                     Ok(epoch)
                 }
                 Err(e) => Err(e.into()),
@@ -1062,10 +1177,230 @@ impl Collection {
                 inner.committed_base_ids = new_base_ids;
                 inner.committed_tomb_ids.clear();
                 inner.committed_delta_ids.clear();
+                // Base segment was replaced; drop stale HNSW immediately so RAM is freed
+                // and subsequent `search_ann` calls fall back safely to exact until rebuilt.
+                *self.base_hnsw.write().unwrap() = None;
                 Ok(epoch)
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Build an opt-in in-RAM HNSW index over the current committed `base` segment
+    /// (issue #102 Slice 3). Exact [`Collection::search`] remains the default and
+    /// oracle; [`Collection::search_ann`] uses this index over `base` while
+    /// excluding tombstones and merging exact `delta` results under one pinned epoch.
+    pub fn build_hnsw(&self, config: HnswConfig) -> Result<HnswBuildStats> {
+        let reader = self.store.reader();
+        let td = reader
+            .table(self.table)
+            .expect("collection table must exist");
+        let vec_col = td.columns[2]
+            .as_vector()
+            .expect("layout checked at open/create");
+        let t0 = Instant::now();
+        let index = HnswIndex::build(
+            vec_col,
+            HnswParams {
+                m: config.m,
+                ef_construction: config.ef_construction,
+                seed: config.seed,
+                metric: self.metric,
+            },
+        )?;
+        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let stats = HnswBuildStats {
+            nodes: index.len(),
+            memory_bytes: index.memory_bytes(),
+            bytes_per_vector: index.bytes_per_vector(),
+            build_ms,
+        };
+        // Only install if `self.table` has not been replaced by a concurrent
+        // `compact()` or bulk `flush()` while the graph was building.
+        let mut guard = self.base_hnsw.write().unwrap();
+        let still_current = self
+            .store
+            .reader()
+            .table(self.table)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &td));
+        if still_current {
+            *guard = Some(Arc::new(BaseHnsw {
+                base_td: Arc::downgrade(&td),
+                index,
+                tomb_cache: Mutex::new(None),
+                scratch_pool: Mutex::new(Vec::new()),
+            }));
+        }
+        Ok(stats)
+    }
+
+    /// Drop any built in-RAM HNSW index to release memory.
+    pub fn drop_hnsw(&self) {
+        *self.base_hnsw.write().unwrap() = None;
+    }
+
+    /// Returns `true` iff an in-RAM HNSW index is built and bound to the current
+    /// committed `base` snapshot (stays `true` across incremental delta flushes;
+    /// becomes `false` after [`Collection::compact`] or [`Collection::drop_hnsw`]).
+    pub fn has_fresh_hnsw(&self) -> bool {
+        let reader = self.store.reader();
+        let Some(td) = reader.table(self.table) else {
+            return false;
+        };
+        self.base_hnsw
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|h| h.is_fresh_for(&td))
+    }
+
+    /// Opt-in approximate nearest-neighbour search (issue #102 Slice 3).
+    ///
+    /// - Uses the built HNSW index over `base` (excluding tombstones via a cached
+    ///   O(1) bitset and applying Rul metadata filters via `RowFilter::IncludeBitset`
+    ///   with automatic exact fallback on sparse filters), merges exact `delta`
+    ///   results under the same pinned epoch, and reranks all candidates with exact
+    ///   `f64` distances (bit-identical `Hit.distance` contract).
+    /// - If no fresh HNSW index exists for the current `base` snapshot (not yet
+    ///   built, dropped, or after `compact()`), safely falls back to exact
+    ///   [`Collection::search`] — never serves stale or tombstoned rows.
+    pub fn search_ann(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        filter: Option<&[MetaFilter]>,
+    ) -> Result<Vec<Hit>> {
+        let reader = self.store.reader();
+        let td = reader
+            .table(self.table)
+            .expect("collection table must exist");
+        let hnsw = {
+            let guard = self.base_hnsw.read().unwrap();
+            guard.as_ref().filter(|h| h.is_fresh_for(&td)).cloned()
+        };
+        let Some(hnsw) = hnsw else {
+            return self.search_with_reader(&reader, query, k, filter);
+        };
+
+        let delta_td = reader.table(self.delta_table);
+        let tomb_td = reader.table(self.tomb_table);
+        let base_n = td.rows();
+        let tomb_rows = tomb_td.as_ref().map_or(0, |t| t.rows());
+        let vec_col = td.columns[2]
+            .as_vector()
+            .expect("layout checked at open/create");
+        let hi = td.columns[0].as_f64();
+        let lo = td.columns[1].as_f64();
+
+        // Validate query + metadata column names even when `base_n == 0` or `k == 0`.
+        let has_preds = filter.is_some_and(|p| !p.is_empty());
+        if let Some(preds) = filter.filter(|p| !p.is_empty()) {
+            for p in preds {
+                if !self.meta_names.iter().any(|m| m == &p.column) {
+                    return Err(VecError::UnknownMetaColumn(p.column.clone()));
+                }
+            }
+        }
+
+        let mut scratch = hnsw.take_scratch(base_n);
+        let base_neighbors = if has_preds {
+            let preds = filter.unwrap();
+            if base_n == 0 {
+                hnsw.index.search_filtered_with_scratch(
+                    vec_col,
+                    query,
+                    k,
+                    self.metric,
+                    ef,
+                    RowFilter::All,
+                    &mut scratch,
+                )
+            } else {
+                let mask = self.run_filter_mask(&td, base_n, preds)?;
+                let tomb_bits = if tomb_rows > 0 {
+                    Some(hnsw.tomb_bitset_for(&td, tomb_td.as_ref().unwrap()).0)
+                } else {
+                    None
+                };
+                let mut words = vec![0u64; base_n.div_ceil(64)];
+                let mut allowed = 0usize;
+                for (i, &m) in mask.iter().enumerate() {
+                    if !m {
+                        continue;
+                    }
+                    if let Some(tb) = &tomb_bits {
+                        if (tb[i >> 6] & (1u64 << (i & 63))) != 0 {
+                            continue;
+                        }
+                    }
+                    words[i >> 6] |= 1u64 << (i & 63);
+                    allowed += 1;
+                }
+                hnsw.index.search_filtered_with_scratch(
+                    vec_col,
+                    query,
+                    k,
+                    self.metric,
+                    ef,
+                    RowFilter::IncludeBitset {
+                        words: &words,
+                        allowed_count: allowed,
+                    },
+                    &mut scratch,
+                )
+            }
+        } else if tomb_rows > 0 {
+            let (tomb_words, excluded_count) = hnsw.tomb_bitset_for(&td, tomb_td.as_ref().unwrap());
+            hnsw.index.search_filtered_with_scratch(
+                vec_col,
+                query,
+                k,
+                self.metric,
+                ef,
+                RowFilter::ExcludeBitset {
+                    words: &tomb_words,
+                    excluded_count,
+                },
+                &mut scratch,
+            )
+        } else {
+            hnsw.index.search_filtered_with_scratch(
+                vec_col,
+                query,
+                k,
+                self.metric,
+                ef,
+                RowFilter::All,
+                &mut scratch,
+            )
+        };
+        hnsw.return_scratch(scratch);
+        let base_neighbors = base_neighbors?;
+
+        let base_hits: Vec<(usize, Hit)> = base_neighbors
+            .into_iter()
+            .map(|nb| {
+                let row = nb.row as usize;
+                (
+                    row,
+                    Hit {
+                        id: join_id(hi[row], lo[row]),
+                        distance: nb.distance,
+                    },
+                )
+            })
+            .collect();
+
+        // Always scan `delta` exact and merge under normative `(distance, logical_pos)`.
+        let delta_hits = if let Some(d_td) = delta_td.as_deref().filter(|d| d.rows() > 0) {
+            let empty_tomb = HashSet::new();
+            self.search_segment(d_td, query, k, filter, &empty_tomb, base_n)?
+        } else {
+            Vec::new()
+        };
+
+        Ok(merge_segment_hits(base_hits, delta_hits, k))
     }
 
     /// Exact top-k search over the flushed snapshot (merging base minus
@@ -1079,6 +1414,16 @@ impl Collection {
         filter: Option<&[MetaFilter]>,
     ) -> Result<Vec<Hit>> {
         let reader = self.store.reader();
+        self.search_with_reader(&reader, query, k, filter)
+    }
+
+    fn search_with_reader(
+        &self,
+        reader: &rulite_store::Reader,
+        query: &[f32],
+        k: usize,
+        filter: Option<&[MetaFilter]>,
+    ) -> Result<Vec<Hit>> {
         let td = reader
             .table(self.table)
             .expect("collection table must exist");
@@ -1309,18 +1654,13 @@ impl Collection {
             .collect())
     }
 
-    /// The filter half of a filtered search: compile the
-    /// predicates to a Rul mask program (cached per (N, preds)),
-    /// gate it through `VerifiedHandle::assemble`, run it with
-    /// `verify_ns == 0`, and materialise the mask as live row ids.
-    /// O(N·P) program work + O(N) gather.
-    fn run_filter(
+    /// Execute the cached Rul filter mask program and return raw per-row booleans.
+    fn run_filter_mask(
         &self,
         td: &rulite_store::TableData,
         n: usize,
         preds: &[MetaFilter],
-        tomb_set: Option<&HashSet<u64>>,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<Vec<bool>> {
         // Resolve names to table column indices (3 + schema ordinal).
         let mut layout_cols: Vec<usize> = Vec::new();
         let mut resolved: Vec<(usize, Pred, f64)> = Vec::with_capacity(preds.len());
@@ -1369,6 +1709,22 @@ impl Collection {
                 mask.len()
             )));
         }
+        Ok(mask)
+    }
+
+    /// The filter half of a filtered search: compile the
+    /// predicates to a Rul mask program (cached per (N, preds)),
+    /// gate it through `VerifiedHandle::assemble`, run it with
+    /// `verify_ns == 0`, and materialise the mask as live row ids.
+    /// O(N·P) program work + O(N) gather.
+    fn run_filter(
+        &self,
+        td: &rulite_store::TableData,
+        n: usize,
+        preds: &[MetaFilter],
+        tomb_set: Option<&HashSet<u64>>,
+    ) -> Result<Vec<u32>> {
+        let mask = self.run_filter_mask(td, n, preds)?;
         match tomb_set {
             None => Ok(mask
                 .iter()

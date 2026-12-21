@@ -27,7 +27,7 @@
 pub mod fts;
 pub use fts::{tokenize, FtsIndex, MatchMode, TextMatch};
 pub mod hnsw;
-pub use hnsw::{HnswIndex, HnswParams};
+pub use hnsw::{HnswIndex, HnswParams, HnswSearchScratch, RowFilter};
 pub mod ivf;
 pub use ivf::{IvfIndex, IvfParams};
 pub mod vector;

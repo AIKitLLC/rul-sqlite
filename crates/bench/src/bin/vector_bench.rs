@@ -282,7 +282,7 @@ fn ivf_main() {
 // cost projects past a sane bench budget — reported honestly).
 
 fn hnsw_main() {
-    use rulite_engine::{HnswIndex, HnswParams};
+    use rulite_engine::{HnswIndex, HnswParams, HnswSearchScratch};
 
     let queries = gen_embeddings(32, 128, EMBED_SEED ^ 0x51EED);
     let query0: Vec<f32> = queries.row(0).to_vec();
@@ -300,7 +300,12 @@ fn hnsw_main() {
     )
     .unwrap();
     let build_s = t.elapsed().as_secs_f64();
-    println!("\n## HNSW @ {n} rows, M=16, efC=200 (build {build_s:.1} s; 1M build extrapolates to ~{:.0} min at this rate)", build_s * 10.0 / 60.0);
+    println!(
+        "\n## HNSW @ {n} rows, M=16, efC=200 (build {build_s:.1} s; index {:.2} MiB = {:.1} B/vec; 1M build extrapolates to ~{:.0} min at this rate)",
+        idx.memory_bytes() as f64 / (1024.0 * 1024.0),
+        idx.bytes_per_vector(),
+        build_s * 10.0 / 60.0
+    );
 
     let exact: Vec<Vec<Neighbor>> = (0..32)
         .map(|i| {
@@ -323,7 +328,8 @@ fn hnsw_main() {
         qps_exact * 5.0
     );
 
-    for ef in [50usize, 200, 800] {
+    let mut scratch = HnswSearchScratch::new(n);
+    for ef in [16usize, 50, 64, 200, 256, 800] {
         let mut hits = 0usize;
         for (i, exact_q) in exact.iter().enumerate().take(32) {
             let q = NearestK {
@@ -333,7 +339,7 @@ fn hnsw_main() {
                 metric: VectorMetric::L2Squared,
                 filter: None,
             };
-            let ann = idx.search(&col, &q, ef).unwrap();
+            let ann = idx.search_with_scratch(&col, &q, ef, &mut scratch).unwrap();
             let want: std::collections::HashSet<u32> = exact_q.iter().map(|nb| nb.row).collect();
             hits += ann.iter().filter(|nb| want.contains(&nb.row)).count();
         }
@@ -348,7 +354,9 @@ fn hnsw_main() {
         let mut times = Vec::new();
         for _ in 0..21 {
             let t = Instant::now();
-            let r = idx.search(&col, &q0, ef).unwrap();
+            let r = idx
+                .search_with_scratch(&col, &q0, ef, &mut scratch)
+                .unwrap();
             std::hint::black_box(&r);
             times.push(t.elapsed().as_secs_f64());
         }
@@ -372,7 +380,9 @@ fn hnsw_main() {
             filter: Some(sel.clone()),
         };
         let want = nearest_k(&col, &qf).unwrap();
-        let ann = idx.search(&col, &qf, 200).unwrap();
+        let ann = idx
+            .search_with_scratch(&col, &qf, 200, &mut scratch)
+            .unwrap();
         let wset: std::collections::HashSet<u32> = want.iter().map(|nb| nb.row).collect();
         hits += ann.iter().filter(|nb| wset.contains(&nb.row)).count();
     }
@@ -383,19 +393,23 @@ fn hnsw_main() {
 }
 
 // ================= HNSW clustered mode (issues #9 & #35) =================
-// `vector_bench hnsw-clustered`: 100k x 128 clustered Gaussian mixture
-// (64 clusters, sigma=0.25) — realistic embedding distribution with
-// intrinsic cluster structure, reported alongside uniform `hnsw` mode.
+// `vector_bench hnsw-clustered`: 100k x 128 synthetic well-separated
+// 64-cluster Gaussian mixture (sigma=0.25) with in-distribution queries
+// drawn from the same 64 cluster centers (distinct point seed).
+// Note: prior HEAD drew queries from 64 independent OOD centers, so recall
+// here is NOT apples-to-apples with old OOD `hnsw-clustered` logs; uniform
+// `hnsw` mode remains unchanged as the honest worst-case.
 
 fn gen_clustered_embeddings(
     n: usize,
     dim: usize,
     clusters: usize,
     sigma: f32,
-    seed: u64,
+    center_seed: u64,
+    point_seed: u64,
 ) -> VectorColumn {
-    let centers = gen_embeddings(clusters, dim, seed ^ 0xC105_7E20);
-    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let centers = gen_embeddings(clusters, dim, center_seed ^ 0xC105_7E20);
+    let mut state = point_seed ^ 0x9E37_79B9_7F4A_7C15;
     let mut next_u64 = || -> u64 {
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = state;
@@ -433,13 +447,15 @@ fn gen_clustered_embeddings(
 }
 
 fn hnsw_clustered_main() {
-    use rulite_engine::{HnswIndex, HnswParams};
+    use rulite_engine::{HnswIndex, HnswParams, HnswSearchScratch};
 
     let n = 100_000usize;
     let clusters = 64usize;
     let sigma = 0.25f32;
-    let col = gen_clustered_embeddings(n, 128, clusters, sigma, EMBED_SEED);
-    let queries = gen_clustered_embeddings(32, 128, clusters, sigma, EMBED_SEED ^ 0x51EED);
+    let col = gen_clustered_embeddings(n, 128, clusters, sigma, EMBED_SEED, EMBED_SEED);
+    // In-distribution clustered queries drawn from the same 64 cluster centers with a distinct point seed.
+    let queries =
+        gen_clustered_embeddings(32, 128, clusters, sigma, EMBED_SEED, EMBED_SEED ^ 0x51EED);
     let query0: Vec<f32> = queries.row(0).to_vec();
 
     let t = Instant::now();
@@ -455,7 +471,9 @@ fn hnsw_clustered_main() {
     .unwrap();
     let build_s = t.elapsed().as_secs_f64();
     println!(
-        "\n## HNSW clustered ({clusters} clusters, sigma={sigma}) @ {n} rows, M=16, efC=200 (build {build_s:.1} s; 1M build extrapolates to ~{:.0} min at this rate)",
+        "\n## HNSW clustered ({clusters} clusters, sigma={sigma}, in-dist queries) @ {n} rows, M=16, efC=200 (build {build_s:.1} s; index {:.2} MiB = {:.1} B/vec; 1M build extrapolates to ~{:.0} min at this rate)",
+        idx.memory_bytes() as f64 / (1024.0 * 1024.0),
+        idx.bytes_per_vector(),
         build_s * 10.0 / 60.0
     );
 
@@ -480,7 +498,8 @@ fn hnsw_clustered_main() {
         qps_exact * 5.0
     );
 
-    for ef in [50usize, 200, 800] {
+    let mut scratch = HnswSearchScratch::new(n);
+    for ef in [16usize, 50, 64, 200, 256, 800] {
         let mut hits = 0usize;
         for (i, exact_q) in exact.iter().enumerate().take(32) {
             let q = NearestK {
@@ -490,7 +509,7 @@ fn hnsw_clustered_main() {
                 metric: VectorMetric::L2Squared,
                 filter: None,
             };
-            let ann = idx.search(&col, &q, ef).unwrap();
+            let ann = idx.search_with_scratch(&col, &q, ef, &mut scratch).unwrap();
             let want: std::collections::HashSet<u32> = exact_q.iter().map(|nb| nb.row).collect();
             hits += ann.iter().filter(|nb| want.contains(&nb.row)).count();
         }
@@ -505,7 +524,9 @@ fn hnsw_clustered_main() {
         let mut times = Vec::new();
         for _ in 0..21 {
             let t = Instant::now();
-            let r = idx.search(&col, &q0, ef).unwrap();
+            let r = idx
+                .search_with_scratch(&col, &q0, ef, &mut scratch)
+                .unwrap();
             std::hint::black_box(&r);
             times.push(t.elapsed().as_secs_f64());
         }
@@ -528,7 +549,9 @@ fn hnsw_clustered_main() {
             filter: Some(sel.clone()),
         };
         let want = nearest_k(&col, &qf).unwrap();
-        let ann = idx.search(&col, &qf, 200).unwrap();
+        let ann = idx
+            .search_with_scratch(&col, &qf, 200, &mut scratch)
+            .unwrap();
         let wset: std::collections::HashSet<u32> = want.iter().map(|nb| nb.row).collect();
         hits += ann.iter().filter(|nb| wset.contains(&nb.row)).count();
     }
