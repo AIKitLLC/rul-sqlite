@@ -34,7 +34,9 @@
 //!   tolerated (CRLF files).
 //! - Type inference is the project's whole-column rule, identical to
 //!   CSV ingest: a column is `f64` iff it is non-empty and every
-//!   value in it is non-empty and parses as f64, otherwise dictionary
+//!   value in it is non-empty and parses as f64 without losing integer
+//!   precision (plain integers outside `[-2^53, 2^53]` fall back to
+//!   dictionary TEXT), otherwise dictionary
 //!   TEXT. (So a numeric column containing one `\N` lands as TEXT —
 //!   the values are still stored verbatim and exactly.)
 //!
@@ -56,9 +58,9 @@
 //! built JSON bucket files byte-identically through the original
 //! build script (vPICList_lite_2026_11, measured 2026-12-11).
 
-use rulite_store::{ColKind, ColumnDef, Store};
+use rulite_store::Store;
 
-use super::{fmt_err, land, InCol, InTable, Result};
+use super::{fmt_err, land, InTable, Result};
 
 /// Split TSV text into records (header first). See the module docs
 /// for the dialect: tab split only, no quote handling, `#`-prefix
@@ -112,31 +114,7 @@ pub fn ingest_tsv_str(store: &Store, id: u64, name: &str, text: &str) -> Result<
             raw[c].push(v.clone());
         }
     }
-    // Whole-column inference: f64 iff every value parses as f64
-    // (identical rule to CSV ingest).
-    let mut defs = Vec::new();
-    let mut cols = Vec::new();
-    for (c, colname) in header.iter().enumerate() {
-        let numeric = !raw[c].is_empty()
-            && raw[c]
-                .iter()
-                .all(|v| !v.is_empty() && v.parse::<f64>().is_ok());
-        if numeric {
-            defs.push(ColumnDef {
-                name: colname.clone(),
-                kind: ColKind::F64,
-            });
-            cols.push(InCol::F64(
-                raw[c].iter().map(|v| v.parse::<f64>().unwrap()).collect(),
-            ));
-        } else {
-            defs.push(ColumnDef {
-                name: colname.clone(),
-                kind: ColKind::Text,
-            });
-            cols.push(InCol::Text(raw[c].clone()));
-        }
-    }
+    let (defs, cols) = crate::infer_text_or_f64_columns(&header, &raw);
     land(store, id, name, InTable { defs, cols })
 }
 

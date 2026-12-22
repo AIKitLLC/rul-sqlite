@@ -3,8 +3,10 @@
 //! Formats:
 //! - **CSV ingest** — header row, numeric + text columns. Type
 //!   inference: a column is `f64` iff every value in it parses as
-//!   f64, otherwise dictionary TEXT (the project's f64 + dictionary
-//!   model). Malformed rows (wrong field count, unparseable numeric
+//!   `f64` without silently losing integer precision (plain integer
+//!   tokens outside `[-2^53, 2^53]` — including integers wider than
+//!   `i128` — fall back to lossless dictionary TEXT), otherwise
+//!   dictionary TEXT (the project's f64 + dictionary model). Malformed rows (wrong field count, unparseable numeric
 //!   once a column is numeric in an earlier row is *not* an error —
 //!   inference is whole-column; wrong field count and unterminated
 //!   quotes are) fail with the 1-based file row number (header = 1).
@@ -260,6 +262,60 @@ fn parse_csv(text: &str) -> Result<Vec<Vec<String>>> {
     Ok(records)
 }
 
+/// Maximum magnitude of an integer guaranteed exact in IEEE-754 `f64` (`2^53`).
+const MAX_SAFE_F64_INT: i128 = 1_i128 << 53;
+
+/// Parses `token` as `f64` iff it does not silently truncate an integer outside
+/// `[-2^53, 2^53]` (including integers wider than `i128`, such as 256-bit wei values).
+/// Returns `None` so whole-column inference keeps the column as lossless `ColKind::Text`.
+fn parse_exact_f64_token(token: &str) -> Option<f64> {
+    if token.is_empty() {
+        return None;
+    }
+    let digits = token.strip_prefix(['+', '-']).unwrap_or(token);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        let i = token.parse::<i128>().ok()?;
+        if !(-MAX_SAFE_F64_INT..=MAX_SAFE_F64_INT).contains(&i) {
+            return None;
+        }
+    }
+    token.parse::<f64>().ok()
+}
+
+/// Whole-column type inference shared by CSV and TSV ingest: `ColKind::F64` iff the column
+/// is non-empty and every cell parses via [`parse_exact_f64_token`], else `ColKind::Text`.
+pub(crate) fn infer_text_or_f64_columns(
+    header: &[String],
+    raw: &[Vec<String>],
+) -> (Vec<ColumnDef>, Vec<InCol>) {
+    let mut defs = Vec::with_capacity(header.len());
+    let mut cols = Vec::with_capacity(header.len());
+    for (c, colname) in header.iter().enumerate() {
+        let parsed = if raw[c].is_empty() {
+            None
+        } else {
+            raw[c]
+                .iter()
+                .map(|v| parse_exact_f64_token(v))
+                .collect::<Option<Vec<f64>>>()
+        };
+        if let Some(vals) = parsed {
+            defs.push(ColumnDef {
+                name: colname.clone(),
+                kind: ColKind::F64,
+            });
+            cols.push(InCol::F64(vals));
+        } else {
+            defs.push(ColumnDef {
+                name: colname.clone(),
+                kind: ColKind::Text,
+            });
+            cols.push(InCol::Text(raw[c].clone()));
+        }
+    }
+    (defs, cols)
+}
+
 /// Ingest CSV text into a new store table. Header row = column names.
 pub fn ingest_csv_str(store: &Store, id: u64, name: &str, text: &str) -> Result<u64> {
     let records = parse_csv(text)?;
@@ -284,30 +340,7 @@ pub fn ingest_csv_str(store: &Store, id: u64, name: &str, text: &str) -> Result<
             raw[c].push(v.clone());
         }
     }
-    // Whole-column inference: f64 iff every value parses as f64.
-    let mut defs = Vec::new();
-    let mut cols = Vec::new();
-    for (c, colname) in header.iter().enumerate() {
-        let numeric = !raw[c].is_empty()
-            && raw[c]
-                .iter()
-                .all(|v| !v.is_empty() && v.parse::<f64>().is_ok());
-        if numeric {
-            defs.push(ColumnDef {
-                name: colname.clone(),
-                kind: ColKind::F64,
-            });
-            cols.push(InCol::F64(
-                raw[c].iter().map(|v| v.parse::<f64>().unwrap()).collect(),
-            ));
-        } else {
-            defs.push(ColumnDef {
-                name: colname.clone(),
-                kind: ColKind::Text,
-            });
-            cols.push(InCol::Text(raw[c].clone()));
-        }
-    }
+    let (defs, cols) = infer_text_or_f64_columns(&header, &raw);
     land(store, id, name, InTable { defs, cols })
 }
 

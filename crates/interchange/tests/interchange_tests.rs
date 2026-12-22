@@ -360,3 +360,67 @@ fn parquet_nulls_require_explicit_normalization() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn csv_and_tsv_preserve_integers_beyond_f64_exact_range() {
+    use rulite_interchange::{ingest_csv_file, ingest_tsv_str};
+    let dir = tmpdir("int53");
+    let csv_path = dir.join("txs.csv");
+    let csv = concat!(
+        "safe_pos,safe_neg,plus_one,minus_one,even_over,wei_18,u256_max,mixed_wei,float_col\n",
+        "9007199254740992,-9007199254740992,9007199254740993,-9007199254740993,9007199254740994,1000000000000000001,115792089237316195423570985008687907853269984665640564039457584007913129639935,100,123.45\n",
+        "42,-42,100,-100,200,2000000000000000002,7,1000000000000000001,1.5e-3\n",
+    );
+    std::fs::write(&csv_path, csv).unwrap();
+
+    let store = Store::open(&dir.join("store")).unwrap();
+    ingest_csv_file(&store, 1, "txs", &csv_path).unwrap();
+    let t = store.reader().table(1).unwrap();
+    let kinds: Vec<ColKind> = t.defs.iter().map(|d| d.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ColKind::F64,  // 2^53 exact
+            ColKind::F64,  // -2^53 exact
+            ColKind::Text, // 2^53 + 1 must not round to 2^53
+            ColKind::Text, // -(2^53 + 1) must not round to -2^53
+            ColKind::Text, // > 2^53 integer token stays lossless Text
+            ColKind::Text, // 18-decimal wei
+            ColKind::Text, // > i128 (u256 max)
+            ColKind::Text, // mixed small + large in same column
+            ColKind::F64,  // fractional & scientific floats unchanged
+        ]
+    );
+    assert_eq!(t.columns[0].as_f64()[0], 9_007_199_254_740_992.0);
+    assert_eq!(t.columns[1].as_f64()[0], -9_007_199_254_740_992.0);
+    let expect_text = |col: usize, r0: &str, r1: &str| match &t.columns[col] {
+        Column::Text(tc) => {
+            assert_eq!(tc.value_at(0), r0);
+            assert_eq!(tc.value_at(1), r1);
+        }
+        other => panic!("column {col} must be Text, got {other:?}"),
+    };
+    expect_text(2, "9007199254740993", "100");
+    expect_text(3, "-9007199254740993", "-100");
+    expect_text(4, "9007199254740994", "200");
+    expect_text(5, "1000000000000000001", "2000000000000000002");
+    expect_text(
+        6,
+        "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+        "7",
+    );
+    expect_text(7, "100", "1000000000000000001");
+    assert_eq!(t.columns[8].as_f64(), &[123.45, 1.5e-3]);
+
+    // TSV shares the exact same rule.
+    let tsv = "#safe\twei\n9007199254740992\t1000000000000000001\n";
+    ingest_tsv_str(&store, 2, "txs_tsv", tsv).unwrap();
+    let t2 = store.reader().table(2).unwrap();
+    assert_eq!(t2.defs[0].kind, ColKind::F64);
+    assert_eq!(t2.defs[1].kind, ColKind::Text);
+    match &t2.columns[1] {
+        Column::Text(tc) => assert_eq!(tc.value_at(0), "1000000000000000001"),
+        other => panic!("expected Text for TSV wei column, got {other:?}"),
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
