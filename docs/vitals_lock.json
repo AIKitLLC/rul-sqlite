@@ -53,7 +53,9 @@
       "0.207",
       "0.088",
       "0.183",
-      "104.9 µs"
+      "104.9 µs",
+      "3.68 s",
+      "4.02 ms"
     ],
     "docs/bench_trading_2026-12-21.md": [
       "Apple M1 Max",
@@ -133,7 +135,12 @@
       "clustered_l2_sq8_hot_filtered_ms": 0.183,
       "clustered_cos_hnsw_ms": 0.103,
       "clustered_cos_sq8_hot_filtered_ms": 0.19,
-      "sq8_recall_at_10": 1.0
+      "sq8_recall_at_10": 1.0,
+      "wave_parallel_hnsw_persist_l2_s": 3.68,
+      "wave_parallel_hnsw_persist_cos_s": 3.94,
+      "rulh1_cold_load_l2_ms": 4.02,
+      "mmap_rulh1_hnsw_l2_ms": 0.119,
+      "mmap_rulh1_hnsw_cos_ms": 0.159
     },
     "trading_kernels_1m": {
       "asof_interleaved_combined_mrows_s": 408.2,

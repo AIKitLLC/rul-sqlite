@@ -203,17 +203,24 @@ fn main() {
             hnsw_build_s = Some(t_h.elapsed().as_secs_f64());
         }
 
-        // 2. Persist RULQ1 SQ8 mmap sidecar
+        // 2. Persist RULQ1 SQ8 mmap sidecar (+ RULH1 HNSW sidecar on clustered)
         let mstore_p = MmapVecStore::open(&store_dir).unwrap();
         let mcol_p = mstore_p.collection("emb").unwrap();
         let t_ann = Instant::now();
         let pstats = mcol_p.persist_ann(QuantBuildMode::Sq8Only).unwrap();
         let ann_persist_s = t_ann.elapsed().as_secs_f64();
         let sidecar_bytes = pstats.sq8_disk_bytes;
+        let mut hnsw_persist_s: Option<f64> = None;
+        let mut hnsw_disk_bytes: usize = 0;
+        if dist_kind == "clustered" {
+            let hp = mcol_p.persist_hnsw(HnswConfig::default()).unwrap();
+            hnsw_persist_s = Some(hp.total_ms / 1000.0);
+            hnsw_disk_bytes = hp.disk_bytes;
+        }
         drop(mcol_p);
         drop(mstore_p);
 
-        // 3. Cold open + RULQ1 mmap load timing
+        // 3. Cold open + RULQ1 mmap load (+ RULH1 HNSW load on clustered)
         let t_cold = Instant::now();
         let mstore = MmapVecStore::open(&store_dir).unwrap();
         let mcol = mstore.collection("emb").unwrap();
@@ -223,12 +230,20 @@ fn main() {
             .unwrap();
         let cold_load_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
         assert!(lstats.loaded_from_disk);
+        let hnsw_load_ms: Option<f64> = if dist_kind == "clustered" {
+            let hl = mcol.load_persisted_hnsw().unwrap().unwrap();
+            Some(hl.load_ms)
+        } else {
+            None
+        };
         let store_bytes = dir_bytes(&store_dir);
 
         meta_lines.push(format!(
-            "  \"rulite_{metric_name}\": {{\"ingest_s\": {ingest_s:.4}, \"sq8_persist_s\": {ann_persist_s:.4}, \"cold_load_ms\": {cold_load_ms:.4}, \"store_bytes\": {store_bytes}, \"sidecar_bytes\": {sidecar_bytes}, \"heap_bytes\": {}, \"hnsw_build_s\": {}}}",
+            "  \"rulite_{metric_name}\": {{\"ingest_s\": {ingest_s:.4}, \"sq8_persist_s\": {ann_persist_s:.4}, \"cold_load_ms\": {cold_load_ms:.4}, \"store_bytes\": {store_bytes}, \"sidecar_bytes\": {sidecar_bytes}, \"heap_bytes\": {}, \"hnsw_build_s\": {}, \"hnsw_persist_s\": {}, \"hnsw_disk_bytes\": {hnsw_disk_bytes}, \"hnsw_load_ms\": {}}}",
             lstats.heap_bytes,
-            hnsw_build_s.map_or_else(|| "null".into(), |v| format!("{v:.4}"))
+            hnsw_build_s.map_or_else(|| "null".into(), |v| format!("{v:.4}")),
+            hnsw_persist_s.map_or_else(|| "null".into(), |v| format!("{v:.4}")),
+            hnsw_load_ms.map_or_else(|| "null".into(), |v| format!("{v:.4}"))
         ));
 
         for variant in ["unfiltered", "filtered"] {
@@ -414,6 +429,31 @@ fn main() {
                 cases_json.push(format!(
                     "    {{\"metric\": \"{metric_name}\", \"variant\": \"{variant}\", \"config\": \"rulite_hnsw_ef64\", \"median_ms\": {h_med:.4}, \"p99_ms\": {h_p99:.4}, \"qps\": {:.2}, \"recall_at_10\": {h_recall:.4}, \"ef\": 64, \"rerank_k\": 0, \"scratch_growth_bytes\": 0}}",
                     1000.0 / h_med
+                ));
+
+                // E) Persisted RULH1 HNSW directly over mmap .vec (`MmapCollection::search_with_policy`)
+                let mut mh_sets: Vec<Vec<u64>> = Vec::with_capacity(N_QUERIES);
+                for qi in 0..N_QUERIES {
+                    let out = mcol
+                        .search_with_policy(queries.row(qi), K, hnsw_pol, None)
+                        .unwrap();
+                    mh_sets.push(out.hits.iter().map(|h| h.id).collect());
+                }
+                let mh_recall = recall_at_k(&exact_sets, &mh_sets);
+                let (mh_med, mh_p99) = time_fn(Box::new(|| {
+                    for qi in 0..N_QUERIES {
+                        let _ = mcol
+                            .search_with_policy(queries.row(qi), K, hnsw_pol, None)
+                            .unwrap();
+                    }
+                }));
+                println!(
+                    "rulite [{dist_kind}] {metric_name}/{variant} mmap_rulh1_hnsw (ef=64): med={mh_med:.3}ms ({:.1} q/s) recall@10={mh_recall:.4}",
+                    1000.0 / mh_med
+                );
+                cases_json.push(format!(
+                    "    {{\"metric\": \"{metric_name}\", \"variant\": \"{variant}\", \"config\": \"rulite_mmap_rulh1_hnsw_ef64\", \"median_ms\": {mh_med:.4}, \"p99_ms\": {mh_p99:.4}, \"qps\": {:.2}, \"recall_at_10\": {mh_recall:.4}, \"ef\": 64, \"rerank_k\": 0, \"scratch_growth_bytes\": 0}}",
+                    1000.0 / mh_med
                 ));
             }
         }

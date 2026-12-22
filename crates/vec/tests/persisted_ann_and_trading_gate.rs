@@ -614,3 +614,175 @@ fn mmap_collection_filtered_hot_search_parity_zero_alloc_and_edges() {
     ));
     assert!(rows_buf.is_empty());
 }
+
+#[test]
+fn persisted_rulh1_hnsw_roundtrip_mmap_search_and_fail_closed_corruption() {
+    use rulite_columns::{gen_embeddings, EMBED_SEED};
+    use rulite_vec::{HnswConfig, HnswSidecarError};
+
+    let dir = fresh_dir("rulh1_hnsw");
+    let n = 2_400usize;
+    let dim = 48usize;
+    let vecs = gen_embeddings(n, dim, EMBED_SEED ^ 0xBEEF_1234);
+    let queries = gen_embeddings(6, dim, EMBED_SEED ^ 0x1234_BEEF);
+
+    {
+        let mut store = VecStore::open(&dir).unwrap();
+        let col = store
+            .create_collection("hnsw_col", dim, Metric::L2Squared, &["seg"])
+            .unwrap();
+        for r in 0..n {
+            col.insert(100 + r as u64, vecs.row(r), &[(r % 8) as f64])
+                .unwrap();
+        }
+        col.flush().unwrap();
+    }
+
+    // 1. Persist both RULQ1 Sq8 and RULH1 HNSW on MmapCollection
+    let hnsw_path = {
+        let ms = MmapVecStore::open(&dir).unwrap();
+        let mc = ms.collection("hnsw_col").unwrap();
+        mc.persist_ann(QuantBuildMode::Sq8Only).unwrap();
+        let pstats = mc
+            .persist_hnsw(HnswConfig {
+                m: 12,
+                ef_construction: 64,
+                seed: 0x4E57_5EED,
+            })
+            .unwrap();
+        assert_eq!(pstats.nodes, n);
+        assert!(pstats.disk_bytes > 128);
+        assert!(mc.has_fresh_hnsw());
+        mc.sidecar_hnsw_path()
+    };
+
+    // 2. Cold reopen: load RULH1 and assert bit-exact parity vs in-RAM Collection::build_hnsw
+    {
+        let store = VecStore::open(&dir).unwrap();
+        let col = store.collection("hnsw_col").unwrap();
+        col.build_hnsw(HnswConfig {
+            m: 12,
+            ef_construction: 64,
+            seed: 0x4E57_5EED,
+        })
+        .unwrap();
+
+        let ms = MmapVecStore::open(&dir).unwrap();
+        let mc = ms.collection("hnsw_col").unwrap();
+        let loaded = mc.load_persisted_hnsw().unwrap().unwrap();
+        assert_eq!(loaded.nodes, n);
+        assert!(mc.has_fresh_hnsw());
+        mc.verify_hnsw_checksum().unwrap();
+
+        let pol = AnnPolicy::high_99().force(SearchBackend::Hnsw).with_ef(48);
+        for qi in 0..6 {
+            let q = queries.row(qi);
+            let a = col.search_with_policy(q, 10, pol, None).unwrap();
+            let b = mc.search_with_policy(q, 10, pol, None).unwrap();
+            assert_eq!(b.plan.backend, SearchBackend::Hnsw);
+            assert_eq!(a.hits.len(), b.hits.len());
+            for (x, y) in a.hits.iter().zip(b.hits.iter()) {
+                assert_eq!(x.id, y.id);
+                assert_eq!(x.distance.to_bits(), y.distance.to_bits());
+            }
+        }
+    }
+
+    // 3. Flip 1 payload byte -> verify_hnsw_checksum catches fail-closed.
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&hnsw_path)
+            .unwrap();
+        f.seek(SeekFrom::Start(200)).unwrap();
+        let mut b = [0u8; 1];
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= 0x01;
+        f.seek(SeekFrom::Start(200)).unwrap();
+        f.write_all(&b).unwrap();
+        f.sync_all().unwrap();
+
+        let ms = MmapVecStore::open(&dir).unwrap();
+        let mc = ms.collection("hnsw_col").unwrap();
+        assert!(matches!(
+            mc.verify_hnsw_checksum(),
+            Err(VecError::HnswSidecar(
+                HnswSidecarError::PayloadChecksumMismatch
+            ))
+        ));
+    }
+
+    // 4. Flip 1 header byte -> load_persisted_hnsw rejects immediately at open.
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&hnsw_path)
+            .unwrap();
+        f.seek(SeekFrom::Start(32)).unwrap();
+        let mut b = [0u8; 1];
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= 0x04;
+        f.seek(SeekFrom::Start(32)).unwrap();
+        f.write_all(&b).unwrap();
+        f.sync_all().unwrap();
+
+        let ms = MmapVecStore::open(&dir).unwrap();
+        let mc = ms.collection("hnsw_col").unwrap();
+        assert!(matches!(
+            mc.load_persisted_hnsw(),
+            Err(VecError::HnswSidecar(
+                HnswSidecarError::HeaderChecksumMismatch
+            ))
+        ));
+    }
+
+    // 5. Cosine + empty collection + tombstones + delta rows on persisted RULH1
+    let dir2 = fresh_dir("rulh1_cos_edges");
+    {
+        let mut store = VecStore::open(&dir2).unwrap();
+        let empty = store
+            .create_collection("empty_cos", 16, Metric::Cosine, &[])
+            .unwrap();
+        empty.flush().unwrap();
+        let cos = store
+            .create_collection("cos_col", dim, Metric::Cosine, &["seg"])
+            .unwrap();
+        for r in 0..512usize {
+            cos.insert(1_000 + r as u64, vecs.row(r), &[(r % 4) as f64])
+                .unwrap();
+        }
+        cos.flush().unwrap();
+        cos.delete(1_005).unwrap();
+        cos.insert(9_999, queries.row(0), &[1.0]).unwrap();
+        cos.flush().unwrap();
+    }
+    {
+        let ms = MmapVecStore::open(&dir2).unwrap();
+        let mc_empty = ms.collection("empty_cos").unwrap();
+        mc_empty.persist_hnsw(HnswConfig::default()).unwrap();
+        assert!(mc_empty.load_persisted_hnsw().unwrap().is_some());
+        mc_empty.verify_hnsw_checksum().unwrap();
+
+        let mc_cos = ms.collection("cos_col").unwrap();
+        mc_cos
+            .persist_hnsw(HnswConfig {
+                m: 8,
+                ef_construction: 48,
+                seed: 99,
+            })
+            .unwrap();
+        mc_cos.load_persisted_hnsw().unwrap().unwrap();
+        mc_cos.verify_hnsw_checksum().unwrap();
+        let pol = AnnPolicy::high_99().force(SearchBackend::Hnsw).with_ef(48);
+        let out = mc_cos
+            .search_with_policy(queries.row(0), 5, pol, None)
+            .unwrap();
+        assert_eq!(out.hits[0].id, 9_999, "exact delta row must rank first");
+        assert!(out.hits.iter().all(|h| h.id != 1_005), "tombstone leaked");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}

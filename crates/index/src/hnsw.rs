@@ -23,15 +23,25 @@
 //!   `Neighbor.distance` is bit-identical to `crate::vector::nearest_k`.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rulite_columns::{VectorColumn, VectorError};
 
-use crate::vector::{distance, nearest_k, validate, Metric, NearestK, Neighbor};
+use crate::vector::{
+    distance, distance_le_bytes, nearest_k, nearest_k_le_bytes, validate, Metric, NearestK,
+    Neighbor,
+};
 
 /// Upper bound on `M` so `2 * M` always fits comfortably in `u16` (`l0_len`).
-const MAX_M: usize = 1_024;
-const NO_UPPER: u32 = u32::MAX;
+pub(crate) const MAX_M: usize = 1_024;
+pub(crate) const NO_UPPER: u32 = u32::MAX;
+/// Minimum dataset size where wave-parallel deterministic construction activates.
+const PARALLEL_MIN_N: usize = 2_048;
+/// Sequential seed prefix before wave-parallel batches begin (ensures connected entry graph).
+const WAVE_WARMUP: usize = 256;
+/// Fixed deterministic wave size so the resulting HNSW graph is bit-identical across thread counts.
+const WAVE_SIZE: usize = 512;
 
 /// Build parameters. Deterministic given `seed`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -480,8 +490,23 @@ impl BuildScratch {
 
 impl HnswIndex {
     /// Build the graph. Big O (expected): `O(n · ef_c · log n · dim)` distance
-    /// work; memory `O(n · M)` links. Deterministic given `params.seed`.
+    /// work; memory `O(n · M)` links. Deterministic given `params.seed` (and
+    /// bit-identical across thread counts via fixed-wave parallel construction).
     pub fn build(col: &VectorColumn, params: HnswParams) -> Result<HnswIndex, VectorError> {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |p| p.get())
+            .clamp(1, 16);
+        Self::build_with_threads(col, params, threads)
+    }
+
+    /// Build the graph using an explicit worker thread count (`>= 1`).
+    /// For `col.len() >= 2_048`, wave-parallel construction produces the **exact
+    /// same bit-for-bit graph** regardless of `threads` (1 == 4 == 8 == 16).
+    pub fn build_with_threads(
+        col: &VectorColumn,
+        params: HnswParams,
+        threads: usize,
+    ) -> Result<HnswIndex, VectorError> {
         let n = col.len();
         if u32::try_from(n).is_err() {
             return Err(VectorError::DimMismatch {
@@ -494,10 +519,29 @@ impl HnswIndex {
         let l0_stride = 2 * m;
         let ml = 1.0 / (m as f64).ln();
         let mut rng = SplitMix64(params.seed);
+        let n_threads = threads.clamp(1, 16);
 
         let inv_norms = match params.metric {
             Metric::L2Squared => Vec::new(),
-            Metric::Cosine => (0..n).map(|r| inv_norm_f32(col.row(r))).collect(),
+            Metric::Cosine => {
+                if n >= PARALLEL_MIN_N && n_threads > 1 {
+                    let mut out = vec![0.0f32; n];
+                    let chunk = n.div_ceil(n_threads);
+                    std::thread::scope(|s| {
+                        for (ci, slice) in out.chunks_mut(chunk).enumerate() {
+                            let start = ci * chunk;
+                            s.spawn(move || {
+                                for (off, slot) in slice.iter_mut().enumerate() {
+                                    *slot = inv_norm_f32(col.row(start + off));
+                                }
+                            });
+                        }
+                    });
+                    out
+                } else {
+                    (0..n).map(|r| inv_norm_f32(col.row(r))).collect()
+                }
+            }
         };
 
         let l0_cap = n.checked_mul(l0_stride).ok_or(VectorError::DimMismatch {
@@ -520,11 +564,245 @@ impl HnswIndex {
             top_layer: 0,
         };
         let ef_c = params.ef_construction.max(1);
-        let mut scratch = BuildScratch::new(n, dim, ef_c, l0_stride);
-        for r in 0..n as u32 {
+        if n < PARALLEL_MIN_N {
+            let mut scratch = BuildScratch::new(n, dim, ef_c, l0_stride);
+            for r in 0..n as u32 {
+                let u = rng.next_open01();
+                let level = (((-u.ln()) * ml).floor() as usize).min(u8::MAX as usize);
+                idx.insert(col, r, level, ef_c, &mut scratch);
+            }
+            return Ok(idx);
+        }
+
+        // Precompute deterministic levels identically to sequential build.
+        let mut planned_levels = Vec::with_capacity(n);
+        for _ in 0..n {
             let u = rng.next_open01();
             let level = (((-u.ln()) * ml).floor() as usize).min(u8::MAX as usize);
-            idx.insert(col, r, level, ef_c, &mut scratch);
+            planned_levels.push(level as u8);
+        }
+
+        let mut scratches: Vec<BuildScratch> = (0..n_threads)
+            .map(|_| BuildScratch::new(n, dim, ef_c, l0_stride))
+            .collect();
+
+        // 1. Sequential warmup seed prefix so entry & upper layers are populated.
+        let warmup = WAVE_WARMUP.min(n);
+        for (r, &lv) in planned_levels.iter().enumerate().take(warmup) {
+            idx.insert(col, r as u32, lv as usize, ef_c, &mut scratches[0]);
+        }
+
+        // 2. Deterministic fixed-wave parallel construction.
+        let mut overflow_l0_slot = vec![NO_UPPER; n];
+        let mut to_prune: Vec<(u32, usize, Vec<Scored32>)> = Vec::new();
+        let mut upper_overflow: BTreeMap<(u32, usize), Vec<Scored32>> = BTreeMap::new();
+
+        let mut w_start = warmup;
+        while w_start < n {
+            let w_end = (w_start + WAVE_SIZE).min(n);
+            let w_len = w_end - w_start;
+            let wave_entry = idx.entry.expect("warmup inserted at least one node");
+            let wave_top = idx.top_layer;
+
+            // Phase 1: Parallel read-only neighbor search & heuristic selection over `&idx`.
+            let wave_plans: Vec<Vec<Vec<Scored32>>> = if n_threads == 1 {
+                let sc = &mut scratches[0];
+                (w_start..w_end)
+                    .map(|u| {
+                        idx.plan_insert_readonly(
+                            col,
+                            u as u32,
+                            planned_levels[u] as usize,
+                            wave_entry,
+                            wave_top,
+                            ef_c,
+                            sc,
+                        )
+                    })
+                    .collect()
+            } else {
+                // Dynamic AtomicUsize work-stealing eliminates P/E-core stragglers while
+                // scattering back by exact slot index for 100% determinism across thread counts.
+                let cursor = AtomicUsize::new(0);
+                let mut per_thread: Vec<Vec<(usize, Vec<Vec<Scored32>>)>> =
+                    (0..n_threads).map(|_| Vec::new()).collect();
+                let idx_ref = &idx;
+                let levels_ref = &planned_levels;
+                std::thread::scope(|s| {
+                    for (sc, out_slot) in scratches.iter_mut().zip(per_thread.iter_mut()) {
+                        let cursor_ref = &cursor;
+                        s.spawn(move || loop {
+                            let lo = cursor_ref.fetch_add(4, Ordering::Relaxed);
+                            if lo >= w_len {
+                                break;
+                            }
+                            let hi = (lo + 4).min(w_len);
+                            for off in lo..hi {
+                                let u = w_start + off;
+                                out_slot.push((
+                                    off,
+                                    idx_ref.plan_insert_readonly(
+                                        col,
+                                        u as u32,
+                                        levels_ref[u] as usize,
+                                        wave_entry,
+                                        wave_top,
+                                        ef_c,
+                                        sc,
+                                    ),
+                                ));
+                            }
+                        });
+                    }
+                });
+                let mut flat: Vec<Vec<Vec<Scored32>>> = vec![Vec::new(); w_len];
+                for part in per_thread {
+                    for (off, plan) in part {
+                        flat[off] = plan;
+                    }
+                }
+                flat
+            };
+
+            // Phase 2: Sequential deterministic link commit + collect overflowed back-edges.
+            to_prune.clear();
+            upper_overflow.clear();
+            for (off, layers_chosen) in wave_plans.into_iter().enumerate() {
+                let u_usize = w_start + off;
+                let u = u_usize as u32;
+                let level_u = planned_levels[u_usize] as usize;
+                idx.levels[u_usize] = level_u as u8;
+                if level_u > 0 {
+                    let slot = idx.upper_nodes.len() as u32;
+                    idx.upper_slot[u_usize] = slot;
+                    idx.upper_nodes
+                        .push(vec![Vec::with_capacity(idx.m); level_u]);
+                }
+
+                for (layer, chosen) in layers_chosen.into_iter().enumerate() {
+                    idx.set_neighbors_scored(u, layer, &chosen);
+                    let m_max = if layer == 0 { idx.l0_stride } else { idx.m };
+                    for chosen_nb in chosen {
+                        let nb = chosen_nb.row;
+                        let nb_u = nb as usize;
+                        if layer == 0 {
+                            let slot = overflow_l0_slot[nb_u];
+                            if slot != NO_UPPER {
+                                to_prune[slot as usize].2.push(Scored32 {
+                                    dist: chosen_nb.dist,
+                                    row: u,
+                                });
+                            } else if !idx.neighbors(nb, 0).contains(&u) {
+                                let cur_len = idx.l0_len[nb_u] as usize;
+                                if cur_len < m_max {
+                                    idx.l0_links[nb_u * idx.l0_stride + cur_len] = u;
+                                    idx.l0_len[nb_u] = (cur_len + 1) as u16;
+                                } else {
+                                    let new_slot = to_prune.len() as u32;
+                                    overflow_l0_slot[nb_u] = new_slot;
+                                    to_prune.push((
+                                        nb,
+                                        0,
+                                        vec![Scored32 {
+                                            dist: chosen_nb.dist,
+                                            row: u,
+                                        }],
+                                    ));
+                                }
+                            }
+                        } else if let Some(added) = upper_overflow.get_mut(&(nb, layer)) {
+                            added.push(Scored32 {
+                                dist: chosen_nb.dist,
+                                row: u,
+                            });
+                        } else if !idx.neighbors(nb, layer).contains(&u) {
+                            let slot = idx.upper_slot[nb_u] as usize;
+                            let dst = &mut idx.upper_nodes[slot][layer - 1];
+                            if dst.len() < m_max {
+                                dst.push(u);
+                            } else {
+                                upper_overflow.insert(
+                                    (nb, layer),
+                                    vec![Scored32 {
+                                        dist: chosen_nb.dist,
+                                        row: u,
+                                    }],
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if level_u > idx.top_layer {
+                    idx.top_layer = level_u;
+                    idx.entry = Some(u);
+                }
+            }
+
+            // Reset layer-0 overflow lookup table in O(|to_prune|).
+            for &(nb, layer, _) in &to_prune {
+                if layer == 0 {
+                    overflow_l0_slot[nb as usize] = NO_UPPER;
+                }
+            }
+            for ((nb, layer), added) in upper_overflow.iter_mut() {
+                to_prune.push((*nb, *layer, std::mem::take(added)));
+            }
+
+            // Phase 3: Parallel read-only back-edge heuristic pruning.
+            if !to_prune.is_empty() {
+                let p_len = to_prune.len();
+                let pruned_lists: Vec<Vec<Scored32>> = if n_threads == 1 || p_len < 16 {
+                    let sc = &mut scratches[0];
+                    to_prune
+                        .iter()
+                        .map(|(nb, layer, added)| {
+                            idx.prune_overflow_readonly(col, *nb, *layer, added, sc)
+                        })
+                        .collect()
+                } else {
+                    let cursor = AtomicUsize::new(0);
+                    let mut per_thread: Vec<Vec<(usize, Vec<Scored32>)>> =
+                        (0..n_threads).map(|_| Vec::new()).collect();
+                    let idx_ref = &idx;
+                    let prune_ref = &to_prune;
+                    std::thread::scope(|s| {
+                        for (sc, out_slot) in scratches.iter_mut().zip(per_thread.iter_mut()) {
+                            let cursor_ref = &cursor;
+                            s.spawn(move || loop {
+                                let lo = cursor_ref.fetch_add(8, Ordering::Relaxed);
+                                if lo >= p_len {
+                                    break;
+                                }
+                                let hi = (lo + 8).min(p_len);
+                                for (off, (nb, layer, added)) in
+                                    prune_ref[lo..hi].iter().enumerate()
+                                {
+                                    out_slot.push((
+                                        lo + off,
+                                        idx_ref
+                                            .prune_overflow_readonly(col, *nb, *layer, added, sc),
+                                    ));
+                                }
+                            });
+                        }
+                    });
+                    let mut flat: Vec<Vec<Scored32>> = vec![Vec::new(); p_len];
+                    for part in per_thread {
+                        for (i, pruned) in part {
+                            flat[i] = pruned;
+                        }
+                    }
+                    flat
+                };
+
+                // Phase 4: Sequential deterministic write-back.
+                for ((nb, layer, _), pruned) in to_prune.iter().zip(pruned_lists.iter()) {
+                    idx.set_neighbors_scored(*nb, *layer, pruned);
+                }
+            }
+
+            w_start = w_end;
         }
         Ok(idx)
     }
@@ -544,6 +822,71 @@ impl HnswIndex {
 
     pub fn metric(&self) -> Metric {
         self.metric
+    }
+
+    pub fn m(&self) -> usize {
+        self.m
+    }
+
+    pub(crate) fn l0_stride(&self) -> usize {
+        self.l0_stride
+    }
+    pub(crate) fn l0_links(&self) -> &[u32] {
+        &self.l0_links
+    }
+    pub(crate) fn l0_len(&self) -> &[u16] {
+        &self.l0_len
+    }
+    pub(crate) fn upper_slot(&self) -> &[u32] {
+        &self.upper_slot
+    }
+    pub(crate) fn upper_nodes(&self) -> &[Vec<Vec<u32>>] {
+        &self.upper_nodes
+    }
+    pub(crate) fn levels(&self) -> &[u8] {
+        &self.levels
+    }
+    pub(crate) fn inv_norms(&self) -> &[f32] {
+        &self.inv_norms
+    }
+    pub(crate) fn entry(&self) -> Option<u32> {
+        self.entry
+    }
+    pub(crate) fn top_layer(&self) -> usize {
+        self.top_layer
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_sidecar_parts(
+        n: usize,
+        dim: usize,
+        metric: Metric,
+        m: usize,
+        l0_stride: usize,
+        l0_links: Vec<u32>,
+        l0_len: Vec<u16>,
+        upper_slot: Vec<u32>,
+        upper_nodes: Vec<Vec<Vec<u32>>>,
+        levels: Vec<u8>,
+        inv_norms: Vec<f32>,
+        entry: Option<u32>,
+        top_layer: usize,
+    ) -> Self {
+        Self {
+            n,
+            dim,
+            metric,
+            m,
+            l0_stride,
+            l0_links,
+            l0_len,
+            upper_slot,
+            upper_nodes,
+            levels,
+            inv_norms,
+            entry,
+            top_layer,
+        }
     }
 
     /// Heap bytes owned by this HNSW index (excluding the `VectorColumn` itself).
@@ -1043,6 +1386,129 @@ impl HnswIndex {
         }
     }
 
+    /// Read-only Phase 1 of wave-parallel construction: searches the committed
+    /// graph snapshot `&self` and selects `<= M` forward neighbors for every
+    /// layer `0..=level.min(wave_top)` without mutating `&self`.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_insert_readonly(
+        &self,
+        col: &VectorColumn,
+        node: u32,
+        level: usize,
+        mut ep: u32,
+        wave_top: usize,
+        ef_c: usize,
+        scratch: &mut BuildScratch,
+    ) -> Vec<Vec<Scored32>> {
+        let u = node as usize;
+        let raw_query = col.row(u);
+        let q_mode: u8 = match self.metric {
+            Metric::L2Squared => 0,
+            Metric::Cosine => {
+                let q_inv = self.inv_norms[u];
+                if q_inv == 0.0 {
+                    1
+                } else if q_inv < 0.0 {
+                    2
+                } else {
+                    for (dst, &src) in scratch.scaled_query.iter_mut().zip(raw_query.iter()) {
+                        *dst = src * q_inv;
+                    }
+                    0
+                }
+            }
+        };
+
+        let mut cur_layer = wave_top;
+        while cur_layer > level {
+            let q_eff = match self.metric {
+                Metric::L2Squared => raw_query,
+                Metric::Cosine => &scratch.scaled_query,
+            };
+            ep = self.greedy_descent(col, raw_query, q_eff, q_mode, ep, cur_layer);
+            cur_layer -= 1;
+        }
+
+        let max_layer = level.min(wave_top);
+        let mut layers_chosen: Vec<Vec<Scored32>> = vec![Vec::new(); max_layer + 1];
+        for layer in (0..=max_layer).rev() {
+            match self.metric {
+                Metric::L2Squared => {
+                    self.search_layer_build(col, raw_query, raw_query, 0, ep, ef_c, layer, scratch);
+                }
+                Metric::Cosine => {
+                    let scaled = std::mem::take(&mut scratch.scaled_query);
+                    self.search_layer_build(
+                        col, raw_query, &scaled, q_mode, ep, ef_c, layer, scratch,
+                    );
+                    scratch.scaled_query = scaled;
+                }
+            }
+            if let Some(best) = scratch.cands_sorted.first() {
+                ep = best.row;
+            }
+            self.select_neighbors_heuristic(
+                col,
+                node,
+                &scratch.cands_sorted,
+                self.m,
+                &mut scratch.selected,
+                &mut scratch.discarded,
+                &mut scratch.chosen,
+            );
+            layers_chosen[layer] = scratch.chosen.clone();
+        }
+        layers_chosen
+    }
+
+    /// Read-only Phase 3 of wave-parallel construction: prunes an overflowed
+    /// neighbor's combined `(existing + wave_added)` list with Algorithm 4.
+    fn prune_overflow_readonly(
+        &self,
+        col: &VectorColumn,
+        nb: u32,
+        layer: usize,
+        added: &[Scored32],
+        scratch: &mut BuildScratch,
+    ) -> Vec<Scored32> {
+        let m_max = if layer == 0 { self.l0_stride } else { self.m };
+        let existing = self.neighbors(nb, layer);
+        let nb_vec = col.row(nb as usize);
+        let nb_inv = match self.metric {
+            Metric::L2Squared => 0.0,
+            Metric::Cosine => self.inv_norms[nb as usize],
+        };
+        scratch.prune_in.clear();
+        for &r in existing {
+            scratch.prune_in.push(Scored32 {
+                dist: self.dist_f32(col, nb_vec, nb_inv, r),
+                row: r,
+            });
+        }
+        scratch.prune_in.extend_from_slice(added);
+        scratch.prune_in.sort_unstable();
+        // Guard against any duplicate row IDs after sort.
+        let mut write = 0usize;
+        for read in 0..scratch.prune_in.len() {
+            let cand = scratch.prune_in[read];
+            if !scratch.prune_in[..write].iter().any(|x| x.row == cand.row) {
+                scratch.prune_in[write] = cand;
+                write += 1;
+            }
+        }
+        scratch.prune_in.truncate(write);
+        self.select_neighbors_heuristic(
+            col,
+            nb,
+            &scratch.prune_in,
+            m_max,
+            &mut scratch.selected,
+            &mut scratch.discarded,
+            &mut scratch.prune_out,
+        );
+        scratch.prune_out.clone()
+    }
+
     /// Layer-0 beam search using reusable dirty-word `HnswSearchScratch`,
     /// 4-neighbor batched distance evaluation, and O(1) `RowFilter`.
     #[allow(clippy::too_many_arguments)]
@@ -1457,6 +1923,223 @@ impl HnswIndex {
         Ok(out)
     }
 
+    /// Zero-copy O(1)-filtered search directly over raw little-endian `f32` bytes
+    /// (e.g., mmap'd `.vec` file) without materializing a `VectorColumn` in heap RAM.
+    /// Produces bit-identical `Neighbor` results to [`HnswIndex::search_filtered_with_scratch`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_filtered_le_bytes_with_scratch(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        ef: usize,
+        filter: RowFilter<'_>,
+        scratch: &mut HnswSearchScratch,
+    ) -> Result<Vec<Neighbor>, VectorError> {
+        if dim != self.dim {
+            return Err(VectorError::DimMismatch {
+                expected: self.dim,
+                got: dim,
+            });
+        }
+        if metric != self.metric {
+            return Err(VectorError::DimMismatch {
+                expected: self.metric as usize,
+                got: metric as usize,
+            });
+        }
+        if n != self.n {
+            return Err(VectorError::DimMismatch {
+                expected: self.n,
+                got: n,
+            });
+        }
+        let expected_bytes =
+            n.checked_mul(dim)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or(VectorError::DimMismatch {
+                    expected: usize::MAX,
+                    got: raw_bytes.len(),
+                })?;
+        if raw_bytes.len() != expected_bytes {
+            return Err(VectorError::DimMismatch {
+                expected: expected_bytes,
+                got: raw_bytes.len(),
+            });
+        }
+        if query.len() != self.dim {
+            return Err(VectorError::DimMismatch {
+                expected: self.dim,
+                got: query.len(),
+            });
+        }
+        for (i, &v) in query.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(VectorError::NonFinite { index: i });
+            }
+        }
+        if k == 0 || self.n == 0 || self.entry.is_none() {
+            return Ok(Vec::new());
+        }
+        let allowed = filter.allowed_count(self.n);
+        if allowed == 0 {
+            return Ok(Vec::new());
+        }
+        let k_clamped = k.min(allowed);
+        let ef_clamped = ef.max(k_clamped).clamp(1, self.n);
+
+        let use_exact_fallback = !matches!(filter, RowFilter::All)
+            && (allowed <= ef_clamped.saturating_mul(16).max(1_024)
+                || allowed.saturating_mul(8) <= self.n);
+        if use_exact_fallback {
+            let mut sel = Vec::with_capacity(allowed);
+            for r in 0..self.n as u32 {
+                if filter.allows(r) {
+                    sel.push(r);
+                }
+            }
+            return nearest_k_le_bytes(
+                n,
+                dim,
+                raw_bytes,
+                &NearestK {
+                    vector_col: 0,
+                    query: query.to_vec(),
+                    k: k_clamped,
+                    metric: self.metric,
+                    filter: Some(sel),
+                },
+            );
+        }
+
+        let row_stride = self.dim * 4;
+        let q_mode: u8 = match self.metric {
+            Metric::L2Squared => 0,
+            Metric::Cosine => {
+                let q_inv = inv_norm_f32(query);
+                if q_inv == 0.0 {
+                    1
+                } else if q_inv < 0.0 {
+                    2
+                } else {
+                    scratch.scaled_query.clear();
+                    scratch.scaled_query.reserve(query.len());
+                    for &x in query {
+                        scratch.scaled_query.push(x * q_inv);
+                    }
+                    0
+                }
+            }
+        };
+
+        let score_le = |row: u32, q_eff: &[f32]| -> f32 {
+            let off = (row as usize) * row_stride;
+            let row_b = &raw_bytes[off..off + row_stride];
+            match self.metric {
+                Metric::L2Squared => l2_sq_le_bytes_unrolled8(row_b, q_eff),
+                Metric::Cosine => {
+                    let r_inv = self.inv_norms[row as usize];
+                    if q_mode == 1 || r_inv == 0.0 {
+                        1.0
+                    } else if q_mode == 2 || r_inv < 0.0 {
+                        distance_le_bytes(Metric::Cosine, row_b, query) as f32
+                    } else {
+                        1.0 - dot_le_bytes_unrolled8(row_b, q_eff) * r_inv
+                    }
+                }
+            }
+        };
+
+        let q_scaled = match self.metric {
+            Metric::L2Squared => Vec::new(),
+            Metric::Cosine => std::mem::take(&mut scratch.scaled_query),
+        };
+        let q_eff: &[f32] = match self.metric {
+            Metric::L2Squared => query,
+            Metric::Cosine => &q_scaled,
+        };
+
+        let mut ep = self.entry.expect("checked above");
+        for layer in (1..=self.top_layer).rev() {
+            if self.metric == Metric::Cosine && q_mode == 1 {
+                break;
+            }
+            let mut ep_dist = score_le(ep, q_eff);
+            loop {
+                let mut improved = false;
+                for &nb in self.neighbors(ep, layer) {
+                    let d = score_le(nb, q_eff);
+                    if d.total_cmp(&ep_dist).then(nb.cmp(&ep)).is_lt() {
+                        ep = nb;
+                        ep_dist = d;
+                        improved = true;
+                    }
+                }
+                if !improved {
+                    break;
+                }
+            }
+        }
+
+        scratch.prepare(self.n, ef_clamped);
+        let d0 = score_le(ep, q_eff);
+        let s0 = Scored32 { dist: d0, row: ep };
+        scratch.mark_visited(ep);
+        scratch.cand.push(Reverse(s0));
+        if filter.allows(ep) {
+            scratch.best.push(s0);
+        }
+
+        while let Some(Reverse(curr)) = scratch.cand.pop() {
+            if scratch.best.len() >= ef_clamped {
+                let worst = scratch.best.peek().expect("non-empty").dist;
+                if curr.dist.total_cmp(&worst).is_gt() {
+                    break;
+                }
+            }
+            for &nb in self.neighbors(curr.row, 0) {
+                if !scratch.mark_visited(nb) {
+                    continue;
+                }
+                let d = score_le(nb, q_eff);
+                push_search_cand(
+                    &mut scratch.cand,
+                    &mut scratch.best,
+                    ef_clamped,
+                    filter,
+                    nb,
+                    d,
+                );
+            }
+        }
+
+        if self.metric == Metric::Cosine {
+            scratch.scaled_query = q_scaled;
+        }
+
+        let mut out: Vec<Neighbor> = scratch
+            .best
+            .drain()
+            .map(|s| {
+                let off = (s.row as usize) * row_stride;
+                Neighbor {
+                    row: s.row,
+                    distance: distance_le_bytes(
+                        self.metric,
+                        &raw_bytes[off..off + row_stride],
+                        query,
+                    ),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
+        out.truncate(k_clamped);
+        Ok(out)
+    }
+
     /// Adjacency snapshot across all layers (for the determinism gate).
     pub fn layers(&self) -> Vec<Vec<Vec<u32>>> {
         (0..self.n)
@@ -1476,6 +2159,46 @@ impl HnswIndex {
             })
             .collect()
     }
+}
+
+#[inline]
+fn l2_sq_le_bytes_unrolled8(row_bytes: &[u8], q: &[f32]) -> f32 {
+    let mut s = [0.0f32; 8];
+    let (chunks_b, rem_b) = row_bytes.as_chunks::<32>();
+    let (chunks_q, rem_q) = q.as_chunks::<8>();
+    for (cb, cq) in chunks_b.iter().zip(chunks_q.iter()) {
+        for k in 0..8 {
+            let x = f32::from_le_bytes([cb[k * 4], cb[k * 4 + 1], cb[k * 4 + 2], cb[k * 4 + 3]]);
+            let d = x - cq[k];
+            s[k] += d * d;
+        }
+    }
+    let mut rem = 0.0f32;
+    let (rb_f, _) = rem_b.as_chunks::<4>();
+    for (xb, &qv) in rb_f.iter().zip(rem_q.iter()) {
+        let d = f32::from_le_bytes(*xb) - qv;
+        rem += d * d;
+    }
+    ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7])) + rem
+}
+
+#[inline]
+fn dot_le_bytes_unrolled8(row_bytes: &[u8], q: &[f32]) -> f32 {
+    let mut s = [0.0f32; 8];
+    let (chunks_b, rem_b) = row_bytes.as_chunks::<32>();
+    let (chunks_q, rem_q) = q.as_chunks::<8>();
+    for (cb, cq) in chunks_b.iter().zip(chunks_q.iter()) {
+        for k in 0..8 {
+            let x = f32::from_le_bytes([cb[k * 4], cb[k * 4 + 1], cb[k * 4 + 2], cb[k * 4 + 3]]);
+            s[k] += x * cq[k];
+        }
+    }
+    let mut rem = 0.0f32;
+    let (rb_f, _) = rem_b.as_chunks::<4>();
+    for (xb, &qv) in rb_f.iter().zip(rem_q.iter()) {
+        rem += f32::from_le_bytes(*xb) * qv;
+    }
+    ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7])) + rem
 }
 
 #[inline]
