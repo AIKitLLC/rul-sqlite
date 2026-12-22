@@ -1080,35 +1080,33 @@ fn cosine_zero_norm_qdist(inv_span: f64, q_scale: f64) -> u64 {
 }
 
 /// Direct-SIMD Split-Nibble SQ4 squared L2 distance in 100% safe Rust.
-/// Flat 16-byte (`32`-dim) `u8::abs_diff` loops allow LLVM to emit ARM NEON
-/// `UABD + UDOT` / x86 AVX2 widening integer multiply-accumulate with zero
-/// lookup table; outer accumulator is `u64` (zero overflow at arbitrary `dim`).
+/// Flat single-loop `u32` accumulation for `code.len() <= 32_768` (overflow-free
+/// since `32_768 * 255^2 = 2.13e9 < u32::MAX` per nibble stream) lets LLVM emit
+/// ARM NEON `UABD + UDOT` / x86 AVX2 widening MAC with one horizontal reduction
+/// per vector; longer slices fall back to `u64`.
 #[inline]
 pub(crate) fn sq4_l2_u8(code: &[u8], q_lo: &[u8], q_hi: &[u8]) -> u64 {
-    let mut acc = 0u64;
-    let (c_chunks, c_rem) = code.as_chunks::<16>();
-    let (lo_chunks, lo_rem) = q_lo.as_chunks::<16>();
-    let (hi_chunks, hi_rem) = q_hi.as_chunks::<16>();
-    for ((cb, ql), qh) in c_chunks.iter().zip(lo_chunks.iter()).zip(hi_chunks.iter()) {
+    debug_assert_eq!(code.len(), q_lo.len());
+    debug_assert_eq!(code.len(), q_hi.len());
+    if code.len() <= 32_768 {
         let mut s_lo = 0u32;
         let mut s_hi = 0u32;
-        for k in 0..16 {
-            let b = cb[k];
+        for ((&b, &ql), &qh) in code.iter().zip(q_lo.iter()).zip(q_hi.iter()) {
             let lo = (b & 0x0F) << 4;
             let hi = b & 0xF0;
-            let d_lo = lo.abs_diff(ql[k]) as u32;
-            let d_hi = hi.abs_diff(qh[k]) as u32;
+            let d_lo = lo.abs_diff(ql) as u32;
+            let d_hi = hi.abs_diff(qh) as u32;
             s_lo += d_lo * d_lo;
             s_hi += d_hi * d_hi;
         }
-        acc += (s_lo + s_hi) as u64;
+        return s_lo as u64 + s_hi as u64;
     }
-    for i in 0..c_rem.len() {
-        let b = c_rem[i];
+    let mut acc = 0u64;
+    for ((&b, &ql), &qh) in code.iter().zip(q_lo.iter()).zip(q_hi.iter()) {
         let lo = (b & 0x0F) << 4;
         let hi = b & 0xF0;
-        let d_lo = lo.abs_diff(lo_rem[i]) as u64;
-        let d_hi = hi.abs_diff(hi_rem[i]) as u64;
+        let d_lo = lo.abs_diff(ql) as u64;
+        let d_hi = hi.abs_diff(qh) as u64;
         acc += d_lo * d_lo + d_hi * d_hi;
     }
     acc
@@ -1936,19 +1934,21 @@ fn encode_sq8_range_le_bytes(
 
 #[inline]
 pub(crate) fn sq8_l2_u8(code: &[u8], q: &[u8]) -> u64 {
-    let mut acc = 0u64;
-    let (c_chunks, c_rem) = code.as_chunks::<16>();
-    let (q_chunks, q_rem) = q.as_chunks::<16>();
-    for (cb, qb) in c_chunks.iter().zip(q_chunks.iter()) {
+    debug_assert_eq!(code.len(), q.len());
+    // 65536 * 255^2 = 4,261,478,400 < u32::MAX (zero overflow):
+    // flat single-loop u32 accumulation lets LLVM emit ARM NEON UABD + UDOT
+    // with one horizontal reduction per vector.
+    if code.len() <= 65_536 {
         let mut s = 0u32;
-        for k in 0..16 {
-            let d = cb[k].abs_diff(qb[k]) as u32;
+        for (&c, &qv) in code.iter().zip(q.iter()) {
+            let d = c.abs_diff(qv) as u32;
             s += d * d;
         }
-        acc += s as u64;
+        return s as u64;
     }
-    for i in 0..c_rem.len() {
-        let d = c_rem[i].abs_diff(q_rem[i]) as u64;
+    let mut acc = 0u64;
+    for (&c, &qv) in code.iter().zip(q.iter()) {
+        let d = c.abs_diff(qv) as u64;
         acc += d * d;
     }
     acc

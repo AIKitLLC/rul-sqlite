@@ -403,3 +403,214 @@ fn trading_asof_join_and_tca_zero_lookahead_gate() {
     assert_eq!(tca.matched + tca.unmatched, 1_000);
     assert!(tca.matched > 900);
 }
+
+#[test]
+fn mmap_collection_filtered_hot_search_parity_zero_alloc_and_edges() {
+    use rulite_columns::{gen_embeddings, EMBED_SEED};
+    use rulite_frames::Pred;
+    use rulite_vec::MetaFilter;
+
+    let dir = fresh_dir("filtered_hot_mmap");
+    let n = 2_048usize;
+    let dim = 64usize;
+    let col_vecs = gen_embeddings(n, dim, EMBED_SEED ^ 0x55AA);
+    let queries = gen_embeddings(8, dim, EMBED_SEED ^ 0xAA55);
+
+    {
+        let mut store = VecStore::open(&dir).unwrap();
+        let col = store
+            .create_collection("orders", dim, Metric::L2Squared, &["seg", "score"])
+            .unwrap();
+        // Verify NaN metadata is rejected fail-closed at ingest.
+        assert!(col
+            .insert(999_999, col_vecs.row(0), &[f64::NAN, 1.0])
+            .is_err());
+        for r in 0..n {
+            let seg = if r == 27 { -0.0f64 } else { (r % 8) as f64 };
+            let score = (r % 100) as f64;
+            col.insert(10_000 + r as u64, col_vecs.row(r), &[seg, score])
+                .unwrap();
+        }
+        col.flush().unwrap();
+        // Delete two rows inside segment == 3 so tombstones are exercised.
+        col.delete(10_000 + 3).unwrap();
+        col.delete(10_000 + 19).unwrap();
+        col.flush().unwrap();
+    }
+
+    let mstore = MmapVecStore::open(&dir).unwrap();
+    let mcol = mstore.collection("orders").unwrap();
+    mcol.persist_ann(QuantBuildMode::Sq4AndSq8).unwrap();
+    let loaded = mcol
+        .load_persisted_ann(QuantBuildMode::Sq4AndSq8)
+        .unwrap()
+        .unwrap();
+    assert!(loaded.loaded_from_disk);
+
+    let single_pred = [MetaFilter {
+        column: "seg".into(),
+        pred: Pred::Eq,
+        threshold: 3.0,
+    }];
+    let multi_pred = [
+        MetaFilter {
+            column: "seg".into(),
+            pred: Pred::Eq,
+            threshold: 3.0,
+        },
+        MetaFilter {
+            column: "score".into(),
+            pred: Pred::Ge,
+            threshold: 50.0,
+        },
+    ];
+    let neg_zero_pred = [MetaFilter {
+        column: "seg".into(),
+        pred: Pred::Eq,
+        threshold: 0.0,
+    }];
+    let tiny_pred = [
+        MetaFilter {
+            column: "seg".into(),
+            pred: Pred::Eq,
+            threshold: 3.0,
+        },
+        MetaFilter {
+            column: "score".into(),
+            pred: Pred::Le,
+            threshold: 4.0,
+        },
+    ];
+
+    let mut rows_buf: Vec<u32> = Vec::with_capacity(n);
+    let mut scratch = QuantScratch::with_capacity_and_rows(dim, 48, n);
+    let mut out_nbs = Vec::with_capacity(16);
+    let mut out_hits = Vec::with_capacity(16);
+
+    let rows_cap_0 = rows_buf.capacity();
+    let scratch_cap_0 = scratch.capacity_bytes();
+    let nbs_cap_0 = out_nbs.capacity();
+    let hits_cap_0 = out_hits.capacity();
+
+    for qi in 0..8 {
+        let q = queries.row(qi);
+        for preds in [
+            single_pred.as_slice(),
+            multi_pred.as_slice(),
+            neg_zero_pred.as_slice(),
+            tiny_pred.as_slice(),
+        ] {
+            for codec in [QuantCodec::Sq8, QuantCodec::Sq4] {
+                let expected = mcol
+                    .search_with_policy(
+                        q,
+                        10,
+                        AnnPolicy::high_99()
+                            .force(SearchBackend::QuantizedScan { codec })
+                            .with_rerank(48),
+                        Some(preds),
+                    )
+                    .unwrap();
+                mcol.search_hot_filtered_with_scratch(
+                    q,
+                    10,
+                    codec,
+                    48,
+                    Some(preds),
+                    &mut rows_buf,
+                    &mut scratch,
+                    &mut out_nbs,
+                    &mut out_hits,
+                )
+                .unwrap();
+                assert_eq!(out_hits.len(), expected.hits.len());
+                for (a, b) in out_hits.iter().zip(expected.hits.iter()) {
+                    assert_eq!(a.id, b.id, "id mismatch for {codec:?}");
+                    assert_eq!(
+                        a.distance.to_bits(),
+                        b.distance.to_bits(),
+                        "f64 distance bit mismatch for {codec:?}"
+                    );
+                    assert_ne!(a.id, 10_003, "tombstone 10_003 leaked");
+                    assert_ne!(a.id, 10_019, "tombstone 10_019 leaked");
+                }
+            }
+        }
+        // Verify search_hot_rows_with_scratch matches search_hot_filtered_with_scratch.
+        let manual_rows: Vec<u32> = (0..n as u32).filter(|&r| r % 8 == 3 && r != 27).collect();
+        let ref_single = mcol
+            .search_with_policy(
+                q,
+                10,
+                AnnPolicy::high_99()
+                    .force(SearchBackend::QuantizedScan {
+                        codec: QuantCodec::Sq8,
+                    })
+                    .with_rerank(48),
+                Some(&single_pred),
+            )
+            .unwrap();
+        mcol.search_hot_rows_with_scratch(
+            q,
+            10,
+            QuantCodec::Sq8,
+            48,
+            &manual_rows,
+            &mut scratch,
+            &mut out_nbs,
+            &mut out_hits,
+        )
+        .unwrap();
+        assert_eq!(out_hits.len(), ref_single.hits.len());
+        for (a, b) in out_hits.iter().zip(ref_single.hits.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.distance.to_bits(), b.distance.to_bits());
+        }
+    }
+
+    assert_eq!(rows_buf.capacity(), rows_cap_0, "rows_buf grew");
+    assert_eq!(scratch.capacity_bytes(), scratch_cap_0, "scratch grew");
+    assert_eq!(out_nbs.capacity(), nbs_cap_0, "out_nbs grew");
+    assert_eq!(out_hits.capacity(), hits_cap_0, "out_hits grew");
+
+    // Unknown metadata column MUST fail closed.
+    let bad_pred = [MetaFilter {
+        column: "does_not_exist".into(),
+        pred: Pred::Eq,
+        threshold: 1.0,
+    }];
+    assert!(matches!(
+        mcol.search_hot_filtered_with_scratch(
+            queries.row(0),
+            10,
+            QuantCodec::Sq8,
+            48,
+            Some(&bad_pred),
+            &mut rows_buf,
+            &mut scratch,
+            &mut out_nbs,
+            &mut out_hits,
+        ),
+        Err(VecError::UnknownMetaColumn(_))
+    ));
+
+    // Invalid query (NaN / wrong dim) MUST fail closed BEFORE metadata column check or filter scan,
+    // leaving rows_buf empty and unmutated.
+    let mut nan_q = queries.row(0).to_vec();
+    nan_q[3] = f32::NAN;
+    assert!(matches!(
+        mcol.search_hot_filtered_with_scratch(
+            &nan_q,
+            10,
+            QuantCodec::Sq8,
+            48,
+            Some(&bad_pred),
+            &mut rows_buf,
+            &mut scratch,
+            &mut out_nbs,
+            &mut out_hits,
+        ),
+        Err(VecError::Vector(_))
+    ));
+    assert!(rows_buf.is_empty());
+}
