@@ -49,7 +49,10 @@ fn percentile_ms(samples: &mut [f64], pct: f64) -> f64 {
 }
 
 fn bench_shape(n: usize, dim: usize, tag: &str) {
-    let dir = PathBuf::from(format!("/tmp/rulite_bq1_bench_{tag}_{}", std::process::id()));
+    let dir = PathBuf::from(format!(
+        "/tmp/rulite_bq1_bench_{tag}_{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -104,14 +107,42 @@ fn bench_shape(n: usize, dim: usize, tag: &str) {
     drop(mstore);
 
     println!("\n=== {tag} ({n} x {dim} Cosine, clustered 64, σ=0.25, k=10, 12.5% filter) ===");
-    println!("Raw f32 .vec: {:.2} MiB ({} B/vec)", (n * dim * 4) as f64 / 1_048_576.0, dim * 4);
+    println!(
+        "Raw f32 .vec: {:.2} MiB ({} B/vec)",
+        (n * dim * 4) as f64 / 1_048_576.0,
+        dim * 4
+    );
     println!("Exact oracle: unfilt avg={oracle_un_ms:.3} ms | filt avg={oracle_f_ms:.3} ms");
 
     for (name, mode, codec, rerank_k, disk_bytes) in [
-        ("Sq8", QuantBuildMode::Sq8Only, QuantCodec::Sq8, 48usize, pstats.sq8_disk_bytes),
-        ("Sq4", QuantBuildMode::Sq4Only, QuantCodec::Sq4, 96usize, pstats.sq4_disk_bytes),
-        ("Bq1-Asym", QuantBuildMode::Bq1Only, QuantCodec::Bq1, 200usize, pstats.bq1_disk_bytes),
-        ("Bq1-Asym", QuantBuildMode::Bq1Only, QuantCodec::Bq1, 512usize, pstats.bq1_disk_bytes),
+        (
+            "Sq8",
+            QuantBuildMode::Sq8Only,
+            QuantCodec::Sq8,
+            48usize,
+            pstats.sq8_disk_bytes,
+        ),
+        (
+            "Sq4",
+            QuantBuildMode::Sq4Only,
+            QuantCodec::Sq4,
+            96usize,
+            pstats.sq4_disk_bytes,
+        ),
+        (
+            "Bq1-Asym",
+            QuantBuildMode::Bq1Only,
+            QuantCodec::Bq1,
+            200usize,
+            pstats.bq1_disk_bytes,
+        ),
+        (
+            "Bq1-Asym",
+            QuantBuildMode::Bq1Only,
+            QuantCodec::Bq1,
+            512usize,
+            pstats.bq1_disk_bytes,
+        ),
     ] {
         let mstore = MmapVecStore::open(&dir).unwrap();
         let mcol = mstore.collection("vecs").unwrap();
@@ -126,7 +157,13 @@ fn bench_shape(n: usize, dim: usize, tag: &str) {
         for _ in 0..3 {
             for q in &queries {
                 mcol.search_hot_with_scratch(
-                    q, 10, codec, rerank_k, &mut scratch, &mut out_nbs, &mut out_hits,
+                    q,
+                    10,
+                    codec,
+                    rerank_k,
+                    &mut scratch,
+                    &mut out_nbs,
+                    &mut out_hits,
                 )
                 .unwrap();
             }
@@ -140,7 +177,13 @@ fn bench_shape(n: usize, dim: usize, tag: &str) {
             for (qi, q) in queries.iter().enumerate() {
                 let t0 = Instant::now();
                 mcol.search_hot_with_scratch(
-                    q, 10, codec, rerank_k, &mut scratch, &mut out_nbs, &mut out_hits,
+                    q,
+                    10,
+                    codec,
+                    rerank_k,
+                    &mut scratch,
+                    &mut out_nbs,
+                    &mut out_hits,
                 )
                 .unwrap();
                 un_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
@@ -151,7 +194,15 @@ fn bench_shape(n: usize, dim: usize, tag: &str) {
 
                 let t1 = Instant::now();
                 mcol.search_hot_filtered_with_scratch(
-                    q, 10, codec, rerank_k, Some(&filter), &mut rows_buf, &mut scratch, &mut out_nbs, &mut out_hits,
+                    q,
+                    10,
+                    codec,
+                    rerank_k,
+                    Some(&filter),
+                    &mut rows_buf,
+                    &mut scratch,
+                    &mut out_nbs,
+                    &mut out_hits,
                 )
                 .unwrap();
                 f_ms.push(t1.elapsed().as_secs_f64() * 1000.0);

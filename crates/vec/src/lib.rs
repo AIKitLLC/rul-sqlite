@@ -1402,11 +1402,11 @@ impl Collection {
             .table(self.table)
             .is_some_and(|cur| Arc::ptr_eq(&cur, &td));
         if still_current {
-            let (prev_bq1, prev_sq4, prev_sq8) = match guard.as_ref().filter(|a| a.is_fresh_for(&td))
-            {
-                Some(prev) => (prev.bq1.clone(), prev.sq4.clone(), prev.sq8.clone()),
-                None => (None, None, None),
-            };
+            let (prev_bq1, prev_sq4, prev_sq8) =
+                match guard.as_ref().filter(|a| a.is_fresh_for(&td)) {
+                    Some(prev) => (prev.bq1.clone(), prev.sq4.clone(), prev.sq8.clone()),
+                    None => (None, None, None),
+                };
             *guard = Some(Arc::new(BaseAnn {
                 base_td: Arc::downgrade(&td),
                 shape,

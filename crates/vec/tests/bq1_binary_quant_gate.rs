@@ -115,7 +115,10 @@ fn bq1_end_to_end_persist_reopen_filtered_hot_and_recall() {
     {
         let mstore = MmapVecStore::open(&dir).unwrap();
         let mcol = mstore.collection("docs").unwrap();
-        assert!(mcol.load_persisted_ann(QuantBuildMode::Bq1Only).unwrap().is_none());
+        assert!(mcol
+            .load_persisted_ann(QuantBuildMode::Bq1Only)
+            .unwrap()
+            .is_none());
         let pstats = mcol.persist_ann(QuantBuildMode::Bq1Only).unwrap();
         assert!(mcol.is_ann_mapped());
         bq1_disk_bytes = pstats.bq1_disk_bytes;

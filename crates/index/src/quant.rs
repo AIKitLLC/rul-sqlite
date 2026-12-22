@@ -2337,11 +2337,7 @@ fn encode_bq1_range_le_bytes(
 /// Returned distance `15*dim - signed_dot` is strictly monotonic with exact
 /// negative dot product and bounded in `[0, 30*dim]`.
 #[inline]
-pub(crate) fn bq1_asym_dist_bytes(
-    code_bytes: &[u8],
-    q_planes: &[Vec<u64>; 4],
-    dim: usize,
-) -> u64 {
+pub(crate) fn bq1_asym_dist_bytes(code_bytes: &[u8], q_planes: &[Vec<u64>; 4], dim: usize) -> u64 {
     let (chunks, _) = code_bytes.as_chunks::<8>();
     let q0 = q_planes[0].as_slice();
     let q1 = q_planes[1].as_slice();
@@ -3413,7 +3409,10 @@ mod tests {
             for metric in [Metric::L2Squared, Metric::Cosine] {
                 let bq_v = Bq1Index::build(&col, metric).unwrap();
                 let bq_r = Bq1Index::build_from_le_bytes(256, dim, &raw, metric).unwrap();
-                assert_eq!(bq_v, bq_r, "build_from_le_bytes must match build (dim={dim})");
+                assert_eq!(
+                    bq_v, bq_r,
+                    "build_from_le_bytes must match build (dim={dim})"
+                );
                 assert_eq!(bq_v.bytes_per_vector(), (dim.div_ceil(64) * 8) as f64);
                 if metric == Metric::Cosine {
                     assert!(bq_v.has_zero_norm());
@@ -3475,9 +3474,7 @@ mod tests {
             data.extend_from_slice(&buf);
         }
         let col = VectorColumn::from_flat(dim, data).unwrap();
-        let queries: Vec<Vec<f32>> = (0..16)
-            .map(|qi| col.row((qi * 613) % n).to_vec())
-            .collect();
+        let queries: Vec<Vec<f32>> = (0..16).map(|qi| col.row((qi * 613) % n).to_vec()).collect();
 
         for metric in [Metric::L2Squared, Metric::Cosine] {
             let bq = Bq1Index::build(&col, metric).unwrap();

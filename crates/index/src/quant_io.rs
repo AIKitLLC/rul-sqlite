@@ -2047,7 +2047,8 @@ impl QuantScratch {
         self.q_u8.capacity()
             + self.q_lo.capacity()
             + self.q_hi.capacity()
-            + self.q_planes
+            + self
+                .q_planes
                 .iter()
                 .map(|p| p.capacity() * std::mem::size_of::<u64>())
                 .sum::<usize>()
@@ -2140,7 +2141,14 @@ fn run_bq1_hot_le_bytes(
     if k == 0 || n == 0 {
         return;
     }
-    if !encode_bq1_query_into(metric, dim, words_per_vec, means, query, &mut scratch.q_planes) {
+    if !encode_bq1_query_into(
+        metric,
+        dim,
+        words_per_vec,
+        means,
+        query,
+        &mut scratch.q_planes,
+    ) {
         let sel = materialize_rows(n, rows_opt, filter);
         if let Ok(v) = nearest_k_le_bytes(
             n,
@@ -2345,7 +2353,14 @@ fn run_bq1_hot_filtered_le_bytes(
         );
     } else {
         // Already filtered & deduplicated into `scratch.rows_dedup`.
-        if !encode_bq1_query_into(metric, dim, words_per_vec, means, query, &mut scratch.q_planes) {
+        if !encode_bq1_query_into(
+            metric,
+            dim,
+            words_per_vec,
+            means,
+            query,
+            &mut scratch.q_planes,
+        ) {
             let row_stride = dim * 4;
             scratch.exact.clear();
             for &row in &scratch.rows_dedup {
@@ -3850,7 +3865,17 @@ mod tests {
             for qi in 0..8 {
                 let q = queries.row(qi);
                 let ref_un = idx
-                    .search_filtered_le_bytes(2_048, 128, &raw, q, 10, metric, 96, None, RowFilter::All)
+                    .search_filtered_le_bytes(
+                        2_048,
+                        128,
+                        &raw,
+                        q,
+                        10,
+                        metric,
+                        96,
+                        None,
+                        RowFilter::All,
+                    )
                     .unwrap();
                 mb.search_hot_with_scratch_le_bytes(
                     2_048,
