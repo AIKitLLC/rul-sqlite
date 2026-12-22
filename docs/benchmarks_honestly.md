@@ -1,6 +1,6 @@
 # Benchmarks, honestly
 
-**Last refreshed 2026-12-21** against `main` @ `154852a` + SIMD SQ8/SQ4 + zero-alloc filtered hot search + 4-engine head-to-head comparison (published SQLite snapshot [`benchmark.json`](benchmark.json) @ `05a08355`, SQLite 3.55.0 / `rusqlite 0.44`, Rul v1.3.1 @ `bd5af990`; F2 ANN & `1M × 768` mmap report in [`bench_compare_2026-12-21_ann.md`](bench_compare_2026-12-21_ann.md); Quality+Speed trading & persisted mmap report in [`bench_trading_2026-12-21.md`](bench_trading_2026-12-21.md); 4-engine same-host head-to-head vs `sqlite-vec`/`LanceDB`/`DuckDB VSS` in [`bench_head2head_2026-12-21.md`](bench_head2head_2026-12-21.md)).
+**Last refreshed 2026-12-21** against `main` @ `e9f8ac9` + 1M/10M/100M scale matrix (#42) + SIMD SQ8/SQ4 + wave-parallel HNSW / persisted `RULH1` + zero-alloc filtered hot search + 4-engine head-to-head comparison (published 1M SQLite snapshot [`benchmark.json`](benchmark.json) @ `05a08355`, SQLite 3.55.0 / `rusqlite 0.44`, Rul v1.3.1 @ `bd5af990`; **1M / 10M / 100M scale matrix** vs DuckDB 2.0.1 & SQLite 3.55.0 in [`bench_scale_matrix_2026-12-21.md`](bench_scale_matrix_2026-12-21.md); F2 ANN & `1M × 768` mmap report in [`bench_compare_2026-12-21_ann.md`](bench_compare_2026-12-21_ann.md); Quality+Speed trading & persisted mmap report in [`bench_trading_2026-12-21.md`](bench_trading_2026-12-21.md); 4-engine same-host head-to-head vs `sqlite-vec`/`LanceDB`/`DuckDB VSS` in [`bench_head2head_2026-12-21.md`](bench_head2head_2026-12-21.md)).
 
 The standalone statement of this project's claim discipline: what a
 number on the [Pages site](index.html) means, what it does not mean,
@@ -52,6 +52,18 @@ SQLite-fairness caveats apply directly to this table:
   [`sqlite_upstream_groupby_2026-12-18.md`](sqlite_upstream_groupby_2026-12-18.md)).
   Quote rul vs SQLite against the best plan whenever comparing SQLite
   workloads that can carry an index.
+
+### Scale matrix: 1M → 10M → 100M rows (2026-12-21, #42)
+
+Same-host isolated-subprocess measurements on **Apple M1 Max** (`10-core`: `8P + 2E`, `32 GiB` RAM, `RUSTFLAGS="-C target-cpu=native"`, exact-equality gated before timing; full tables, BEFORE→AFTER deltas, and raw samples in [`bench_scale_matrix_2026-12-21.md`](bench_scale_matrix_2026-12-21.md) / [`bench_scale_matrix_2026-12-21.json`](bench_scale_matrix_2026-12-21.json)):
+
+| Scale | `Q1` (`rulite` vs DuckDB 2.0.1 vs SQLite 3.55.0) | `Q2` `amount > 9900` | `Q5` `GROUP BY` 16 | Peak RSS (`rulite` / DuckDB / SQLite) |
+|---:|---|---|---|---|
+| **1M** (15 reps) | `0.117` vs `0.686` (`5.86×`) vs `34.67 ms` (`296×`) | `0.183` vs `0.938` (`5.13×`) vs `32.58 ms` | `0.295` vs `1.848` (`6.26×`) vs `267.1 ms` | `26.4–27.0` / `119.4–123.5` / **`23.4 MiB`** |
+| **10M** (7 reps) | `0.961` vs `3.259` (`3.39×`) vs `469.1 ms` (`488×`) | `0.961` vs `4.366` (`4.54×`) vs `413.6 ms` | `1.501` vs `13.06` (`8.70×`) vs `3,100 ms` | `241.3–242.4` / `324.8–329.9` / **`176.2 MiB`** |
+| **100M** (3 reps) | `8.825` vs `29.40` (`3.33×`) vs `3,716 ms` (`421×`) | `8.271` vs `35.80` (`4.33×`) vs `3,474 ms` | `14.44` vs `103.5` (`7.17×`) vs `39,759 ms` | `2,314–2,393` / `1,833–2,196` / **`1,717 MiB`** |
+
+**Honest scope & losses at scale:** (1) All three engines fit in RAM (`< 2.4 GiB / 32 GiB`) — out-of-core spill is not tested. (2) **Both SQLite (`1,717 MiB`) and DuckDB (`1,833–2,196 MiB`) beat `rulite` (`2,386 MiB`) on 100M peak RSS** due to compressed storage vs `rulite`'s uncompressed `3 × f64` + `u8`. (3) Before block-packed `AmountGt` landed in this PR, DuckDB 2.0.1 beat `rulite` on `Q2` by `1.61×` at 10M and `2.00×` at 100M; non-integer `Q2` shapes that cannot pack still fall back to `Plan::Pair`, and one-shot ad-hoc `Q2` thresholds pay `AmountGt::prepare`'s one-time `139–203 ms` inspect pass at 100M. (4) At 1M rows, `rulite` 1T beats 4T–10T on `Q1`/`Q2` due to thread-spawn overhead.
 
 ### Archived Phase 6 comparison (2026-12-10, SQLite 3.46)
 

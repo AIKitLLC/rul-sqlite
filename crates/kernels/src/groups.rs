@@ -99,24 +99,103 @@ fn scan_i32(keys: &[i32], values: &[f64]) -> Groups {
     (counts, sums)
 }
 
+const BLOCK: usize = 65536;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_leaf_ranges(lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
+    if hi - lo <= BLOCK {
+        out.push((lo, hi));
+        return;
+    }
+    let mid = lo + (hi - lo) / 2;
+    collect_leaf_ranges(lo, mid, out);
+    collect_leaf_ranges(mid, hi, out);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fold_leaf_shape(lo: usize, hi: usize, cursor: &mut usize, partials: &[Groups]) -> Groups {
+    if hi - lo <= BLOCK {
+        let g = partials[*cursor];
+        *cursor += 1;
+        return g;
+    }
+    let mid = lo + (hi - lo) / 2;
+    let left = fold_leaf_shape(lo, mid, cursor, partials);
+    let right = fold_leaf_shape(mid, hi, cursor, partials);
+    join(left, right)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reduce_parallel_leaves(
+    n: usize,
+    workers: usize,
+    eval_leaf: &(impl Fn(usize, usize) -> Groups + Sync),
+) -> Groups {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut ranges = Vec::with_capacity((n / BLOCK).saturating_mul(2).max(2));
+    collect_leaf_ranges(0, n, &mut ranges);
+    let num_leaves = ranges.len();
+    let w = workers.min(num_leaves);
+    let next = AtomicUsize::new(0);
+    let worker_chunks: Vec<Vec<(usize, Groups)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(w - 1);
+        for _ in 1..w {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::with_capacity(num_leaves / w + 8);
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= num_leaves {
+                        break;
+                    }
+                    let (lo, hi) = ranges[idx];
+                    local.push((idx, eval_leaf(lo, hi)));
+                }
+                local
+            }));
+        }
+        let mut main_local = Vec::with_capacity(num_leaves / w + 8);
+        loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= num_leaves {
+                break;
+            }
+            let (lo, hi) = ranges[idx];
+            main_local.push((idx, eval_leaf(lo, hi)));
+        }
+        let mut all = Vec::with_capacity(w);
+        all.push(main_local);
+        for h in handles {
+            all.push(h.join().unwrap());
+        }
+        all
+    });
+    let mut partials = vec![([0i64; 16], [0.0f64; 16]); num_leaves];
+    for chunk in worker_chunks {
+        for (idx, g) in chunk {
+            partials[idx] = g;
+        }
+    }
+    let mut cursor = 0usize;
+    let result = fold_leaf_shape(0, n, &mut cursor, &partials);
+    debug_assert_eq!(cursor, num_leaves);
+    result
+}
+
 #[allow(dead_code)]
 pub fn reduce_i32(keys: &[i32], values: &[f64], workers: usize) -> Groups {
-    const BLOCK: usize = 65536;
     let n = values.len();
     if n <= BLOCK {
         return scan_i32(keys, values);
     }
-    let (kl, kr) = keys.split_at(n / 2);
-    let (vl, vr) = values.split_at(n / 2);
     #[cfg(not(target_arch = "wasm32"))]
     if workers > 1 {
-        return std::thread::scope(|scope| {
-            let left = scope.spawn(|| reduce_i32(kl, vl, workers / 2));
-            let right = reduce_i32(kr, vr, workers - workers / 2);
-            join(left.join().unwrap(), right)
+        return reduce_parallel_leaves(n, workers, &|lo, hi| {
+            scan_i32(&keys[lo..hi], &values[lo..hi])
         });
     }
     let _ = workers;
+    let (kl, kr) = keys.split_at(n / 2);
+    let (vl, vr) = values.split_at(n / 2);
     join(reduce_i32(kl, vl, 1), reduce_i32(kr, vr, 1))
 }
 
@@ -140,7 +219,6 @@ pub fn reduce_wide<K: Copy + Into<u32>>(
     values: &[f64],
     n_groups: usize,
 ) -> (Vec<i64>, Vec<f64>) {
-    const BLOCK: usize = 65536;
     let n = values.len();
     if n <= BLOCK {
         let mut counts = vec![0i64; n_groups];
@@ -164,28 +242,60 @@ pub fn reduce_wide<K: Copy + Into<u32>>(
 }
 
 pub fn reduce<K: Copy + Sync + Into<u32>>(keys: &[K], values: &[f64], workers: usize) -> Groups {
-    const BLOCK: usize = 65536;
     let n = values.len();
     if n <= BLOCK {
         return scan(keys, values);
     }
-    let (kl, kr) = keys.split_at(n / 2);
-    let (vl, vr) = values.split_at(n / 2);
     #[cfg(not(target_arch = "wasm32"))]
     if workers > 1 {
-        return std::thread::scope(|scope| {
-            let left = scope.spawn(|| reduce(kl, vl, workers / 2));
-            let right = reduce(kr, vr, workers - workers / 2);
-            join(left.join().unwrap(), right)
-        });
+        return reduce_parallel_leaves(n, workers, &|lo, hi| scan(&keys[lo..hi], &values[lo..hi]));
     }
     let _ = workers;
+    let (kl, kr) = keys.split_at(n / 2);
+    let (vl, vr) = values.split_at(n / 2);
     join(reduce(kl, vl, 1), reduce(kr, vr, 1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_work_stealing_is_bit_identical_for_non_integer_f64() {
+        // Test asymmetric tree shapes (2*BLOCK+1, 3*BLOCK+7, 4*BLOCK+13) with
+        // non-integer f64 values that are sensitive to summation order.
+        for &n in &[BLOCK + 1, 2 * BLOCK + 1, 3 * BLOCK + 7, 4 * BLOCK + 13] {
+            let keys_u8: Vec<u8> = (0..n).map(|i| ((i * 7 + 3) % 16) as u8).collect();
+            let keys_i32: Vec<i32> = keys_u8.iter().map(|&k| k as i32).collect();
+            let values: Vec<f64> = (0..n)
+                .map(|i| ((i % 97) as f64) / 97.0 + if i % 11 == 0 { 1e9 } else { -1e-3 })
+                .collect();
+            let (c1, s1) = reduce(&keys_u8, &values, 1);
+            let (ci1, si1) = reduce_i32(&keys_i32, &values, 1);
+            assert_eq!(c1, ci1);
+            for g in 0..16 {
+                assert_eq!(s1[g].to_bits(), si1[g].to_bits());
+            }
+            for &w in &[2, 4, 8, 10] {
+                let (cw, sw) = reduce(&keys_u8, &values, w);
+                let (ciw, siw) = reduce_i32(&keys_i32, &values, w);
+                assert_eq!(cw, c1, "u8 counts mismatch n={n} w={w}");
+                assert_eq!(ciw, c1, "i32 counts mismatch n={n} w={w}");
+                for g in 0..16 {
+                    assert_eq!(
+                        sw[g].to_bits(),
+                        s1[g].to_bits(),
+                        "u8 sum mismatch n={n} w={w} g={g}"
+                    );
+                    assert_eq!(
+                        siw[g].to_bits(),
+                        s1[g].to_bits(),
+                        "i32 sum mismatch n={n} w={w} g={g}"
+                    );
+                }
+            }
+        }
+    }
 
     // #271 acceptance: for non-integer amounts the wide reduction must be
     // bit-identical to the canonical 16-bucket tree where they overlap,
