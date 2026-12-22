@@ -1,0 +1,83 @@
+{
+  "name": "@aikitllc/rul-sqlite-wasm",
+  "version": "0.3.0",
+  "description": "rul-sqlite WebAssembly engine: columnar frames (.) and quantized Sq8/Bq1 filtered vector search with exact f64 rerank (./vec). Single-threaded, no COOP/COEP required.",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AIKitLLC/rul-sqlite.git",
+    "directory": "wasm"
+  },
+  "types": "./types/index.d.ts",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "workerd": {
+        "import": "./pkg-web/rul_sqlite_wasm.js"
+      },
+      "browser": {
+        "import": "./pkg-web/rul_sqlite_wasm.js"
+      },
+      "node": {
+        "import": "./pkg-node/rul_sqlite_wasm.js",
+        "require": "./pkg-node/rul_sqlite_wasm.js"
+      },
+      "default": "./pkg-web/rul_sqlite_wasm.js"
+    },
+    "./vec": {
+      "types": "./types/vec.d.ts",
+      "workerd": {
+        "import": "./pkg-vec-web/rul_sqlite_wasm.js"
+      },
+      "browser": {
+        "import": "./pkg-vec-web/rul_sqlite_wasm.js"
+      },
+      "node": {
+        "import": "./pkg-vec-node/rul_sqlite_wasm.js",
+        "require": "./pkg-vec-node/rul_sqlite_wasm.js"
+      },
+      "default": "./pkg-vec-web/rul_sqlite_wasm.js"
+    },
+    "./web": {
+      "types": "./types/index.d.ts",
+      "default": "./pkg-web/rul_sqlite_wasm.js"
+    },
+    "./node": {
+      "types": "./types/index.d.ts",
+      "default": "./pkg-node/rul_sqlite_wasm.js"
+    },
+    "./bundler": {
+      "types": "./types/index.d.ts",
+      "default": "./pkg-bundler/rul_sqlite_wasm.js"
+    },
+    "./wasm": "./pkg-web/rul_sqlite_wasm_bg.wasm",
+    "./vec/web": {
+      "types": "./types/vec.d.ts",
+      "default": "./pkg-vec-web/rul_sqlite_wasm.js"
+    },
+    "./vec/node": {
+      "types": "./types/vec.d.ts",
+      "default": "./pkg-vec-node/rul_sqlite_wasm.js"
+    },
+    "./vec/bundler": {
+      "types": "./types/vec.d.ts",
+      "default": "./pkg-vec-bundler/rul_sqlite_wasm.js"
+    },
+    "./vec/wasm": "./pkg-vec-web/rul_sqlite_wasm_bg.wasm"
+  },
+  "files": [
+    "pkg-node",
+    "pkg-web",
+    "pkg-bundler",
+    "pkg-vec-node",
+    "pkg-vec-web",
+    "pkg-vec-bundler",
+    "types",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "bash ./build.sh",
+    "test": "node ./cache.test.mjs && node ./smoke.mjs && node ./vec.test.mjs"
+  }
+}
