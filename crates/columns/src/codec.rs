@@ -777,9 +777,11 @@ mod zstd_codec {
     use std::cell::RefCell;
 
     thread_local! {
-        static COMP: RefCell<zstd::bulk::Compressor<'static>> = RefCell::new(
-            zstd::bulk::Compressor::new(ZSTD_LEVEL).expect("init zstd compressor"),
-        );
+        static COMP: RefCell<zstd::bulk::Compressor<'static>> = RefCell::new({
+            let mut c = zstd::bulk::Compressor::new(ZSTD_LEVEL).expect("init zstd compressor");
+            c.include_checksum(true).expect("enable zstd frame checksum");
+            c
+        });
         static DECOMP: RefCell<zstd::bulk::Decompressor<'static>> = RefCell::new(
             zstd::bulk::Decompressor::new().expect("init zstd decompressor"),
         );

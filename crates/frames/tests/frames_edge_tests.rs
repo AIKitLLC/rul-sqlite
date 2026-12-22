@@ -224,7 +224,7 @@ fn constants_are_unique_and_codes_roundtrip_exhaustively() {
 }
 
 #[test]
-fn empty_text_in_roundtrips_and_negative_sentinels_strip() {
+fn empty_text_in_roundtrips_and_negative_sentinels_reject() {
     for agg in ALL_AGGS {
         let q = Query::TextInAgg {
             text_col: COL_CITY,
@@ -237,21 +237,14 @@ fn empty_text_in_roundtrips_and_negative_sentinels_strip() {
         assert_eq!(Query::decode(&frames), Some(q));
     }
 
-    // Mixed negative sentinels + valid codes: negative entries decode away.
-    let mut frames = Query::TextInAgg {
+    // Valid finite non-negative codes (including +0.0 and -0.0) preserve exact bits.
+    let valid_frames = Query::TextInAgg {
         text_col: COL_STATUS,
-        codes: vec![
-            -100.0,
-            0.0,
-            -0.0,
-            -f64::from_bits(1),
-            7.0,
-            f64::NEG_INFINITY,
-        ],
+        codes: vec![0.0, -0.0, 7.0],
         agg: Agg::Sum,
     }
     .encode();
-    let decoded = Query::decode(&frames).expect("decode mixed sentinels");
+    let decoded = Query::decode(&valid_frames).expect("decode valid non-negative codes");
     match decoded {
         Query::TextInAgg {
             text_col,
@@ -269,16 +262,28 @@ fn empty_text_in_roundtrips_and_negative_sentinels_strip() {
         other => panic!("unexpected query {other:?}"),
     }
 
-    // All-negative frames decode to empty codes.
-    frames.retain(|f| f.threshold < 0.0);
-    assert_eq!(
-        Query::decode(&frames),
-        Some(Query::TextInAgg {
+    // Per PR #354 strict KIND_TEXT_IN validation, mixed or non-canonical negatives,
+    // non-finite thresholds, and multi-frame `-1.0` sentinels must be rejected.
+    for bad_codes in [
+        vec![-100.0, 0.0, 7.0],
+        vec![-f64::from_bits(1), 7.0],
+        vec![f64::NEG_INFINITY, 7.0],
+        vec![-1.0, 7.0],
+        vec![-1.0, -1.0],
+        vec![-100.0],
+    ] {
+        let bad_frames = Query::TextInAgg {
             text_col: COL_STATUS,
-            codes: vec![],
+            codes: bad_codes.clone(),
             agg: Agg::Sum,
-        })
-    );
+        }
+        .encode();
+        assert_eq!(
+            Query::decode(&bad_frames),
+            None,
+            "must reject invalid KIND_TEXT_IN codes {bad_codes:?}"
+        );
+    }
 }
 
 #[test]
