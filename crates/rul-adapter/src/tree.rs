@@ -178,17 +178,66 @@ fn merge(
     if n == 1 {
         return leaf(start);
     }
-    let mid = n / 2;
     #[cfg(not(target_arch = "wasm32"))]
     if workers > 1 {
-        return std::thread::scope(|scope| {
-            let left = scope.spawn(|| merge(start, mid, workers / 2, leaf));
-            let right = merge(start + mid, n - mid, workers - workers / 2, leaf)?;
-            Ok(left.join().unwrap()? + right)
-        });
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let w = workers.min(n);
+        let next = AtomicUsize::new(0);
+        let worker_chunks: Vec<Vec<(usize, Result<f64, ExecError>)>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(w - 1);
+                for _ in 1..w {
+                    handles.push(scope.spawn(|| {
+                        let mut local = Vec::with_capacity(n / w + 8);
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= n {
+                                break;
+                            }
+                            local.push((idx, leaf(start + idx)));
+                        }
+                        local
+                    }));
+                }
+                let mut main_local = Vec::with_capacity(n / w + 8);
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n {
+                        break;
+                    }
+                    main_local.push((idx, leaf(start + idx)));
+                }
+                let mut all = Vec::with_capacity(w);
+                all.push(main_local);
+                for h in handles {
+                    all.push(h.join().unwrap());
+                }
+                all
+            });
+        let mut partials: Vec<Option<Result<f64, ExecError>>> = (0..n).map(|_| None).collect();
+        for chunk in worker_chunks {
+            for (idx, val) in chunk {
+                partials[idx] = Some(val);
+            }
+        }
+        let values: Vec<f64> = partials
+            .into_iter()
+            .map(|slot| slot.expect("every leaf block evaluated"))
+            .collect::<Result<Vec<f64>, ExecError>>()?;
+        return Ok(pairwise_sum(&values));
     }
     let _ = workers;
+    let mid = n / 2;
     Ok(merge(start, mid, 1, leaf)? + merge(start + mid, n - mid, 1, leaf)?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pairwise_sum(values: &[f64]) -> f64 {
+    if values.len() == 1 {
+        return values[0];
+    }
+    let mid = values.len() / 2;
+    pairwise_sum(&values[..mid]) + pairwise_sum(&values[mid..])
 }
 
 #[cfg(test)]

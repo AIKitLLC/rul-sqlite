@@ -28,6 +28,8 @@
   },
   "required_bench_docs": [
     "docs/bench_compare_2026-12-21_ann.md",
+    "docs/bench_compare_scale_2026-12-21.md",
+    "docs/bench_compare_scale_2026-12-21.json",
     "docs/bench_head2head_2026-12-21.md",
     "docs/bench_trading_2026-12-21.md",
     "docs/benchmarks_honestly.md",
@@ -43,6 +45,18 @@
       "Re-run Commands",
       "107.88 q/s",
       "77.26 q/s"
+    ],
+    "docs/bench_compare_scale_2026-12-21.md": [
+      "Apple M1 Max",
+      "RUSTFLAGS=\"-C target-cpu=native\"",
+      "Re-run Commands",
+      "Where Each Competitor Wins",
+      "500,032,447,712",
+      "8.825",
+      "8.271",
+      "14.436",
+      "2,386.17",
+      "1,717.41"
     ],
     "docs/bench_head2head_2026-12-21.md": [
       "Apple M1 Max",
@@ -152,6 +166,26 @@
       "vector_ring_1024x128_p50_us": 90.5,
       "vector_ring_1024x128_p99_us": 161.2,
       "vector_ring_1024x128_p999_us": 240.7
+    },
+    "scale_matrix_1m_10m_100m": {
+      "n1m_rulite_q1_best_ms": 0.117,
+      "n1m_rulite_q2_best_ms": 0.183,
+      "n1m_rulite_q5_best_ms": 0.295,
+      "n10m_rulite_q1_8t_ms": 0.961,
+      "n10m_rulite_q2_8t_ms": 0.961,
+      "n10m_rulite_q5_8t_ms": 1.501,
+      "n100m_rulite_q1_10t_ms": 8.825,
+      "n100m_rulite_q2_10t_ms": 8.271,
+      "n100m_rulite_q5_10t_ms": 14.436,
+      "n100m_duckdb_q1_10t_ms": 29.401,
+      "n100m_duckdb_q2_10t_ms": 35.803,
+      "n100m_duckdb_q5_10t_ms": 103.515,
+      "n100m_sqlite_q1_1t_ms": 3716.16,
+      "n100m_sqlite_q2_1t_ms": 3474.31,
+      "n100m_sqlite_q5_1t_ms": 39758.908,
+      "n100m_rulite_peak_rss_mib": 2386.17,
+      "n100m_duckdb_peak_rss_mib": 2195.89,
+      "n100m_sqlite_peak_rss_mib": 1717.41
     }
   }
 }
