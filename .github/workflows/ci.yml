@@ -56,6 +56,8 @@ jobs:
       - run: python3 scripts/check_corpus.py
         if: github.event_name == 'pull_request'
       - run: python3 scripts/bench_compare/test_frame_gates.py
+      - run: python3 wasm/test_edge_leakage.py
+      - run: python3 wasm/check_edge_leakage.py --wasm docs/wasm/rul_sqlite_wasm_bg.wasm
       - run: cargo test --locked --workspace
       - run: python3 scripts/smoke_mcp.py
 
@@ -200,11 +202,15 @@ jobs:
           node wasm/tree.test.mjs < native-bits.txt
       - run: node wasm/smoke.mjs
       - run: bash wasm/corpus.sh
-      - name: Check raw and gzip budgets offline
+      - name: Check raw, gzip, and edge feature-isolation budgets offline (#229)
         run: |
           python3 wasm/test_size.py
           python3 wasm/check_size.py wasm/pkg-web/rul_sqlite_wasm_bg.wasm
           python3 wasm/check_size.py docs/wasm/rul_sqlite_wasm_bg.wasm
+          python3 wasm/test_edge_leakage.py
+          python3 wasm/check_edge_leakage.py \
+            --wasm wasm/pkg-web/rul_sqlite_wasm_bg.wasm \
+            --wasm docs/wasm/rul_sqlite_wasm_bg.wasm
 
   benchmark:
     name: Reproduce Q1–Q5 (native and WASM)
