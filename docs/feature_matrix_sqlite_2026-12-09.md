@@ -81,8 +81,8 @@ Pinned start-here roadmap and open gaps: [#143].
 - [test_suites_2026-12-09.md](test_suites_2026-12-09.md) — SQL parity coverage, Non-TPC analytical suite ([#317]), and sqllogictest-format runner harness ([#36]).
 - [Data index](https://aikitllc.github.io/rul-sqlite/#index) — Q1–Q26 Query checks, data files, run history.
 - [mmap_storage_adr.md](mmap_storage_adr.md) — `memmap2` ADR, safety boundary, and 2-way verified `1M × 768` (`2.9 GiB`) mmap benchmarks ([#111]).
-- Shipped on `main` (2026-12-21): [#51] `NearestK` chunk sweep ([PR #332]), [#13] F-small generated columns + TTL ([PR #334]), [#234] P1 incremental cached `graph_ingest` + `--expose-direct-tools` ([PR #335], [PR #337], [PR #338], [PR #339]), [#111] mmap-backed `.col`/`.vec` storage ([PR #341]), [#229] Slice 1 `AsyncRangeReader` Parquet projection & zone-map pruning ([PR #344]), [#102] Slice 2 `rulite-vec` delta/tombstones/compaction ([PR #347]), [#35]/[#102] Slice 3 opt-in HNSW ([PR #348]), [#9] Direct-SIMD SQ8/SQ4 + Adaptive Vector Planner ([PR #349]), zero-copy `MmapCollection` ANN ([PR #356], [`bench_compare_2026-12-21_ann.md`](bench_compare_2026-12-21_ann.md)), and persisted `RULQ1` mmap ANN sidecars + zero-alloc hot search + point-in-time `ASOF JOIN` ([#357], [`bench_trading_2026-12-21.md`](bench_trading_2026-12-21.md)).
-- Open gaps tracked today: [#102] Slice 4 browser WASM demo & competitor comparison ([#39]/[#53]), [#357] Slice 2 sliding-window ring frame + OHLCV/VWAP + downstream trading adapters, [#83] browser L4 store persistence; the live list is in [#143].
+- Shipped on `main` (2026-12-21): [#51] `NearestK` chunk sweep ([PR #332]), [#13] F-small generated columns + TTL ([PR #334]), [#234] P1 incremental cached `graph_ingest` + `--expose-direct-tools` ([PR #335], [PR #337], [PR #338], [PR #339]), [#111] mmap-backed `.col`/`.vec` storage ([PR #341]), [#229] Slice 1 `AsyncRangeReader` Parquet projection & zone-map pruning ([PR #344]), [#102] Slice 2 `rulite-vec` delta/tombstones/compaction ([PR #347]), [#35]/[#102] Slice 3 opt-in HNSW ([PR #348]), [#9] Direct-SIMD SQ8/SQ4 + Adaptive Vector Planner ([PR #349]), zero-copy `MmapCollection` ANN ([PR #356], [`bench_compare_2026-12-21_ann.md`](bench_compare_2026-12-21_ann.md)), persisted `RULQ1` mmap ANN sidecars + zero-alloc hot search + point-in-time `ASOF JOIN` ([PR #358], [#357]), and fixed-point OHLCV / drift-free rolling VWAP / sliding-window `TickRingFrame` & `VectorRingFrame` + CI-enforced [`vitals_lock.json`](vitals_lock.json) ([#357], [`bench_trading_2026-12-21.md`](bench_trading_2026-12-21.md)).
+- Open gaps tracked today: [#102] Slice 4 browser WASM demo & competitor comparison ([#39]/[#53]), [#83] browser L4 store persistence; the live list is in [#143].
 
 [#1]: https://github.com/AIKitLLC/rul-sqlite/issues/1
 [#2]: https://github.com/AIKitLLC/rul-sqlite/issues/2
@@ -144,3 +144,4 @@ Pinned start-here roadmap and open gaps: [#143].
 [PR #348]: https://github.com/AIKitLLC/rul-sqlite/pull/348
 [PR #349]: https://github.com/AIKitLLC/rul-sqlite/pull/349
 [PR #356]: https://github.com/AIKitLLC/rul-sqlite/pull/356
+[PR #358]: https://github.com/AIKitLLC/rul-sqlite/pull/358

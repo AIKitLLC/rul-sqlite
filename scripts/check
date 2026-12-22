@@ -12,10 +12,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -183,6 +185,214 @@ def check_claim_links(root: Path = ROOT) -> list[str]:
     return errors
 
 
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _strip_rust_comments_and_strings(src: str) -> str:
+    """Strip Rust line/block comments, string literals, raw strings (r/br/cr),
+    and char/byte literals ('c', '\\x', b'"') while preserving lifetimes ('a)
+    so `unsafe` keyword counting cannot be bypassed or blinded."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        prev = src[i - 1] if i > 0 else ""
+
+        # Line comment
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+
+        # Block comment (supports nesting)
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if i + 1 < n and src[i] == "/" and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif i + 1 < n and src[i] == "*" and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            out.append(" ")
+            continue
+
+        # Raw string r#"..."# / br#"..."# / cr#"..."# (only when not mid-identifier)
+        if not _is_ident_char(prev) and (
+            ch == "r" or (ch in ("b", "c") and nxt == "r")
+        ):
+            j = i + (2 if ch in ("b", "c") else 1)
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                j += 1
+                end_tok = '"' + ("#" * hashes)
+                end_pos = src.find(end_tok, j)
+                i = n if end_pos == -1 else end_pos + len(end_tok)
+                out.append(" ")
+                continue
+
+        # Byte / C string literal b"..." / c"..."
+        if not _is_ident_char(prev) and ch in ("b", "c") and nxt == '"':
+            i += 2
+            while i < n:
+                if src[i] == "\\":
+                    i += 2
+                elif src[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append(" ")
+            continue
+
+        # Byte char literal b'...' or normal char literal '...' (NOT lifetime 'a)
+        if (not _is_ident_char(prev) and ch == "b" and nxt == "'") or ch == "'":
+            q_start = i + 1 if ch == "b" else i
+            j = q_start + 1
+            if j < n:
+                if src[j] == "\\":
+                    # Escaped char literal: '\n', '\'', '\"', '\xNN', '\u{...}'
+                    j += 2
+                    while j < n and src[j] != "'" and src[j] != "\n":
+                        j += 1
+                    if j < n and src[j] == "'":
+                        i = j + 1
+                        out.append(" ")
+                        continue
+                elif j + 1 < n and src[j] != "\n" and src[j + 1] == "'":
+                    # Single-char literal: 'a', '"', '0', etc.
+                    i = j + 2
+                    out.append(" ")
+                    continue
+
+        # Normal string literal "..."
+        if ch == '"':
+            i += 1
+            while i < n:
+                if src[i] == "\\":
+                    i += 2
+                elif src[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append(" ")
+            continue
+
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _parse_runtime_deps(cargo_toml_text: str) -> list[str]:
+    """Parse Cargo.toml via stdlib `tomllib` and return sorted non-dev runtime
+    dependency names (including any renamed `package = ...` targets across both
+    `[dependencies]` and `[target.*.dependencies]`)."""
+    data = tomllib.loads(cargo_toml_text)
+    deps: set[str] = set()
+
+    def collect(table: object) -> None:
+        if not isinstance(table, dict):
+            return
+        for key, spec in table.items():
+            deps.add(str(key))
+            if isinstance(spec, dict) and "package" in spec:
+                deps.add(str(spec["package"]))
+
+    collect(data.get("dependencies"))
+    targets = data.get("target")
+    if isinstance(targets, dict):
+        for target_cfg in targets.values():
+            if isinstance(target_cfg, dict):
+                collect(target_cfg.get("dependencies"))
+    return sorted(deps)
+
+
+def check_vitals_lock(root: Path = ROOT) -> list[str]:
+    """Enforce machine-locked vitals from `docs/vitals_lock.json`:
+    1. Zero-unsafe boundary across `crates/*/src/**/*.rs` (per-file cap, default 0).
+    2. Zero unapproved external dependencies in locked pure crates.
+    3. Required benchmark & feature-matrix docs exist and retain locked anchors.
+    """
+    errors: list[str] = []
+    lock_path = root / "docs" / "vitals_lock.json"
+    if not lock_path.is_file():
+        return ["vitals-lock: missing `docs/vitals_lock.json`"]
+    try:
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"vitals-lock: invalid JSON in `docs/vitals_lock.json`: {exc}"]
+
+    if lock.get("schema_version") != 1:
+        errors.append(
+            f"vitals-lock: unsupported schema_version {lock.get('schema_version')!r} (expected 1)"
+        )
+
+    # 1. Zero-unsafe boundary enforcement (incl. Rust 2024 #[unsafe(...)] attributes)
+    unsafe_budget: dict[str, int] = lock.get("unsafe_budget", {})
+    unsafe_re = re.compile(r"(?<!r#)\bunsafe\s*(?:\{|fn\b|impl\b|trait\b|extern\b|\(|auto\b)")
+    crates_dir = root / "crates"
+    if crates_dir.is_dir():
+        for rs_file in sorted(crates_dir.glob("*/src/**/*.rs")):
+            rel = rs_file.relative_to(root).as_posix()
+            stripped = _strip_rust_comments_and_strings(
+                rs_file.read_text(encoding="utf-8", errors="replace")
+            )
+            count = len(unsafe_re.findall(stripped))
+            cap = int(unsafe_budget.get(rel, 0))
+            if count > cap:
+                errors.append(
+                    f"vitals-lock(unsafe): `{rel}` has {count} unsafe construct(s), cap is {cap} "
+                    f"(update `docs/vitals_lock.json` only with explicit ADR/review justification)"
+                )
+
+    # 2. Pure-crate zero-external-dep lock
+    zero_ext: dict[str, list[str]] = lock.get("zero_ext_dep_crates", {})
+    for crate_name, allowed in sorted(zero_ext.items()):
+        toml_path = root / "crates" / crate_name / "Cargo.toml"
+        if not toml_path.is_file():
+            errors.append(f"vitals-lock(deps): missing `crates/{crate_name}/Cargo.toml`")
+            continue
+        actual = _parse_runtime_deps(toml_path.read_text(encoding="utf-8", errors="replace"))
+        allowed_set = set(allowed)
+        extra = [d for d in actual if d not in allowed_set]
+        if extra:
+            errors.append(
+                f"vitals-lock(deps): `crates/{crate_name}/Cargo.toml` added unapproved runtime dep(s): {extra} "
+                f"(allowed: {sorted(allowed_set)})"
+            )
+
+    # 3. Required benchmark docs & headline measurement anchors
+    for rel in lock.get("required_bench_docs", []):
+        if not (root / rel).is_file():
+            errors.append(f"vitals-lock(docs): required benchmark artifact missing: `{rel}`")
+
+    anchors_map: dict[str, list[str]] = lock.get("bench_report_anchors", {})
+    for rel, anchors in sorted(anchors_map.items()):
+        p = root / rel
+        if not p.is_file():
+            errors.append(f"vitals-lock(anchors): missing report `{rel}`")
+            continue
+        text = p.read_text(encoding="utf-8", errors="replace")
+        for anchor in anchors:
+            if anchor not in text:
+                errors.append(
+                    f"vitals-lock(anchors): `{rel}` is missing locked scope/vital anchor {anchor!r}"
+                )
+
+    return errors
+
+
 def check_pr_body(body_text: str) -> list[str]:
     """Enforce CONTRIBUTING.md BEFORE/AFTER requirement on pull requests."""
     if not re.search(r"(?im)^#{1,4}\s*before\s*/\s*after\b|\bbefore\s*/\s*after\b", body_text):
@@ -256,6 +466,58 @@ def run_self_test() -> int:
         "sql",
         '[dev-dependencies]\nrusqlite = { workspace = true }\n',
     ) == []
+
+    # Vitals lock self-tests: catch injected unsafe, dep creep, and missing anchor.
+    with tempfile.TemporaryDirectory() as td:
+        troot = Path(td)
+        (troot / "docs").mkdir(parents=True)
+        (troot / "crates" / "kernels" / "src").mkdir(parents=True)
+        (troot / "crates" / "kernels" / "Cargo.toml").write_text(
+            '[package]\nname = "rulite-kernels"\n[dependencies]\n', encoding="utf-8"
+        )
+        (troot / "crates" / "kernels" / "src" / "lib.rs").write_text(
+            '// "unsafe {}" in comment and string\nlet _ = "unsafe {}";\n', encoding="utf-8"
+        )
+        (troot / "docs" / "rep.md").write_text("Host: M1 Max\n## Re-run Commands\n", encoding="utf-8")
+        (troot / "docs" / "vitals_lock.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "unsafe_budget": {},
+                    "zero_ext_dep_crates": {"kernels": []},
+                    "required_bench_docs": ["docs/rep.md"],
+                    "bench_report_anchors": {"docs/rep.md": ["Host:", "Re-run Commands"]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert check_vitals_lock(troot) == []
+        # Inject executable unsafe AFTER a char quote literal `'"'` -> MUST STILL fail!
+        (troot / "crates" / "kernels" / "src" / "lib.rs").write_text(
+            'pub fn bad() { let _ = \'"\'; let _ = b\'"\'; unsafe { } }\n', encoding="utf-8"
+        )
+        assert len(check_vitals_lock(troot)) == 1
+        # Inject Rust 2024 #[unsafe(no_mangle)] attribute -> MUST fail!
+        (troot / "crates" / "kernels" / "src" / "lib.rs").write_text(
+            "#[unsafe(no_mangle)]\npub extern \"C\" fn bad() {}\n", encoding="utf-8"
+        )
+        assert len(check_vitals_lock(troot)) == 1
+        (troot / "crates" / "kernels" / "src" / "lib.rs").write_text("", encoding="utf-8")
+        # Inject external dep via quoted key, package alias, or target sub-table -> ALL MUST fail!
+        for bad_toml in (
+            '[package]\nname = "rulite-kernels"\n[dependencies]\n"rand" = "0.8"\n',
+            '[package]\nname = "rulite-kernels"\n[dependencies]\nalias = { package = "rand", version = "0.8" }\n',
+            '[package]\nname = "rulite-kernels"\n[target.\'cfg(unix)\'.dependencies.rand]\nversion = "0.8"\n',
+        ):
+            (troot / "crates" / "kernels" / "Cargo.toml").write_text(bad_toml, encoding="utf-8")
+            assert len(check_vitals_lock(troot)) == 1, f"missed dep bypass: {bad_toml}"
+        (troot / "crates" / "kernels" / "Cargo.toml").write_text(
+            '[package]\nname = "rulite-kernels"\n[dependencies]\n', encoding="utf-8"
+        )
+        # Drop locked anchor -> MUST fail
+        (troot / "docs" / "rep.md").write_text("Host: M1 Max\n", encoding="utf-8")
+        assert len(check_vitals_lock(troot)) == 1
+
     print("scripts/check --self-test: PASS")
     return 0
 
@@ -275,6 +537,7 @@ def main() -> int:
     errors.extend(check_crate_boundaries(ROOT))
     errors.extend(check_repo_hygiene(ROOT))
     errors.extend(check_claim_links(ROOT))
+    errors.extend(check_vitals_lock(ROOT))
     if args.pr_body_file:
         errors.extend(check_pr_body(args.pr_body_file.read_text(encoding="utf-8", errors="replace")))
 
@@ -283,7 +546,11 @@ def main() -> int:
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
-    print("guards: PASS (boundaries, hygiene, claim-links" + (", pr-body" if args.pr_body_file else "") + ")")
+    print(
+        "guards: PASS (boundaries, hygiene, claim-links, vitals-lock"
+        + (", pr-body" if args.pr_body_file else "")
+        + ")"
+    )
 
     if args.guards_only:
         return 0

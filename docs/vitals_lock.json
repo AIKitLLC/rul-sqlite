@@ -1,0 +1,126 @@
+{
+  "schema_version": 1,
+  "description": "Machine-enforced architectural, safety, determinism, quality, and measurement vitals lock for AIKitLLC/rul-sqlite (enforced by scripts/check --guards-only and crates/vec/tests/vitals_lock_gate.rs on every PR).",
+  "last_verified_date": "2026-12-21",
+  "host_scope": {
+    "machine": "Apple M1 Max (10-core: 8P + 2E, 32 GiB RAM, macOS arm64)",
+    "rustc": "1.100.1",
+    "rustflags": "-C target-cpu=native"
+  },
+  "unsafe_budget": {
+    "crates/store/src/mmap.rs": 1,
+    "crates/interchange/src/range_reader.rs": 1,
+    "crates/columns/src/codec.rs": 12
+  },
+  "zero_ext_dep_crates": {
+    "kernels": [],
+    "frames": [],
+    "index": [
+      "rulite-columns"
+    ],
+    "vec": [
+      "rulite-columns",
+      "rulite-frames",
+      "rulite-index",
+      "rulite-rul",
+      "rulite-store"
+    ]
+  },
+  "required_bench_docs": [
+    "docs/bench_compare_2026-12-21_ann.md",
+    "docs/bench_trading_2026-12-21.md",
+    "docs/benchmarks_honestly.md",
+    "docs/feature_matrix_sqlite_2026-12-09.md",
+    "docs/benchmark.json",
+    "docs/reference.json",
+    "docs/vitals_lock.json"
+  ],
+  "bench_report_anchors": {
+    "docs/bench_compare_2026-12-21_ann.md": [
+      "Apple M1 Max",
+      "RUSTFLAGS=\"-C target-cpu=native\"",
+      "Re-run Commands",
+      "107.88 q/s",
+      "77.26 q/s"
+    ],
+    "docs/bench_trading_2026-12-21.md": [
+      "Apple M1 Max",
+      "RUSTFLAGS=\"-C target-cpu=native\"",
+      "Re-run Commands",
+      "3.57 MiB",
+      "408.2 M rows/s",
+      "566.8 M rows/s",
+      "197.9 M ticks/s",
+      "90.5 µs",
+      "vitals_lock.json"
+    ]
+  },
+  "golden_invariants": {
+    "asof_canary": {
+      "trades": 2000,
+      "quotes": 10000,
+      "symbols": 32,
+      "tol_ns": 50000,
+      "matched": 500,
+      "unmatched": 1500,
+      "slip_sum": 289070,
+      "notional": 2680707956,
+      "fnv1a_hex": "0x6a2f8a863ca99e4c"
+    },
+    "ohlcv_rolling_canary": {
+      "ticks": 4096,
+      "bar_width_ns": 100000,
+      "window_ns": 250000,
+      "bars": 41,
+      "total_vol": 408280,
+      "total_vn": 40828924680,
+      "bars_fnv1a_hex": "0x7eb8cff309c00c17",
+      "rolling_fnv1a_hex": "0x1d507cb5afe7c45b",
+      "last_vol": 25077,
+      "last_vn": 2507814781,
+      "last_ofi": 2129,
+      "ring4096_ofi": 1092
+    },
+    "quant_hot_canary": {
+      "min_recall_at_10": 0.99,
+      "require_bit_exact_f64": true,
+      "max_scratch_cap_growth_bytes": 0,
+      "l2_rulq1_sidecar_heap_bytes": 0
+    }
+  },
+  "measured_baselines": {
+    "ann_1m_x_128_inram": {
+      "sq8_l2_speedup": 8.33,
+      "sq8_l2_recall_at_10": 1.0,
+      "sq8_cos_speedup": 12.24,
+      "sq8_cos_recall_at_10": 1.0
+    },
+    "ann_1m_x_768_mmap_persisted": {
+      "l2_sq8_cold_open_plus_load_ms": 0.27,
+      "l2_sq8_dirty_peak_mib": 3.57,
+      "l2_sq8_ru_maxrss_mib": 750.9,
+      "l2_sq4_dirty_peak_mib": 3.36,
+      "cos_sq8_cold_open_plus_load_ms": 0.392,
+      "cos_sq8_dirty_peak_mib": 3.71
+    },
+    "hot_window_16k_x_128": {
+      "l2_p50_us": 127.2,
+      "l2_p99_us": 376.5,
+      "l2_p999_us": 783.7,
+      "cos_p50_us": 131.5,
+      "cos_p99_us": 360.0,
+      "recall_at_10": 1.0
+    },
+    "trading_kernels_1m": {
+      "asof_interleaved_combined_mrows_s": 408.2,
+      "asof_by_key_sorted_combined_mrows_s": 566.8,
+      "tca_1m_ms": 11.89,
+      "ohlcv_bars_mticks_s": 197.9,
+      "rolling_vwap_mticks_s": 99.2,
+      "tick_ring_4096_mpushes_s": 77.0,
+      "vector_ring_1024x128_p50_us": 90.5,
+      "vector_ring_1024x128_p99_us": 161.2,
+      "vector_ring_1024x128_p999_us": 240.7
+    }
+  }
+}

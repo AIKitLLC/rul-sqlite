@@ -23,8 +23,9 @@ use std::time::Instant;
 use rulite_columns::{SplitMix64, VectorColumn};
 use rulite_index::{nearest_k, NearestK, RowFilter, Sq8Index};
 use rulite_kernels::{
-    asof_join_backward_by_key_sorted, asof_join_backward_interleaved, tca_half_tick_slippage,
-    AsofScratch, ASOF_NO_MATCH,
+    aggregate_ohlcv_bars_into, asof_join_backward_by_key_sorted, asof_join_backward_interleaved,
+    rolling_vwap_fixed_window, tca_half_tick_slippage, AsofScratch, OhlcvBar, RingNeighbor,
+    TickRingFrame, VectorRingFrame, ASOF_NO_MATCH,
 };
 use rulite_vec::{
     splitmix_vector, AnnPolicy, Metric, MmapVecStore, Neighbor, QuantBuildMode, QuantCodec,
@@ -606,6 +607,208 @@ fn run_asof_bench(n_trades: usize, n_quotes: usize, n_sym: usize, tol_ns: i64) {
     );
 }
 
+fn fnv1a_i128_update(mut h: u64, v: i128) -> u64 {
+    for b in v.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn run_ohlcv_and_ring_bench(n_ticks: usize, bar_width_ns: i64, window_ns: i64) {
+    println!(
+        "=== OHLCV BARS + ROLLING VWAP + SLIDING RING FRAMES (ticks={n_ticks}, bar={bar_width_ns}ns, window={window_ns}ns) ==="
+    );
+    // Deterministic LCG matching standalone C99 oracle byte-for-byte
+    let mut state = 0x0F1C_5678_1234_BEEFu64;
+    let mut next_u64 = || -> u64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state
+    };
+
+    let mut ts = Vec::with_capacity(n_ticks);
+    let mut px = Vec::with_capacity(n_ticks);
+    let mut qty = Vec::with_capacity(n_ticks);
+    let mut side = Vec::with_capacity(n_ticks);
+    let mut t = 1_700_000_000_000_000_000i64;
+    for _ in 0..n_ticks {
+        t += (next_u64() % 2_000) as i64; // 0..1999 ns (frequent exact ties)
+        ts.push(t);
+        px.push(100_000 + (next_u64() % 1_000) as i64 - 500);
+        qty.push(1 + (next_u64() % 200) as i64);
+        side.push(if (next_u64() >> 32) & 1 == 0 { 1 } else { -1 });
+    }
+
+    // 1. Fixed-point OHLCV bars (11 timed runs after warmup)
+    let mut bars: Vec<OhlcvBar> = Vec::with_capacity(4_096);
+    aggregate_ohlcv_bars_into(&ts, &px, &qty, &side, bar_width_ns, &mut bars).unwrap();
+    let cap_bars = bars.capacity();
+    let mut bar_lats_ms = Vec::with_capacity(11);
+    for _ in 0..11 {
+        let t0 = Instant::now();
+        aggregate_ohlcv_bars_into(&ts, &px, &qty, &side, bar_width_ns, &mut bars).unwrap();
+        bar_lats_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    bar_lats_ms.sort_by(|a, b| a.total_cmp(b));
+    assert_eq!(bars.capacity(), cap_bars, "0 alloc bar aggregation");
+
+    let mut bars_fnv = 0xcbf2_9ce4_8422_2325u64;
+    let mut total_bar_vol = 0i128;
+    let mut total_bar_vn = 0i128;
+    for b in &bars {
+        bars_fnv = fnv1a_i128_update(bars_fnv, i128::from(b.bucket_start_ns));
+        bars_fnv = fnv1a_i128_update(bars_fnv, i128::from(b.open_ticks));
+        bars_fnv = fnv1a_i128_update(bars_fnv, i128::from(b.high_ticks));
+        bars_fnv = fnv1a_i128_update(bars_fnv, i128::from(b.low_ticks));
+        bars_fnv = fnv1a_i128_update(bars_fnv, i128::from(b.close_ticks));
+        bars_fnv = fnv1a_i128_update(bars_fnv, b.volume);
+        bars_fnv = fnv1a_i128_update(bars_fnv, b.vwap_num);
+        bars_fnv = fnv1a_i128_update(bars_fnv, b.order_flow_imbalance());
+        total_bar_vol += b.volume;
+        total_bar_vn += b.vwap_num;
+    }
+
+    // 2. Drift-free rolling time-window VWAP + OFI (11 timed runs after warmup)
+    let mut out_vn = vec![0i128; n_ticks];
+    let mut out_vol = vec![0i128; n_ticks];
+    let mut out_ofi = vec![0i128; n_ticks];
+    rolling_vwap_fixed_window(
+        &ts,
+        &px,
+        &qty,
+        &side,
+        window_ns,
+        &mut out_vn,
+        &mut out_vol,
+        &mut out_ofi,
+    )
+    .unwrap();
+    let mut roll_lats_ms = Vec::with_capacity(11);
+    for _ in 0..11 {
+        let t0 = Instant::now();
+        rolling_vwap_fixed_window(
+            &ts,
+            &px,
+            &qty,
+            &side,
+            window_ns,
+            &mut out_vn,
+            &mut out_vol,
+            &mut out_ofi,
+        )
+        .unwrap();
+        roll_lats_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    roll_lats_ms.sort_by(|a, b| a.total_cmp(b));
+    let mut roll_fnv = 0xcbf2_9ce4_8422_2325u64;
+    for i in 0..n_ticks {
+        roll_fnv = fnv1a_i128_update(roll_fnv, out_vn[i]);
+        roll_fnv = fnv1a_i128_update(roll_fnv, out_vol[i]);
+        roll_fnv = fnv1a_i128_update(roll_fnv, out_ofi[i]);
+    }
+
+    // 3. TickRingFrame live push throughput (1M ticks into cap=4096 ring, 0 alloc, 0 drift)
+    let mut tick_ring = TickRingFrame::new(4_096).unwrap();
+    let ring_cap0 = tick_ring.capacity_bytes();
+    let t_ring = Instant::now();
+    for i in 0..n_ticks {
+        tick_ring.push(ts[i], px[i], qty[i], side[i]).unwrap();
+    }
+    let ring_ms = t_ring.elapsed().as_secs_f64() * 1000.0;
+    let (rv, rb, rs, rvn) = tick_ring.recompute_exact();
+    assert_eq!(tick_ring.volume(), rv);
+    assert_eq!(tick_ring.buy_volume(), rb);
+    assert_eq!(tick_ring.sell_volume(), rs);
+    assert_eq!(tick_ring.vwap_num(), rvn);
+    assert_eq!(tick_ring.capacity_bytes(), ring_cap0);
+
+    // 4. VectorRingFrame zero-alloc exact top-10 lookup (cap=1024, dim=128, 1,000 queries)
+    let vdim = 128usize;
+    let vcap = 1_024usize;
+    let mut vring = VectorRingFrame::new(vcap, vdim).unwrap();
+    let vcap0 = vring.capacity_bytes();
+    for i in 0..(vcap * 2) {
+        let v = splitmix_vector(0x7171_0000u64.wrapping_add(i as u64), vdim);
+        vring
+            .push((i + 1) as u64, 1_000_000 + (i as i64) * 100, &v)
+            .unwrap();
+    }
+    let vqueries: Vec<Vec<f32>> = (0..1_000)
+        .map(|q| splitmix_vector(0x8282_0000u64.wrapping_add(q), vdim))
+        .collect();
+    let mut vout: Vec<RingNeighbor> = Vec::with_capacity(10);
+    let vout_cap0 = vout.capacity();
+    for q in &vqueries[..20] {
+        vring.nearest_k_exact_into(q, 10, false, &mut vout).unwrap();
+    }
+    let mut vlats_us = Vec::with_capacity(1_000);
+    let mut vring_exact_ok = 0usize;
+    let mut vring_exact_tot = 0usize;
+    for (qi, q) in vqueries.iter().enumerate() {
+        let t0 = Instant::now();
+        vring.nearest_k_exact_into(q, 10, false, &mut vout).unwrap();
+        vlats_us.push(t0.elapsed().as_secs_f64() * 1e6);
+        if qi < 20 {
+            for nb in &vout {
+                let src = splitmix_vector(0x7171_0000u64.wrapping_add(nb.id - 1), vdim);
+                let want = exact_distance_f64(Metric::L2Squared, &src, q);
+                if nb.distance.to_bits() == want.to_bits() {
+                    vring_exact_ok += 1;
+                }
+                vring_exact_tot += 1;
+            }
+        }
+    }
+    assert_eq!(vring_exact_ok, vring_exact_tot);
+    vlats_us.sort_by(|a, b| a.total_cmp(b));
+    assert_eq!(vring.capacity_bytes(), vcap0);
+    assert_eq!(vout.capacity(), vout_cap0);
+
+    let bar_p50 = percentile_us(&bar_lats_ms, 0.50);
+    let roll_p50 = percentile_us(&roll_lats_ms, 0.50);
+    println!(
+        "ohlcv_bars bars={} p50={:.2}ms p99={:.2}ms throughput={:.1} M ticks/s | total_vol={} total_vn={} fnv1a={:#018x}",
+        bars.len(),
+        bar_p50,
+        percentile_us(&bar_lats_ms, 0.99),
+        n_ticks as f64 / (bar_p50 * 1000.0),
+        total_bar_vol,
+        total_bar_vn,
+        bars_fnv,
+    );
+    println!(
+        "rolling_vwap p50={:.2}ms p99={:.2}ms throughput={:.1} M ticks/s | last_vol={} last_vn={} last_ofi={} fnv1a={:#018x}",
+        roll_p50,
+        percentile_us(&roll_lats_ms, 0.99),
+        n_ticks as f64 / (roll_p50 * 1000.0),
+        out_vol[n_ticks - 1],
+        out_vn[n_ticks - 1],
+        out_ofi[n_ticks - 1],
+        roll_fnv,
+    );
+    println!(
+        "tick_ring cap=4096 pushes={} wall={:.2}ms throughput={:.1} M pushes/s | vol={} vn={} ofi={} drift=0 cap_growth=0B",
+        n_ticks,
+        ring_ms,
+        n_ticks as f64 / (ring_ms * 1000.0),
+        tick_ring.volume(),
+        tick_ring.vwap_num(),
+        tick_ring.order_flow_imbalance(),
+    );
+    println!(
+        "vector_ring cap={} dim={} exact_l2 p50={:.1}µs p95={:.1}µs p99={:.1}µs p99.9={:.1}µs ({:.0} p50_qps) | cap_growth=0B",
+        vcap,
+        vdim,
+        percentile_us(&vlats_us, 0.50),
+        percentile_us(&vlats_us, 0.95),
+        percentile_us(&vlats_us, 0.99),
+        percentile_us(&vlats_us, 0.999),
+        1e6 / percentile_us(&vlats_us, 0.50),
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("hot-window");
@@ -646,8 +849,14 @@ fn main() {
             let tol: i64 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
             run_asof_bench(nt, nq, ns, tol);
         }
+        "ohlcv-ring-bench" => {
+            let nt: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
+            let bw: i64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
+            let win: i64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(5_000_000);
+            run_ohlcv_and_ring_bench(nt, bw, win);
+        }
         other => panic!(
-            "unknown mode {other:?} (use persist-1m | isolated-persisted-sq8 | isolated-persisted-sq4 | hot-window | asof-bench)"
+            "unknown mode {other:?} (use persist-1m | isolated-persisted-sq8 | isolated-persisted-sq4 | hot-window | asof-bench | ohlcv-ring-bench)"
         ),
     }
 }
