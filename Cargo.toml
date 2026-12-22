@@ -4,7 +4,7 @@ members = ["crates/*"]
 # Standalone trees that are NOT workspace modules: the wasm crate (own
 # workspace, vendored patched rul), the wasm spike (reproducibility
 # artifact), and the upstream rul checkout (gitignored).
-exclude = ["wasm", "wasm-spike", "upstream-rul"]
+exclude = ["wasm", "wasm-spike", "upstream-rul", "bindings/python"]
 
 [workspace.package]
 version = "0.3.0"

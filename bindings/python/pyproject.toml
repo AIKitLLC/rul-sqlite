@@ -1,0 +1,35 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rulite-vec"
+version = "0.3.0"
+description = "Embeddable vector search on rul-sqlite: Bq1/Sq4/Sq8/Hnsw, zero-copy mmap, CAP_NONE metadata filters, and exact f64 rerank."
+readme = "README.md"
+license = { text = "MIT OR Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Database",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Repository = "https://github.com/AIKitLLC/rul-sqlite"
+Homepage = "https://aikitllc.github.io/rul-sqlite/"
+
+[tool.maturin]
+module-name = "rulite"
+features = ["pyo3/extension-module"]
+strip = true
