@@ -16,6 +16,11 @@ use crate::arcade::scc_components;
 use crate::recover::Architecture;
 use crate::{tokenize, CodeGraph, NodeKind};
 
+pub use crate::error_hygiene::{
+    scan_dir_error_hygiene, scan_files_error_hygiene, scan_source_error_hygiene, GateBypass,
+    HygieneFinding, HygieneReport, HygieneRuleKind,
+};
+
 /// ARCADE architectural smell categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SmellKind {
