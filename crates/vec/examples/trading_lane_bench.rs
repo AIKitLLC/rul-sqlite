@@ -193,6 +193,7 @@ fn run_isolated_persisted(
     assert!(mcol.is_vec_mapped());
 
     let mode = match codec {
+        QuantCodec::Bq1 => QuantBuildMode::Bq1Only,
         QuantCodec::Sq8 => QuantBuildMode::Sq8Only,
         QuantCodec::Sq4 => QuantBuildMode::Sq4Only,
     };
@@ -203,6 +204,14 @@ fn run_isolated_persisted(
     assert!(load.loaded_from_disk && load.is_mapped);
 
     let (policy, rerank_k) = match codec {
+        QuantCodec::Bq1 => (
+            AnnPolicy::fast_95()
+                .force(SearchBackend::QuantizedScan {
+                    codec: QuantCodec::Bq1,
+                })
+                .with_rerank(200),
+            200,
+        ),
         QuantCodec::Sq8 => (
             AnnPolicy::high_99()
                 .force(SearchBackend::QuantizedScan {

@@ -166,6 +166,7 @@ pub struct PlannerInput {
     pub k: usize,
     pub policy: AnnPolicy,
     pub shape: Option<DataShapeProfile>,
+    pub has_bq1: bool,
     pub has_sq4: bool,
     pub has_sq8: bool,
     pub has_hnsw: bool,
@@ -530,6 +531,9 @@ pub fn plan_vector_search(inp: &PlannerInput) -> SearchPlan {
             SearchBackend::Exact => true,
             SearchBackend::Hnsw => inp.has_hnsw,
             SearchBackend::QuantizedScan {
+                codec: QuantCodec::Bq1,
+            } => inp.has_bq1,
+            SearchBackend::QuantizedScan {
                 codec: QuantCodec::Sq4,
             } => inp.has_sq4,
             SearchBackend::QuantizedScan {
@@ -608,7 +612,7 @@ pub fn plan_vector_search(inp: &PlannerInput) -> SearchPlan {
         .shape
         .map(|s| (s.est_lid * 10.0).round() as u32)
         .unwrap_or_else(|| inp.dim.saturating_mul(10).min(u32::MAX as usize) as u32);
-    let has_quant = inp.has_sq4 || inp.has_sq8;
+    let has_quant = inp.has_sq4 || inp.has_sq8 || inp.has_bq1;
 
     // Rule 2: HNSW eligibility & cost gate.
     let mut skip_reason: Option<PlanReason> = None;
@@ -686,8 +690,10 @@ pub fn plan_vector_search(inp: &PlannerInput) -> SearchPlan {
     if has_quant {
         let codec = if inp.has_sq8 {
             QuantCodec::Sq8
-        } else {
+        } else if inp.has_sq4 {
             QuantCodec::Sq4
+        } else {
+            QuantCodec::Bq1
         };
         let rerank_k = inp
             .policy
@@ -733,6 +739,16 @@ fn default_rerank(
         .map(|s| s.regime)
         .unwrap_or(DataRegime::UniformHighDim);
     match (codec, quality) {
+        (QuantCodec::Bq1, QualityTarget::Fast95) => match regime {
+            DataRegime::Clustered => k.saturating_mul(20).clamp(160, 1_024),
+            DataRegime::ModeratelyStructured => k.saturating_mul(24).clamp(200, 1_536),
+            DataRegime::UniformHighDim => k.saturating_mul(32).clamp(256, 2_048),
+        },
+        (QuantCodec::Bq1, QualityTarget::High99) => match regime {
+            DataRegime::Clustered => k.saturating_mul(40).clamp(320, 2_048),
+            DataRegime::ModeratelyStructured => k.saturating_mul(48).clamp(400, 2_048),
+            DataRegime::UniformHighDim => k.saturating_mul(64).clamp(512, 4_096),
+        },
         (QuantCodec::Sq4, QualityTarget::Fast95) => match regime {
             DataRegime::Clustered => k.saturating_mul(12).clamp(112, 1_024),
             DataRegime::ModeratelyStructured => k.saturating_mul(10).clamp(96, 1_024),
@@ -832,6 +848,7 @@ mod tests {
             k: 10,
             policy: AnnPolicy::exact(),
             shape: clustered_shape,
+            has_bq1: false,
             has_sq4: true,
             has_sq8: true,
             has_hnsw: true,
@@ -847,6 +864,7 @@ mod tests {
             k: 10,
             policy: AnnPolicy::fast_95(),
             shape: uniform_shape,
+            has_bq1: false,
             has_sq4: true,
             has_sq8: true,
             has_hnsw: true,
@@ -867,6 +885,7 @@ mod tests {
             k: 10,
             policy: AnnPolicy::fast_95(),
             shape: uniform_shape,
+            has_bq1: false,
             has_sq4: true,
             has_sq8: true,
             has_hnsw: true,
@@ -887,6 +906,7 @@ mod tests {
             k: 10,
             policy: AnnPolicy::fast_95(),
             shape: uniform_shape,
+            has_bq1: false,
             has_sq4: true,
             has_sq8: false,
             has_hnsw: false,
@@ -899,6 +919,28 @@ mod tests {
             }
         );
 
+        // 2d. 100k clustered 768d BQ1-only -> Bq1 (32x compression).
+        let p = plan_vector_search(&PlannerInput {
+            total_rows: 100_000,
+            allowed_rows: 100_000,
+            dim: 768,
+            k: 10,
+            policy: AnnPolicy::fast_95(),
+            shape: clustered_shape,
+            has_bq1: true,
+            has_sq4: false,
+            has_sq8: false,
+            has_hnsw: false,
+            hnsw_m: 16,
+        });
+        assert_eq!(
+            p.backend,
+            SearchBackend::QuantizedScan {
+                codec: QuantCodec::Bq1
+            }
+        );
+        assert!(p.rerank_k.unwrap() >= 160);
+
         // 3. 1M clustered Fast95 -> Hnsw.
         let p = plan_vector_search(&PlannerInput {
             total_rows: 1_000_000,
@@ -907,6 +949,7 @@ mod tests {
             k: 10,
             policy: AnnPolicy::fast_95(),
             shape: clustered_shape,
+            has_bq1: false,
             has_sq4: true,
             has_sq8: true,
             has_hnsw: true,
@@ -922,6 +965,7 @@ mod tests {
             k: 10,
             policy: AnnPolicy::fast_95(),
             shape: clustered_shape,
+            has_bq1: false,
             has_sq4: true,
             has_sq8: true,
             has_hnsw: true,
@@ -942,6 +986,7 @@ mod tests {
             k: 10,
             policy: AnnPolicy::fast_95(),
             shape: clustered_shape,
+            has_bq1: false,
             has_sq4: true,
             has_sq8: true,
             has_hnsw: true,
@@ -957,6 +1002,7 @@ mod tests {
             k: 10,
             policy: AnnPolicy::high_99(),
             shape: uniform_shape,
+            has_bq1: false,
             has_sq4: true,
             has_sq8: true,
             has_hnsw: false,

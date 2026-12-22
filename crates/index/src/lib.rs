@@ -38,10 +38,11 @@ pub use planner::{
     DataShapeProfile, PlanReason, PlannerInput, QualityTarget, SearchBackend, SearchPlan,
 };
 pub mod quant;
-pub use quant::{QuantCodec, Sq4Index, Sq8Index};
+pub use quant::{Bq1Index, QuantCodec, Sq4Index, Sq8Index};
 pub mod quant_io;
 pub use quant_io::{
-    MappedSq4, MappedSq8, QuantScratch, QuantSidecarError, RULQ_HEADER_LEN, RULQ_MAGIC,
+    write_bq1_sidecar, MappedBq1, MappedSq4, MappedSq8, QuantScratch, QuantSidecarError,
+    RULQ_HEADER_LEN, RULQ_MAGIC,
 };
 pub mod vector;
 pub use vector::{
