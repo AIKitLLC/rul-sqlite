@@ -5,7 +5,9 @@
 //! materialized fallback.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rulite_columns::{Dictionary, VectorColumn};
 
@@ -29,6 +31,127 @@ fn map_readonly_file(file: &std::fs::File) -> Result<Mmap> {
     // under the L4 copy-on-write epoch model. External out-of-band truncation
     // is documented as a residual OS-level contract in docs/mmap_storage_adr.md.
     unsafe { Mmap::map(file) }.map_err(StoreError::Io)
+}
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Read-only zero-copy OS memory mapping of an immutable committed sidecar file
+/// (or an owned `Vec<u8>` fallback on `wasm32`), reusing the single documented
+/// `map_readonly_file` boundary (`docs/mmap_storage_adr.md`).
+pub struct MmapBytes {
+    backing: BytesBacking,
+}
+
+enum BytesBacking {
+    #[cfg(not(target_arch = "wasm32"))]
+    Mapped(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl MmapBytes {
+    /// Open an immutable file as a read-only zero-copy byte slice (`Mmap` on
+    /// native platforms, `std::fs::read` on `wasm32`). Empty files map cleanly
+    /// as an empty slice without calling `mmap(len=0)`.
+    pub fn open(path: &Path) -> Result<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let file = std::fs::File::open(path)?;
+            let len = file.metadata()?.len();
+            if len == 0 {
+                return Ok(Self {
+                    backing: BytesBacking::Owned(Vec::new()),
+                });
+            }
+            let mmap = map_readonly_file(&file)?;
+            Ok(Self {
+                backing: BytesBacking::Mapped(mmap),
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let bytes = std::fs::read(path)?;
+            Ok(Self {
+                backing: BytesBacking::Owned(bytes),
+            })
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.backing {
+            #[cfg(not(target_arch = "wasm32"))]
+            BytesBacking::Mapped(m) => m.as_ref(),
+            BytesBacking::Owned(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    #[inline]
+    pub fn is_mapped(&self) -> bool {
+        match &self.backing {
+            #[cfg(not(target_arch = "wasm32"))]
+            BytesBacking::Mapped(_) => true,
+            BytesBacking::Owned(_) => false,
+        }
+    }
+}
+
+impl AsRef<[u8]> for MmapBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+/// Crash-safe atomic file writer (temp file -> flush -> `sync_all` -> `rename`
+/// -> parent dir sync) for derived immutable sidecar files such as persisted
+/// quantized ANN indexes.
+pub fn write_atomic_bytes_with<F>(path: &Path, write_fn: F) -> Result<()>
+where
+    F: FnOnce(&mut BufWriter<std::fs::File>) -> std::io::Result<()>,
+{
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| StoreError::Corrupt("invalid sidecar file path".into()))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let tmp_path = parent.join(format!("{file_name}.tmp-{pid}-{seq}"));
+    let write_res = (|| -> std::io::Result<()> {
+        let file = std::fs::File::create(&tmp_path)?;
+        let mut w = BufWriter::with_capacity(256 * 1024, file);
+        write_fn(&mut w)?;
+        w.flush()?;
+        let file = w.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(StoreError::Io(e));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(StoreError::Io(e));
+    }
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(parent) {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 /// An `f64` column backed either by a zero-copy read-only OS memory mapping of
@@ -125,6 +248,13 @@ impl MmapVecColumn {
 
     pub fn dim(&self) -> usize {
         self.dim
+    }
+
+    /// Expected FNV-1a checksum recorded in `MANIFEST` for this committed `.vec`
+    /// column. Used to bind derived sidecar indexes (such as persisted `.rulq`
+    /// SQ8/SQ4 files) fail-closed to exact committed vector contents.
+    pub fn checksum(&self) -> u64 {
+        self.expected_checksum
     }
 
     pub fn is_mapped(&self) -> bool {
@@ -337,11 +467,16 @@ impl MmapTable {
 /// O(tables × columns) without faulting payload pages into RSS. Call
 /// [`MmapSnapshot::verify_checksums`] to verify full-file FNV-1a checksums.
 pub struct MmapSnapshot {
+    dir: PathBuf,
     epoch: u64,
     tables: BTreeMap<u64, MmapTable>,
 }
 
 impl MmapSnapshot {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -466,6 +601,7 @@ pub(super) fn open_mmap_snapshot(dir: &Path) -> Result<MmapSnapshot> {
     let mpath = dir.join("MANIFEST");
     if !mpath.try_exists()? {
         return Ok(MmapSnapshot {
+            dir: dir.to_path_buf(),
             epoch: 0,
             tables: BTreeMap::new(),
         });
@@ -520,6 +656,7 @@ pub(super) fn open_mmap_snapshot(dir: &Path) -> Result<MmapSnapshot> {
         );
     }
     Ok(MmapSnapshot {
+        dir: dir.to_path_buf(),
         epoch: m.epoch,
         tables,
     })
