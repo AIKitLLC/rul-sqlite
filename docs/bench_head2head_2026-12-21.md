@@ -109,7 +109,7 @@ Realistic clustered distribution so graph/partition ANN engines (`DuckDB VSS HNS
 | Engine | Ingest Time | ANN Index Build | Cold Open+Load | Disk / DB Size | Dirty Heap (`RULQ1`) |
 |---|---:|---:|---:|---:|---:|
 | **`rulite` (`RULQ1` SQ8 mmap)** | 0.185–0.237 s | **0.050–0.061 s** | **0.170–0.324 ms** | 66.40 MB (51.2 MB `.vec` + 12.8 MB `.rulq` + meta) | **0 B** (L2) / **12.2 KiB** (12,504 B, Cosine) |
-| **`rulite` (`HnswIndex`, clustered)** | 0.185–0.191 s | 18.72–19.48 s (1T Rust) | in-RAM only | — | in-RAM graph (~14.2 MB) |
+| **`rulite` (`HnswIndex` + `RULH1` mmap, clustered)** | 0.194–0.231 s | **3.68–3.94 s** (wave-parallel deterministic, 0 `unsafe`, 5.0× faster than 1T) | **4.02–4.15 ms** (`.rulh` reload; warm `shape` from `.rulq`) | 67.2–67.6 MB total (51.2 MB `.vec` + 13.57–13.97 MB `.rulh` + meta) | `~14.2 MB` graph + 0 B `.vec` copy |
 | **`LanceDB 0.42.1`** | **0.040–0.112 s** (Arrow) | 3.05–3.67 s (`IVF_PQ`) | — | **53.43 MB** (per metric table + index) | native Rust core |
 | **`DuckDB 2.0.1 + VSS`** | 0.517–0.582 s (Arrow) | 3.14–8.45 s (`HNSW`) | — | 221.00 MB (both metrics combined) | native C++ core |
 | **`sqlite-vec v0.1.9`** | 1.08–1.10 s (both tables) | none (flat `vec0`) | — | 107.40 MB (both tables, in-memory) | — |
@@ -123,7 +123,7 @@ Realistic clustered distribution so graph/partition ANN engines (`DuckDB VSS HNS
    - **Smaller on-disk footprint per metric table (`53.43 MB` incl. IVF_PQ index)** vs `rulite`'s `66.40 MB` (`51.2 MB` raw `.vec` + `12.8 MB` `RULQ1` SQ8 sidecar; using `Sq4` halves the sidecar to `6.4 MB` if disk/RAM is tight).
    - Richer ecosystem: object-store (S3/GCS) cloud datasets, hybrid FTS+vector pipelines, Python/JS/Rust SDKs.
 2. **`DuckDB 2.0.1 + VSS` wins:**
-   - **Much faster HNSW graph construction (`3.14–3.67 s` multi-threaded C++ USearch)** vs `rulite`'s single-threaded pure-Rust HNSW build (`18.7–19.5 s`), AND persisted HNSW (`rulite`'s HNSW is still in-RAM only; only `RULQ1` SQ8/SQ4 is persisted).
+   - **Slightly faster Cosine HNSW build (`3.14 s` multi-threaded C++ USearch)** vs `rulite`'s wave-parallel deterministic Rust build (`3.94 s` Cosine / `3.68 s` L2, where L2 ties DuckDB's `3.67 s`), while `rulite` HNSW query is `7×–13×` faster (`0.088–0.159 ms` vs `1.13–1.43 ms`) and now persists to `.rulh` (`RULH1`, `4.0–4.2 ms` cold reload).
    - Full analytical SQL engine (arbitrary multi-table joins, window functions, Parquet/Iceberg readers).
 3. **`sqlite-vec v0.1.9` wins:**
    - **Drop-in single-file SQLite compatibility** across every language and existing `.sqlite` database with full SQLite ACID transactions.
@@ -142,6 +142,19 @@ Eliminating the per-16-byte horizontal `ADDV` reduction inside `sq8_l2_u8` and `
 | `16,384 × 128` Cosine | `125.0 µs` / `178.8 µs` | **`106.9 µs` / `145.5 µs`** (`9,353 p50 QPS`) | **+16.9%** | `1.0000` / `0 B` |
 | `65,536 × 128` L2 | `460.1 µs` / `554.7 µs` | **`401.0 µs` / `490.8 µs`** (`2,494 p50 QPS`) | **+14.7%** | `1.0000` / `0 B` |
 | `65,536 × 128` Cosine | `473.5 µs` / `666.0 µs` | **`392.7 µs` / `482.2 µs`** (`2,546 p50 QPS`) | **+20.6%** | `1.0000` / `0 B` |
+
+---
+
+## 6. Wave-Parallel Deterministic HNSW & Persisted `RULH1` Sidecar BEFORE → AFTER (`100k × 128` Clustered)
+
+Fixed-wave (`WAVE_SIZE = 512`) `AtomicUsize` work-stealing construction in `crates/index/src/hnsw.rs` (0 `unsafe`, 0 new deps, **100% bit-identical across `1T == 4T == 8T`**, verified by unit test) paired with persisted `RULH1` binary sidecars (`crates/index/src/hnsw_io.rs`, 128-byte aligned header, FNV-1a header+payload checksums bound to `vec_checksum`, zero-copy `.vec` mmap search):
+
+| Metric | BEFORE (1T in-RAM HNSW) | AFTER (Wave-Parallel + `RULH1` mmap) | Improvement |
+|---|---:|---:|---:|
+| L2 HNSW Build + Persist (`100k × 128`) | `18.72 s` (build only, no persist) | **`3.68 s`** (build + atomic `13.57 MB` `.rulh` persist) | **5.09× faster** (ties DuckDB VSS `3.67 s`) |
+| Cosine HNSW Build + Persist (`100k × 128`) | `19.48 s` (build only, no persist) | **`3.94 s`** (build + atomic `13.97 MB` `.rulh` persist) | **4.95× faster** |
+| Cold Reopen (`load_persisted_hnsw`) | `18,720 ms` (full rebuild required) | **`4.02 ms`** (L2) / **`4.15 ms`** (Cosine; with `DataShapeProfile` already loaded from `.rulq`; standalone without `.rulq` adds ~7–15 ms shape probe) | **`~4,660×` faster** |
+| Zero-Copy `.vec` Mmap HNSW Query (`ef=64`) | N/A (in-RAM `VectorColumn` only) | **`0.119 ms`** (`8,386 q/s`, `0.9750` L2) / **`0.159 ms`** (`6,287 q/s`, `0.9688` Cos) | **`7.1×–10.3×` faster than DuckDB VSS** |
 
 ---
 

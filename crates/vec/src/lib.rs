@@ -91,8 +91,8 @@ use rulite_store::{
 
 pub use rulite_frames::Pred as Predicate;
 pub use rulite_index::{
-    AnnPolicy, DataRegime, DataShapeProfile, Neighbor, PlanReason, QualityTarget, QuantCodec,
-    QuantScratch, QuantSidecarError, SearchBackend, SearchPlan, VectorMetric as Metric,
+    AnnPolicy, DataRegime, DataShapeProfile, HnswSidecarError, Neighbor, PlanReason, QualityTarget,
+    QuantCodec, QuantScratch, QuantSidecarError, SearchBackend, SearchPlan, VectorMetric as Metric,
 };
 
 /// Opt-in HNSW configuration for [`Collection::build_hnsw`] (issue #102 Slice 3).
@@ -209,6 +209,26 @@ pub struct AnnLoadStats {
     pub load_ms: f64,
 }
 
+/// Summary returned by [`MmapCollection::persist_hnsw`] (issues #35, #102, #357).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HnswPersistStats {
+    pub nodes: usize,
+    pub disk_bytes: usize,
+    pub memory_bytes: usize,
+    pub build_ms: f64,
+    pub write_ms: f64,
+    pub total_ms: f64,
+}
+
+/// Sidecar load telemetry returned by [`MmapCollection::load_persisted_hnsw`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HnswLoadStats {
+    pub nodes: usize,
+    pub disk_bytes: usize,
+    pub memory_bytes: usize,
+    pub load_ms: f64,
+}
+
 /// Result of [`Collection::search_with_policy`], pairing hits with the
 /// explainable [`SearchPlan`] executed on `base` and exact `delta` rows scanned.
 #[derive(Clone, Debug, PartialEq)]
@@ -244,6 +264,8 @@ pub enum VecError {
     Vector(VectorError),
     /// A persisted `RULQ1` quantized ANN sidecar failed fail-closed validation.
     Sidecar(QuantSidecarError),
+    /// A persisted `RULH1` HNSW sidecar failed fail-closed validation.
+    HnswSidecar(HnswSidecarError),
     /// A Rul-program failure (assemble / verify / run) on the
     /// filter path — always a clean error, never a panic.
     Rul(String),
@@ -259,6 +281,7 @@ impl std::fmt::Display for VecError {
             VecError::Store(e) => write!(f, "store: {e}"),
             VecError::Vector(e) => write!(f, "vector: {e}"),
             VecError::Sidecar(e) => write!(f, "quant sidecar: {e}"),
+            VecError::HnswSidecar(e) => write!(f, "hnsw sidecar: {e}"),
             VecError::Rul(m) => write!(f, "rul filter program: {m}"),
             VecError::Schema(m) => write!(f, "schema: {m}"),
             VecError::DuplicateId(id) => write!(f, "duplicate id {id}"),
@@ -285,6 +308,12 @@ impl From<VectorError> for VecError {
 impl From<QuantSidecarError> for VecError {
     fn from(e: QuantSidecarError) -> Self {
         VecError::Sidecar(e)
+    }
+}
+
+impl From<HnswSidecarError> for VecError {
+    fn from(e: HnswSidecarError) -> Self {
+        VecError::HnswSidecar(e)
     }
 }
 
@@ -2731,6 +2760,7 @@ struct MmapBaseAnn {
     shape: DataShapeProfile,
     sq4: Option<MmapSq4Backing>,
     sq8: Option<MmapSq8Backing>,
+    hnsw: Option<Arc<HnswIndex>>,
     /// Pre-built tombstone bitset over the immutable mmap base snapshot (zero
     /// per-query lock contention).
     tomb_bits: Option<(Arc<Vec<u64>>, usize)>,
@@ -2738,7 +2768,7 @@ struct MmapBaseAnn {
 
 impl MmapBaseAnn {
     fn has_any_index(&self) -> bool {
-        self.sq4.is_some() || self.sq8.is_some()
+        self.sq4.is_some() || self.sq8.is_some() || self.hnsw.is_some()
     }
 
     fn is_mapped(&self) -> bool {
@@ -2869,12 +2899,17 @@ impl MmapCollection {
         let sq8_bytes = sq8.as_ref().map_or(0, |s| s.memory_bytes());
         let total_bytes = sq4_bytes + sq8_bytes;
 
-        *self.mmap_ann.write().unwrap() = Some(Arc::new(MmapBaseAnn {
-            shape,
-            sq4: sq4.map(MmapSq4Backing::InRam),
-            sq8: sq8.map(MmapSq8Backing::InRam),
-            tomb_bits,
-        }));
+        {
+            let mut guard = self.mmap_ann.write().unwrap();
+            let prev_hnsw = guard.as_ref().and_then(|a| a.hnsw.clone());
+            *guard = Some(Arc::new(MmapBaseAnn {
+                shape,
+                sq4: sq4.map(MmapSq4Backing::InRam),
+                sq8: sq8.map(MmapSq8Backing::InRam),
+                hnsw: prev_hnsw,
+                tomb_bits,
+            }));
+        }
 
         Ok(AnnBuildStats {
             nodes: n,
@@ -3079,10 +3114,12 @@ impl MmapCollection {
             let prev = guard.as_ref();
             let merged_sq4 = new_sq4.or_else(|| prev.and_then(|a| a.sq4.clone()));
             let merged_sq8 = new_sq8.or_else(|| prev.and_then(|a| a.sq8.clone()));
+            let merged_hnsw = prev.and_then(|a| a.hnsw.clone());
             *guard = Some(Arc::new(MmapBaseAnn {
                 shape,
                 sq4: merged_sq4,
                 sq8: merged_sq8,
+                hnsw: merged_hnsw,
                 tomb_bits,
             }));
         }
@@ -3166,12 +3203,20 @@ impl MmapCollection {
 
         let shape = shape_opt.expect("at least one codec requested");
         let tomb_bits = self.build_tomb_bits(mt, n);
-        *self.mmap_ann.write().unwrap() = Some(Arc::new(MmapBaseAnn {
-            shape,
-            sq4,
-            sq8,
-            tomb_bits,
-        }));
+        {
+            let mut guard = self.mmap_ann.write().unwrap();
+            let prev = guard.as_ref();
+            let merged_sq4 = sq4.or_else(|| prev.and_then(|a| a.sq4.clone()));
+            let merged_sq8 = sq8.or_else(|| prev.and_then(|a| a.sq8.clone()));
+            let merged_hnsw = prev.and_then(|a| a.hnsw.clone());
+            *guard = Some(Arc::new(MmapBaseAnn {
+                shape,
+                sq4: merged_sq4,
+                sq8: merged_sq8,
+                hnsw: merged_hnsw,
+                tomb_bits,
+            }));
+        }
 
         Ok(Some(AnnLoadStats {
             nodes: n,
@@ -3612,7 +3657,178 @@ impl MmapCollection {
         Ok(())
     }
 
-    /// Drop any built in-RAM quantized ANN indexes on this mmap collection.
+    /// Deterministic epoch-bound HNSW sidecar path (`ann_t<table>_e<epoch>_hnsw.rulh`)
+    /// inside the `rulite-store` directory.
+    pub fn sidecar_hnsw_path(&self) -> PathBuf {
+        self.snapshot.dir().join(format!(
+            "ann_t{}_e{}_hnsw.rulh",
+            self.table,
+            self.snapshot.epoch()
+        ))
+    }
+
+    /// Build (via wave-parallel deterministic HNSW) and atomically persist a
+    /// `RULH1` HNSW sidecar bound fail-closed to `(table, epoch, vec_checksum)`,
+    /// then attach it to this [`MmapCollection`] for zero-copy `.vec` searches.
+    pub fn persist_hnsw(&self, config: HnswConfig) -> Result<HnswPersistStats> {
+        let t_total = Instant::now();
+        let mt = self
+            .snapshot
+            .table(self.table)
+            .expect("collection table must exist");
+        let vec_col = mt.columns[2].as_vector().expect("layout checked at open");
+        let n = mt.rows();
+        let vec_checksum = vec_col.checksum();
+
+        let cached_shape = self.mmap_ann.read().unwrap().as_ref().map(|a| a.shape);
+
+        let t_build = Instant::now();
+        let owned = vec_col.to_vector_column()?;
+        let shape = cached_shape.unwrap_or_else(|| probe_data_shape(&owned, self.metric));
+        let hnsw = Arc::new(HnswIndex::build(
+            &owned,
+            HnswParams {
+                m: config.m,
+                ef_construction: config.ef_construction,
+                seed: config.seed,
+                metric: self.metric,
+            },
+        )?);
+        drop(owned);
+        let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+
+        let path = self.sidecar_hnsw_path();
+        let t_write = Instant::now();
+        write_atomic_bytes_with(&path, |w| hnsw.write_sidecar(w, vec_checksum))?;
+        let write_ms = t_write.elapsed().as_secs_f64() * 1000.0;
+        let disk_bytes = std::fs::metadata(&path).map_err(StoreError::from)?.len() as usize;
+        let memory_bytes = hnsw.memory_bytes();
+
+        let tomb_bits = self.build_tomb_bits(mt, n);
+        {
+            let mut guard = self.mmap_ann.write().unwrap();
+            let prev = guard.as_ref();
+            *guard = Some(Arc::new(MmapBaseAnn {
+                shape: prev.map_or(shape, |a| a.shape),
+                sq4: prev.and_then(|a| a.sq4.clone()),
+                sq8: prev.and_then(|a| a.sq8.clone()),
+                hnsw: Some(hnsw),
+                tomb_bits,
+            }));
+        }
+
+        Ok(HnswPersistStats {
+            nodes: n,
+            disk_bytes,
+            memory_bytes,
+            build_ms,
+            write_ms,
+            total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Load a previously persisted `RULH1` HNSW sidecar for this collection's exact
+    /// `(table, epoch, vec_checksum)`.
+    ///
+    /// - Returns `Ok(None)` if no `.rulh` sidecar exists for the current epoch.
+    /// - Fails closed with `Err(VecError::HnswSidecar(_))` on any header, checksum,
+    ///   metric, dimension, row-count, or graph-structure corruption.
+    pub fn load_persisted_hnsw(&self) -> Result<Option<HnswLoadStats>> {
+        let path = self.sidecar_hnsw_path();
+        if !path.try_exists().map_err(StoreError::from)? {
+            return Ok(None);
+        }
+        let t_load = Instant::now();
+        let mt = self
+            .snapshot
+            .table(self.table)
+            .expect("collection table must exist");
+        let vec_col = mt.columns[2].as_vector().expect("layout checked at open");
+        let n = mt.rows();
+        let vec_checksum = vec_col.checksum();
+
+        let mmap = MmapBytes::open(&path)?;
+        let disk_bytes = mmap.len();
+        let hnsw = Arc::new(HnswIndex::from_sidecar_bytes(
+            mmap.as_ref(),
+            n,
+            self.dim,
+            self.metric,
+            vec_checksum,
+            false,
+        )?);
+        let memory_bytes = hnsw.memory_bytes();
+        let tomb_bits = self.build_tomb_bits(mt, n);
+
+        // Compute shape OUTSIDE the write lock so concurrent readers are never blocked.
+        let cached_shape = self.mmap_ann.read().unwrap().as_ref().map(|a| a.shape);
+        let shape = match cached_shape {
+            Some(s) => s,
+            None => {
+                if let Some(raw) = vec_col.raw_le_bytes() {
+                    probe_data_shape_le_bytes(n, self.dim, raw, self.metric)
+                } else {
+                    let owned = vec_col.to_vector_column()?;
+                    probe_data_shape(&owned, self.metric)
+                }
+            }
+        };
+
+        {
+            let mut guard = self.mmap_ann.write().unwrap();
+            let prev = guard.as_ref();
+            *guard = Some(Arc::new(MmapBaseAnn {
+                shape: prev.map_or(shape, |a| a.shape),
+                sq4: prev.and_then(|a| a.sq4.clone()),
+                sq8: prev.and_then(|a| a.sq8.clone()),
+                hnsw: Some(hnsw),
+                tomb_bits,
+            }));
+        }
+
+        Ok(Some(HnswLoadStats {
+            nodes: n,
+            disk_bytes,
+            memory_bytes,
+            load_ms: t_load.elapsed().as_secs_f64() * 1000.0,
+        }))
+    }
+
+    /// Explicitly verify the full FNV-1a header + payload checksum AND
+    /// collection binding `(n, dim, metric, vec_checksum)` + graph invariants
+    /// of this collection's persisted `RULH1` HNSW sidecar on disk.
+    pub fn verify_hnsw_checksum(&self) -> Result<()> {
+        let path = self.sidecar_hnsw_path();
+        if !path.try_exists().map_err(StoreError::from)? {
+            return Err(VecError::Schema("no persisted HNSW sidecar on disk".into()));
+        }
+        let mt = self
+            .snapshot
+            .table(self.table)
+            .expect("collection table must exist");
+        let vec_col = mt.columns[2].as_vector().expect("layout checked at open");
+        let mmap = MmapBytes::open(&path)?;
+        let _ = HnswIndex::from_sidecar_bytes(
+            mmap.as_ref(),
+            mt.rows(),
+            self.dim,
+            self.metric,
+            vec_col.checksum(),
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Returns `true` iff an HNSW graph index is currently loaded on this mmap collection.
+    pub fn has_fresh_hnsw(&self) -> bool {
+        self.mmap_ann
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|a| a.hnsw.is_some())
+    }
+
+    /// Drop any built or loaded ANN indexes (`Sq4`, `Sq8`, `Hnsw`) on this mmap collection.
     pub fn drop_ann(&self) {
         *self.mmap_ann.write().unwrap() = None;
     }
@@ -3660,8 +3876,11 @@ impl MmapCollection {
             shape: ann.as_ref().map(|a| a.shape),
             has_sq4: ann.as_ref().is_some_and(|a| a.sq4.is_some()),
             has_sq8: ann.as_ref().is_some_and(|a| a.sq8.is_some()),
-            has_hnsw: false,
-            hnsw_m: 16,
+            has_hnsw: ann.as_ref().is_some_and(|a| a.hnsw.is_some()),
+            hnsw_m: ann
+                .as_ref()
+                .and_then(|a| a.hnsw.as_ref())
+                .map_or(16, |h| h.m()),
         })
     }
 
@@ -3829,8 +4048,8 @@ impl MmapCollection {
             shape: Some(ann.shape),
             has_sq4: ann.sq4.is_some(),
             has_sq8: ann.sq8.is_some(),
-            has_hnsw: false,
-            hnsw_m: 16,
+            has_hnsw: ann.hnsw.is_some(),
+            hnsw_m: ann.hnsw.as_ref().map_or(16, |h| h.m()),
         });
 
         let base_hits: Vec<(usize, Hit)> = if base_n == 0 || k == 0 || allowed_rows == 0 {
@@ -3973,7 +4192,75 @@ impl MmapCollection {
                         })
                         .collect()
                 }
-                SearchBackend::Hnsw => unreachable!("MmapCollection sets has_hnsw=false"),
+                SearchBackend::Hnsw => {
+                    let hnsw = ann.hnsw.as_ref().expect("planned Hnsw");
+                    let ef = plan.ef.unwrap_or_else(|| k.saturating_mul(6).max(64));
+                    let mut scratch = HnswSearchScratch::new(base_n);
+                    let include_words = sel_opt.as_ref().map(|sel| {
+                        let mut words = vec![0u64; base_n.div_ceil(64)];
+                        for &r in sel {
+                            words[(r as usize) >> 6] |= 1u64 << (r & 63);
+                        }
+                        words
+                    });
+                    let row_filter = match (&include_words, &ann.tomb_bits) {
+                        (Some(words), _) => RowFilter::IncludeBitset {
+                            words,
+                            allowed_count: allowed_rows,
+                        },
+                        (None, Some((tb, exc))) => RowFilter::ExcludeBitset {
+                            words: tb,
+                            excluded_count: *exc,
+                        },
+                        (None, None) => RowFilter::All,
+                    };
+                    let nbs = if let Some(raw_bytes) = vec_col.raw_le_bytes() {
+                        hnsw.search_filtered_le_bytes_with_scratch(
+                            base_n,
+                            self.dim,
+                            raw_bytes,
+                            query,
+                            k,
+                            self.metric,
+                            ef,
+                            row_filter,
+                            &mut scratch,
+                        )?
+                    } else if let Some(owned) = vec_col.as_owned() {
+                        hnsw.search_filtered_with_scratch(
+                            owned,
+                            query,
+                            k,
+                            self.metric,
+                            ef,
+                            row_filter,
+                            &mut scratch,
+                        )?
+                    } else {
+                        let owned = vec_col.to_vector_column()?;
+                        hnsw.search_filtered_with_scratch(
+                            &owned,
+                            query,
+                            k,
+                            self.metric,
+                            ef,
+                            row_filter,
+                            &mut scratch,
+                        )?
+                    };
+                    nbs.into_iter()
+                        .map(|nb| {
+                            let r = nb.row as usize;
+                            (
+                                r,
+                                Hit {
+                                    id: join_id(hi[r], lo[r]),
+                                    distance: nb.distance,
+                                },
+                            )
+                        })
+                        .collect()
+                }
             }
         };
 

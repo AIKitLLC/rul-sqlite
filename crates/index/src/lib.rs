@@ -28,6 +28,8 @@ pub mod fts;
 pub use fts::{tokenize, FtsIndex, MatchMode, TextMatch};
 pub mod hnsw;
 pub use hnsw::{HnswIndex, HnswParams, HnswSearchScratch, RowFilter};
+pub mod hnsw_io;
+pub use hnsw_io::{HnswSidecarError, RULH_HEADER_LEN, RULH_MAGIC};
 pub mod ivf;
 pub use ivf::{IvfIndex, IvfParams};
 pub mod planner;
