@@ -44,6 +44,10 @@ pub use quant_io::{
     write_bq1_sidecar, MappedBq1, MappedSq4, MappedSq8, QuantScratch, QuantSidecarError,
     RULQ_HEADER_LEN, RULQ_MAGIC,
 };
+pub mod rrf;
+pub use rrf::{
+    fuse_rrf_3way, rrf_contribution, RrfConfig, RrfHit, DEFAULT_MAX_COSINE_DISTANCE, DEFAULT_RRF_K,
+};
 pub mod vector;
 pub use vector::{
     nearest_k, nearest_k_by_row, nearest_k_le_bytes, Metric as VectorMetric, NearestK, Neighbor,

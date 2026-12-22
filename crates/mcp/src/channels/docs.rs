@@ -363,7 +363,7 @@ impl McpServer {
                 }
             }
             "hybrid" => {
-                let rrf_cfg = rulite_vec::RrfConfig::for_doc_search(k, MAX_K);
+                let rrf_cfg = rulite_index::RrfConfig::for_doc_search(k, MAX_K);
                 let neighbors = nearest_k(
                     &entry.embeddings,
                     &NearestK {
@@ -389,7 +389,7 @@ impl McpServer {
 
                 let vec_pairs: Vec<(u32, f64)> =
                     neighbors.iter().map(|nb| (nb.row, nb.distance)).collect();
-                let fused = rulite_vec::fuse_rrf_3way(
+                let fused = rulite_index::fuse_rrf_3way(
                     &bm25_filtered,
                     &fts_all_rows,
                     &vec_pairs,

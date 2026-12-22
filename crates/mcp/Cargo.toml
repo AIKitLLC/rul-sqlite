@@ -16,4 +16,3 @@ rulite-columns = { path = "../columns" }
 rulite-sql = { path = "../sql" }
 rulite-codegraph = { path = "../codegraph" }
 rulite-index = { path = "../index" }
-rulite-vec = { path = "../vec" }
