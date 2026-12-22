@@ -14,8 +14,13 @@
 //! see [`codec`]).
 
 pub mod codec;
+pub mod refinement;
 pub mod vector;
 
+pub use refinement::{
+    validate_refinement_str, validate_safe_int53_batch, FixedSizeBinaryColumn, FixedWidth,
+    RefinementError, RefinementKind, SafeInt53, U256Column, MAX_SAFE_INT53, U256,
+};
 pub use vector::{gen_embeddings, VectorColumn, VectorError, EMBED_SEED};
 
 use std::path::Path;
