@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
-# Build rul-sqlite-wasm for all three consumption targets.
+# Build rul-sqlite-wasm for all consumption targets.
 #
-#   pkg-node/     wasm-bindgen --target nodejs   (smoke test, MCP hosts)
-#   pkg-web/      wasm-bindgen --target web      (browser example)
-#   pkg-bundler/  wasm-bindgen --target bundler  (Cloudflare Workers example)
+# Core tabular module (default features — keeps existing size budget untouched):
+#   pkg-node/         wasm-bindgen --target nodejs   (smoke test, MCP hosts)
+#   pkg-web/          wasm-bindgen --target web      (browser, Cloudflare Workers)
+#   pkg-bundler/      wasm-bindgen --target bundler  (bundler toolchains)
 #
-# Step 1 vendors rul: pristine AIKitLLC/rul @ 1044517 compiles for
+# Vector-enabled module (--features vec — Engine + VectorIndex Sq8/Bq1):
+#   pkg-vec-node/     wasm-bindgen --target nodejs
+#   pkg-vec-web/      wasm-bindgen --target web
+#   pkg-vec-bundler/  wasm-bindgen --target bundler
+#
+# Step 1 vendors rul: pristine AIKitLLC/rul @ bd5af990 compiles for
 # wasm32-unknown-unknown as-is. Upstream rul-lang/rul #74 absorbed the
 # old spike patch (../wasm-spike/rul-wasm.patch, kept as a historical
 # artifact): engine.rs now ships its own monotonic_now() wasm clock
@@ -32,19 +38,37 @@ if [ ! -f vendor/rul-patched/src/engine.rs ]; then
   echo "vendored rul @ $RUL_REV (unpatched; upstream #74)"
 fi
 
-# --- 2. compile (+simd128: the kernel has no intrinsics; LLVM
-#        auto-vectorises its 8 scalar accumulators — measured ~10% on Q1)
+WASM_BIN="target/wasm32-unknown-unknown/release/rul_sqlite_wasm.wasm"
+
+# --- 2. compile & bindgen core tabular build (+simd128) --------------------
 RUSTFLAGS="-C target-feature=+simd128" \
   cargo build --release --target wasm32-unknown-unknown
 
-WASM_BIN="target/wasm32-unknown-unknown/release/rul_sqlite_wasm.wasm"
-
-# --- 3. bindgen for the three targets --------------------------------------
 wasm-bindgen "$WASM_BIN" --out-dir pkg-node    --target nodejs  --remove-name-section
 wasm-bindgen "$WASM_BIN" --out-dir pkg-web     --target web     --remove-name-section
 wasm-bindgen "$WASM_BIN" --out-dir pkg-bundler --target bundler --remove-name-section
 
-echo "--- sizes (bundler build) ---"
+printf '{"type":"commonjs"}\n' > pkg-node/package.json
+printf '{"type":"module"}\n'   > pkg-web/package.json
+printf '{"type":"module"}\n'   > pkg-bundler/package.json
+
+echo "--- sizes (core tabular bundler build) ---"
 ls -l pkg-bundler/rul_sqlite_wasm_bg.wasm | awk '{print "raw:  " $5 " bytes"}'
 gzip -c pkg-bundler/rul_sqlite_wasm_bg.wasm | wc -c | awk '{print "gzip: " $1 " bytes"}'
-echo "done: pkg-node/ pkg-web/ pkg-bundler/"
+
+# --- 3. compile & bindgen vector build (--features vec, +simd128) ----------
+RUSTFLAGS="-C target-feature=+simd128" \
+  cargo build --release --features vec --target wasm32-unknown-unknown
+
+wasm-bindgen "$WASM_BIN" --out-dir pkg-vec-node    --target nodejs  --remove-name-section
+wasm-bindgen "$WASM_BIN" --out-dir pkg-vec-web     --target web     --remove-name-section
+wasm-bindgen "$WASM_BIN" --out-dir pkg-vec-bundler --target bundler --remove-name-section
+
+printf '{"type":"commonjs"}\n' > pkg-vec-node/package.json
+printf '{"type":"module"}\n'   > pkg-vec-web/package.json
+printf '{"type":"module"}\n'   > pkg-vec-bundler/package.json
+
+echo "--- sizes (vec bundler build) ---"
+ls -l pkg-vec-bundler/rul_sqlite_wasm_bg.wasm | awk '{print "raw:  " $5 " bytes"}'
+gzip -c pkg-vec-bundler/rul_sqlite_wasm_bg.wasm | wc -c | awk '{print "gzip: " $1 " bytes"}'
+echo "done: pkg-node/ pkg-web/ pkg-bundler/ pkg-vec-node/ pkg-vec-web/ pkg-vec-bundler/"

@@ -12,12 +12,16 @@
 //! single-threaded (no MultiCore schedule is ever requested — on
 //! wasm32-unknown-unknown there are no threads to spawn).
 
-#[path = "../../crates/rul-adapter/src/tree.rs"]
-mod tree;
 #[path = "../../crates/kernels/src/groups.rs"]
 mod groups;
-use std::collections::HashMap;
+#[path = "../../crates/rul-adapter/src/tree.rs"]
+mod tree;
+#[cfg(feature = "vec")]
+mod vec;
 use std::cell::RefCell;
+use std::collections::HashMap;
+#[cfg(feature = "vec")]
+pub use vec::VectorIndex;
 
 use js_sys::{Float64Array, Object, Reflect};
 use rul::bytecode::{Opcode, RulProgram, ScheduleHint, TypeLane, CAP_NONE};
@@ -46,8 +50,8 @@ struct PkIndex {
 }
 
 struct GroupIndex {
-    keys: Vec<f64>,       // sorted unique group keys
-    row_group: Vec<u32>,  // per-row index into `keys`
+    keys: Vec<f64>,      // sorted unique group keys
+    row_group: Vec<u32>, // per-row index into `keys`
 }
 
 fn build_group_index(gcol: &[f64]) -> Result<GroupIndex, JsError> {
@@ -149,10 +153,12 @@ impl Table {
         }
         let program = match key {
             Plan::Sum(n) => prog_sum_all(n),
-            Plan::Filter(op, threshold, same, count) =>
-                prog_filter(self.n, op, f64::from_bits(threshold), same, count),
-            Plan::Range(lo, hi, same, count) =>
-                prog_range(self.n, f64::from_bits(lo), f64::from_bits(hi), same, count),
+            Plan::Filter(op, threshold, same, count) => {
+                prog_filter(self.n, op, f64::from_bits(threshold), same, count)
+            }
+            Plan::Range(lo, hi, same, count) => {
+                prog_range(self.n, f64::from_bits(lo), f64::from_bits(hi), same, count)
+            }
             Plan::Point(id, same) => prog_point_scan(self.n, f64::from_bits(id), same),
         };
         let verified = VerifiedProgram::verify(program)
@@ -167,10 +173,9 @@ impl Table {
     }
 
     fn col(&self, idx: usize) -> Result<&[f64], JsError> {
-        self.cols
-            .get(idx)
-            .map(|c| c.as_slice())
-            .ok_or_else(|| JsError::new(&format!("no column {idx} (table has {})", self.cols.len())))
+        self.cols.get(idx).map(|c| c.as_slice()).ok_or_else(|| {
+            JsError::new(&format!("no column {idx} (table has {})", self.cols.len()))
+        })
     }
 }
 
@@ -197,14 +202,17 @@ fn execute_verified(prog: &VerifiedProgram, inputs: &[&[f64]]) -> Result<f64, Js
         .map_err(|e| JsError::new(&format!("rul execution failed: {e:?}")))?;
     match rep.output {
         RuntimeValue::Scalar(v) => Ok(v),
-        other => Err(JsError::new(&format!("expected scalar output, got {other:?}"))),
+        other => Err(JsError::new(&format!(
+            "expected scalar output, got {other:?}"
+        ))),
     }
 }
 
 fn prog_sum_all(n: usize) -> RulProgram {
     let (mut b, s) = builder(n as u32, 1);
     b.emit_arena_input("$v", 0, 1, s).expect("arena input");
-    b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$v", s).expect("reduce");
+    b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$v", s)
+        .expect("reduce");
     b.finish("$sum").expect("finish")
 }
 
@@ -237,13 +245,21 @@ fn prog_filter(n: usize, pred: u8, thr: f64, same_col: bool, count: bool) -> Rul
     match pred {
         0 | 1 | 2 => {
             let op = [Opcode::CmpGt, Opcode::CmpLt, Opcode::CmpEq][pred as usize];
-            b.emit_binary_op("$m", op, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp");
+            b.emit_binary_op("$m", op, TypeLane::MASKX8, "$f", "$thr", s)
+                .expect("cmp");
         }
         3 | 4 => {
-            let strict = if pred == 3 { Opcode::CmpGt } else { Opcode::CmpLt };
-            b.emit_binary_op("$ms", strict, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp strict");
-            b.emit_binary_op("$me", Opcode::CmpEq, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp eq");
-            b.emit_binary_op("$m", Opcode::MaskOr, TypeLane::MASKX8, "$ms", "$me", s).expect("mask or");
+            let strict = if pred == 3 {
+                Opcode::CmpGt
+            } else {
+                Opcode::CmpLt
+            };
+            b.emit_binary_op("$ms", strict, TypeLane::MASKX8, "$f", "$thr", s)
+                .expect("cmp strict");
+            b.emit_binary_op("$me", Opcode::CmpEq, TypeLane::MASKX8, "$f", "$thr", s)
+                .expect("cmp eq");
+            b.emit_binary_op("$m", Opcode::MaskOr, TypeLane::MASKX8, "$ms", "$me", s)
+                .expect("mask or");
         }
         5 => {
             // Ne = complement of Eq (#267, see doc comment above).
@@ -254,10 +270,14 @@ fn prog_filter(n: usize, pred: u8, thr: f64, same_col: bool, count: bool) -> Rul
             } else {
                 val_sym
             };
-            b.emit_binary_op("$me", Opcode::CmpEq, TypeLane::MASKX8, "$f", "$thr", s).expect("cmp eq");
-            b.emit_binary_op("$seq", Opcode::SelectZero, TypeLane::F64X8, "$me", base, s).expect("sel eq");
-            b.emit_binary_op("$sel", Opcode::Sub, TypeLane::F64X8, base, "$seq", s).expect("sel ne");
-            b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
+            b.emit_binary_op("$me", Opcode::CmpEq, TypeLane::MASKX8, "$f", "$thr", s)
+                .expect("cmp eq");
+            b.emit_binary_op("$seq", Opcode::SelectZero, TypeLane::F64X8, "$me", base, s)
+                .expect("sel eq");
+            b.emit_binary_op("$sel", Opcode::Sub, TypeLane::F64X8, base, "$seq", s)
+                .expect("sel ne");
+            b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s)
+                .expect("reduce");
             return b.finish("$sum").expect("finish");
         }
         _ => unreachable!("filter_count_sum validates the predicate code"),
@@ -265,11 +285,21 @@ fn prog_filter(n: usize, pred: u8, thr: f64, same_col: bool, count: bool) -> Rul
     let val_sym = if same_col { "$f" } else { "$amt" };
     if count {
         b.emit_const_f64("$one", 1.0, s).expect("one");
-        b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", "$one", s).expect("sel");
+        b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", "$one", s)
+            .expect("sel");
     } else {
-        b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", val_sym, s).expect("sel");
+        b.emit_binary_op(
+            "$sel",
+            Opcode::SelectZero,
+            TypeLane::F64X8,
+            "$m",
+            val_sym,
+            s,
+        )
+        .expect("sel");
     }
-    b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
+    b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s)
+        .expect("reduce");
     b.finish("$sum").expect("finish")
 }
 
@@ -290,19 +320,34 @@ fn prog_range(n: usize, lo: f64, hi: f64, same_col: bool, count: bool) -> RulPro
     }
     b.emit_const_f64("$lo", lo, s).expect("lo");
     b.emit_const_f64("$hi", hi, s).expect("hi");
-    b.emit_binary_op("$mgt", Opcode::CmpGt, TypeLane::MASKX8, "$k", "$lo", s).expect("cmpgt");
-    b.emit_binary_op("$meq", Opcode::CmpEq, TypeLane::MASKX8, "$k", "$lo", s).expect("cmpeq");
-    b.emit_binary_op("$mlo", Opcode::MaskOr, TypeLane::MASKX8, "$mgt", "$meq", s).expect("mask or");
-    b.emit_binary_op("$mhi", Opcode::CmpLt, TypeLane::MASKX8, "$k", "$hi", s).expect("cmphi");
-    b.emit_binary_op("$m", Opcode::MaskAnd, TypeLane::MASKX8, "$mlo", "$mhi", s).expect("and");
+    b.emit_binary_op("$mgt", Opcode::CmpGt, TypeLane::MASKX8, "$k", "$lo", s)
+        .expect("cmpgt");
+    b.emit_binary_op("$meq", Opcode::CmpEq, TypeLane::MASKX8, "$k", "$lo", s)
+        .expect("cmpeq");
+    b.emit_binary_op("$mlo", Opcode::MaskOr, TypeLane::MASKX8, "$mgt", "$meq", s)
+        .expect("mask or");
+    b.emit_binary_op("$mhi", Opcode::CmpLt, TypeLane::MASKX8, "$k", "$hi", s)
+        .expect("cmphi");
+    b.emit_binary_op("$m", Opcode::MaskAnd, TypeLane::MASKX8, "$mlo", "$mhi", s)
+        .expect("and");
     let val_sym = if same_col { "$k" } else { "$amt" };
     if count {
         b.emit_const_f64("$one", 1.0, s).expect("one");
-        b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", "$one", s).expect("sel");
+        b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", "$one", s)
+            .expect("sel");
     } else {
-        b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", val_sym, s).expect("sel");
+        b.emit_binary_op(
+            "$sel",
+            Opcode::SelectZero,
+            TypeLane::F64X8,
+            "$m",
+            val_sym,
+            s,
+        )
+        .expect("sel");
     }
-    b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
+    b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s)
+        .expect("reduce");
     b.finish("$sum").expect("finish")
 }
 
@@ -316,10 +361,20 @@ fn prog_point_scan(n: usize, target: f64, same_col: bool) -> RulProgram {
         b.emit_arena_input("$amt", 1, 1, s).expect("value input");
     }
     b.emit_const_f64("$t", target, s).expect("t");
-    b.emit_binary_op("$m", Opcode::CmpEq, TypeLane::MASKX8, "$k", "$t", s).expect("cmp");
+    b.emit_binary_op("$m", Opcode::CmpEq, TypeLane::MASKX8, "$k", "$t", s)
+        .expect("cmp");
     let val_sym = if same_col { "$k" } else { "$amt" };
-    b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", val_sym, s).expect("sel");
-    b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s).expect("reduce");
+    b.emit_binary_op(
+        "$sel",
+        Opcode::SelectZero,
+        TypeLane::F64X8,
+        "$m",
+        val_sym,
+        s,
+    )
+    .expect("sel");
+    b.emit_unary_op("$sum", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s)
+        .expect("reduce");
     b.finish("$sum").expect("finish")
 }
 
@@ -334,10 +389,14 @@ pub struct Engine {
 
 impl Engine {
     fn table(&self, name: &str) -> Result<&Table, JsError> {
-        self.tables.get(name).ok_or_else(|| JsError::new(&format!("no table '{name}'")))
+        self.tables
+            .get(name)
+            .ok_or_else(|| JsError::new(&format!("no table '{name}'")))
     }
     fn table_mut(&mut self, name: &str) -> Result<&mut Table, JsError> {
-        self.tables.get_mut(name).ok_or_else(|| JsError::new(&format!("no table '{name}'")))
+        self.tables
+            .get_mut(name)
+            .ok_or_else(|| JsError::new(&format!("no table '{name}'")))
     }
 }
 
@@ -345,14 +404,25 @@ impl Engine {
 impl Engine {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Engine {
-        Engine { tables: HashMap::new() }
+        Engine {
+            tables: HashMap::new(),
+        }
     }
 
     /// Create an empty table snapshot. Columns are appended in order
     /// with `add_column`; column indices are positional (0, 1, 2, …),
     /// exactly like the native frame layouts.
     pub fn create_table(&mut self, name: &str) {
-        self.tables.insert(name.to_string(), Table { plans: RefCell::default(), cols: Vec::new(), n: 0, pk: None, groups: HashMap::new() });
+        self.tables.insert(
+            name.to_string(),
+            Table {
+                plans: RefCell::default(),
+                cols: Vec::new(),
+                n: 0,
+                pk: None,
+                groups: HashMap::new(),
+            },
+        );
     }
 
     /// Append one column (copied out of the JS typed array) to a table.
@@ -363,7 +433,11 @@ impl Engine {
         if t.cols.is_empty() {
             t.n = col.len();
         } else if col.len() != t.n {
-            return Err(JsError::new(&format!("column length {} != table rows {}", col.len(), t.n)));
+            return Err(JsError::new(&format!(
+                "column length {} != table rows {}",
+                col.len(),
+                t.n
+            )));
         }
         t.cols.push(col);
         t.pk = None; // layout changed; any index is stale
@@ -402,9 +476,15 @@ impl Engine {
             let keys_owned = keys.to_vec();
             let mut order: Vec<usize> = (0..t.n).collect();
             order.sort_by(|&a, &b| keys_owned[a].partial_cmp(&keys_owned[b]).unwrap());
-            t.cols.iter().map(|c| order.iter().map(|&i| c[i]).collect()).collect()
+            t.cols
+                .iter()
+                .map(|c| order.iter().map(|&i| c[i]).collect())
+                .collect()
         };
-        t.pk = Some(PkIndex { key_col, sorted_cols });
+        t.pk = Some(PkIndex {
+            key_col,
+            sorted_cols,
+        });
         Ok(())
     }
 
@@ -439,7 +519,11 @@ impl Engine {
         let t = self.table(table)?;
         let f = t.col(filter_col)?;
         let same = filter_col == value_col;
-        let inputs: Vec<&[f64]> = if same { vec![f] } else { vec![f, t.col(value_col)?] };
+        let inputs: Vec<&[f64]> = if same {
+            vec![f]
+        } else {
+            vec![f, t.col(value_col)?]
+        };
         let op = match pred {
             "gt" => 0,
             "lt" => 1,
@@ -447,7 +531,11 @@ impl Engine {
             "ge" => 3,
             "le" => 4,
             "ne" => 5,
-            other => return Err(JsError::new(&format!("unknown predicate '{other}' (use gt|lt|eq|ge|le|ne)"))),
+            other => {
+                return Err(JsError::new(&format!(
+                    "unknown predicate '{other}' (use gt|lt|eq|ge|le|ne)"
+                )))
+            }
         };
         let sum = t.run(Plan::Filter(op, thr.to_bits(), same, false), &inputs)?;
         let cnt = t.run(Plan::Filter(op, thr.to_bits(), same, true), &inputs)?;
@@ -477,13 +565,24 @@ impl Engine {
             let start = keys.partition_point(|&v| v < lo);
             let end = keys.partition_point(|&v| v < hi);
             let slice = &pk.sorted_cols[value_col][start..end];
-            let sum = if slice.is_empty() { 0.0 } else { t.run(Plan::Sum(slice.len()), &[slice])? };
+            let sum = if slice.is_empty() {
+                0.0
+            } else {
+                t.run(Plan::Sum(slice.len()), &[slice])?
+            };
             return Ok(Float64Array::from(&[(end - start) as f64, sum][..]));
         }
         let k = t.col(0)?;
         let same = value_col == 0;
-        let inputs: Vec<&[f64]> = if same { vec![k] } else { vec![k, t.col(value_col)?] };
-        let sum = t.run(Plan::Range(lo.to_bits(), hi.to_bits(), same, false), &inputs)?;
+        let inputs: Vec<&[f64]> = if same {
+            vec![k]
+        } else {
+            vec![k, t.col(value_col)?]
+        };
+        let sum = t.run(
+            Plan::Range(lo.to_bits(), hi.to_bits(), same, false),
+            &inputs,
+        )?;
         let cnt = t.run(Plan::Range(lo.to_bits(), hi.to_bits(), same, true), &inputs)?;
         Ok(Float64Array::from(&[cnt, sum][..]))
     }
@@ -497,15 +596,23 @@ impl Engine {
         t.col(value_col)?;
         if let Some(pk) = &t.pk {
             let keys = &pk.sorted_cols[pk.key_col];
-            if key.is_nan() { return Ok(f64::NAN); }
-            return Ok(match keys.binary_search_by(|v| v.partial_cmp(&key).unwrap()) {
-                Ok(i) => pk.sorted_cols[value_col][i],
-                Err(_) => f64::NAN,
-            });
+            if key.is_nan() {
+                return Ok(f64::NAN);
+            }
+            return Ok(
+                match keys.binary_search_by(|v| v.partial_cmp(&key).unwrap()) {
+                    Ok(i) => pk.sorted_cols[value_col][i],
+                    Err(_) => f64::NAN,
+                },
+            );
         }
         let k = t.col(0)?;
         let same = value_col == 0;
-        let inputs: Vec<&[f64]> = if same { vec![k] } else { vec![k, t.col(value_col)?] };
+        let inputs: Vec<&[f64]> = if same {
+            vec![k]
+        } else {
+            vec![k, t.col(value_col)?]
+        };
         t.run(Plan::Point(key.to_bits(), same), &inputs)
     }
 
@@ -513,7 +620,12 @@ impl Engine {
     /// kernel (one pass, all groups). Group keys may be fractional. Both zeros are equal.
     /// NaN keys return an error. Returns a JS object
     /// `{ keys, counts, sums }` of Float64Arrays, keys ascending.
-    pub fn group_by(&mut self, table: &str, group_col: usize, value_col: usize) -> Result<JsValue, JsError> {
+    pub fn group_by(
+        &mut self,
+        table: &str,
+        group_col: usize,
+        value_col: usize,
+    ) -> Result<JsValue, JsError> {
         // Build (or reuse) the per-row group index for this column.
         if !self.table(table)?.groups.contains_key(&group_col) {
             let t = self.table(table)?;

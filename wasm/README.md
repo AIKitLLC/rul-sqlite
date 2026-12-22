@@ -22,9 +22,11 @@ Prereqs: Rust with the `wasm32-unknown-unknown` target, the
 
 ```sh
 cd wasm/
-./build.sh        # vendors patched rul, compiles +simd128, emits
-                  # pkg-node/ pkg-web/ pkg-bundler/
+./build.sh        # vendors rul, compiles +simd128, emits
+                  # pkg-{node,web,bundler}/ (core tabular) and
+                  # pkg-vec-{node,web,bundler}/ (--features vec)
 node smoke.mjs    # exact-equality smoke test on the 1M-row dataset
+node vec.test.mjs # exact-equality + recall test for Sq8/Bq1 vector search
 ```
 
 `build.sh` step 1 reproduces the rul dependency from a pristine
@@ -64,7 +66,56 @@ bash wasm/build.sh
 python3 wasm/test_size.py
 python3 wasm/check_size.py wasm/pkg-web/rul_sqlite_wasm_bg.wasm
 python3 wasm/check_size.py docs/wasm/rul_sqlite_wasm_bg.wasm
+python3 wasm/check_vec_size.py wasm/pkg-vec-web/rul_sqlite_wasm_bg.wasm
 ```
+
+## Vector module (`--features vec`, separate size budget)
+
+Enabling the opt-in `vec` Cargo feature emits `pkg-vec-{node,web,bundler}/`
+containing both `Engine` (tabular) and `VectorIndex` (`Sq8`, 4-bit asymmetric
+`Bq1`, `filter_rows` pre-filtering, and exact `f64` rerank). The core tabular
+binary (`pkg-web/`) and its budget above are completely unaffected.
+
+| Artifact | Raw bytes | gzip level 9 bytes |
+|---|---:|---:|
+| Vector web module (`pkg-vec-web/rul_sqlite_wasm_bg.wasm`) | 415,930 | 141,784 |
+| Maximum (inclusive, `wasm/check_vec_size.py`) | 430,000 | 148,000 |
+
+`VectorIndex` methods (zero `unsafe`, zero external deps, single-threaded):
+`new(dim, "l2"|"cosine")`, `add_vectors(Float32Array)`, `build_sq8()`,
+`build_bq1()`, `search_exact(query, k, filter_rows?)`,
+`search_sq8(query, k, rerank_k, filter_rows?)`,
+`search_bq1(query, k, rerank_k, filter_rows?)`,
+`search(query, k, "exact"|"sq8"|"bq1", rerank_k, filter_rows?)`,
+`len()`, `is_empty()`, `dim()`, `metric()`, `sq8_bytes()`, `bq1_bytes()`.
+All search methods return `{ rows: Uint32Array, distances: Float64Array }` with
+bit-exact `f64` rerank distances and `(distance, row)` ascending tie-break.
+
+## npm package metadata (`wasm/package.json`)
+
+`wasm/package.json` defines conditional `exports` (`workerd`, `browser`, `node`,
+`default`) and TypeScript declarations (`types/index.d.ts`, `types/vec.d.ts`) for
+`@aikitllc/rul-sqlite-wasm` (not yet published to npm):
+
+```sh
+# Once published:
+npm install @aikitllc/rul-sqlite-wasm
+```
+
+```js
+// Node (tabular core or vector-enabled)
+import { Engine } from "@aikitllc/rul-sqlite-wasm";
+import { VectorIndex } from "@aikitllc/rul-sqlite-wasm/vec";
+
+// Browser / Cloudflare Workers & Durable Objects (--target web glue)
+import init, { VectorIndex } from "@aikitllc/rul-sqlite-wasm/vec";
+import wasmModule from "@aikitllc/rul-sqlite-wasm/vec/wasm";
+await init(wasmModule); // or await init() in browsers served over HTTP
+```
+
+`build.sh` writes `{"type":"commonjs"}` into `pkg*-node/` and
+`{"type":"module"}` into `pkg*-{web,bundler}/` so both ESM `import` and CJS
+`require` resolve cleanly across Node, Deno, and Bun.
 
 ## API surface (wasm-bindgen, class `Engine`)
 
