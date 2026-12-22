@@ -15,7 +15,6 @@ use crate::McpServer;
 
 pub const MAX_DOCS: usize = 50_000;
 pub const MAX_DOC_CHARS: usize = 16_384;
-const RRF_K: f64 = 60.0;
 
 pub struct StoredDoc {
     pub id: String,
@@ -364,20 +363,20 @@ impl McpServer {
                 }
             }
             "hybrid" => {
-                let vec_k = k.saturating_mul(16).clamp(100, MAX_K * 10);
+                let rrf_cfg = rulite_index::RrfConfig::for_doc_search(k, MAX_K);
                 let neighbors = nearest_k(
                     &entry.embeddings,
                     &NearestK {
                         vector_col: 0,
                         query: q_vec.clone(),
-                        k: vec_k,
+                        k: rrf_cfg.candidate_k,
                         metric: VectorMetric::Cosine,
                         filter: filter_ids,
                     },
                 )
                 .map_err(|e| format!("doc_search hybrid vector: {e:?}"))?;
 
-                let fts_all_rows: HashSet<u32> = entry
+                let fts_all_rows: Vec<u32> = entry
                     .fts
                     .search(&TextMatch {
                         text_col: 0,
@@ -388,75 +387,25 @@ impl McpServer {
                     .filter(|&row| allowed_mask[row as usize])
                     .collect();
 
-                let mut bm25_rank: HashMap<u32, usize> = HashMap::new();
-                for (rank_idx, (row, _)) in bm25_filtered.iter().enumerate() {
-                    bm25_rank.insert(*row, rank_idx + 1);
+                let vec_pairs: Vec<(u32, f64)> =
+                    neighbors.iter().map(|nb| (nb.row, nb.distance)).collect();
+                let fused = rulite_index::fuse_rrf_3way(
+                    &bm25_filtered,
+                    &fts_all_rows,
+                    &vec_pairs,
+                    rrf_cfg,
+                    k,
+                    |row| cosine_distance(entry.embeddings.row(row as usize), &q_vec),
+                );
+                for h in fused {
+                    ranked.push((
+                        h.row,
+                        h.rrf_score,
+                        h.bm25_score,
+                        h.vector_distance,
+                        fts_rows.contains(&h.row),
+                    ));
                 }
-                let mut fts_all_sorted: Vec<u32> = fts_all_rows.iter().copied().collect();
-                fts_all_sorted.sort_by(|&a, &b| {
-                    let sa = bm25_map.get(&a).copied().unwrap_or(0.0);
-                    let sb = bm25_map.get(&b).copied().unwrap_or(0.0);
-                    sb.total_cmp(&sa).then(a.cmp(&b))
-                });
-                let mut fts_all_rank: HashMap<u32, usize> = HashMap::new();
-                for (rank_idx, row) in fts_all_sorted.iter().enumerate() {
-                    fts_all_rank.insert(*row, rank_idx + 1);
-                }
-
-                let mut cands: HashSet<u32> = HashSet::new();
-                for (row, _) in bm25_filtered.iter().take(vec_k) {
-                    cands.insert(*row);
-                }
-                for row in fts_all_sorted.iter().take(vec_k) {
-                    cands.insert(*row);
-                }
-                for nb in &neighbors {
-                    if nb.distance < 0.9999 {
-                        cands.insert(nb.row);
-                    }
-                }
-
-                // Rank all candidates by exact cosine distance so top lexical hits also get their true vector rank.
-                let mut vec_dists: Vec<(u32, f64)> = cands
-                    .iter()
-                    .map(|&row| {
-                        (
-                            row,
-                            cosine_distance(entry.embeddings.row(row as usize), &q_vec),
-                        )
-                    })
-                    .filter(|&(_, d)| d < 0.9999)
-                    .collect();
-                vec_dists.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-                let mut vec_rank: HashMap<u32, (usize, f64)> = HashMap::new();
-                for (rank_idx, &(row, dist)) in vec_dists.iter().enumerate() {
-                    vec_rank.insert(row, (rank_idx + 1, dist));
-                }
-
-                for row in cands {
-                    let bm = bm25_map.get(&row).copied().unwrap_or(0.0);
-                    let r_bm = bm25_rank
-                        .get(&row)
-                        .map_or(0.0, |r| 1.0 / (RRF_K + *r as f64));
-                    let r_fts = fts_all_rank
-                        .get(&row)
-                        .map_or(0.0, |r| 1.0 / (RRF_K + *r as f64));
-                    let (r_vec, dist) = match vec_rank.get(&row) {
-                        Some(&(r, d)) => (1.0 / (RRF_K + r as f64), d),
-                        None => (
-                            0.0,
-                            cosine_distance(entry.embeddings.row(row as usize), &q_vec),
-                        ),
-                    };
-                    let rrf = r_bm + r_fts + r_vec;
-                    ranked.push((row, rrf, bm, dist, fts_rows.contains(&row)));
-                }
-                ranked.sort_by(|a, b| {
-                    b.1.total_cmp(&a.1)
-                        .then(b.2.total_cmp(&a.2))
-                        .then(a.0.cmp(&b.0))
-                });
-                ranked.truncate(k);
             }
             _ => unreachable!("mode validated above"),
         }
