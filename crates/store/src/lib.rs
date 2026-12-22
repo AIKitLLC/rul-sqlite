@@ -103,8 +103,14 @@ use rulite_columns::{Dictionary, TextColumn, VectorColumn};
 use rulite_frames::Pred;
 use rulite_kernels::HyperLogLog;
 
+pub mod bundle;
 pub mod f_small;
 pub mod mmap;
+
+pub use bundle::{
+    build_bundle_bytes, digest_to_hex, pack_store_dir_to_bundle, sha256_bytes, BundleEntry,
+    BundleEntryKind, BundleError, BundleView, BUNDLE_MAGIC, BUNDLE_TRAILER_LEN,
+};
 use f_small::{eval_generated_range, parse_gen_tokens, render_gen_line, validate_generated_expr};
 pub use f_small::{GenPredOp, GeneratedCol, GeneratedExpr, TableTtl};
 pub use mmap::{
