@@ -7,8 +7,8 @@
 //! 4. Exhaustive `Pred::apply` boundary truth tables & algebraic laws.
 //! 5. Exact parity against independent hand-written wire & query reference loops.
 //!
-//! Real defects found in `rulite-frames` are recorded honestly as
-//! `#[ignore = "known gap: ..."]` tests without weakening assertions.
+//! All 5 defects previously recorded as `#[ignore]` were fixed in PR #354 and now
+//! run as blocking regression tests.
 
 use rulite_frames::{
     arena_of, layout, Agg, Frame, Pred, Query, COL_AMOUNT, COL_CATEGORY, COL_CITY, COL_ID,
@@ -452,8 +452,7 @@ fn range_and_variadic_shapes_reject_malformed_sequences() {
 }
 
 #[test]
-#[ignore = "known gap: Query::MultiFilterAgg { preds: vec![], .. }.encode() emits an empty Vec<Frame> which Query::decode rejects as None instead of round-tripping"]
-fn known_gap_empty_multi_filter_does_not_roundtrip() {
+fn empty_multi_filter_roundtrips() {
     let q = Query::MultiFilterAgg {
         preds: vec![],
         agg: Agg::Count,
@@ -463,16 +462,14 @@ fn known_gap_empty_multi_filter_does_not_roundtrip() {
 }
 
 #[test]
-#[ignore = "known gap: Query::GroupMulti { group_cols: vec![] }.encode() emits an empty Vec<Frame> which Query::decode rejects as None instead of round-tripping"]
-fn known_gap_empty_group_multi_does_not_roundtrip() {
+fn empty_group_multi_roundtrips() {
     let q = Query::GroupMulti { group_cols: vec![] };
     let frames = q.encode();
     assert_eq!(Query::decode(&frames), Some(q));
 }
 
 #[test]
-#[ignore = "known gap: Query::decode for KIND_RANGE ignores disagreeing aux, value_col, and filter_col between the lo and hi frames, silently taking frame 0's aux"]
-fn known_gap_range_decode_accepts_mismatched_pair_metadata() {
+fn range_decode_rejects_mismatched_pair_metadata() {
     let mut frames = Query::RangeAgg {
         lo: 1.0,
         hi: 10.0,
@@ -488,8 +485,7 @@ fn known_gap_range_decode_accepts_mismatched_pair_metadata() {
 }
 
 #[test]
-#[ignore = "known gap: Query::decode for KIND_TEXT_IN uses filter(|&c| c >= 0.0), silently dropping NaN thresholds as if they were the -1.0 empty-IN sentinel instead of returning None"]
-fn known_gap_text_in_decode_silently_drops_nan() {
+fn text_in_decode_rejects_nan() {
     let frames = Query::TextInAgg {
         text_col: COL_CITY,
         codes: vec![f64::NAN],
@@ -504,8 +500,7 @@ fn known_gap_text_in_decode_silently_drops_nan() {
 }
 
 #[test]
-#[ignore = "known gap: Query::decode maps aux != 0.0 to bool, so malformed aux=f32::NAN (or 2.0/-1.0) silently decodes as count=true / max=true instead of returning None"]
-fn known_gap_bool_aux_accepts_nan_and_non_boolean_values() {
+fn bool_aux_rejects_nan_and_non_boolean_values() {
     for bad_aux in [f32::NAN, 2.0f32, -1.0f32] {
         let mut f = Query::FilterAgg {
             filter_col: COL_AMOUNT,

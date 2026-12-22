@@ -10,8 +10,8 @@
 //! 5. Large-ID / full-width integer (`i64::MIN`/`MAX`, `u64::MAX`, `> 2^53`) boundaries.
 //! 6. Schedule-mutation kill-matrix invariants built purely on Slice 1 APIs.
 //!
-//! Real defects found in `rulite-test-xray` are recorded honestly as
-//! `#[ignore = "known gap: ..."]` tests without weakening assertions.
+//! All 3 defects previously recorded as `#[ignore]` were fixed in PR #354 and now
+//! run as blocking regression tests.
 
 use rulite_test_xray::analyze::{
     first_divergence, flake_stats, Divergence, DivergenceKind, EventSummary, FlakeStat,
@@ -613,8 +613,7 @@ fn parse_jsonl_decodes_standard_escapes_and_handles_whitespace() {
 }
 
 #[test]
-#[ignore = "known gap: parse_jsonl uses get_i64 for \"seq\" so logical_seq > i64::MAX (e.g. u64::MAX=18446744073709551615) silently becomes 9223372036854775807 instead of round-tripping as u64"]
-fn known_gap_parse_jsonl_logical_seq_above_i64_max() {
+fn parse_jsonl_logical_seq_above_i64_max() {
     let mut trace = Trace::default();
     trace.events.push(Event {
         vc_hash: u64::MAX,
@@ -629,8 +628,7 @@ fn known_gap_parse_jsonl_logical_seq_above_i64_max() {
 }
 
 #[test]
-#[ignore = "known gap: parse_jsonl accepts negative \"seq\":-5 and wraps via `as u64` to 18446744073709551611 instead of returning LoadError"]
-fn known_gap_parse_jsonl_rejects_negative_logical_seq() {
+fn parse_jsonl_rejects_negative_logical_seq() {
     let res = parse_jsonl("{\"run\":\"r1\",\"test\":\"t1\",\"seq\":-5}");
     assert!(
         res.is_err(),
@@ -650,8 +648,7 @@ fn parse_jsonl_escaped_key_inside_string_value_does_not_hijack_field() {
 }
 
 #[test]
-#[ignore = "known gap: parse_jsonl silently defaults malformed non-required numeric fields (e.g. vc:-1, vc:u64::MAX+1, seq:\"oops\") to 0 instead of returning LoadError"]
-fn known_gap_parse_jsonl_rejects_malformed_optional_numeric_fields() {
+fn parse_jsonl_rejects_malformed_optional_numeric_fields() {
     for line in [
         "{\"run\":\"r1\",\"test\":\"t1\",\"vc\":-1}",
         "{\"run\":\"r1\",\"test\":\"t1\",\"vc\":18446744073709551616}",

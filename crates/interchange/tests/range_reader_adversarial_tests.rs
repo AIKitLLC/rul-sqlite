@@ -406,7 +406,6 @@ fn bit_flipped_parquet_footer_metadata_never_panics() {
 }
 
 #[test]
-#[ignore = "known gap: read_parquet_metadata_async does not verify the leading 4-byte PAR1 magic (corrupt [0..4] returns Ok both when <= footer_prefetch and when > footer_prefetch)"]
 fn rejects_corrupt_leading_parquet_magic() {
     let pq = build_parquet(2, 64, EnabledStatistics::Page);
     let mut bad = pq.to_vec();
@@ -435,7 +434,6 @@ fn rejects_corrupt_leading_parquet_magic() {
 }
 
 #[test]
-#[ignore = "known gap: oversized extra bytes returned by read_range on 2nd footer fetch (when footer_total > footer_prefetch) are not rejected against meta_len (line 414 of range_reader.rs lacks fetched.len() == meta_len check)"]
 fn rejects_oversized_second_footer_fetch() {
     let pq = build_parquet(4, 128, EnabledStatistics::Page);
     let r = FaultyRangeReader::new(
@@ -595,7 +593,6 @@ fn empty_projection_unknown_columns_and_duplicate_projection() {
 }
 
 #[test]
-#[ignore = "known gap: reverse projection columns: Some(&[\"tag\", \"id\"]) returns file order [\"id\", \"tag\"] when row groups are kept (ProjectionMask::leaves) but requested order [\"tag\", \"id\"] when all row groups are pruned (lines 556-574 of range_reader.rs)"]
 fn projection_column_order_matches_between_kept_and_all_pruned() {
     let pq = build_parquet(3, 64, EnabledStatistics::Page);
     let r = BytesRangeReader::new(pq);
@@ -815,7 +812,6 @@ fn single_and_multi_row_group_pruning_parity_vs_full_read() {
 }
 
 #[test]
-#[ignore = "known gap: stats_min_max_f64 casts Int64 min/max directly to f64 (rounding down 2^53+1 to 2^53), so RangePred::Gt(2^53) false-prunes a row group containing 2^53+1 (line 428 of range_reader.rs)"]
 fn int64_above_2_pow_53_not_false_pruned() {
     let val = (1i64 << 53) + 1;
     let pq = build_i64_parquet(&[vec![val - 1, val]]);
