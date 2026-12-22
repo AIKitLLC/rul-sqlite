@@ -23,12 +23,15 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64
-            args: --release --compatibility manylinux2014 --strip
-          - os: macos-14
+            manylinux: "2014"
+            args: --release --strip
+          - os: macos-15
             target: aarch64
+            manylinux: ""
             args: --release --strip
           - os: windows-latest
             target: x64
+            manylinux: ""
             args: --release --strip
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,6 +49,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           working-directory: bindings/python
+          manylinux: ${{ matrix.manylinux }}
           args: ${{ matrix.args }} -o dist
       - name: Install wheel and run exact-equality tests
         shell: bash
