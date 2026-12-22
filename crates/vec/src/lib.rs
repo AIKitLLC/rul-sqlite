@@ -82,8 +82,9 @@ use rulite_columns::{SplitMix64, VectorColumn, VectorError};
 use rulite_frames::Pred;
 use rulite_index::{
     nearest_k, nearest_k_by_row, nearest_k_le_bytes, plan_vector_search, probe_data_shape,
-    probe_data_shape_le_bytes, HnswIndex, HnswParams, HnswSearchScratch, MappedSq4, MappedSq8,
-    NearestK, PlannerInput, RowFilter, Sq4Index, Sq8Index,
+    probe_data_shape_le_bytes, write_bq1_sidecar, Bq1Index, HnswIndex, HnswParams,
+    HnswSearchScratch, MappedBq1, MappedSq4, MappedSq8, NearestK, PlannerInput, RowFilter,
+    Sq4Index, Sq8Index,
 };
 use rulite_store::{
     write_atomic_bytes_with, ColKind, ColumnDef, MmapBytes, MmapSnapshot, Store, StoreError,
@@ -127,12 +128,16 @@ pub struct HnswBuildStats {
 /// Which quantized Direct-SIMD indexes [`Collection::build_ann`] constructs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuantBuildMode {
+    /// Build only 1-bit mean-centered BQ1 (`ceil(dim/64)*8` B/vec; 32x smaller than `f32`).
+    Bq1Only,
     /// Build only 8-bit SQ8 (`dim` B/vec; fastest build, `1.000` recall @ `R=32` on 128d).
     Sq8Only,
     /// Build only 4-bit Split-Nibble SQ4 (`ceil(dim/2)` B/vec; half RAM of SQ8).
     Sq4Only,
     /// Build both SQ4 and SQ8 so the planner can pick per-policy / per-dimension.
     Sq4AndSq8,
+    /// Build BQ1, SQ4, and SQ8.
+    All,
     /// Do not build any quantized index.
     None,
 }
@@ -172,6 +177,7 @@ impl Default for AnnBuildConfig {
 pub struct AnnBuildStats {
     pub nodes: usize,
     pub shape: DataShapeProfile,
+    pub bq1_bytes: usize,
     pub sq4_bytes: usize,
     pub sq8_bytes: usize,
     pub hnsw_bytes: usize,
@@ -187,6 +193,7 @@ pub struct AnnBuildStats {
 pub struct AnnPersistStats {
     pub nodes: usize,
     pub shape: DataShapeProfile,
+    pub bq1_disk_bytes: usize,
     pub sq4_disk_bytes: usize,
     pub sq8_disk_bytes: usize,
     pub build_ms: f64,
@@ -203,6 +210,7 @@ pub struct AnnLoadStats {
     pub shape: DataShapeProfile,
     pub loaded_from_disk: bool,
     pub is_mapped: bool,
+    pub bq1_disk_bytes: usize,
     pub sq4_disk_bytes: usize,
     pub sq8_disk_bytes: usize,
     pub heap_bytes: usize,
@@ -757,6 +765,7 @@ struct CachedTombBitset {
 struct BaseAnn {
     base_td: Weak<rulite_store::TableData>,
     shape: DataShapeProfile,
+    bq1: Option<Arc<Bq1Index>>,
     sq4: Option<Arc<Sq4Index>>,
     sq8: Option<Arc<Sq8Index>>,
     hnsw: Option<Arc<HnswIndex>>,
@@ -771,7 +780,7 @@ impl BaseAnn {
     }
 
     fn has_any_index(&self) -> bool {
-        self.sq4.is_some() || self.sq8.is_some() || self.hnsw.is_some()
+        self.bq1.is_some() || self.sq4.is_some() || self.sq8.is_some() || self.hnsw.is_some()
     }
 
     fn take_scratch(&self, n: usize) -> HnswSearchScratch {
@@ -1393,13 +1402,15 @@ impl Collection {
             .table(self.table)
             .is_some_and(|cur| Arc::ptr_eq(&cur, &td));
         if still_current {
-            let (prev_sq4, prev_sq8) = match guard.as_ref().filter(|a| a.is_fresh_for(&td)) {
-                Some(prev) => (prev.sq4.clone(), prev.sq8.clone()),
-                None => (None, None),
+            let (prev_bq1, prev_sq4, prev_sq8) = match guard.as_ref().filter(|a| a.is_fresh_for(&td))
+            {
+                Some(prev) => (prev.bq1.clone(), prev.sq4.clone(), prev.sq8.clone()),
+                None => (None, None, None),
             };
             *guard = Some(Arc::new(BaseAnn {
                 base_td: Arc::downgrade(&td),
                 shape,
+                bq1: prev_bq1,
                 sq4: prev_sq4,
                 sq8: prev_sq8,
                 hnsw: Some(Arc::new(index)),
@@ -1434,17 +1445,26 @@ impl Collection {
         let probe_ms = t_probe.elapsed().as_secs_f64() * 1000.0;
 
         let t_quant = Instant::now();
+        let bq1 = match config.quant {
+            QuantBuildMode::Bq1Only | QuantBuildMode::All => {
+                Some(Bq1Index::build(vec_col, self.metric)?)
+            }
+            QuantBuildMode::Sq4Only
+            | QuantBuildMode::Sq8Only
+            | QuantBuildMode::Sq4AndSq8
+            | QuantBuildMode::None => None,
+        };
         let sq4 = match config.quant {
-            QuantBuildMode::Sq4Only | QuantBuildMode::Sq4AndSq8 => {
+            QuantBuildMode::Sq4Only | QuantBuildMode::Sq4AndSq8 | QuantBuildMode::All => {
                 Some(Sq4Index::build(vec_col, self.metric)?)
             }
-            QuantBuildMode::Sq8Only | QuantBuildMode::None => None,
+            QuantBuildMode::Bq1Only | QuantBuildMode::Sq8Only | QuantBuildMode::None => None,
         };
         let sq8 = match config.quant {
-            QuantBuildMode::Sq8Only | QuantBuildMode::Sq4AndSq8 => {
+            QuantBuildMode::Sq8Only | QuantBuildMode::Sq4AndSq8 | QuantBuildMode::All => {
                 Some(Sq8Index::build(vec_col, self.metric)?)
             }
-            QuantBuildMode::Sq4Only | QuantBuildMode::None => None,
+            QuantBuildMode::Bq1Only | QuantBuildMode::Sq4Only | QuantBuildMode::None => None,
         };
         let quant_ms = t_quant.elapsed().as_secs_f64() * 1000.0;
 
@@ -1469,10 +1489,11 @@ impl Collection {
         };
         let hnsw_ms = t_hnsw.elapsed().as_secs_f64() * 1000.0;
 
+        let bq1_bytes = bq1.as_ref().map_or(0, Bq1Index::memory_bytes);
         let sq4_bytes = sq4.as_ref().map_or(0, Sq4Index::memory_bytes);
         let sq8_bytes = sq8.as_ref().map_or(0, Sq8Index::memory_bytes);
         let hnsw_bytes = hnsw.as_ref().map_or(0, HnswIndex::memory_bytes);
-        let total_bytes = sq4_bytes + sq8_bytes + hnsw_bytes;
+        let total_bytes = bq1_bytes + sq4_bytes + sq8_bytes + hnsw_bytes;
 
         let mut guard = self.base_ann.write().unwrap();
         let still_current = self
@@ -1484,6 +1505,7 @@ impl Collection {
             *guard = Some(Arc::new(BaseAnn {
                 base_td: Arc::downgrade(&td),
                 shape,
+                bq1: bq1.map(Arc::new),
                 sq4: sq4.map(Arc::new),
                 sq8: sq8.map(Arc::new),
                 hnsw: hnsw.map(Arc::new),
@@ -1496,6 +1518,7 @@ impl Collection {
         Ok(AnnBuildStats {
             nodes: n,
             shape,
+            bq1_bytes,
             sq4_bytes,
             sq8_bytes,
             hnsw_bytes,
@@ -1511,12 +1534,13 @@ impl Collection {
     pub fn drop_hnsw(&self) {
         let mut guard = self.base_ann.write().unwrap();
         if let Some(ann) = guard.as_ref() {
-            if ann.sq4.is_none() && ann.sq8.is_none() {
+            if ann.bq1.is_none() && ann.sq4.is_none() && ann.sq8.is_none() {
                 *guard = None;
             } else if ann.hnsw.is_some() {
                 *guard = Some(Arc::new(BaseAnn {
                     base_td: ann.base_td.clone(),
                     shape: ann.shape,
+                    bq1: ann.bq1.clone(),
                     sq4: ann.sq4.clone(),
                     sq8: ann.sq8.clone(),
                     hnsw: None,
@@ -1609,6 +1633,7 @@ impl Collection {
             k,
             policy,
             shape: ann.as_ref().map(|a| a.shape),
+            has_bq1: ann.as_ref().is_some_and(|a| a.bq1.is_some()),
             has_sq4: ann.as_ref().is_some_and(|a| a.sq4.is_some()),
             has_sq8: ann.as_ref().is_some_and(|a| a.sq8.is_some()),
             has_hnsw: ann.as_ref().is_some_and(|a| a.hnsw.is_some()),
@@ -1686,6 +1711,7 @@ impl Collection {
                     k,
                     policy,
                     shape: ann.as_ref().map(|a| a.shape),
+                    has_bq1: ann.as_ref().is_some_and(|a| a.bq1.is_some()),
                     has_sq4: ann.as_ref().is_some_and(|a| a.sq4.is_some()),
                     has_sq8: ann.as_ref().is_some_and(|a| a.sq8.is_some()),
                     has_hnsw: ann.as_ref().is_some_and(|a| a.hnsw.is_some()),
@@ -1738,6 +1764,7 @@ impl Collection {
                 k,
                 policy,
                 shape: ann.as_ref().map(|a| a.shape),
+                has_bq1: ann.as_ref().is_some_and(|a| a.bq1.is_some()),
                 has_sq4: ann.as_ref().is_some_and(|a| a.sq4.is_some()),
                 has_sq8: ann.as_ref().is_some_and(|a| a.sq8.is_some()),
                 has_hnsw: ann.as_ref().is_some_and(|a| a.hnsw.is_some()),
@@ -1794,6 +1821,7 @@ impl Collection {
             k,
             policy,
             shape: Some(ann.shape),
+            has_bq1: ann.bq1.is_some(),
             has_sq4: ann.sq4.is_some(),
             has_sq8: ann.sq8.is_some(),
             has_hnsw: ann.hnsw.is_some(),
@@ -1846,6 +1874,15 @@ impl Collection {
                         None => RowFilter::All,
                     };
                     let nbs = match codec {
+                        QuantCodec::Bq1 => ann.bq1.as_ref().expect("planned Bq1").search_filtered(
+                            vec_col,
+                            query,
+                            k,
+                            self.metric,
+                            rerank_k,
+                            sel_opt.as_deref(),
+                            row_filter,
+                        )?,
                         QuantCodec::Sq4 => ann.sq4.as_ref().expect("planned Sq4").search_filtered(
                             vec_col,
                             query,
@@ -2756,8 +2793,114 @@ impl MmapSq8Backing {
     }
 }
 
+#[derive(Clone)]
+enum MmapBq1Backing {
+    InRam(Arc<Bq1Index>),
+    Mapped(Arc<MappedBq1<MmapBytes>>),
+}
+
+impl MmapBq1Backing {
+    fn is_mapped(&self) -> bool {
+        matches!(self, Self::Mapped(_))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_filtered(
+        &self,
+        col: &VectorColumn,
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows_opt: Option<&[u32]>,
+        filter: RowFilter<'_>,
+    ) -> std::result::Result<Vec<Neighbor>, VectorError> {
+        match self {
+            Self::InRam(idx) => {
+                idx.search_filtered(col, query, k, metric, rerank_k, rows_opt, filter)
+            }
+            Self::Mapped(idx) => {
+                idx.search_filtered(col, query, k, metric, rerank_k, rows_opt, filter)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_filtered_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows_opt: Option<&[u32]>,
+        filter: RowFilter<'_>,
+    ) -> std::result::Result<Vec<Neighbor>, VectorError> {
+        match self {
+            Self::InRam(idx) => idx.search_filtered_le_bytes(
+                n, dim, raw_bytes, query, k, metric, rerank_k, rows_opt, filter,
+            ),
+            Self::Mapped(idx) => idx.search_filtered_le_bytes(
+                n, dim, raw_bytes, query, k, metric, rerank_k, rows_opt, filter,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_hot_with_scratch_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        filter: RowFilter<'_>,
+        scratch: &mut QuantScratch,
+        out: &mut Vec<Neighbor>,
+    ) -> std::result::Result<(), VectorError> {
+        match self {
+            Self::InRam(idx) => idx.search_hot_with_scratch_le_bytes(
+                n, dim, raw_bytes, query, k, metric, rerank_k, filter, scratch, out,
+            ),
+            Self::Mapped(idx) => idx.search_hot_with_scratch_le_bytes(
+                n, dim, raw_bytes, query, k, metric, rerank_k, filter, scratch, out,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_hot_filtered_with_scratch_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows: &[u32],
+        filter: RowFilter<'_>,
+        scratch: &mut QuantScratch,
+        out: &mut Vec<Neighbor>,
+    ) -> std::result::Result<(), VectorError> {
+        match self {
+            Self::InRam(idx) => idx.search_hot_filtered_with_scratch_le_bytes(
+                n, dim, raw_bytes, query, k, metric, rerank_k, rows, filter, scratch, out,
+            ),
+            Self::Mapped(idx) => idx.search_hot_filtered_with_scratch_le_bytes(
+                n, dim, raw_bytes, query, k, metric, rerank_k, rows, filter, scratch, out,
+            ),
+        }
+    }
+}
+
 struct MmapBaseAnn {
     shape: DataShapeProfile,
+    bq1: Option<MmapBq1Backing>,
     sq4: Option<MmapSq4Backing>,
     sq8: Option<MmapSq8Backing>,
     hnsw: Option<Arc<HnswIndex>>,
@@ -2768,11 +2911,12 @@ struct MmapBaseAnn {
 
 impl MmapBaseAnn {
     fn has_any_index(&self) -> bool {
-        self.sq4.is_some() || self.sq8.is_some() || self.hnsw.is_some()
+        self.bq1.is_some() || self.sq4.is_some() || self.sq8.is_some() || self.hnsw.is_some()
     }
 
     fn is_mapped(&self) -> bool {
-        self.sq4.as_ref().is_some_and(MmapSq4Backing::is_mapped)
+        self.bq1.as_ref().is_some_and(MmapBq1Backing::is_mapped)
+            || self.sq4.as_ref().is_some_and(MmapSq4Backing::is_mapped)
             || self.sq8.as_ref().is_some_and(MmapSq8Backing::is_mapped)
     }
 }
@@ -2855,20 +2999,39 @@ impl MmapCollection {
         let probe_ms = t_probe.elapsed().as_secs_f64() * 1000.0;
 
         let t_quant = Instant::now();
-        let (sq4, sq8) = if let Some(raw_bytes) = vec_col.raw_le_bytes() {
-            let sq4 = match quant {
-                QuantBuildMode::Sq4Only | QuantBuildMode::Sq4AndSq8 => Some(Arc::new(
-                    Sq4Index::build_from_le_bytes(n, self.dim, raw_bytes, self.metric)?,
+        let (bq1, sq4, sq8) = if let Some(raw_bytes) = vec_col.raw_le_bytes() {
+            let bq1 = match quant {
+                QuantBuildMode::Bq1Only | QuantBuildMode::All => Some(Arc::new(
+                    Bq1Index::build_from_le_bytes(n, self.dim, raw_bytes, self.metric)?,
                 )),
-                QuantBuildMode::Sq8Only | QuantBuildMode::None => None,
+                QuantBuildMode::Sq4Only
+                | QuantBuildMode::Sq8Only
+                | QuantBuildMode::Sq4AndSq8
+                | QuantBuildMode::None => None,
+            };
+            let sq4 = match quant {
+                QuantBuildMode::Sq4Only | QuantBuildMode::Sq4AndSq8 | QuantBuildMode::All => {
+                    Some(Arc::new(Sq4Index::build_from_le_bytes(
+                        n,
+                        self.dim,
+                        raw_bytes,
+                        self.metric,
+                    )?))
+                }
+                QuantBuildMode::Bq1Only | QuantBuildMode::Sq8Only | QuantBuildMode::None => None,
             };
             let sq8 = match quant {
-                QuantBuildMode::Sq8Only | QuantBuildMode::Sq4AndSq8 => Some(Arc::new(
-                    Sq8Index::build_from_le_bytes(n, self.dim, raw_bytes, self.metric)?,
-                )),
-                QuantBuildMode::Sq4Only | QuantBuildMode::None => None,
+                QuantBuildMode::Sq8Only | QuantBuildMode::Sq4AndSq8 | QuantBuildMode::All => {
+                    Some(Arc::new(Sq8Index::build_from_le_bytes(
+                        n,
+                        self.dim,
+                        raw_bytes,
+                        self.metric,
+                    )?))
+                }
+                QuantBuildMode::Bq1Only | QuantBuildMode::Sq4Only | QuantBuildMode::None => None,
             };
-            (sq4, sq8)
+            (bq1, sq4, sq8)
         } else {
             let owned_ref;
             let owned = if let Some(o) = vec_col.as_owned() {
@@ -2877,33 +3040,44 @@ impl MmapCollection {
                 owned_ref = vec_col.to_vector_column()?;
                 &owned_ref
             };
+            let bq1 = match quant {
+                QuantBuildMode::Bq1Only | QuantBuildMode::All => {
+                    Some(Arc::new(Bq1Index::build(owned, self.metric)?))
+                }
+                QuantBuildMode::Sq4Only
+                | QuantBuildMode::Sq8Only
+                | QuantBuildMode::Sq4AndSq8
+                | QuantBuildMode::None => None,
+            };
             let sq4 = match quant {
-                QuantBuildMode::Sq4Only | QuantBuildMode::Sq4AndSq8 => {
+                QuantBuildMode::Sq4Only | QuantBuildMode::Sq4AndSq8 | QuantBuildMode::All => {
                     Some(Arc::new(Sq4Index::build(owned, self.metric)?))
                 }
-                QuantBuildMode::Sq8Only | QuantBuildMode::None => None,
+                QuantBuildMode::Bq1Only | QuantBuildMode::Sq8Only | QuantBuildMode::None => None,
             };
             let sq8 = match quant {
-                QuantBuildMode::Sq8Only | QuantBuildMode::Sq4AndSq8 => {
+                QuantBuildMode::Sq8Only | QuantBuildMode::Sq4AndSq8 | QuantBuildMode::All => {
                     Some(Arc::new(Sq8Index::build(owned, self.metric)?))
                 }
-                QuantBuildMode::Sq4Only | QuantBuildMode::None => None,
+                QuantBuildMode::Bq1Only | QuantBuildMode::Sq4Only | QuantBuildMode::None => None,
             };
-            (sq4, sq8)
+            (bq1, sq4, sq8)
         };
         let quant_ms = t_quant.elapsed().as_secs_f64() * 1000.0;
 
         let tomb_bits = self.build_tomb_bits(mt, n);
 
+        let bq1_bytes = bq1.as_ref().map_or(0, |s| s.memory_bytes());
         let sq4_bytes = sq4.as_ref().map_or(0, |s| s.memory_bytes());
         let sq8_bytes = sq8.as_ref().map_or(0, |s| s.memory_bytes());
-        let total_bytes = sq4_bytes + sq8_bytes;
+        let total_bytes = bq1_bytes + sq4_bytes + sq8_bytes;
 
         {
             let mut guard = self.mmap_ann.write().unwrap();
             let prev_hnsw = guard.as_ref().and_then(|a| a.hnsw.clone());
             *guard = Some(Arc::new(MmapBaseAnn {
                 shape,
+                bq1: bq1.map(MmapBq1Backing::InRam),
                 sq4: sq4.map(MmapSq4Backing::InRam),
                 sq8: sq8.map(MmapSq8Backing::InRam),
                 hnsw: prev_hnsw,
@@ -2914,6 +3088,7 @@ impl MmapCollection {
         Ok(AnnBuildStats {
             nodes: n,
             shape,
+            bq1_bytes,
             sq4_bytes,
             sq8_bytes,
             hnsw_bytes: 0,
@@ -2954,6 +3129,7 @@ impl MmapCollection {
     /// `MANIFEST` and `.vec`/`.col` files remain unchanged.
     pub fn sidecar_path(&self, codec: QuantCodec) -> PathBuf {
         let tag = match codec {
+            QuantCodec::Bq1 => "bq1",
             QuantCodec::Sq4 => "sq4",
             QuantCodec::Sq8 => "sq8",
         };
@@ -2973,11 +3149,18 @@ impl MmapCollection {
     ///   rebuilding or overwriting an active mmap.
     /// - Preserves any already-loaded sibling codec not requested in `quant`.
     pub fn persist_ann(&self, quant: QuantBuildMode) -> Result<AnnPersistStats> {
-        let want_sq4 = matches!(quant, QuantBuildMode::Sq4Only | QuantBuildMode::Sq4AndSq8);
-        let want_sq8 = matches!(quant, QuantBuildMode::Sq8Only | QuantBuildMode::Sq4AndSq8);
-        if !want_sq4 && !want_sq8 {
+        let want_bq1 = matches!(quant, QuantBuildMode::Bq1Only | QuantBuildMode::All);
+        let want_sq4 = matches!(
+            quant,
+            QuantBuildMode::Sq4Only | QuantBuildMode::Sq4AndSq8 | QuantBuildMode::All
+        );
+        let want_sq8 = matches!(
+            quant,
+            QuantBuildMode::Sq8Only | QuantBuildMode::Sq4AndSq8 | QuantBuildMode::All
+        );
+        if !want_bq1 && !want_sq4 && !want_sq8 {
             return Err(VecError::Schema(
-                "persist_ann requires Sq4Only, Sq8Only, or Sq4AndSq8".into(),
+                "persist_ann requires Bq1Only, Sq4Only, Sq8Only, Sq4AndSq8, or All".into(),
             ));
         }
 
@@ -2990,10 +3173,17 @@ impl MmapCollection {
         let n = mt.rows();
         let vec_checksum = vec_col.checksum();
 
+        let p1 = self.sidecar_path(QuantCodec::Bq1);
         let p4 = self.sidecar_path(QuantCodec::Sq4);
         let p8 = self.sidecar_path(QuantCodec::Sq8);
 
         let cur = self.mmap_ann.read().unwrap().clone();
+        let existing_bq1_mapped = match cur.as_ref().and_then(|a| a.bq1.as_ref()) {
+            Some(MmapBq1Backing::Mapped(m)) if p1.try_exists().map_err(StoreError::Io)? => {
+                Some(Arc::clone(m))
+            }
+            _ => None,
+        };
         let existing_sq4_mapped = match cur.as_ref().and_then(|a| a.sq4.as_ref()) {
             Some(MmapSq4Backing::Mapped(m)) if p4.try_exists().map_err(StoreError::Io)? => {
                 Some(Arc::clone(m))
@@ -3017,6 +3207,26 @@ impl MmapCollection {
         } else {
             let owned = vec_col.to_vector_column()?;
             probe_data_shape(&owned, self.metric)
+        };
+
+        let bq1_to_write: Option<Arc<Bq1Index>> = if want_bq1 && existing_bq1_mapped.is_none() {
+            if let Some(MmapBq1Backing::InRam(idx)) = cur.as_ref().and_then(|a| a.bq1.as_ref()) {
+                Some(Arc::clone(idx))
+            } else if let Some(raw_bytes) = vec_col.raw_le_bytes() {
+                Some(Arc::new(Bq1Index::build_from_le_bytes(
+                    n,
+                    self.dim,
+                    raw_bytes,
+                    self.metric,
+                )?))
+            } else if let Some(owned) = vec_col.as_owned() {
+                Some(Arc::new(Bq1Index::build(owned, self.metric)?))
+            } else {
+                let owned = vec_col.to_vector_column()?;
+                Some(Arc::new(Bq1Index::build(&owned, self.metric)?))
+            }
+        } else {
+            None
         };
 
         let sq4_to_write: Option<Arc<Sq4Index>> = if want_sq4 && existing_sq4_mapped.is_none() {
@@ -3061,6 +3271,9 @@ impl MmapCollection {
         let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
 
         let t_write = Instant::now();
+        if let Some(idx) = &bq1_to_write {
+            write_atomic_bytes_with(&p1, |w| write_bq1_sidecar(w, idx, vec_checksum, shape))?;
+        }
         if let Some(idx) = &sq4_to_write {
             write_atomic_bytes_with(&p4, |w| idx.write_sidecar(w, vec_checksum, shape))?;
         }
@@ -3070,8 +3283,27 @@ impl MmapCollection {
         let write_ms = t_write.elapsed().as_secs_f64() * 1000.0;
 
         let t_map = Instant::now();
+        let mut bq1_disk_bytes = 0usize;
         let mut sq4_disk_bytes = 0usize;
         let mut sq8_disk_bytes = 0usize;
+        let new_bq1 = if want_bq1 {
+            if let Some(existing) = existing_bq1_mapped {
+                bq1_disk_bytes = existing.backing_bytes();
+                Some(MmapBq1Backing::Mapped(existing))
+            } else {
+                let bytes = MmapBytes::open(&p1)?;
+                bq1_disk_bytes = bytes.len();
+                Some(MmapBq1Backing::Mapped(Arc::new(MappedBq1::from_backing(
+                    bytes,
+                    n,
+                    self.dim,
+                    self.metric,
+                    vec_checksum,
+                )?)))
+            }
+        } else {
+            None
+        };
         let new_sq4 = if want_sq4 {
             if let Some(existing) = existing_sq4_mapped {
                 sq4_disk_bytes = existing.backing_bytes();
@@ -3112,11 +3344,13 @@ impl MmapCollection {
         {
             let mut guard = self.mmap_ann.write().unwrap();
             let prev = guard.as_ref();
+            let merged_bq1 = new_bq1.or_else(|| prev.and_then(|a| a.bq1.clone()));
             let merged_sq4 = new_sq4.or_else(|| prev.and_then(|a| a.sq4.clone()));
             let merged_sq8 = new_sq8.or_else(|| prev.and_then(|a| a.sq8.clone()));
             let merged_hnsw = prev.and_then(|a| a.hnsw.clone());
             *guard = Some(Arc::new(MmapBaseAnn {
                 shape,
+                bq1: merged_bq1,
                 sq4: merged_sq4,
                 sq8: merged_sq8,
                 hnsw: merged_hnsw,
@@ -3128,6 +3362,7 @@ impl MmapCollection {
         Ok(AnnPersistStats {
             nodes: n,
             shape,
+            bq1_disk_bytes,
             sq4_disk_bytes,
             sq8_disk_bytes,
             build_ms,
@@ -3145,14 +3380,23 @@ impl MmapCollection {
     ///   corrupt, truncated, or stale (`vec_checksum` / `dim` / `n` / `metric` mismatch).
     pub fn load_persisted_ann(&self, quant: QuantBuildMode) -> Result<Option<AnnLoadStats>> {
         let t_load = Instant::now();
-        let want_sq4 = matches!(quant, QuantBuildMode::Sq4Only | QuantBuildMode::Sq4AndSq8);
-        let want_sq8 = matches!(quant, QuantBuildMode::Sq8Only | QuantBuildMode::Sq4AndSq8);
-        if !want_sq4 && !want_sq8 {
+        let want_bq1 = matches!(quant, QuantBuildMode::Bq1Only | QuantBuildMode::All);
+        let want_sq4 = matches!(
+            quant,
+            QuantBuildMode::Sq4Only | QuantBuildMode::Sq4AndSq8 | QuantBuildMode::All
+        );
+        let want_sq8 = matches!(
+            quant,
+            QuantBuildMode::Sq8Only | QuantBuildMode::Sq4AndSq8 | QuantBuildMode::All
+        );
+        if !want_bq1 && !want_sq4 && !want_sq8 {
             return Ok(None);
         }
+        let p1 = self.sidecar_path(QuantCodec::Bq1);
         let p4 = self.sidecar_path(QuantCodec::Sq4);
         let p8 = self.sidecar_path(QuantCodec::Sq8);
-        if (want_sq4 && !p4.try_exists().map_err(StoreError::Io)?)
+        if (want_bq1 && !p1.try_exists().map_err(StoreError::Io)?)
+            || (want_sq4 && !p4.try_exists().map_err(StoreError::Io)?)
             || (want_sq8 && !p8.try_exists().map_err(StoreError::Io)?)
         {
             return Ok(None);
@@ -3167,10 +3411,23 @@ impl MmapCollection {
         let vec_checksum = vec_col.checksum();
 
         let mut shape_opt = None;
+        let mut bq1_disk_bytes = 0usize;
         let mut sq4_disk_bytes = 0usize;
         let mut sq8_disk_bytes = 0usize;
         let mut heap_bytes = 0usize;
         let mut is_mapped = false;
+
+        let bq1 = if want_bq1 {
+            let bytes = MmapBytes::open(&p1)?;
+            is_mapped |= bytes.is_mapped();
+            bq1_disk_bytes = bytes.len();
+            let mapped = MappedBq1::from_backing(bytes, n, self.dim, self.metric, vec_checksum)?;
+            shape_opt = Some(mapped.shape());
+            heap_bytes += mapped.heap_bytes();
+            Some(MmapBq1Backing::Mapped(Arc::new(mapped)))
+        } else {
+            None
+        };
 
         let sq4 = if want_sq4 {
             let bytes = MmapBytes::open(&p4)?;
@@ -3206,11 +3463,13 @@ impl MmapCollection {
         {
             let mut guard = self.mmap_ann.write().unwrap();
             let prev = guard.as_ref();
+            let merged_bq1 = bq1.or_else(|| prev.and_then(|a| a.bq1.clone()));
             let merged_sq4 = sq4.or_else(|| prev.and_then(|a| a.sq4.clone()));
             let merged_sq8 = sq8.or_else(|| prev.and_then(|a| a.sq8.clone()));
             let merged_hnsw = prev.and_then(|a| a.hnsw.clone());
             *guard = Some(Arc::new(MmapBaseAnn {
                 shape,
+                bq1: merged_bq1,
                 sq4: merged_sq4,
                 sq8: merged_sq8,
                 hnsw: merged_hnsw,
@@ -3223,6 +3482,7 @@ impl MmapCollection {
             shape,
             loaded_from_disk: true,
             is_mapped,
+            bq1_disk_bytes,
             sq4_disk_bytes,
             sq8_disk_bytes,
             heap_bytes,
@@ -3240,6 +3500,11 @@ impl MmapCollection {
         let ann = self.mmap_ann.read().unwrap().clone();
         let is_mapped = ann.as_ref().is_some_and(|a| a.is_mapped());
         let heap_bytes = ann.as_ref().map_or(0, |a| {
+            let h1 = match &a.bq1 {
+                Some(MmapBq1Backing::Mapped(m)) => m.heap_bytes(),
+                Some(MmapBq1Backing::InRam(i)) => i.memory_bytes(),
+                None => 0,
+            };
             let h4 = match &a.sq4 {
                 Some(MmapSq4Backing::Mapped(m)) => m.heap_bytes(),
                 Some(MmapSq4Backing::InRam(i)) => i.memory_bytes(),
@@ -3250,13 +3515,14 @@ impl MmapCollection {
                 Some(MmapSq8Backing::InRam(i)) => i.memory_bytes(),
                 None => 0,
             };
-            h4 + h8
+            h1 + h4 + h8
         });
         Ok(AnnLoadStats {
             nodes: persisted.nodes,
             shape: persisted.shape,
             loaded_from_disk: false,
             is_mapped,
+            bq1_disk_bytes: persisted.bq1_disk_bytes,
             sq4_disk_bytes: persisted.sq4_disk_bytes,
             sq8_disk_bytes: persisted.sq8_disk_bytes,
             heap_bytes,
@@ -3269,6 +3535,9 @@ impl MmapCollection {
     pub fn verify_ann_checksums(&self) -> Result<()> {
         let ann = self.mmap_ann.read().unwrap().clone();
         if let Some(a) = ann {
+            if let Some(MmapBq1Backing::Mapped(m)) = &a.bq1 {
+                m.verify_checksum()?;
+            }
             if let Some(MmapSq4Backing::Mapped(m)) = &a.sq4 {
                 m.verify_checksum()?;
             }
@@ -3335,6 +3604,7 @@ impl MmapCollection {
                 VecError::Schema("no quantized ANN loaded on MmapCollection".into())
             })?;
         let has_codec = match codec {
+            QuantCodec::Bq1 => ann.bq1.is_some(),
             QuantCodec::Sq4 => ann.sq4.is_some(),
             QuantCodec::Sq8 => ann.sq8.is_some(),
         };
@@ -3366,6 +3636,23 @@ impl MmapCollection {
             None => RowFilter::All,
         };
         match codec {
+            QuantCodec::Bq1 => {
+                let idx = ann.bq1.as_ref().ok_or_else(|| {
+                    VecError::Schema("Bq1 index not loaded on MmapCollection".into())
+                })?;
+                idx.search_hot_with_scratch_le_bytes(
+                    base_n,
+                    self.dim,
+                    raw_bytes,
+                    query,
+                    k,
+                    self.metric,
+                    rerank_k,
+                    row_filter,
+                    scratch,
+                    out_nbs,
+                )?;
+            }
             QuantCodec::Sq4 => {
                 let idx = ann.sq4.as_ref().ok_or_else(|| {
                     VecError::Schema("Sq4 index not loaded on MmapCollection".into())
@@ -3478,6 +3765,24 @@ impl MmapCollection {
             None => RowFilter::All,
         };
         match codec {
+            QuantCodec::Bq1 => {
+                let idx = ann.bq1.as_ref().ok_or_else(|| {
+                    VecError::Schema("Bq1 index not loaded on MmapCollection".into())
+                })?;
+                idx.search_hot_filtered_with_scratch_le_bytes(
+                    base_n,
+                    self.dim,
+                    raw_bytes,
+                    query,
+                    k,
+                    self.metric,
+                    rerank_k,
+                    rows,
+                    row_filter,
+                    scratch,
+                    out_nbs,
+                )?;
+            }
             QuantCodec::Sq4 => {
                 let idx = ann.sq4.as_ref().ok_or_else(|| {
                     VecError::Schema("Sq4 index not loaded on MmapCollection".into())
@@ -3585,6 +3890,7 @@ impl MmapCollection {
                 VecError::Schema("no quantized ANN loaded on MmapCollection".into())
             })?;
         let has_codec = match codec {
+            QuantCodec::Bq1 => ann.bq1.is_some(),
             QuantCodec::Sq4 => ann.sq4.is_some(),
             QuantCodec::Sq8 => ann.sq8.is_some(),
         };
@@ -3612,6 +3918,22 @@ impl MmapCollection {
         self.run_filter_into(mt, base_n, preds, tomb_words, rows_buf)?;
         // `rows_buf` is strictly ascending, in-bounds, and already tombstone-free.
         match codec {
+            QuantCodec::Bq1 => {
+                let idx = ann.bq1.as_ref().expect("checked is_some");
+                idx.search_hot_filtered_with_scratch_le_bytes(
+                    base_n,
+                    self.dim,
+                    raw_bytes,
+                    query,
+                    k,
+                    self.metric,
+                    rerank_k,
+                    rows_buf,
+                    RowFilter::All,
+                    scratch,
+                    out_nbs,
+                )?;
+            }
             QuantCodec::Sq4 => {
                 let idx = ann.sq4.as_ref().expect("checked is_some");
                 idx.search_hot_filtered_with_scratch_le_bytes(
@@ -3710,6 +4032,7 @@ impl MmapCollection {
             let prev = guard.as_ref();
             *guard = Some(Arc::new(MmapBaseAnn {
                 shape: prev.map_or(shape, |a| a.shape),
+                bq1: prev.and_then(|a| a.bq1.clone()),
                 sq4: prev.and_then(|a| a.sq4.clone()),
                 sq8: prev.and_then(|a| a.sq8.clone()),
                 hnsw: Some(hnsw),
@@ -3779,6 +4102,7 @@ impl MmapCollection {
             let prev = guard.as_ref();
             *guard = Some(Arc::new(MmapBaseAnn {
                 shape: prev.map_or(shape, |a| a.shape),
+                bq1: prev.and_then(|a| a.bq1.clone()),
                 sq4: prev.and_then(|a| a.sq4.clone()),
                 sq8: prev.and_then(|a| a.sq8.clone()),
                 hnsw: Some(hnsw),
@@ -3874,6 +4198,7 @@ impl MmapCollection {
             k,
             policy,
             shape: ann.as_ref().map(|a| a.shape),
+            has_bq1: ann.as_ref().is_some_and(|a| a.bq1.is_some()),
             has_sq4: ann.as_ref().is_some_and(|a| a.sq4.is_some()),
             has_sq8: ann.as_ref().is_some_and(|a| a.sq8.is_some()),
             has_hnsw: ann.as_ref().is_some_and(|a| a.hnsw.is_some()),
@@ -3948,6 +4273,7 @@ impl MmapCollection {
                     k,
                     policy,
                     shape: ann.as_ref().map(|a| a.shape),
+                    has_bq1: ann.as_ref().is_some_and(|a| a.bq1.is_some()),
                     has_sq4: ann.as_ref().is_some_and(|a| a.sq4.is_some()),
                     has_sq8: ann.as_ref().is_some_and(|a| a.sq8.is_some()),
                     has_hnsw: false,
@@ -3998,6 +4324,7 @@ impl MmapCollection {
                 k,
                 policy,
                 shape: ann.as_ref().map(|a| a.shape),
+                has_bq1: ann.as_ref().is_some_and(|a| a.bq1.is_some()),
                 has_sq4: ann.as_ref().is_some_and(|a| a.sq4.is_some()),
                 has_sq8: ann.as_ref().is_some_and(|a| a.sq8.is_some()),
                 has_hnsw: false,
@@ -4046,6 +4373,7 @@ impl MmapCollection {
             k,
             policy,
             shape: Some(ann.shape),
+            has_bq1: ann.bq1.is_some(),
             has_sq4: ann.sq4.is_some(),
             has_sq8: ann.sq8.is_some(),
             has_hnsw: ann.hnsw.is_some(),
@@ -4096,6 +4424,21 @@ impl MmapCollection {
                     };
                     let nbs = if let Some(raw_bytes) = vec_col.raw_le_bytes() {
                         match codec {
+                            QuantCodec::Bq1 => ann
+                                .bq1
+                                .as_ref()
+                                .expect("planned Bq1")
+                                .search_filtered_le_bytes(
+                                    base_n,
+                                    self.dim,
+                                    raw_bytes,
+                                    query,
+                                    k,
+                                    self.metric,
+                                    rerank_k,
+                                    sel_opt.as_deref(),
+                                    row_filter,
+                                )?,
                             QuantCodec::Sq4 => ann
                                 .sq4
                                 .as_ref()
@@ -4129,6 +4472,17 @@ impl MmapCollection {
                         }
                     } else if let Some(owned) = vec_col.as_owned() {
                         match codec {
+                            QuantCodec::Bq1 => {
+                                ann.bq1.as_ref().expect("planned Bq1").search_filtered(
+                                    owned,
+                                    query,
+                                    k,
+                                    self.metric,
+                                    rerank_k,
+                                    sel_opt.as_deref(),
+                                    row_filter,
+                                )?
+                            }
                             QuantCodec::Sq4 => {
                                 ann.sq4.as_ref().expect("planned Sq4").search_filtered(
                                     owned,
@@ -4155,6 +4509,17 @@ impl MmapCollection {
                     } else {
                         let owned = vec_col.to_vector_column()?;
                         match codec {
+                            QuantCodec::Bq1 => {
+                                ann.bq1.as_ref().expect("planned Bq1").search_filtered(
+                                    &owned,
+                                    query,
+                                    k,
+                                    self.metric,
+                                    rerank_k,
+                                    sel_opt.as_deref(),
+                                    row_filter,
+                                )?
+                            }
                             QuantCodec::Sq4 => {
                                 ann.sq4.as_ref().expect("planned Sq4").search_filtered(
                                     &owned,

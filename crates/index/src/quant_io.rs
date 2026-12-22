@@ -45,9 +45,11 @@ use rulite_columns::{VectorColumn, VectorError};
 use crate::hnsw::RowFilter;
 use crate::planner::{DataRegime, DataShapeProfile};
 use crate::quant::{
-    materialize_rows, push_qcand, quant_level, rerank_exact_f64, rerank_exact_f64_le_bytes,
+    bq1_row_dist, encode_bq1_query_into, materialize_rows, push_qcand, quant_level,
+    rerank_exact_f64, rerank_exact_f64_le_bytes, scan_bq1_candidates_slice,
     scan_sq4_candidates_slice, scan_sq8_candidates_slice, sq4_l2_u8, sq4_row_dist, sq8_l2_u8,
-    sq8_row_dist, validate_raw_le_bytes, ExactCand, QCand, QuantCodec, Sq4Index, Sq8Index,
+    sq8_row_dist, validate_raw_le_bytes, Bq1Index, ExactCand, QCand, QuantCodec, Sq4Index,
+    Sq8Index,
 };
 use crate::vector::{
     distance, distance_le_bytes, nearest_k, nearest_k_le_bytes, Metric, NearestK, Neighbor,
@@ -217,6 +219,7 @@ fn write_rulq_stream<W: Write>(
     let mut hdr = [0u8; RULQ_HEADER_LEN];
     hdr[0..8].copy_from_slice(RULQ_MAGIC);
     hdr[8] = match codec {
+        QuantCodec::Bq1 => 1,
         QuantCodec::Sq4 => 4,
         QuantCodec::Sq8 => 8,
     };
@@ -284,6 +287,7 @@ fn parse_rulq_header(
     }
 
     let codec = match bytes[8] {
+        1 => QuantCodec::Bq1,
         4 => QuantCodec::Sq4,
         8 => QuantCodec::Sq8,
         other => return Err(QuantSidecarError::UnsupportedCodec(other)),
@@ -367,8 +371,18 @@ fn parse_rulq_header(
     };
 
     let row_bytes = match codec {
+        QuantCodec::Bq1 => dim.div_ceil(64).saturating_mul(8),
         QuantCodec::Sq4 => dim.div_ceil(2),
         QuantCodec::Sq8 => dim,
+    };
+    let expected_means_bytes = match codec {
+        QuantCodec::Bq1 => dim
+            .checked_mul(4)
+            .ok_or(QuantSidecarError::LengthMismatch {
+                expected: usize::MAX,
+                got: bytes.len(),
+            })?,
+        QuantCodec::Sq4 | QuantCodec::Sq8 => 0usize,
     };
     let expected_codes_bytes =
         n.checked_mul(row_bytes)
@@ -394,7 +408,8 @@ fn parse_rulq_header(
     {
         let exp_total = RULQ_HEADER_LEN
             .saturating_add(expected_codes_bytes)
-            .saturating_add(expected_zbits_bytes);
+            .saturating_add(expected_zbits_bytes)
+            .saturating_add(expected_means_bytes);
         return Err(QuantSidecarError::LengthMismatch {
             expected: exp_total,
             got: bytes.len(),
@@ -408,6 +423,7 @@ fn parse_rulq_header(
     let expected_total = RULQ_HEADER_LEN
         .checked_add(expected_codes_bytes)
         .and_then(|v| v.checked_add(expected_zbits_bytes))
+        .and_then(|v| v.checked_add(expected_means_bytes))
         .ok_or(QuantSidecarError::LengthMismatch {
             expected: usize::MAX,
             got: bytes.len(),
@@ -1988,6 +2004,7 @@ pub struct QuantScratch {
     q_u8: Vec<u8>,
     q_lo: Vec<u8>,
     q_hi: Vec<u8>,
+    q_planes: [Vec<u64>; 4],
     heap: BinaryHeap<QCand>,
     cands: Vec<u32>,
     exact: Vec<ExactCand>,
@@ -2006,10 +2023,17 @@ impl QuantScratch {
     /// exclusion.
     pub fn with_capacity_and_rows(dim: usize, max_rerank_k: usize, max_rows: usize) -> Self {
         let half = dim.div_ceil(2);
+        let words = dim.div_ceil(64);
         Self {
             q_u8: Vec::with_capacity(dim),
             q_lo: Vec::with_capacity(half),
             q_hi: Vec::with_capacity(half),
+            q_planes: [
+                Vec::with_capacity(words),
+                Vec::with_capacity(words),
+                Vec::with_capacity(words),
+                Vec::with_capacity(words),
+            ],
             heap: BinaryHeap::with_capacity(max_rerank_k.saturating_add(1)),
             cands: Vec::with_capacity(max_rerank_k),
             exact: Vec::with_capacity(max_rerank_k),
@@ -2023,10 +2047,845 @@ impl QuantScratch {
         self.q_u8.capacity()
             + self.q_lo.capacity()
             + self.q_hi.capacity()
+            + self.q_planes
+                .iter()
+                .map(|p| p.capacity() * std::mem::size_of::<u64>())
+                .sum::<usize>()
             + self.heap.capacity() * std::mem::size_of::<QCand>()
             + self.cands.capacity() * std::mem::size_of::<u32>()
             + self.exact.capacity() * std::mem::size_of::<ExactCand>()
             + self.rows_dedup.capacity() * std::mem::size_of::<u32>()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1-bit Binary Quantization (`Bq1Index`) RULQ1 `codec = 1` persistence & mmap
+// ---------------------------------------------------------------------------
+
+/// Write a `RULQ1` `codec = 1` sidecar for `Bq1Index` (`codes || zbits || means`).
+pub fn write_bq1_sidecar<W: Write>(
+    w: &mut W,
+    idx: &Bq1Index,
+    vec_checksum: u64,
+    shape: DataShapeProfile,
+) -> std::io::Result<()> {
+    let codes = idx.codes_le_bytes();
+    let zero_norm_bits = idx.zero_norm_bits();
+    let means = idx.means();
+    let mut payload_h = fnv1a_update(FNV_OFFSET, codes);
+    for &word in zero_norm_bits {
+        payload_h = fnv1a_update(payload_h, &word.to_le_bytes());
+    }
+    for &m in means {
+        payload_h = fnv1a_update(payload_h, &m.to_le_bytes());
+    }
+    let codes_bytes = codes.len() as u64;
+    let zbits_bytes = (zero_norm_bits.len() * 8) as u64;
+
+    let mut hdr = [0u8; RULQ_HEADER_LEN];
+    hdr[0..8].copy_from_slice(RULQ_MAGIC);
+    hdr[8] = 1;
+    hdr[9] = metric_to_byte(idx.metric());
+    hdr[10] = u8::from(idx.has_zero_norm());
+    hdr[11] = regime_to_byte(shape.regime);
+    hdr[12..16].copy_from_slice(&(idx.dim() as u32).to_le_bytes());
+    hdr[16..24].copy_from_slice(&(idx.len() as u64).to_le_bytes());
+    hdr[24..32].copy_from_slice(&vec_checksum.to_le_bytes());
+    hdr[32..40].copy_from_slice(&0.0f64.to_le_bytes());
+    hdr[40..48].copy_from_slice(&1.0f64.to_le_bytes());
+    hdr[48..56].copy_from_slice(&idx.zero_norm_qdist().to_le_bytes());
+    hdr[56..64].copy_from_slice(&shape.cluster_contrast.to_le_bytes());
+    hdr[64..72].copy_from_slice(&shape.contrast_p25.to_le_bytes());
+    hdr[72..80].copy_from_slice(&shape.est_lid.to_le_bytes());
+    hdr[80..88].copy_from_slice(&shape.outlier_ratio.to_le_bytes());
+    hdr[88..92].copy_from_slice(&(shape.sample_rows as u32).to_le_bytes());
+    hdr[92..96].copy_from_slice(&(shape.probe_queries as u32).to_le_bytes());
+    hdr[96..104].copy_from_slice(&codes_bytes.to_le_bytes());
+    hdr[104..112].copy_from_slice(&zbits_bytes.to_le_bytes());
+    hdr[112..120].copy_from_slice(&payload_h.to_le_bytes());
+    let hdr_h = fnv1a_update(FNV_OFFSET, &hdr[0..120]);
+    hdr[120..128].copy_from_slice(&hdr_h.to_le_bytes());
+
+    w.write_all(&hdr)?;
+    w.write_all(codes)?;
+    for &word in zero_norm_bits {
+        w.write_all(&word.to_le_bytes())?;
+    }
+    for &m in means {
+        w.write_all(&m.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bq1_hot_le_bytes(
+    n: usize,
+    dim: usize,
+    words_per_vec: usize,
+    metric: Metric,
+    has_zero_norm: bool,
+    codes: &[u8],
+    zero_norm_bits: &[u64],
+    means: &[f32],
+    raw_bytes: &[u8],
+    query: &[f32],
+    k: usize,
+    rerank_k: usize,
+    rows_opt: Option<&[u32]>,
+    filter: RowFilter<'_>,
+    scratch: &mut QuantScratch,
+    out: &mut Vec<Neighbor>,
+) {
+    out.clear();
+    if k == 0 || n == 0 {
+        return;
+    }
+    if !encode_bq1_query_into(metric, dim, words_per_vec, means, query, &mut scratch.q_planes) {
+        let sel = materialize_rows(n, rows_opt, filter);
+        if let Ok(v) = nearest_k_le_bytes(
+            n,
+            dim,
+            raw_bytes,
+            &NearestK {
+                vector_col: 0,
+                query: query.to_vec(),
+                k,
+                metric,
+                filter: sel,
+            },
+        ) {
+            out.extend(v);
+        }
+        return;
+    }
+
+    let r_k = rerank_k.max(k).min(n);
+    let row_bytes = words_per_vec * 8;
+    let is_cos = metric == Metric::Cosine && has_zero_norm;
+    let zero_qdist = (30 * dim as u64).saturating_add(1);
+
+    scratch.heap.clear();
+    let mut cutoff = u64::MAX;
+    if let Some(rows) = rows_opt {
+        for &r in rows {
+            if !filter.allows(r) {
+                continue;
+            }
+            let d = bq1_row_dist(
+                codes,
+                zero_norm_bits,
+                is_cos,
+                zero_qdist,
+                dim,
+                row_bytes,
+                r as usize,
+                &scratch.q_planes,
+            );
+            if scratch.heap.len() < r_k || d <= cutoff {
+                push_qcand(&mut scratch.heap, &mut cutoff, r_k, d, r);
+            }
+        }
+    } else if matches!(filter, RowFilter::All) {
+        for r in 0..n {
+            let d = bq1_row_dist(
+                codes,
+                zero_norm_bits,
+                is_cos,
+                zero_qdist,
+                dim,
+                row_bytes,
+                r,
+                &scratch.q_planes,
+            );
+            if scratch.heap.len() < r_k || d <= cutoff {
+                push_qcand(&mut scratch.heap, &mut cutoff, r_k, d, r as u32);
+            }
+        }
+    } else {
+        for r in 0..n as u32 {
+            if !filter.allows(r) {
+                continue;
+            }
+            let d = bq1_row_dist(
+                codes,
+                zero_norm_bits,
+                is_cos,
+                zero_qdist,
+                dim,
+                row_bytes,
+                r as usize,
+                &scratch.q_planes,
+            );
+            if scratch.heap.len() < r_k || d <= cutoff {
+                push_qcand(&mut scratch.heap, &mut cutoff, r_k, d, r);
+            }
+        }
+    }
+
+    scratch.cands.clear();
+    while let Some(c) = scratch.heap.pop() {
+        scratch.cands.push(c.row);
+    }
+    scratch.cands.sort_unstable();
+    scratch.cands.dedup();
+
+    let row_stride = dim * 4;
+    scratch.exact.clear();
+    for &row in &scratch.cands {
+        let off = (row as usize) * row_stride;
+        let d = distance_le_bytes(metric, &raw_bytes[off..off + row_stride], query);
+        scratch.exact.push(ExactCand { dist: d, row });
+    }
+    let keep = k.min(scratch.exact.len());
+    if keep > 0 && keep < scratch.exact.len() {
+        scratch.exact.select_nth_unstable(keep - 1);
+        scratch.exact.truncate(keep);
+    }
+    scratch.exact.sort_unstable();
+    for c in &scratch.exact {
+        out.push(Neighbor {
+            row: c.row,
+            distance: c.dist,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bq1_hot_filtered_le_bytes(
+    n: usize,
+    dim: usize,
+    words_per_vec: usize,
+    metric: Metric,
+    has_zero_norm: bool,
+    codes: &[u8],
+    zero_norm_bits: &[u64],
+    means: &[f32],
+    raw_bytes: &[u8],
+    query: &[f32],
+    k: usize,
+    rerank_k: usize,
+    rows: &[u32],
+    filter: RowFilter<'_>,
+    scratch: &mut QuantScratch,
+    out: &mut Vec<Neighbor>,
+) {
+    out.clear();
+    if k == 0 || n == 0 || rows.is_empty() {
+        return;
+    }
+    // Check if rows are already strictly sorted ascending and pass `filter`.
+    let mut prev = 0u32;
+    let mut clean = true;
+    for (i, &r) in rows.iter().enumerate() {
+        if !filter.allows(r) || (i > 0 && r <= prev) {
+            clean = false;
+            break;
+        }
+        prev = r;
+    }
+    let active_rows: &[u32] = if clean {
+        rows
+    } else {
+        scratch.rows_dedup.clear();
+        for &r in rows {
+            if filter.allows(r) {
+                scratch.rows_dedup.push(r);
+            }
+        }
+        scratch.rows_dedup.sort_unstable();
+        scratch.rows_dedup.dedup();
+        if scratch.rows_dedup.is_empty() {
+            return;
+        }
+        &scratch.rows_dedup
+    };
+
+    let r_k = rerank_k.max(k).min(n);
+    if active_rows.len() <= r_k {
+        let row_stride = dim * 4;
+        scratch.exact.clear();
+        for &row in active_rows {
+            let off = (row as usize) * row_stride;
+            let d = distance_le_bytes(metric, &raw_bytes[off..off + row_stride], query);
+            scratch.exact.push(ExactCand { dist: d, row });
+        }
+        let keep = k.min(scratch.exact.len());
+        if keep > 0 && keep < scratch.exact.len() {
+            scratch.exact.select_nth_unstable(keep - 1);
+            scratch.exact.truncate(keep);
+        }
+        scratch.exact.sort_unstable();
+        for c in &scratch.exact {
+            out.push(Neighbor {
+                row: c.row,
+                distance: c.dist,
+            });
+        }
+        return;
+    }
+
+    if clean {
+        run_bq1_hot_le_bytes(
+            n,
+            dim,
+            words_per_vec,
+            metric,
+            has_zero_norm,
+            codes,
+            zero_norm_bits,
+            means,
+            raw_bytes,
+            query,
+            k,
+            r_k,
+            Some(rows),
+            RowFilter::All,
+            scratch,
+            out,
+        );
+    } else {
+        // Already filtered & deduplicated into `scratch.rows_dedup`.
+        if !encode_bq1_query_into(metric, dim, words_per_vec, means, query, &mut scratch.q_planes) {
+            let row_stride = dim * 4;
+            scratch.exact.clear();
+            for &row in &scratch.rows_dedup {
+                let off = (row as usize) * row_stride;
+                let d = distance_le_bytes(metric, &raw_bytes[off..off + row_stride], query);
+                scratch.exact.push(ExactCand { dist: d, row });
+            }
+            let keep = k.min(scratch.exact.len());
+            if keep > 0 && keep < scratch.exact.len() {
+                scratch.exact.select_nth_unstable(keep - 1);
+                scratch.exact.truncate(keep);
+            }
+            scratch.exact.sort_unstable();
+            for c in &scratch.exact {
+                out.push(Neighbor {
+                    row: c.row,
+                    distance: c.dist,
+                });
+            }
+            return;
+        }
+        let row_bytes = words_per_vec * 8;
+        let is_cos = metric == Metric::Cosine && has_zero_norm;
+        let zero_qdist = (30 * dim as u64).saturating_add(1);
+        scratch.heap.clear();
+        let mut cutoff = u64::MAX;
+        for &r in &scratch.rows_dedup {
+            let d = bq1_row_dist(
+                codes,
+                zero_norm_bits,
+                is_cos,
+                zero_qdist,
+                dim,
+                row_bytes,
+                r as usize,
+                &scratch.q_planes,
+            );
+            if scratch.heap.len() < r_k || d <= cutoff {
+                push_qcand(&mut scratch.heap, &mut cutoff, r_k, d, r);
+            }
+        }
+        scratch.cands.clear();
+        while let Some(c) = scratch.heap.pop() {
+            scratch.cands.push(c.row);
+        }
+        scratch.cands.sort_unstable();
+        scratch.cands.dedup();
+        let row_stride = dim * 4;
+        scratch.exact.clear();
+        for &row in &scratch.cands {
+            let off = (row as usize) * row_stride;
+            let d = distance_le_bytes(metric, &raw_bytes[off..off + row_stride], query);
+            scratch.exact.push(ExactCand { dist: d, row });
+        }
+        let keep = k.min(scratch.exact.len());
+        if keep > 0 && keep < scratch.exact.len() {
+            scratch.exact.select_nth_unstable(keep - 1);
+            scratch.exact.truncate(keep);
+        }
+        scratch.exact.sort_unstable();
+        for c in &scratch.exact {
+            out.push(Neighbor {
+                row: c.row,
+                distance: c.dist,
+            });
+        }
+    }
+}
+
+impl Bq1Index {
+    /// Atomically serialize this `Bq1Index` into a `RULQ1` `codec = 1` sidecar stream.
+    pub fn write_sidecar<W: Write>(
+        &self,
+        w: &mut W,
+        vec_checksum: u64,
+        shape: DataShapeProfile,
+    ) -> std::io::Result<()> {
+        write_bq1_sidecar(w, self, vec_checksum, shape)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hot_with_scratch_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        filter: RowFilter<'_>,
+        scratch: &mut QuantScratch,
+        out: &mut Vec<Neighbor>,
+    ) -> Result<(), VectorError> {
+        validate_hot_le_bytes(
+            self.len(),
+            self.dim(),
+            self.metric(),
+            n,
+            dim,
+            raw_bytes,
+            query,
+            metric,
+        )?;
+        run_bq1_hot_le_bytes(
+            self.len(),
+            self.dim(),
+            self.words_per_vec(),
+            self.metric(),
+            self.has_zero_norm(),
+            self.codes_le_bytes(),
+            self.zero_norm_bits(),
+            self.means(),
+            raw_bytes,
+            query,
+            k,
+            rerank_k,
+            None,
+            filter,
+            scratch,
+            out,
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hot_filtered_with_scratch_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows: &[u32],
+        filter: RowFilter<'_>,
+        scratch: &mut QuantScratch,
+        out: &mut Vec<Neighbor>,
+    ) -> Result<(), VectorError> {
+        validate_hot_le_bytes(
+            self.len(),
+            self.dim(),
+            self.metric(),
+            n,
+            dim,
+            raw_bytes,
+            query,
+            metric,
+        )?;
+        for &r in rows {
+            if (r as usize) >= self.len() {
+                return Err(VectorError::DimMismatch {
+                    expected: self.len(),
+                    got: r as usize,
+                });
+            }
+        }
+        run_bq1_hot_filtered_le_bytes(
+            self.len(),
+            self.dim(),
+            self.words_per_vec(),
+            self.metric(),
+            self.has_zero_norm(),
+            self.codes_le_bytes(),
+            self.zero_norm_bits(),
+            self.means(),
+            raw_bytes,
+            query,
+            k,
+            rerank_k,
+            rows,
+            filter,
+            scratch,
+            out,
+        );
+        Ok(())
+    }
+}
+
+/// Zero-copy memory-mapped `Bq1Index` backed by any `B: AsRef<[u8]>` (`0 unsafe`).
+pub struct MappedBq1<B> {
+    backing: B,
+    n: usize,
+    dim: usize,
+    words_per_vec: usize,
+    metric: Metric,
+    has_zero_norm: bool,
+    shape: DataShapeProfile,
+    codes_end: usize,
+    payload_checksum: u64,
+    zero_norm_bits: Vec<u64>,
+    means: Vec<f32>,
+}
+
+impl<B: AsRef<[u8]> + Send + Sync> MappedBq1<B> {
+    /// Validate the 128-byte `RULQ1` `codec = 1` header and `means` fail-closed.
+    /// Does NOT fault `codes` pages on open.
+    pub fn from_backing(
+        backing: B,
+        expected_n: usize,
+        expected_dim: usize,
+        expected_metric: Metric,
+        expected_vec_checksum: u64,
+    ) -> Result<Self, QuantSidecarError> {
+        let bytes = backing.as_ref();
+        let h = parse_rulq_header(
+            bytes,
+            QuantCodec::Bq1,
+            expected_n,
+            expected_dim,
+            expected_metric,
+            expected_vec_checksum,
+        )?;
+        let codes_end = RULQ_HEADER_LEN + h.codes_bytes;
+        let zbits_end = codes_end + h.zbits_bytes;
+        let zero_norm_bits =
+            read_and_validate_zbits(&bytes[codes_end..zbits_end], h.n, h.has_zero_norm)?;
+        let means_bytes = &bytes[zbits_end..];
+        let mut means = Vec::with_capacity(h.dim);
+        for &chunk in means_bytes.as_chunks::<4>().0 {
+            let m = f32::from_le_bytes(chunk);
+            if !m.is_finite() {
+                return Err(QuantSidecarError::InvalidBounds);
+            }
+            means.push(m);
+        }
+        if means.len() != h.dim {
+            return Err(QuantSidecarError::LengthMismatch {
+                expected: RULQ_HEADER_LEN + h.codes_bytes + h.zbits_bytes + h.dim * 4,
+                got: bytes.len(),
+            });
+        }
+        Ok(Self {
+            backing,
+            n: h.n,
+            dim: h.dim,
+            words_per_vec: h.dim.div_ceil(64),
+            metric: h.metric,
+            has_zero_norm: h.has_zero_norm,
+            shape: h.shape,
+            codes_end,
+            payload_checksum: h.payload_checksum,
+            zero_norm_bits,
+            means,
+        })
+    }
+
+    #[inline]
+    fn codes(&self) -> &[u8] {
+        &self.backing.as_ref()[RULQ_HEADER_LEN..self.codes_end]
+    }
+
+    pub fn len(&self) -> usize {
+        self.n
+    }
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+    pub fn metric(&self) -> Metric {
+        self.metric
+    }
+    pub fn shape(&self) -> DataShapeProfile {
+        self.shape
+    }
+    pub fn backing_bytes(&self) -> usize {
+        self.backing.as_ref().len()
+    }
+    /// Dirty anonymous heap bytes owned by this mapped index (`means` + `zero_norm_bits`).
+    pub fn heap_bytes(&self) -> usize {
+        self.zero_norm_bits.capacity() * std::mem::size_of::<u64>()
+            + self.means.capacity() * std::mem::size_of::<f32>()
+    }
+
+    /// Explicitly verify the full payload FNV-1a checksum (`codes || zbits || means`).
+    pub fn verify_checksum(&self) -> Result<(), QuantSidecarError> {
+        let bytes = self.backing.as_ref();
+        let computed = fnv1a_update(FNV_OFFSET, &bytes[RULQ_HEADER_LEN..]);
+        if computed != self.payload_checksum {
+            return Err(QuantSidecarError::PayloadChecksumMismatch);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_filtered(
+        &self,
+        col: &VectorColumn,
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows_opt: Option<&[u32]>,
+        filter: RowFilter<'_>,
+    ) -> Result<Vec<Neighbor>, VectorError> {
+        validate_hot_col(self.n, self.dim, self.metric, col, query, metric)?;
+        if let Some(rows) = rows_opt {
+            for &r in rows {
+                if (r as usize) >= self.n {
+                    return Err(VectorError::DimMismatch {
+                        expected: self.n,
+                        got: r as usize,
+                    });
+                }
+            }
+        }
+        if k == 0 || self.n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut q_planes = [
+            Vec::with_capacity(self.words_per_vec),
+            Vec::with_capacity(self.words_per_vec),
+            Vec::with_capacity(self.words_per_vec),
+            Vec::with_capacity(self.words_per_vec),
+        ];
+        if !encode_bq1_query_into(
+            self.metric,
+            self.dim,
+            self.words_per_vec,
+            &self.means,
+            query,
+            &mut q_planes,
+        ) {
+            let sel = materialize_rows(self.n, rows_opt, filter);
+            return nearest_k(
+                col,
+                &NearestK {
+                    vector_col: 0,
+                    query: query.to_vec(),
+                    k,
+                    metric: self.metric,
+                    filter: sel,
+                },
+            );
+        }
+        let r_k = rerank_k.max(k).min(self.n);
+        let cands = scan_bq1_candidates_slice(
+            self.n,
+            self.dim,
+            self.words_per_vec,
+            self.metric,
+            self.has_zero_norm,
+            self.codes(),
+            &self.zero_norm_bits,
+            &q_planes,
+            r_k,
+            rows_opt,
+            filter,
+        );
+        Ok(rerank_exact_f64(col, query, self.metric, k, cands))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_filtered_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows_opt: Option<&[u32]>,
+        filter: RowFilter<'_>,
+    ) -> Result<Vec<Neighbor>, VectorError> {
+        validate_hot_le_bytes(
+            self.n,
+            self.dim,
+            self.metric,
+            n,
+            dim,
+            raw_bytes,
+            query,
+            metric,
+        )?;
+        if let Some(rows) = rows_opt {
+            for &r in rows {
+                if (r as usize) >= self.n {
+                    return Err(VectorError::DimMismatch {
+                        expected: self.n,
+                        got: r as usize,
+                    });
+                }
+            }
+        }
+        if k == 0 || self.n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut q_planes = [
+            Vec::with_capacity(self.words_per_vec),
+            Vec::with_capacity(self.words_per_vec),
+            Vec::with_capacity(self.words_per_vec),
+            Vec::with_capacity(self.words_per_vec),
+        ];
+        if !encode_bq1_query_into(
+            self.metric,
+            self.dim,
+            self.words_per_vec,
+            &self.means,
+            query,
+            &mut q_planes,
+        ) {
+            let sel = materialize_rows(self.n, rows_opt, filter);
+            return nearest_k_le_bytes(
+                self.n,
+                self.dim,
+                raw_bytes,
+                &NearestK {
+                    vector_col: 0,
+                    query: query.to_vec(),
+                    k,
+                    metric: self.metric,
+                    filter: sel,
+                },
+            );
+        }
+        let r_k = rerank_k.max(k).min(self.n);
+        let cands = scan_bq1_candidates_slice(
+            self.n,
+            self.dim,
+            self.words_per_vec,
+            self.metric,
+            self.has_zero_norm,
+            self.codes(),
+            &self.zero_norm_bits,
+            &q_planes,
+            r_k,
+            rows_opt,
+            filter,
+        );
+        Ok(rerank_exact_f64_le_bytes(
+            raw_bytes,
+            self.dim,
+            query,
+            self.metric,
+            k,
+            cands,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hot_with_scratch_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        filter: RowFilter<'_>,
+        scratch: &mut QuantScratch,
+        out: &mut Vec<Neighbor>,
+    ) -> Result<(), VectorError> {
+        validate_hot_le_bytes(
+            self.n,
+            self.dim,
+            self.metric,
+            n,
+            dim,
+            raw_bytes,
+            query,
+            metric,
+        )?;
+        run_bq1_hot_le_bytes(
+            self.n,
+            self.dim,
+            self.words_per_vec,
+            self.metric,
+            self.has_zero_norm,
+            self.codes(),
+            &self.zero_norm_bits,
+            &self.means,
+            raw_bytes,
+            query,
+            k,
+            rerank_k,
+            None,
+            filter,
+            scratch,
+            out,
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hot_filtered_with_scratch_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows: &[u32],
+        filter: RowFilter<'_>,
+        scratch: &mut QuantScratch,
+        out: &mut Vec<Neighbor>,
+    ) -> Result<(), VectorError> {
+        validate_hot_le_bytes(
+            self.n,
+            self.dim,
+            self.metric,
+            n,
+            dim,
+            raw_bytes,
+            query,
+            metric,
+        )?;
+        for &r in rows {
+            if (r as usize) >= self.n {
+                return Err(VectorError::DimMismatch {
+                    expected: self.n,
+                    got: r as usize,
+                });
+            }
+        }
+        run_bq1_hot_filtered_le_bytes(
+            self.n,
+            self.dim,
+            self.words_per_vec,
+            self.metric,
+            self.has_zero_norm,
+            self.codes(),
+            &self.zero_norm_bits,
+            &self.means,
+            raw_bytes,
+            query,
+            k,
+            rerank_k,
+            rows,
+            filter,
+            scratch,
+            out,
+        );
+        Ok(())
     }
 }
 
@@ -2940,6 +3799,145 @@ mod tests {
                     "zero-norm Cosine filtered hot must be bit-exact"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bq1_rulq1_roundtrip_hot_scratch_zero_growth_and_fail_closed() {
+        let col = gen_embeddings(2_048, 128, EMBED_SEED ^ 0xB011);
+        let raw: Vec<u8> = col
+            .as_slice()
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let queries = gen_embeddings(8, 128, EMBED_SEED ^ 0xB012);
+        let vec_checksum = 0x1234_5678_9ABC_DEF0u64;
+        let shape = DataShapeProfile {
+            sample_rows: 2_048,
+            probe_queries: 16,
+            cluster_contrast: 1.8,
+            contrast_p25: 1.6,
+            est_lid: 12.0,
+            outlier_ratio: 2.5,
+            regime: DataRegime::Clustered,
+        };
+        let rows: Vec<u32> = (0..2_048u32).filter(|r| r % 3 == 1).collect();
+
+        for metric in [Metric::L2Squared, Metric::Cosine] {
+            let idx = Bq1Index::build(&col, metric).unwrap();
+            let mut buf = Vec::new();
+            write_bq1_sidecar(&mut buf, &idx, vec_checksum, shape).unwrap();
+
+            let expected_len = RULQ_HEADER_LEN
+                + 2_048 * 16
+                + if metric == Metric::Cosine {
+                    2_048usize.div_ceil(64) * 8
+                } else {
+                    0
+                }
+                + 128 * 4;
+            assert_eq!(buf.len(), expected_len);
+
+            let mb =
+                MappedBq1::from_backing(buf.clone(), 2_048, 128, metric, vec_checksum).unwrap();
+            mb.verify_checksum().unwrap();
+
+            let mut scratch = QuantScratch::with_capacity_and_rows(128, 128, rows.len());
+            let cap_before = scratch.capacity_bytes();
+            let mut out = Vec::with_capacity(16);
+            let mut out_f = Vec::with_capacity(16);
+
+            for qi in 0..8 {
+                let q = queries.row(qi);
+                let ref_un = idx
+                    .search_filtered_le_bytes(2_048, 128, &raw, q, 10, metric, 96, None, RowFilter::All)
+                    .unwrap();
+                mb.search_hot_with_scratch_le_bytes(
+                    2_048,
+                    128,
+                    &raw,
+                    q,
+                    10,
+                    metric,
+                    96,
+                    RowFilter::All,
+                    &mut scratch,
+                    &mut out,
+                )
+                .unwrap();
+                assert_eq!(out, ref_un);
+
+                let ref_f = idx
+                    .search_filtered_le_bytes(
+                        2_048,
+                        128,
+                        &raw,
+                        q,
+                        10,
+                        metric,
+                        96,
+                        Some(&rows),
+                        RowFilter::All,
+                    )
+                    .unwrap();
+                mb.search_hot_filtered_with_scratch_le_bytes(
+                    2_048,
+                    128,
+                    &raw,
+                    q,
+                    10,
+                    metric,
+                    96,
+                    &rows,
+                    RowFilter::All,
+                    &mut scratch,
+                    &mut out_f,
+                )
+                .unwrap();
+                assert_eq!(out_f, ref_f);
+            }
+            assert_eq!(
+                scratch.capacity_bytes(),
+                cap_before,
+                "BQ1 QuantScratch must have 0 B steady-state growth"
+            );
+
+            // Fail-closed corruption checks:
+            // 1. Corrupt header byte -> HeaderChecksumMismatch
+            let mut bad_hdr = buf.clone();
+            bad_hdr[12] ^= 1;
+            assert_eq!(
+                MappedBq1::from_backing(bad_hdr, 2_048, 128, metric, vec_checksum).err(),
+                Some(QuantSidecarError::HeaderChecksumMismatch)
+            );
+            // 2. Corrupt payload (means byte) -> verify_checksum fails
+            let mut bad_means = buf.clone();
+            let last = bad_means.len() - 1;
+            bad_means[last] ^= 0x01;
+            let mb_bad =
+                MappedBq1::from_backing(bad_means, 2_048, 128, metric, vec_checksum).unwrap();
+            assert_eq!(
+                mb_bad.verify_checksum(),
+                Err(QuantSidecarError::PayloadChecksumMismatch)
+            );
+            // 3. Truncated means -> LengthMismatch
+            let trunc = buf[..buf.len() - 4].to_vec();
+            assert!(matches!(
+                MappedBq1::from_backing(trunc, 2_048, 128, metric, vec_checksum).err(),
+                Some(QuantSidecarError::LengthMismatch { .. })
+            ));
+            // 4. Non-finite mean inside valid checksummed header -> InvalidBounds
+            let mut nan_buf = buf.clone();
+            let mean0_off = nan_buf.len() - 128 * 4;
+            nan_buf[mean0_off..mean0_off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+            let new_ph = fnv1a_update(FNV_OFFSET, &nan_buf[RULQ_HEADER_LEN..]);
+            nan_buf[112..120].copy_from_slice(&new_ph.to_le_bytes());
+            let new_hh = fnv1a_update(FNV_OFFSET, &nan_buf[0..120]);
+            nan_buf[120..128].copy_from_slice(&new_hh.to_le_bytes());
+            assert_eq!(
+                MappedBq1::from_backing(nan_buf, 2_048, 128, metric, vec_checksum).err(),
+                Some(QuantSidecarError::InvalidBounds)
+            );
         }
     }
 }
