@@ -78,7 +78,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 
-use rulite_columns::{SplitMix64, VectorColumn, VectorError};
+use rulite_columns::{SplitMix64, TextColumn, VectorColumn, VectorError};
 use rulite_frames::Pred;
 use rulite_index::{
     nearest_k, nearest_k_by_row, nearest_k_le_bytes, plan_vector_search, probe_data_shape,
@@ -90,6 +90,18 @@ use rulite_store::{
     write_atomic_bytes_with, ColKind, ColumnDef, MmapBytes, MmapSnapshot, Store, StoreError,
 };
 
+pub mod hybrid;
+mod hybrid_api;
+pub mod meta_dict;
+
+pub use hybrid::{
+    exact_vector_distance, fuse_rrf_3way, rrf_contribution, HybridHit, HybridOutcome, HybridQuery,
+    HybridTextIndex, RrfConfig, RrfHit, DEFAULT_MAX_COSINE_DISTANCE, DEFAULT_RRF_K,
+};
+pub use meta_dict::{
+    canonicalize_uuid, normalize_dict_value, normalize_tags, DictCodeIndex, DictFilter,
+    DictMetaKind, DictMetaSpec, SegmentDictCache, TagPostingIndex,
+};
 pub use rulite_frames::Pred as Predicate;
 pub use rulite_index::{
     AnnPolicy, DataRegime, DataShapeProfile, HnswSidecarError, Neighbor, PlanReason, QualityTarget,
@@ -399,9 +411,12 @@ impl VecStore {
         let max_tid = store.table_ids().into_iter().max().unwrap_or(0);
         let next_tid = Arc::new(AtomicU64::new(max_tid + 1));
 
-        // First pass: index optional Slice 2 delta (`vecd_`) and tombstone (`vect_`) tables.
+        // First pass: index optional Slice 2 delta (`vecd_`), tombstone (`vect_`),
+        // dictionary schema (`vecschema_`), and multi-value tag (`vectag_`) tables.
         let mut delta_tables: HashMap<(&'static str, String), u64> = HashMap::new();
         let mut tomb_tables: HashMap<(&'static str, String), u64> = HashMap::new();
+        let mut schema_tables: HashMap<(&'static str, String), u64> = HashMap::new();
+        let mut tag_tables: HashMap<(&'static str, String), u64> = HashMap::new();
         for table_id in store.table_ids() {
             let Some(td) = reader.table(table_id) else {
                 continue;
@@ -413,6 +428,14 @@ impl VecStore {
             } else if let Some((m, n)) = parse_prefixed_table_name(&td.name, "vect_") {
                 if has_tomb_layout(&td.defs) {
                     tomb_tables.insert((metric_tag(m), n), table_id);
+                }
+            } else if let Some((m, n)) = parse_prefixed_table_name(&td.name, "vecschema_") {
+                if hybrid_api::has_schema_layout(&td.defs) {
+                    schema_tables.insert((metric_tag(m), n), table_id);
+                }
+            } else if let Some((m, n)) = parse_prefixed_table_name(&td.name, "vectag_") {
+                if hybrid_api::has_tag_layout(&td.defs) {
+                    tag_tables.insert((metric_tag(m), n), table_id);
                 }
             }
         }
@@ -432,7 +455,6 @@ impl VecStore {
                 ColKind::Vector(d) => d as usize,
                 _ => continue,
             };
-            let meta_names: Vec<String> = td.defs[3..].iter().map(|d| d.name.clone()).collect();
             let delta_id = delta_tables
                 .get(&(metric_tag(metric), name.clone()))
                 .copied()
@@ -441,6 +463,18 @@ impl VecStore {
                 .get(&(metric_tag(metric), name.clone()))
                 .copied()
                 .unwrap_or_else(|| next_tid.fetch_add(1, Ordering::Relaxed));
+            let schema_id = schema_tables
+                .get(&(metric_tag(metric), name.clone()))
+                .copied()
+                .unwrap_or_else(|| next_tid.fetch_add(1, Ordering::Relaxed));
+            let tag_id = tag_tables
+                .get(&(metric_tag(metric), name.clone()))
+                .copied()
+                .unwrap_or_else(|| next_tid.fetch_add(1, Ordering::Relaxed));
+            let schema_td = reader.table(schema_id);
+            let tag_td = reader.table(tag_id);
+            let (meta_names, dict_specs, tag_names) =
+                hybrid_api::resolve_schema_from_defs(&td.defs, schema_td.as_deref());
             let delta_td = reader.table(delta_id);
             let tomb_td = reader.table(tomb_id);
             let col = Collection::from_snapshot(
@@ -448,13 +482,17 @@ impl VecStore {
                 table_id,
                 delta_id,
                 tomb_id,
+                tag_id,
                 name.clone(),
                 dim,
                 metric,
                 meta_names,
+                dict_specs,
+                tag_names,
                 &td,
                 delta_td.as_deref(),
                 tomb_td.as_deref(),
+                tag_td.as_deref(),
             );
             collections.insert(name, Arc::new(col));
         }
@@ -532,6 +570,7 @@ impl VecStore {
         let table_id = self.next_tid.fetch_add(1, Ordering::Relaxed);
         let delta_table = self.next_tid.fetch_add(1, Ordering::Relaxed);
         let tomb_table = self.next_tid.fetch_add(1, Ordering::Relaxed);
+        let tag_table = self.next_tid.fetch_add(1, Ordering::Relaxed);
         let table_name = format!("vec_{}_{}", metric_tag(metric), name);
         self.store
             .create_table(table_id, &table_name, defs, Vec::new())?;
@@ -540,14 +579,33 @@ impl VecStore {
             table_id,
             delta_table,
             tomb_table,
+            tag_table,
             name.to_string(),
             dim,
             metric,
             meta_names.iter().map(|s| s.to_string()).collect(),
+            Vec::new(),
+            Vec::new(),
         );
         let arc = Arc::new(col);
         self.collections.insert(name.to_string(), arc.clone());
         Ok(arc)
+    }
+
+    /// Create a collection with both numeric `f64` metadata columns and
+    /// dictionary-encoded `String` / `UUID` / multi-value `Tag` columns (issue #370).
+    ///
+    /// Existing [`VecStore::create_collection`] stores remain 100% unchanged;
+    /// `vecschema_` and `vectag_` companion tables are created only when needed.
+    pub fn create_collection_with_dict(
+        &mut self,
+        name: &str,
+        dim: usize,
+        metric: Metric,
+        meta_names: &[&str],
+        dict_specs: &[DictMetaSpec],
+    ) -> Result<Arc<Collection>> {
+        self.create_collection_with_dict_impl(name, dim, metric, meta_names, dict_specs)
     }
 
     /// Look up a collection discovered at open or created since.
@@ -594,7 +652,17 @@ fn has_vec_layout(defs: &[ColumnDef]) -> bool {
         && defs[1].kind == ColKind::F64
         && defs[2].name == COL_VEC
         && matches!(defs[2].kind, ColKind::Vector(_))
-        && defs[3..].iter().all(|d| d.kind == ColKind::F64)
+        && {
+            let mut saw_text = false;
+            defs[3..].iter().all(|d| match d.kind {
+                ColKind::F64 => !saw_text,
+                ColKind::Text => {
+                    saw_text = true;
+                    true
+                }
+                ColKind::Vector(_) => false,
+            })
+        }
 }
 
 fn has_tomb_layout(defs: &[ColumnDef]) -> bool {
@@ -679,11 +747,15 @@ struct Inner {
     staged_alive: Vec<bool>,
     staged_flat: Vec<f32>,
     staged_meta: Vec<Vec<f64>>,
+    staged_dict: Vec<Vec<String>>,
+    staged_tags: Vec<Vec<Vec<String>>>,
     staged_pos: HashMap<u64, usize>,
     staged_deletes: HashSet<u64>,
     committed_base_ids: HashSet<u64>,
     committed_tomb_ids: HashSet<u64>,
     committed_delta_ids: HashSet<u64>,
+    /// Live per-id multi-value tag sets (populated only when `tag_names` is non-empty).
+    committed_tags: HashMap<u64, Vec<Vec<String>>>,
     /// Assembled, pre-verified (gate-passed) filter programs, keyed by
     /// (row count, resolved predicates). Programs are rebuilt when
     /// N changes because rul arenas carry the row count.
@@ -706,35 +778,56 @@ impl Inner {
         }
     }
 
-    fn reset_staging(&mut self, meta_count: usize) {
+    fn reset_staging(&mut self, meta_count: usize, dict_count: usize, tag_count: usize) {
         self.staged_ids.clear();
         self.staged_alive.clear();
         self.staged_flat.clear();
         self.staged_meta = (0..meta_count).map(|_| Vec::new()).collect();
+        self.staged_dict = (0..dict_count).map(|_| Vec::new()).collect();
+        self.staged_tags = (0..tag_count).map(|_| Vec::new()).collect();
         self.staged_pos.clear();
         self.staged_deletes.clear();
     }
 
     /// Take all live staged rows in insertion order. Uses zero-copy
     /// `std::mem::take` when no staged slots were overwritten or deleted.
+    #[allow(clippy::type_complexity)]
     fn take_live_staged(
         &mut self,
         dim: usize,
         meta_count: usize,
-    ) -> (Vec<u64>, Vec<f32>, Vec<Vec<f64>>) {
+        dict_count: usize,
+        tag_count: usize,
+    ) -> (
+        Vec<u64>,
+        Vec<f32>,
+        Vec<Vec<f64>>,
+        Vec<Vec<String>>,
+        Vec<Vec<Vec<String>>>,
+    ) {
         let live_count = self.staged_pos.len();
         if live_count == self.staged_ids.len() {
             let ids = std::mem::take(&mut self.staged_ids);
             let flat = std::mem::take(&mut self.staged_flat);
             let meta = std::mem::take(&mut self.staged_meta);
+            let dict = std::mem::take(&mut self.staged_dict);
+            let tags = std::mem::take(&mut self.staged_tags);
             self.staged_alive.clear();
             self.staged_pos.clear();
             self.staged_meta = (0..meta_count).map(|_| Vec::new()).collect();
-            return (ids, flat, meta);
+            self.staged_dict = (0..dict_count).map(|_| Vec::new()).collect();
+            self.staged_tags = (0..tag_count).map(|_| Vec::new()).collect();
+            return (ids, flat, meta, dict, tags);
         }
         let mut ids = Vec::with_capacity(live_count);
         let mut flat = Vec::with_capacity(live_count * dim);
         let mut meta: Vec<Vec<f64>> = (0..meta_count)
+            .map(|_| Vec::with_capacity(live_count))
+            .collect();
+        let mut dict: Vec<Vec<String>> = (0..dict_count)
+            .map(|_| Vec::with_capacity(live_count))
+            .collect();
+        let mut tags: Vec<Vec<Vec<String>>> = (0..tag_count)
             .map(|_| Vec::with_capacity(live_count))
             .collect();
         for (slot, &alive) in self.staged_alive.iter().enumerate() {
@@ -746,13 +839,21 @@ impl Inner {
             for (j, mc) in meta.iter_mut().enumerate() {
                 mc.push(self.staged_meta[j][slot]);
             }
+            for (j, dc) in dict.iter_mut().enumerate() {
+                dc.push(std::mem::take(&mut self.staged_dict[j][slot]));
+            }
+            for (j, tc) in tags.iter_mut().enumerate() {
+                tc.push(std::mem::take(&mut self.staged_tags[j][slot]));
+            }
         }
         self.staged_ids.clear();
         self.staged_alive.clear();
         self.staged_flat.clear();
         self.staged_meta = (0..meta_count).map(|_| Vec::new()).collect();
+        self.staged_dict = (0..dict_count).map(|_| Vec::new()).collect();
+        self.staged_tags = (0..tag_count).map(|_| Vec::new()).collect();
         self.staged_pos.clear();
-        (ids, flat, meta)
+        (ids, flat, meta, dict, tags)
     }
 }
 
@@ -849,15 +950,22 @@ pub struct Collection {
     table: u64,
     delta_table: u64,
     tomb_table: u64,
+    tag_table: u64,
     name: String,
     dim: usize,
     metric: Metric,
     meta_names: Vec<String>,
+    dict_specs: Vec<(String, DictMetaKind)>,
+    tag_names: Vec<String>,
     inner: Mutex<Inner>,
     /// Opt-in ANN bundle (`Sq4`/`Sq8`/`Hnsw` + `DataShapeProfile`) bound to the
     /// committed base `TableData` (#9, #35, #102 Slice 3). Separate `RwLock` so
     /// concurrent ANN searches never contend with staging.
     base_ann: RwLock<Option<Arc<BaseAnn>>>,
+    /// Lazy packed `u32` dictionary + tag posting caches for `base`/`delta` (#370).
+    dict_cache: RwLock<Option<Arc<hybrid_api::CollectionDictCache>>>,
+    /// Optional in-RAM F9 FTS + Okapi BM25 index for [`Collection::hybrid_search`] (#370).
+    text_index: RwLock<Option<Arc<HybridTextIndex>>>,
 }
 
 impl Collection {
@@ -867,26 +975,38 @@ impl Collection {
         table: u64,
         delta_table: u64,
         tomb_table: u64,
+        tag_table: u64,
         name: String,
         dim: usize,
         metric: Metric,
         meta_names: Vec<String>,
+        dict_specs: Vec<(String, DictMetaKind)>,
+        tag_names: Vec<String>,
     ) -> Collection {
         let staged_meta = meta_names.iter().map(|_| Vec::new()).collect();
+        let staged_dict = dict_specs.iter().map(|_| Vec::new()).collect();
+        let staged_tags = tag_names.iter().map(|_| Vec::new()).collect();
         Collection {
             store,
             table,
             delta_table,
             tomb_table,
+            tag_table,
             name,
             dim,
             metric,
             meta_names,
+            dict_specs,
+            tag_names,
             inner: Mutex::new(Inner {
                 staged_meta,
+                staged_dict,
+                staged_tags,
                 ..Inner::default()
             }),
             base_ann: RwLock::new(None),
+            dict_cache: RwLock::new(None),
+            text_index: RwLock::new(None),
         }
     }
 
@@ -896,13 +1016,17 @@ impl Collection {
         table: u64,
         delta_table: u64,
         tomb_table: u64,
+        tag_table: u64,
         name: String,
         dim: usize,
         metric: Metric,
         meta_names: Vec<String>,
+        dict_specs: Vec<(String, DictMetaKind)>,
+        tag_names: Vec<String>,
         base_td: &rulite_store::TableData,
         delta_td: Option<&rulite_store::TableData>,
         tomb_td: Option<&rulite_store::TableData>,
+        tag_td: Option<&rulite_store::TableData>,
     ) -> Collection {
         let committed_base_ids =
             collect_id_set(base_td.columns[0].as_f64(), base_td.columns[1].as_f64());
@@ -912,24 +1036,41 @@ impl Collection {
         let committed_tomb_ids = tomb_td
             .map(|t| collect_id_set(t.columns[0].as_f64(), t.columns[1].as_f64()))
             .unwrap_or_default();
+        let committed_tags = if tag_names.is_empty() {
+            HashMap::new()
+        } else {
+            tag_td
+                .map(|t| hybrid_api::load_tag_map(t, &tag_names))
+                .unwrap_or_default()
+        };
         let staged_meta = meta_names.iter().map(|_| Vec::new()).collect();
+        let staged_dict = dict_specs.iter().map(|_| Vec::new()).collect();
+        let staged_tags = tag_names.iter().map(|_| Vec::new()).collect();
         Collection {
             store,
             table,
             delta_table,
             tomb_table,
+            tag_table,
             name,
             dim,
             metric,
             meta_names,
+            dict_specs,
+            tag_names,
             inner: Mutex::new(Inner {
                 staged_meta,
+                staged_dict,
+                staged_tags,
                 committed_base_ids,
                 committed_tomb_ids,
                 committed_delta_ids,
+                committed_tags,
                 ..Inner::default()
             }),
             base_ann: RwLock::new(None),
+            dict_cache: RwLock::new(None),
+            text_index: RwLock::new(None),
         }
     }
 
@@ -1018,6 +1159,11 @@ impl Collection {
     /// id is allowed. The row becomes searchable only after [`Collection::flush`].
     /// O(D + M).
     pub fn insert(&self, id: u64, vector: &[f32], meta: &[f64]) -> Result<()> {
+        if self.has_dict_schema() {
+            return Err(VecError::Schema(
+                "collection has dictionary/tag metadata; use insert_with_dict".into(),
+            ));
+        }
         self.validate_row(vector, meta)?;
         let mut inner = self.inner.lock().unwrap();
         if inner.is_live(id) {
@@ -1040,6 +1186,11 @@ impl Collection {
     /// vector and metadata replace it atomically on [`Collection::flush`].
     /// O(D + M).
     pub fn upsert(&self, id: u64, vector: &[f32], meta: &[f64]) -> Result<()> {
+        if self.has_dict_schema() {
+            return Err(VecError::Schema(
+                "collection has dictionary/tag metadata; use upsert_with_dict".into(),
+            ));
+        }
         self.validate_row(vector, meta)?;
         let mut inner = self.inner.lock().unwrap();
         inner.staged_deletes.remove(&id);
@@ -1091,7 +1242,11 @@ impl Collection {
     pub fn flush(&self) -> Result<u64> {
         let mut inner = self.inner.lock().unwrap();
         if inner.staged_pos.is_empty() && inner.staged_deletes.is_empty() {
-            inner.reset_staging(self.meta_names.len());
+            inner.reset_staging(
+                self.meta_names.len(),
+                self.dict_specs.len(),
+                self.tag_names.len(),
+            );
             return Ok(self.store.epoch());
         }
         let reader = self.store.reader();
@@ -1099,14 +1254,17 @@ impl Collection {
             .table(self.table)
             .expect("collection table must exist");
         let cur_delta = reader.table(self.delta_table);
+        let num_meta = self.meta_names.len();
+        let num_dict = self.dict_specs.len();
+        let num_tags = self.tag_names.len();
 
         // Bulk path onto empty base with no prior delta and no staged deletes.
         if cur_base.rows() == 0
             && cur_delta.as_ref().is_none_or(|d| d.rows() == 0)
             && inner.staged_deletes.is_empty()
         {
-            let (batch_ids, flat, meta_cols) =
-                inner.take_live_staged(self.dim, self.meta_names.len());
+            let (batch_ids, flat, meta_cols, dict_cols, tag_cols) =
+                inner.take_live_staged(self.dim, num_meta, num_dict, num_tags);
             let b = batch_ids.len();
             let mut id_hi = Vec::with_capacity(b);
             let mut id_lo = Vec::with_capacity(b);
@@ -1115,7 +1273,7 @@ impl Collection {
                 id_hi.push(hi);
                 id_lo.push(lo);
             }
-            let mut columns = Vec::with_capacity(3 + meta_cols.len());
+            let mut columns = Vec::with_capacity(3 + meta_cols.len() + dict_cols.len());
             columns.push(rulite_store::Column::F64(id_hi));
             columns.push(rulite_store::Column::F64(id_lo));
             columns.push(rulite_store::Column::Vector(VectorColumn::from_flat(
@@ -1123,6 +1281,9 @@ impl Collection {
             )?));
             for mc in meta_cols {
                 columns.push(rulite_store::Column::F64(mc));
+            }
+            for dc in dict_cols {
+                columns.push(rulite_store::Column::Text(TextColumn::from_strings(&dc)));
             }
             let td = rulite_store::TableData {
                 id: cur_base.id,
@@ -1132,9 +1293,32 @@ impl Collection {
                 columns,
                 aggs: cur_base.aggs.clone(),
             };
-            return match self.store.commit_tables(vec![td]) {
+            let mut tables = vec![td];
+            let new_tags = if num_tags > 0 {
+                let mut m = inner.committed_tags.clone();
+                for (idx, &id) in batch_ids.iter().enumerate() {
+                    let row_tags: Vec<Vec<String>> =
+                        tag_cols.iter().map(|tc| tc[idx].clone()).collect();
+                    m.insert(id, row_tags);
+                }
+                tables.push(hybrid_api::build_tag_table(
+                    self.tag_table,
+                    self.metric,
+                    &self.name,
+                    &self.tag_names,
+                    &m,
+                ));
+                Some(m)
+            } else {
+                None
+            };
+            return match self.store.commit_tables(tables) {
                 Ok(epoch) => {
                     inner.committed_base_ids.extend(batch_ids);
+                    if let Some(m) = new_tags {
+                        inner.committed_tags = m;
+                    }
+                    *self.dict_cache.write().unwrap() = None;
                     let mut guard = self.base_ann.write().unwrap();
                     let cur = self.store.reader().table(self.table);
                     if !guard
@@ -1151,8 +1335,8 @@ impl Collection {
 
         // Delta + tombstones incremental path (never rewrites base!).
         let deleted_ids = std::mem::take(&mut inner.staged_deletes);
-        let (batch_ids, batch_flat, batch_meta) =
-            inner.take_live_staged(self.dim, self.meta_names.len());
+        let (batch_ids, batch_flat, batch_meta, batch_dict, batch_tags) =
+            inner.take_live_staged(self.dim, num_meta, num_dict, num_tags);
         let written_set: HashSet<u64> = batch_ids.iter().copied().collect();
 
         // Update tombstones: any deleted or overwritten base id is tombstoned.
@@ -1169,9 +1353,8 @@ impl Collection {
         let mut d_hi = Vec::with_capacity(cap);
         let mut d_lo = Vec::with_capacity(cap);
         let mut d_flat = Vec::with_capacity(cap * self.dim);
-        let mut d_meta: Vec<Vec<f64>> = (0..self.meta_names.len())
-            .map(|_| Vec::with_capacity(cap))
-            .collect();
+        let mut d_meta: Vec<Vec<f64>> = (0..num_meta).map(|_| Vec::with_capacity(cap)).collect();
+        let mut d_dict: Vec<Vec<String>> = (0..num_dict).map(|_| Vec::with_capacity(cap)).collect();
         let mut new_delta_ids = HashSet::with_capacity(cap);
 
         if let Some(old_d) = &cur_delta {
@@ -1189,6 +1372,12 @@ impl Collection {
                 for (j, mc) in d_meta.iter_mut().enumerate() {
                     mc.push(old_d.columns[3 + j].as_f64()[i]);
                 }
+                for (j, dc) in d_dict.iter_mut().enumerate() {
+                    let rulite_store::Column::Text(tc) = &old_d.columns[3 + num_meta + j] else {
+                        unreachable!("delta dict column must be Text");
+                    };
+                    dc.push(tc.value_at(i).to_string());
+                }
                 new_delta_ids.insert(id);
             }
         }
@@ -1200,10 +1389,13 @@ impl Collection {
             for (j, mc) in d_meta.iter_mut().enumerate() {
                 mc.push(batch_meta[j][idx]);
             }
+            for (j, dc) in d_dict.iter_mut().enumerate() {
+                dc.push(batch_dict[j][idx].clone());
+            }
             new_delta_ids.insert(id);
         }
 
-        let mut delta_cols = Vec::with_capacity(3 + d_meta.len());
+        let mut delta_cols = Vec::with_capacity(3 + d_meta.len() + d_dict.len());
         delta_cols.push(rulite_store::Column::F64(d_hi));
         delta_cols.push(rulite_store::Column::F64(d_lo));
         delta_cols.push(rulite_store::Column::Vector(VectorColumn::from_flat(
@@ -1211,6 +1403,9 @@ impl Collection {
         )?));
         for mc in d_meta {
             delta_cols.push(rulite_store::Column::F64(mc));
+        }
+        for dc in d_dict {
+            delta_cols.push(rulite_store::Column::Text(TextColumn::from_strings(&dc)));
         }
         let delta_td = rulite_store::TableData {
             id: self.delta_table,
@@ -1221,11 +1416,37 @@ impl Collection {
             aggs: Vec::new(),
         };
         let tomb_td = build_tomb_table(self.tomb_table, self.metric, &self.name, &new_tomb_ids);
+        let mut tables = vec![delta_td, tomb_td];
+        let new_tags = if num_tags > 0 {
+            let mut m = inner.committed_tags.clone();
+            for &id in &deleted_ids {
+                m.remove(&id);
+            }
+            for (idx, &id) in batch_ids.iter().enumerate() {
+                let row_tags: Vec<Vec<String>> =
+                    batch_tags.iter().map(|tc| tc[idx].clone()).collect();
+                m.insert(id, row_tags);
+            }
+            tables.push(hybrid_api::build_tag_table(
+                self.tag_table,
+                self.metric,
+                &self.name,
+                &self.tag_names,
+                &m,
+            ));
+            Some(m)
+        } else {
+            None
+        };
 
-        match self.store.commit_tables(vec![delta_td, tomb_td]) {
+        match self.store.commit_tables(tables) {
             Ok(epoch) => {
                 inner.committed_tomb_ids = new_tomb_ids;
                 inner.committed_delta_ids = new_delta_ids;
+                if let Some(m) = new_tags {
+                    inner.committed_tags = m;
+                }
+                *self.dict_cache.write().unwrap() = None;
                 Ok(epoch)
             }
             Err(e) => Err(e.into()),
@@ -1253,11 +1474,16 @@ impl Collection {
             return Ok(self.store.epoch());
         }
 
+        let num_meta = self.meta_names.len();
+        let num_dict = self.dict_specs.len();
         let live_cap = cur_base.rows().saturating_sub(tomb_rows) + delta_rows;
         let mut hi = Vec::with_capacity(live_cap);
         let mut lo = Vec::with_capacity(live_cap);
         let mut flat = Vec::with_capacity(live_cap * self.dim);
-        let mut meta: Vec<Vec<f64>> = (0..self.meta_names.len())
+        let mut meta: Vec<Vec<f64>> = (0..num_meta)
+            .map(|_| Vec::with_capacity(live_cap))
+            .collect();
+        let mut dict: Vec<Vec<String>> = (0..num_dict)
             .map(|_| Vec::with_capacity(live_cap))
             .collect();
         let mut new_base_ids = HashSet::with_capacity(live_cap);
@@ -1276,6 +1502,12 @@ impl Collection {
             for (j, mc) in meta.iter_mut().enumerate() {
                 mc.push(cur_base.columns[3 + j].as_f64()[i]);
             }
+            for (j, dc) in dict.iter_mut().enumerate() {
+                let rulite_store::Column::Text(tc) = &cur_base.columns[3 + num_meta + j] else {
+                    unreachable!("base dict column must be Text");
+                };
+                dc.push(tc.value_at(i).to_string());
+            }
             new_base_ids.insert(id);
         }
 
@@ -1291,11 +1523,17 @@ impl Collection {
                 for (j, mc) in meta.iter_mut().enumerate() {
                     mc.push(d.columns[3 + j].as_f64()[i]);
                 }
+                for (j, dc) in dict.iter_mut().enumerate() {
+                    let rulite_store::Column::Text(tc) = &d.columns[3 + num_meta + j] else {
+                        unreachable!("delta dict column must be Text");
+                    };
+                    dc.push(tc.value_at(i).to_string());
+                }
                 new_base_ids.insert(id);
             }
         }
 
-        let mut base_cols = Vec::with_capacity(3 + meta.len());
+        let mut base_cols = Vec::with_capacity(3 + meta.len() + dict.len());
         base_cols.push(rulite_store::Column::F64(hi));
         base_cols.push(rulite_store::Column::F64(lo));
         base_cols.push(rulite_store::Column::Vector(VectorColumn::from_flat(
@@ -1303,6 +1541,9 @@ impl Collection {
         )?));
         for mc in meta {
             base_cols.push(rulite_store::Column::F64(mc));
+        }
+        for dc in dict {
+            base_cols.push(rulite_store::Column::Text(TextColumn::from_strings(&dc)));
         }
         let new_base = rulite_store::TableData {
             id: cur_base.id,
@@ -1318,8 +1559,11 @@ impl Collection {
             rulite_store::Column::F64(Vec::new()),
             rulite_store::Column::Vector(VectorColumn::from_flat(self.dim, Vec::new())?),
         ];
-        for _ in 0..self.meta_names.len() {
+        for _ in 0..num_meta {
             empty_delta_cols.push(rulite_store::Column::F64(Vec::new()));
+        }
+        for _ in 0..num_dict {
+            empty_delta_cols.push(rulite_store::Column::Text(TextColumn::from_strings(&[])));
         }
         let empty_delta = rulite_store::TableData {
             id: self.delta_table,
@@ -1340,6 +1584,7 @@ impl Collection {
                 inner.committed_base_ids = new_base_ids;
                 inner.committed_tomb_ids.clear();
                 inner.committed_delta_ids.clear();
+                *self.dict_cache.write().unwrap() = None;
                 // Base segment was replaced; drop stale ANN indexes immediately so RAM is freed
                 // while preserving any index freshly built concurrently for the new base snapshot.
                 let mut guard = self.base_ann.write().unwrap();
@@ -2503,6 +2748,8 @@ impl MmapVecStore {
         let snapshot = Arc::new(Store::open_mmap(dir.as_ref())?);
         let mut delta_tables: HashMap<(&'static str, String), u64> = HashMap::new();
         let mut tomb_tables: HashMap<(&'static str, String), u64> = HashMap::new();
+        let mut schema_tables: HashMap<(&'static str, String), u64> = HashMap::new();
+        let mut tag_tables: HashMap<(&'static str, String), u64> = HashMap::new();
         for table_id in snapshot.table_ids() {
             let Some(mt) = snapshot.table(table_id) else {
                 continue;
@@ -2514,6 +2761,14 @@ impl MmapVecStore {
             } else if let Some((m, n)) = parse_prefixed_table_name(&mt.name, "vect_") {
                 if has_tomb_layout(&mt.defs) {
                     tomb_tables.insert((metric_tag(m), n), table_id);
+                }
+            } else if let Some((m, n)) = parse_prefixed_table_name(&mt.name, "vecschema_") {
+                if hybrid_api::has_schema_layout(&mt.defs) {
+                    schema_tables.insert((metric_tag(m), n), table_id);
+                }
+            } else if let Some((m, n)) = parse_prefixed_table_name(&mt.name, "vectag_") {
+                if hybrid_api::has_tag_layout(&mt.defs) {
+                    tag_tables.insert((metric_tag(m), n), table_id);
                 }
             }
         }
@@ -2533,13 +2788,18 @@ impl MmapVecStore {
                 ColKind::Vector(d) => d as usize,
                 _ => continue,
             };
-            let meta_names: Vec<String> = mt.defs[3..].iter().map(|d| d.name.clone()).collect();
+            let schema_mt = schema_tables
+                .get(&(metric_tag(metric), name.clone()))
+                .and_then(|&id| snapshot.table(id));
+            let (meta_names, dict_specs, tag_names) =
+                hybrid_api::resolve_schema_from_mmap_defs(&mt.defs, schema_mt);
             let delta_table = delta_tables
                 .get(&(metric_tag(metric), name.clone()))
                 .copied();
             let tomb_table = tomb_tables
                 .get(&(metric_tag(metric), name.clone()))
                 .copied();
+            let tag_table = tag_tables.get(&(metric_tag(metric), name.clone())).copied();
             collections.insert(
                 name.clone(),
                 Arc::new(MmapCollection {
@@ -2547,12 +2807,17 @@ impl MmapVecStore {
                     table: table_id,
                     delta_table,
                     tomb_table,
+                    tag_table,
                     name,
                     dim,
                     metric,
                     meta_names,
+                    dict_specs,
+                    tag_names,
                     programs: Mutex::new(HashMap::new()),
                     mmap_ann: RwLock::new(None),
+                    dict_cache: RwLock::new(None),
+                    text_index: RwLock::new(None),
                 }),
             );
         }
@@ -2927,13 +3192,20 @@ pub struct MmapCollection {
     table: u64,
     delta_table: Option<u64>,
     tomb_table: Option<u64>,
+    tag_table: Option<u64>,
     name: String,
     dim: usize,
     metric: Metric,
     meta_names: Vec<String>,
+    dict_specs: Vec<(String, DictMetaKind)>,
+    tag_names: Vec<String>,
     programs: Mutex<HashMap<String, Arc<rulite_rul::VerifiedHandle>>>,
     /// Opt-in zero-copy mmap quantized ANN bundle (`Sq8`/`Sq4` + `DataShapeProfile`).
     mmap_ann: RwLock<Option<Arc<MmapBaseAnn>>>,
+    /// Lazy packed `u32` dictionary + tag posting caches for `base`/`delta` (#370).
+    dict_cache: RwLock<Option<Arc<hybrid_api::MmapDictCache>>>,
+    /// Optional in-RAM F9 FTS + Okapi BM25 index for [`MmapCollection::hybrid_search`] (#370).
+    text_index: RwLock<Option<Arc<HybridTextIndex>>>,
 }
 
 impl MmapCollection {

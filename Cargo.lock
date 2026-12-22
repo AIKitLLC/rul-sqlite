@@ -1269,6 +1269,7 @@ dependencies = [
  "rulite-index",
  "rulite-sql",
  "rulite-store",
+ "rulite-vec",
 ]
 
 [[package]]
