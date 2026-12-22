@@ -1,0 +1,28 @@
+[package]
+name = "rulite-python"
+version = "0.3.0"
+edition = "2021"
+description = "Python bindings (PyO3 + maturin) for rulite-vec: zero-copy mmap vector search with Bq1/Sq4/Sq8/Hnsw and exact f64 rerank."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AIKitLLC/rul-sqlite"
+homepage = "https://aikitllc.github.io/rul-sqlite/"
+publish = false
+
+# Standalone crate (detached from the root workspace so CI workspace checks stay unaffected).
+[workspace]
+
+[lib]
+name = "rulite"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py310"] }
+numpy = "0.30.0"
+rulite-frames = { path = "../../crates/frames" }
+rulite-index = { path = "../../crates/index" }
+rulite-vec = { path = "../../crates/vec" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

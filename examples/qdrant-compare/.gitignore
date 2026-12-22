@@ -1,0 +1,8 @@
+# Local build / benchmark artifacts (never committed)
+__pycache__/
+*.db
+*.db-wal
+*.duckdb
+*.duckdb.wal
+*.bin
+results_*.json

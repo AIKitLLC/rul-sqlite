@@ -1,0 +1,7 @@
+target/
+dist/
+*.whl
+*.so
+*.pyd
+.pytest_cache/
+__pycache__/
