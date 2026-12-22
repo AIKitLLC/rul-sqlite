@@ -28,8 +28,8 @@
   },
   "required_bench_docs": [
     "docs/bench_compare_2026-12-21_ann.md",
-    "docs/bench_compare_scale_2026-12-21.md",
-    "docs/bench_compare_scale_2026-12-21.json",
+    "docs/bench_scale_matrix_2026-12-21.md",
+    "docs/bench_scale_matrix_2026-12-21.json",
     "docs/bench_head2head_2026-12-21.md",
     "docs/bench_trading_2026-12-21.md",
     "docs/benchmarks_honestly.md",
@@ -46,7 +46,7 @@
       "107.88 q/s",
       "77.26 q/s"
     ],
-    "docs/bench_compare_scale_2026-12-21.md": [
+    "docs/bench_scale_matrix_2026-12-21.md": [
       "Apple M1 Max",
       "RUSTFLAGS=\"-C target-cpu=native\"",
       "Re-run Commands",

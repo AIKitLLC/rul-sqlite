@@ -1,6 +1,6 @@
 # Benchmarks, honestly
 
-**Last refreshed 2026-12-21** against `main` @ `e9f8ac9` + 1M/10M/100M scale matrix (#42) + SIMD SQ8/SQ4 + wave-parallel HNSW / persisted `RULH1` + zero-alloc filtered hot search + 4-engine head-to-head comparison (published 1M SQLite snapshot [`benchmark.json`](benchmark.json) @ `05a08355`, SQLite 3.55.0 / `rusqlite 0.44`, Rul v1.3.1 @ `bd5af990`; **1M / 10M / 100M scale matrix** vs DuckDB 2.0.1 & SQLite 3.55.0 in [`bench_compare_scale_2026-12-21.md`](bench_compare_scale_2026-12-21.md); F2 ANN & `1M × 768` mmap report in [`bench_compare_2026-12-21_ann.md`](bench_compare_2026-12-21_ann.md); Quality+Speed trading & persisted mmap report in [`bench_trading_2026-12-21.md`](bench_trading_2026-12-21.md); 4-engine same-host head-to-head vs `sqlite-vec`/`LanceDB`/`DuckDB VSS` in [`bench_head2head_2026-12-21.md`](bench_head2head_2026-12-21.md)).
+**Last refreshed 2026-12-21** against `main` @ `e9f8ac9` + 1M/10M/100M scale matrix (#42) + SIMD SQ8/SQ4 + wave-parallel HNSW / persisted `RULH1` + zero-alloc filtered hot search + 4-engine head-to-head comparison (published 1M SQLite snapshot [`benchmark.json`](benchmark.json) @ `05a08355`, SQLite 3.55.0 / `rusqlite 0.44`, Rul v1.3.1 @ `bd5af990`; **1M / 10M / 100M scale matrix** vs DuckDB 2.0.1 & SQLite 3.55.0 in [`bench_scale_matrix_2026-12-21.md`](bench_scale_matrix_2026-12-21.md); F2 ANN & `1M × 768` mmap report in [`bench_compare_2026-12-21_ann.md`](bench_compare_2026-12-21_ann.md); Quality+Speed trading & persisted mmap report in [`bench_trading_2026-12-21.md`](bench_trading_2026-12-21.md); 4-engine same-host head-to-head vs `sqlite-vec`/`LanceDB`/`DuckDB VSS` in [`bench_head2head_2026-12-21.md`](bench_head2head_2026-12-21.md)).
 
 The standalone statement of this project's claim discipline: what a
 number on the [Pages site](index.html) means, what it does not mean,
@@ -55,7 +55,7 @@ SQLite-fairness caveats apply directly to this table:
 
 ### Scale matrix: 1M → 10M → 100M rows (2026-12-21, #42)
 
-Same-host isolated-subprocess measurements on **Apple M1 Max** (`10-core`: `8P + 2E`, `32 GiB` RAM, `RUSTFLAGS="-C target-cpu=native"`, exact-equality gated before timing; full tables, BEFORE→AFTER deltas, and raw samples in [`bench_compare_scale_2026-12-21.md`](bench_compare_scale_2026-12-21.md) / [`bench_compare_scale_2026-12-21.json`](bench_compare_scale_2026-12-21.json)):
+Same-host isolated-subprocess measurements on **Apple M1 Max** (`10-core`: `8P + 2E`, `32 GiB` RAM, `RUSTFLAGS="-C target-cpu=native"`, exact-equality gated before timing; full tables, BEFORE→AFTER deltas, and raw samples in [`bench_scale_matrix_2026-12-21.md`](bench_scale_matrix_2026-12-21.md) / [`bench_scale_matrix_2026-12-21.json`](bench_scale_matrix_2026-12-21.json)):
 
 | Scale | `Q1` (`rulite` vs DuckDB 2.0.1 vs SQLite 3.55.0) | `Q2` `amount > 9900` | `Q5` `GROUP BY` 16 | Peak RSS (`rulite` / DuckDB / SQLite) |
 |---:|---|---|---|---|

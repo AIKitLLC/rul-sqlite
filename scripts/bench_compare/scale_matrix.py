@@ -15,7 +15,7 @@ Usage:
   /tmp/rulite-scale-venv/bin/python scripts/bench_compare/scale_matrix.py \\
       --bin target/release/scale_matrix \\
       --scales 1000000,10000000,100000000 \\
-      --out-json docs/bench_compare_scale_2026-12-21.json
+      --out-json docs/bench_scale_matrix_2026-12-21.json
 """
 
 from __future__ import annotations

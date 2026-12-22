@@ -161,7 +161,7 @@ Reading the table honestly:
   fixed costs amortise and the comparison converges to kernel
   bandwidth and threading, where DuckDB's maturity (real SIMD,
   compression-aware execution, out-of-core) narrows the gap — **MEASURED
-  (2026-12-21, #42, [`bench_compare_scale_2026-12-21.md`](bench_compare_scale_2026-12-21.md)):**
+  (2026-12-21, #42, [`bench_scale_matrix_2026-12-21.md`](bench_scale_matrix_2026-12-21.md)):**
   on Apple M1 Max (`32 GiB` RAM, all engines 100% RAM-resident, exact-equality
   gated), `rul-sqlite` vs DuckDB 2.0.1 narrowed on `Q1` (`5.86×` @ 1M → `3.33×`
   @ 100M, `8.825` vs `29.401 ms`) and `Q2` (`5.13×` @ 1M → `4.33×` @ 100M,
@@ -266,7 +266,7 @@ would actually prove — and what it would not.
 
 | # | Test | Gate | What it proves | What it does not prove |
 |---|---|---|---|---|
-| 1 | **Scale & shape matrix** on synthetic data: 1M / 10M / 100M rows × narrow (3 cols) measured vs DuckDB 2.0.1 + SQLite 3.55.0 ([#42](https://github.com/AIKitLLC/rul-sqlite/issues/42), [`bench_compare_scale_2026-12-21.md`](bench_compare_scale_2026-12-21.md)); wide (30 / 100 cols) & skewed shapes remain open | none — frame-expressible today | **MEASURED (3-col uniform, 2026-12-21):** fixed-cost gap narrows from `5.1–6.3×` @ 1M to `3.3–7.2×` @ 100M (`8.3–14.4 ms` vs DuckDB `29.4–103.5 ms`; `420–2,754×` vs SQLite `3.5–39.8 s`); pre-fix `Q2` inverted to DuckDB `2.00×` win before block-packed `AmountGt`; both SQLite (`1,717 MiB`) and DuckDB (`1,833–2,196 MiB`) beat `rulite` (`2,386 MiB`) on 100M peak RSS | Wide tables (30/100 cols), out-of-core (>RAM), real-world skew |
+| 1 | **Scale & shape matrix** on synthetic data: 1M / 10M / 100M rows × narrow (3 cols) measured vs DuckDB 2.0.1 + SQLite 3.55.0 ([#42](https://github.com/AIKitLLC/rul-sqlite/issues/42), [`bench_scale_matrix_2026-12-21.md`](bench_scale_matrix_2026-12-21.md)); wide (30 / 100 cols) & skewed shapes remain open | none — frame-expressible today | **MEASURED (3-col uniform, 2026-12-21):** fixed-cost gap narrows from `5.1–6.3×` @ 1M to `3.3–7.2×` @ 100M (`8.3–14.4 ms` vs DuckDB `29.4–103.5 ms`; `420–2,754×` vs SQLite `3.5–39.8 s`); pre-fix `Q2` inverted to DuckDB `2.00×` win before block-packed `AmountGt`; both SQLite (`1,717 MiB`) and DuckDB (`1,833–2,196 MiB`) beat `rulite` (`2,386 MiB`) on 100M peak RSS | Wide tables (30/100 cols), out-of-core (>RAM), real-world skew |
 | 2 | **ClickBench, numeric subset** (the COUNT/SUM/AVG-over-numeric-columns queries) on the real 100M-row hits dataset, bespoke numeric loader; full 43 queries later | numeric subset: none; full: **L1** (hits is string-heavy) | Standing on the public leaderboard's own dataset vs published ClickHouse/DuckDB numbers; the first externally comparable datapoint | Join/text competence (subset); anything about writes |
 | 3 | **NYC taxi** real-data run (public, numeric-heavy: fares, distances, timestamps; filter + group-by shapes ≈ Q2/Q5 at 100M+ rows) | none (numeric projection) | Real distribution, real skew, real timestamps — kills the "synthetic data" objection | Text/dimension handling (vendor ids etc. need dict encoding to be interesting — pairs naturally with L1) |
 | 4 | **TPC-H SF1 → SF10** | frame-level after **L2** (joins); official-style after **L3** (SQL) | Generality: join-heavy OLAP, the establishment's benchmark; expect the advantage to compress hard — that is the point of running it | That we should optimise for TPC-H; it is a credibility instrument, not a target |

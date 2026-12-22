@@ -2,7 +2,7 @@
 
 **Closes [#42](https://github.com/AIKitLLC/rul-sqlite/issues/42)** — replaces the 10M / 100M `ESTIMATE` in [`market_and_studio_application_2026-12-09.md`](market_and_studio_application_2026-12-09.md) with same-host, correctness-gated measurements across **1,000,000**, **10,000,000**, and **100,000,000** rows, including isolated OS-level peak RSS (`ru_maxrss`) per engine and per thread count.
 
-Raw machine-readable samples: [`bench_compare_scale_2026-12-21.json`](bench_compare_scale_2026-12-21.json).
+Raw machine-readable samples: [`bench_scale_matrix_2026-12-21.json`](bench_scale_matrix_2026-12-21.json).
 
 ---
 
@@ -149,5 +149,5 @@ uv pip install --python /tmp/rulite-scale-venv/bin/python duckdb==2.0.1 numpy py
 /tmp/rulite-scale-venv/bin/python scripts/bench_compare/scale_matrix.py \
   --bin target/release/scale_matrix \
   --scales 1000000,10000000,100000000 \
-  --out-json docs/bench_compare_scale_2026-12-21.json
+  --out-json docs/bench_scale_matrix_2026-12-21.json
 ```
