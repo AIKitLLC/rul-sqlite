@@ -1,0 +1,629 @@
+//! Proof-carrying single-file partition bundle with trailing footer index and
+//! tamper-evident FIPS 180-4 SHA-256 verification (issue #364).
+//!
+//! Zero external crates, zero `unsafe`, WASM-safe:
+//! - Packs `MANIFEST`, `.ccol` / `.col`, `.dict`, and `.vec` (or arbitrary named
+//!   partition entries) sequentially into one immutable file.
+//! - Appends a canonical footer index recording every entry's logical name,
+//!   byte `offset`, `len`, and `sha256` digest, followed by a 48-byte trailer:
+//!   `magic ("RULB1\0\0\0", 8 B) || index_len (u64 LE) || index_sha256 (32 B)`.
+//! - Any 1-bit flip in the footer trailer, footer index, manifest, `.dict`, or
+//!   `.ccol` payload fails closed with [`BundleError`] before serving reads.
+//! - Selective reads (`read_verified_entry`) verify **only** the requested entry's
+//!   digest against the already-verified footer index, enabling single-request
+//!   edge / HTTP Range distribution (complementing `#229`).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+/// 8-byte trailer magic identifying a `rulite-store` partition bundle.
+pub const BUNDLE_MAGIC: &[u8; 8] = b"RULB1\0\0\0";
+/// Trailer size: `magic (8 B) + index_len (8 B) + index_sha256 (32 B)`.
+pub const BUNDLE_TRAILER_LEN: usize = 8 + 8 + 32;
+
+/// Entry category stored in the bundle footer index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum BundleEntryKind {
+    Manifest = 1,
+    ColumnData = 2,
+    Dictionary = 3,
+    VectorData = 4,
+    Other = 255,
+}
+
+impl BundleEntryKind {
+    fn from_u8(v: u8) -> Result<Self, BundleError> {
+        match v {
+            1 => Ok(Self::Manifest),
+            2 => Ok(Self::ColumnData),
+            3 => Ok(Self::Dictionary),
+            4 => Ok(Self::VectorData),
+            255 => Ok(Self::Other),
+            other => Err(BundleError::CorruptIndex(format!(
+                "unknown entry kind {other}"
+            ))),
+        }
+    }
+
+    pub fn from_file_name(name: &str) -> Self {
+        if name == "MANIFEST" || name.ends_with("/MANIFEST") || name == "manifest.json" {
+            Self::Manifest
+        } else if name.ends_with(".ccol") || name.ends_with(".col") {
+            Self::ColumnData
+        } else if name.ends_with(".dict") {
+            Self::Dictionary
+        } else if name.ends_with(".vec") {
+            Self::VectorData
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Metadata for one entry inside the bundle footer index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleEntry {
+    pub name: String,
+    pub kind: BundleEntryKind,
+    pub offset: u64,
+    pub len: u64,
+    pub sha256: [u8; 32],
+}
+
+/// Fail-closed integrity or format error returned by bundle operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BundleError {
+    BadMagic,
+    Truncated,
+    DuplicateEntry(String),
+    CorruptIndex(String),
+    IndexDigestMismatch,
+    EntryNotFound(String),
+    EntryDigestMismatch { name: String },
+    OutOfBounds { name: String },
+    Io(String),
+}
+
+impl fmt::Display for BundleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadMagic => f.write_str("invalid partition bundle magic"),
+            Self::Truncated => f.write_str("partition bundle is truncated"),
+            Self::DuplicateEntry(n) => write!(f, "duplicate bundle entry {n:?}"),
+            Self::CorruptIndex(m) => write!(f, "corrupt bundle footer index: {m}"),
+            Self::IndexDigestMismatch => f.write_str("bundle footer index SHA-256 mismatch"),
+            Self::EntryNotFound(n) => write!(f, "bundle entry {n:?} not found"),
+            Self::EntryDigestMismatch { name } => {
+                write!(
+                    f,
+                    "bundle entry {name:?} SHA-256 mismatch (tamper detected)"
+                )
+            }
+            Self::OutOfBounds { name } => {
+                write!(f, "bundle entry {name:?} range exceeds payload region")
+            }
+            Self::Io(m) => write!(f, "bundle io error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for BundleError {}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust FIPS 180-4 SHA-256 (0 external crates, 0 unsafe)
+// ---------------------------------------------------------------------------
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Computes the exact FIPS 180-4 SHA-256 digest of `data`.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut full = data.as_chunks::<64>().0;
+    let tail = data.as_chunks::<64>().1;
+
+    let mut compress = |block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    };
+
+    for blk in full {
+        compress(blk);
+    }
+    full = &[];
+    let _ = full;
+
+    let mut pad = [0u8; 128];
+    pad[..tail.len()].copy_from_slice(tail);
+    pad[tail.len()] = 0x80;
+    let total_pad = if tail.len() < 56 { 64 } else { 128 };
+    pad[total_pad - 8..total_pad].copy_from_slice(&bit_len.to_be_bytes());
+    let first: &[u8; 64] = (&pad[..64]).try_into().unwrap_or(&[0u8; 64]);
+    compress(first);
+    if total_pad == 128 {
+        let second: &[u8; 64] = (&pad[64..128]).try_into().unwrap_or(&[0u8; 64]);
+        compress(second);
+    }
+
+    let mut digest = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+/// Formats a SHA-256 digest as lowercase 64-character hex.
+pub fn digest_to_hex(digest: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(64);
+    for &b in digest {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Bundle builder (canonical sorted entry order -> deterministic output bytes)
+// ---------------------------------------------------------------------------
+
+/// Encodes `(name, kind, payload)` entries deterministically into one
+/// tamper-evident partition bundle.
+pub fn build_bundle_bytes(
+    mut entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
+) -> Result<Vec<u8>, BundleError> {
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut payload_bytes = Vec::new();
+    let mut index_entries = Vec::with_capacity(entries.len());
+
+    let mut prev_name: Option<&str> = None;
+    for (name, kind, data) in &entries {
+        if prev_name == Some(name.as_str()) {
+            return Err(BundleError::DuplicateEntry(name.clone()));
+        }
+        prev_name = Some(name.as_str());
+        let offset = payload_bytes.len() as u64;
+        let len = data.len() as u64;
+        let sha256 = sha256_bytes(data);
+        payload_bytes.extend_from_slice(data);
+        index_entries.push(BundleEntry {
+            name: name.clone(),
+            kind: *kind,
+            offset,
+            len,
+            sha256,
+        });
+    }
+
+    let index_bytes = encode_index(&index_entries)?;
+    let index_sha256 = sha256_bytes(&index_bytes);
+
+    let mut bundle =
+        Vec::with_capacity(payload_bytes.len() + index_bytes.len() + BUNDLE_TRAILER_LEN);
+    bundle.extend_from_slice(&payload_bytes);
+    bundle.extend_from_slice(&index_bytes);
+    bundle.extend_from_slice(&index_sha256);
+    bundle.extend_from_slice(&(index_bytes.len() as u64).to_le_bytes());
+    bundle.extend_from_slice(BUNDLE_MAGIC);
+    Ok(bundle)
+}
+
+/// Packs `MANIFEST`, `.ccol`, `.col`, `.dict`, and `.vec` files from `store_dir`
+/// into a single deterministic bundle file at `out_path`.
+pub fn pack_store_dir_to_bundle(
+    store_dir: &Path,
+    out_path: &Path,
+) -> Result<Vec<BundleEntry>, BundleError> {
+    let mut entries = Vec::new();
+    let dir_entries = fs::read_dir(store_dir).map_err(|e| BundleError::Io(e.to_string()))?;
+    for entry in dir_entries {
+        let entry = entry.map_err(|e| BundleError::Io(e.to_string()))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.contains(".tmp-") || !entry.path().is_file() {
+            continue;
+        }
+        let kind = BundleEntryKind::from_file_name(&name);
+        if kind == BundleEntryKind::Other {
+            continue;
+        }
+        let data = fs::read(entry.path()).map_err(|e| BundleError::Io(e.to_string()))?;
+        entries.push((name, kind, data));
+    }
+    let bytes = build_bundle_bytes(entries)?;
+    fs::write(out_path, &bytes).map_err(|e| BundleError::Io(e.to_string()))?;
+    let reader = BundleView::open(&bytes)?;
+    Ok(reader.entries().cloned().collect())
+}
+
+fn encode_index(entries: &[BundleEntry]) -> Result<Vec<u8>, BundleError> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for e in entries {
+        let name_len = u32::try_from(e.name.len())
+            .map_err(|_| BundleError::CorruptIndex("entry name too long".into()))?;
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(e.name.as_bytes());
+        out.push(e.kind as u8);
+        out.extend_from_slice(&e.offset.to_le_bytes());
+        out.extend_from_slice(&e.len.to_le_bytes());
+        out.extend_from_slice(&e.sha256);
+    }
+    Ok(out)
+}
+
+fn decode_index(
+    index_bytes: &[u8],
+    payload_len: usize,
+) -> Result<BTreeMap<String, BundleEntry>, BundleError> {
+    if index_bytes.len() < 4 {
+        return Err(BundleError::CorruptIndex("missing entry count".into()));
+    }
+    let count = u32::from_le_bytes(
+        index_bytes[..4]
+            .try_into()
+            .map_err(|_| BundleError::CorruptIndex("truncated count".into()))?,
+    ) as usize;
+    let mut pos = 4usize;
+    let mut map = BTreeMap::new();
+    for _ in 0..count {
+        if index_bytes.len().saturating_sub(pos) < 4 {
+            return Err(BundleError::CorruptIndex("truncated name length".into()));
+        }
+        let name_len = u32::from_le_bytes(
+            index_bytes[pos..pos + 4]
+                .try_into()
+                .map_err(|_| BundleError::CorruptIndex("bad name length".into()))?,
+        ) as usize;
+        pos += 4;
+        let name_end = pos
+            .checked_add(name_len)
+            .ok_or_else(|| BundleError::CorruptIndex("name length overflow".into()))?;
+        let rest_end = name_end
+            .checked_add(1 + 8 + 8 + 32)
+            .ok_or_else(|| BundleError::CorruptIndex("entry metadata overflow".into()))?;
+        if rest_end > index_bytes.len() {
+            return Err(BundleError::CorruptIndex("truncated entry record".into()));
+        }
+        let name = std::str::from_utf8(&index_bytes[pos..name_end])
+            .map_err(|_| BundleError::CorruptIndex("entry name is not UTF-8".into()))?
+            .to_string();
+        let kind = BundleEntryKind::from_u8(index_bytes[name_end])?;
+        let offset = u64::from_le_bytes(
+            index_bytes[name_end + 1..name_end + 9]
+                .try_into()
+                .map_err(|_| BundleError::CorruptIndex("bad offset".into()))?,
+        );
+        let len = u64::from_le_bytes(
+            index_bytes[name_end + 9..name_end + 17]
+                .try_into()
+                .map_err(|_| BundleError::CorruptIndex("bad len".into()))?,
+        );
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(&index_bytes[name_end + 17..rest_end]);
+        pos = rest_end;
+
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| BundleError::OutOfBounds { name: name.clone() })?;
+        if end > payload_len as u64 {
+            return Err(BundleError::OutOfBounds { name });
+        }
+        if map.contains_key(&name) {
+            return Err(BundleError::DuplicateEntry(name));
+        }
+        map.insert(
+            name.clone(),
+            BundleEntry {
+                name,
+                kind,
+                offset,
+                len,
+                sha256,
+            },
+        );
+    }
+    if pos != index_bytes.len() {
+        return Err(BundleError::CorruptIndex(
+            "trailing unparsed index bytes".into(),
+        ));
+    }
+    Ok(map)
+}
+
+// ---------------------------------------------------------------------------
+// Tamper-evident reader with selective slice verification
+// ---------------------------------------------------------------------------
+
+/// Verified view over an in-memory or mmapped partition bundle buffer.
+#[derive(Clone, Debug)]
+pub struct BundleView<'a> {
+    payload: &'a [u8],
+    entries: BTreeMap<String, BundleEntry>,
+    index_sha256: [u8; 32],
+}
+
+impl<'a> BundleView<'a> {
+    /// Opens a bundle and verifies the trailer magic and footer index SHA-256
+    /// before exposing any entry metadata.
+    pub fn open(bytes: &'a [u8]) -> Result<Self, BundleError> {
+        if bytes.len() < BUNDLE_TRAILER_LEN {
+            return Err(BundleError::Truncated);
+        }
+        let trailer_start = bytes.len() - BUNDLE_TRAILER_LEN;
+        let trailer = &bytes[trailer_start..];
+        if &trailer[40..48] != BUNDLE_MAGIC {
+            return Err(BundleError::BadMagic);
+        }
+        let index_len = u64::from_le_bytes(
+            trailer[32..40]
+                .try_into()
+                .map_err(|_| BundleError::CorruptIndex("bad index length".into()))?,
+        ) as usize;
+        if index_len > trailer_start {
+            return Err(BundleError::Truncated);
+        }
+        let index_start = trailer_start - index_len;
+        let mut index_sha256 = [0u8; 32];
+        index_sha256.copy_from_slice(&trailer[..32]);
+        let index_bytes = &bytes[index_start..trailer_start];
+        if sha256_bytes(index_bytes) != index_sha256 {
+            return Err(BundleError::IndexDigestMismatch);
+        }
+        let entries = decode_index(index_bytes, index_start)?;
+        Ok(Self {
+            payload: &bytes[..index_start],
+            entries,
+            index_sha256,
+        })
+    }
+
+    pub fn index_sha256(&self) -> [u8; 32] {
+        self.index_sha256
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = &BundleEntry> {
+        self.entries.values()
+    }
+
+    pub fn entry(&self, name: &str) -> Option<&BundleEntry> {
+        self.entries.get(name)
+    }
+
+    /// Reads and SHA-256 verifies **only** the requested entry (selective slice check).
+    pub fn read_verified_entry(&self, name: &str) -> Result<&'a [u8], BundleError> {
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| BundleError::EntryNotFound(name.to_string()))?;
+        let start = entry.offset as usize;
+        let end =
+            start
+                .checked_add(entry.len as usize)
+                .ok_or_else(|| BundleError::OutOfBounds {
+                    name: entry.name.clone(),
+                })?;
+        let slice = self
+            .payload
+            .get(start..end)
+            .ok_or_else(|| BundleError::OutOfBounds {
+                name: entry.name.clone(),
+            })?;
+        if sha256_bytes(slice) != entry.sha256 {
+            return Err(BundleError::EntryDigestMismatch {
+                name: entry.name.clone(),
+            });
+        }
+        Ok(slice)
+    }
+
+    /// Verifies every entry in the bundle against its footer SHA-256 digest.
+    pub fn verify_all(&self) -> Result<(), BundleError> {
+        for name in self.entries.keys() {
+            let _ = self.read_verified_entry(name)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_nist_test_vectors() {
+        assert_eq!(
+            digest_to_hex(&sha256_bytes(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            digest_to_hex(&sha256_bytes(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let long_msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        assert_eq!(
+            digest_to_hex(&sha256_bytes(long_msg)),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn bundle_roundtrip_is_deterministic_and_supports_selective_verification() {
+        let e1 = vec![
+            (
+                "2026-11/t1_c0.ccol".into(),
+                BundleEntryKind::ColumnData,
+                b"col-11".to_vec(),
+            ),
+            (
+                "MANIFEST".into(),
+                BundleEntryKind::Manifest,
+                b"epoch 1\n".to_vec(),
+            ),
+            (
+                "2026-10/t1_c1.dict".into(),
+                BundleEntryKind::Dictionary,
+                b"dict-10".to_vec(),
+            ),
+        ];
+        let mut e2 = e1.clone();
+        e2.reverse();
+        let b1 = build_bundle_bytes(e1).unwrap();
+        let b2 = build_bundle_bytes(e2).unwrap();
+        assert_eq!(b1, b2, "bundle bytes must be independent of input ordering");
+
+        let view = BundleView::open(&b1).unwrap();
+        assert_eq!(view.entry_count(), 3);
+        assert_eq!(view.read_verified_entry("MANIFEST").unwrap(), b"epoch 1\n");
+        assert_eq!(
+            view.read_verified_entry("2026-10/t1_c1.dict").unwrap(),
+            b"dict-10"
+        );
+        assert_eq!(
+            view.read_verified_entry("2026-11/t1_c0.ccol").unwrap(),
+            b"col-11"
+        );
+        view.verify_all().unwrap();
+    }
+
+    #[test]
+    fn bundle_rejects_one_bit_tamper_in_payload_dict_manifest_and_footer() {
+        let bundle = build_bundle_bytes(vec![
+            (
+                "2026-10/t1_c1.dict".into(),
+                BundleEntryKind::Dictionary,
+                b"dict-bytes".to_vec(),
+            ),
+            (
+                "2026-11/t1_c0.ccol".into(),
+                BundleEntryKind::ColumnData,
+                b"col-bytes-11".to_vec(),
+            ),
+            (
+                "MANIFEST".into(),
+                BundleEntryKind::Manifest,
+                b"manifest-v4".to_vec(),
+            ),
+        ])
+        .unwrap();
+
+        let base_view = BundleView::open(&bundle).unwrap();
+        let col_off = base_view.entry("2026-11/t1_c0.ccol").unwrap().offset as usize;
+        let dict_off = base_view.entry("2026-10/t1_c1.dict").unwrap().offset as usize;
+        let man_off = base_view.entry("MANIFEST").unwrap().offset as usize;
+
+        // Flip 1 bit in .ccol payload: selective read of untouched .dict still passes!
+        let mut tamper_col = bundle.clone();
+        tamper_col[col_off] ^= 0x01;
+        let v = BundleView::open(&tamper_col).unwrap();
+        assert!(v.read_verified_entry("2026-10/t1_c1.dict").is_ok());
+        assert_eq!(
+            v.read_verified_entry("2026-11/t1_c0.ccol"),
+            Err(BundleError::EntryDigestMismatch {
+                name: "2026-11/t1_c0.ccol".into()
+            })
+        );
+        assert!(v.verify_all().is_err());
+
+        // Flip 1 bit in .dict.
+        let mut tamper_dict = bundle.clone();
+        tamper_dict[dict_off] ^= 0x02;
+        assert_eq!(
+            BundleView::open(&tamper_dict)
+                .unwrap()
+                .read_verified_entry("2026-10/t1_c1.dict"),
+            Err(BundleError::EntryDigestMismatch {
+                name: "2026-10/t1_c1.dict".into()
+            })
+        );
+
+        // Flip 1 bit in MANIFEST.
+        let mut tamper_man = bundle.clone();
+        tamper_man[man_off] ^= 0x80;
+        assert_eq!(
+            BundleView::open(&tamper_man)
+                .unwrap()
+                .read_verified_entry("MANIFEST"),
+            Err(BundleError::EntryDigestMismatch {
+                name: "MANIFEST".into()
+            })
+        );
+
+        // Flip 1 bit in footer index body.
+        let mut tamper_idx = bundle.clone();
+        let idx_byte = bundle.len() - BUNDLE_TRAILER_LEN - 1;
+        tamper_idx[idx_byte] ^= 0x01;
+        assert_eq!(
+            BundleView::open(&tamper_idx).unwrap_err(),
+            BundleError::IndexDigestMismatch
+        );
+
+        // Flip 1 bit in trailer magic.
+        let mut tamper_magic = bundle;
+        let last = tamper_magic.len() - 1;
+        tamper_magic[last] ^= 0x01;
+        assert_eq!(
+            BundleView::open(&tamper_magic).unwrap_err(),
+            BundleError::BadMagic
+        );
+    }
+}
