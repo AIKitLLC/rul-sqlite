@@ -1180,7 +1180,7 @@ source = "git+https://github.com/AIKitLLC/rul?rev=bd5af9906d32abcb6c21cfef3bcbdf
 
 [[package]]
 name = "rulite-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rulite-columns",
  "rulite-engine",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "rulite-codegraph"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "rulite-columns"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "lz4_flex",
  "zerocopy",
@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "rulite-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rulite-columns",
  "rulite-frames",
@@ -1230,18 +1230,18 @@ dependencies = [
 
 [[package]]
 name = "rulite-frames"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "rulite-index"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rulite-columns",
 ]
 
 [[package]]
 name = "rulite-interchange"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -1256,11 +1256,11 @@ dependencies = [
 
 [[package]]
 name = "rulite-kernels"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "rulite-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rulite-codegraph",
  "rulite-columns",
@@ -1273,7 +1273,7 @@ dependencies = [
 
 [[package]]
 name = "rulite-rul"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rul",
  "rulite-frames",
@@ -1281,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "rulite-sql"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rulite-columns",
  "rulite-frames",
@@ -1292,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "rulite-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "memmap2",
  "rulite-columns",
@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "rulite-test-xray"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rulite-columns",
  "rusqlite",
@@ -1312,7 +1312,7 @@ dependencies = [
 
 [[package]]
 name = "rulite-vec"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rulite-columns",
  "rulite-frames",
