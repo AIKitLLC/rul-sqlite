@@ -28,6 +28,7 @@
   },
   "required_bench_docs": [
     "docs/bench_compare_2026-12-21_ann.md",
+    "docs/bench_head2head_2026-12-21.md",
     "docs/bench_trading_2026-12-21.md",
     "docs/benchmarks_honestly.md",
     "docs/feature_matrix_sqlite_2026-12-09.md",
@@ -42,6 +43,17 @@
       "Re-run Commands",
       "107.88 q/s",
       "77.26 q/s"
+    ],
+    "docs/bench_head2head_2026-12-21.md": [
+      "Apple M1 Max",
+      "RUSTFLAGS=\"-C target-cpu=native\"",
+      "Re-run Commands",
+      "Where Each Competitor Wins",
+      "0.340",
+      "0.207",
+      "0.088",
+      "0.183",
+      "104.9 µs"
     ],
     "docs/bench_trading_2026-12-21.md": [
       "Apple M1 Max",
@@ -83,6 +95,7 @@
     },
     "quant_hot_canary": {
       "min_recall_at_10": 0.99,
+      "filtered_hot_min_recall_at_10": 0.99,
       "require_bit_exact_f64": true,
       "max_scratch_cap_growth_bytes": 0,
       "l2_rulq1_sidecar_heap_bytes": 0
@@ -104,12 +117,23 @@
       "cos_sq8_dirty_peak_mib": 3.71
     },
     "hot_window_16k_x_128": {
-      "l2_p50_us": 127.2,
-      "l2_p99_us": 376.5,
-      "l2_p999_us": 783.7,
-      "cos_p50_us": 131.5,
-      "cos_p99_us": 360.0,
+      "l2_p50_us": 104.9,
+      "l2_p99_us": 149.1,
+      "l2_p999_us": 195.0,
+      "cos_p50_us": 106.9,
+      "cos_p99_us": 145.5,
       "recall_at_10": 1.0
+    },
+    "head2head_100k_x_128": {
+      "uniform_l2_sq8_parallel_ms": 0.34,
+      "uniform_l2_sq8_hot_filtered_ms": 0.207,
+      "uniform_cos_sq8_parallel_ms": 0.287,
+      "uniform_cos_sq8_hot_filtered_ms": 0.21,
+      "clustered_l2_hnsw_ms": 0.088,
+      "clustered_l2_sq8_hot_filtered_ms": 0.183,
+      "clustered_cos_hnsw_ms": 0.103,
+      "clustered_cos_sq8_hot_filtered_ms": 0.19,
+      "sq8_recall_at_10": 1.0
     },
     "trading_kernels_1m": {
       "asof_interleaved_combined_mrows_s": 408.2,

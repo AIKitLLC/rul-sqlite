@@ -2595,6 +2595,31 @@ impl MmapSq4Backing {
             ),
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_hot_filtered_with_scratch_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows: &[u32],
+        filter: RowFilter<'_>,
+        scratch: &mut QuantScratch,
+        out: &mut Vec<Neighbor>,
+    ) -> std::result::Result<(), VectorError> {
+        match self {
+            Self::InRam(idx) => idx.search_hot_filtered_with_scratch_le_bytes(
+                n, dim, raw_bytes, query, k, metric, rerank_k, rows, filter, scratch, out,
+            ),
+            Self::Mapped(idx) => idx.search_hot_filtered_with_scratch_le_bytes(
+                n, dim, raw_bytes, query, k, metric, rerank_k, rows, filter, scratch, out,
+            ),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2672,6 +2697,31 @@ impl MmapSq8Backing {
             ),
             Self::Mapped(idx) => idx.search_hot_with_scratch_le_bytes(
                 n, dim, raw_bytes, query, k, metric, rerank_k, filter, scratch, out,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_hot_filtered_with_scratch_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows: &[u32],
+        filter: RowFilter<'_>,
+        scratch: &mut QuantScratch,
+        out: &mut Vec<Neighbor>,
+    ) -> std::result::Result<(), VectorError> {
+        match self {
+            Self::InRam(idx) => idx.search_hot_filtered_with_scratch_le_bytes(
+                n, dim, raw_bytes, query, k, metric, rerank_k, rows, filter, scratch, out,
+            ),
+            Self::Mapped(idx) => idx.search_hot_filtered_with_scratch_le_bytes(
+                n, dim, raw_bytes, query, k, metric, rerank_k, rows, filter, scratch, out,
             ),
         }
     }
@@ -3216,6 +3266,17 @@ impl MmapCollection {
     ) -> Result<()> {
         out_nbs.clear();
         out_hits.clear();
+        if query.len() != self.dim {
+            return Err(VecError::Vector(VectorError::DimMismatch {
+                expected: self.dim,
+                got: query.len(),
+            }));
+        }
+        for (i, &v) in query.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(VecError::Vector(VectorError::NonFinite { index: i }));
+            }
+        }
         let mt = self
             .snapshot
             .table(self.table)
@@ -3290,6 +3351,250 @@ impl MmapCollection {
                     self.metric,
                     rerank_k,
                     row_filter,
+                    scratch,
+                    out_nbs,
+                )?;
+            }
+        }
+        let hi = mt.columns[0].as_f64();
+        let lo = mt.columns[1].as_f64();
+        for nb in out_nbs.iter() {
+            let r = nb.row as usize;
+            out_hits.push(Hit {
+                id: join_id(hi[r], lo[r]),
+                distance: nb.distance,
+            });
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation, deterministic single-thread pre-filtered hot-path search
+    /// over caller-supplied base row indices `rows` (issue #357 / #102).
+    ///
+    /// - Automatically applies tombstones (`ExcludeBitset`), deduplicates unsorted
+    ///   row lists in `scratch`, and switches to direct exact `f64` when
+    ///   `active_rows.len() <= rerank_k`.
+    /// - Fails closed if `delta_rows > 0`, `.vec` is not raw-mapped, or the
+    ///   requested `codec` is not loaded (for delta-bearing collections use
+    ///   [`MmapCollection::search_hot_filtered_with_scratch`] or
+    ///   [`MmapCollection::search_with_policy`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hot_rows_with_scratch(
+        &self,
+        query: &[f32],
+        k: usize,
+        codec: QuantCodec,
+        rerank_k: usize,
+        rows: &[u32],
+        scratch: &mut QuantScratch,
+        out_nbs: &mut Vec<Neighbor>,
+        out_hits: &mut Vec<Hit>,
+    ) -> Result<()> {
+        out_nbs.clear();
+        out_hits.clear();
+        if query.len() != self.dim {
+            return Err(VecError::Vector(VectorError::DimMismatch {
+                expected: self.dim,
+                got: query.len(),
+            }));
+        }
+        for (i, &v) in query.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(VecError::Vector(VectorError::NonFinite { index: i }));
+            }
+        }
+        let mt = self
+            .snapshot
+            .table(self.table)
+            .expect("collection table must exist");
+        let delta_rows = self
+            .delta_table
+            .and_then(|id| self.snapshot.rows(id))
+            .unwrap_or(0);
+        if delta_rows > 0 {
+            return Err(VecError::Schema(
+                "search_hot_rows_with_scratch requires compacted base (delta_rows == 0)".into(),
+            ));
+        }
+        let ann =
+            self.mmap_ann.read().unwrap().clone().ok_or_else(|| {
+                VecError::Schema("no quantized ANN loaded on MmapCollection".into())
+            })?;
+        let vec_col = mt.columns[2].as_vector().expect("layout checked at open");
+        let raw_bytes = vec_col.raw_le_bytes().ok_or_else(|| {
+            VecError::Schema("search_hot_rows_with_scratch requires raw .vec mmap".into())
+        })?;
+        let base_n = mt.rows();
+        let row_filter = match &ann.tomb_bits {
+            Some((tb, exc)) => RowFilter::ExcludeBitset {
+                words: tb,
+                excluded_count: *exc,
+            },
+            None => RowFilter::All,
+        };
+        match codec {
+            QuantCodec::Sq4 => {
+                let idx = ann.sq4.as_ref().ok_or_else(|| {
+                    VecError::Schema("Sq4 index not loaded on MmapCollection".into())
+                })?;
+                idx.search_hot_filtered_with_scratch_le_bytes(
+                    base_n,
+                    self.dim,
+                    raw_bytes,
+                    query,
+                    k,
+                    self.metric,
+                    rerank_k,
+                    rows,
+                    row_filter,
+                    scratch,
+                    out_nbs,
+                )?;
+            }
+            QuantCodec::Sq8 => {
+                let idx = ann.sq8.as_ref().ok_or_else(|| {
+                    VecError::Schema("Sq8 index not loaded on MmapCollection".into())
+                })?;
+                idx.search_hot_filtered_with_scratch_le_bytes(
+                    base_n,
+                    self.dim,
+                    raw_bytes,
+                    query,
+                    k,
+                    self.metric,
+                    rerank_k,
+                    rows,
+                    row_filter,
+                    scratch,
+                    out_nbs,
+                )?;
+            }
+        }
+        let hi = mt.columns[0].as_f64();
+        let lo = mt.columns[1].as_f64();
+        for nb in out_nbs.iter() {
+            let r = nb.row as usize;
+            out_hits.push(Hit {
+                id: join_id(hi[r], lo[r]),
+                distance: nb.distance,
+            });
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation, deterministic single-thread pre-filtered hot-path search
+    /// with metadata [`MetaFilter`] predicates (issue #357 / #102).
+    ///
+    /// - Evaluates `MetaFilter` predicates (bit-identical IEEE-754 `{Gt, Lt, Eq, Ge, Le}`
+    ///   semantics to `Rul::execute_mask`) directly into `rows_buf` with **0 allocations**
+    ///   (for up to 8 predicates when `rows_buf` is pre-sized), then executes zero-alloc
+    ///   `QuantScratch` search with automatic exact `f64` crossover when
+    ///   `rows_buf.len() <= rerank_k`.
+    /// - Falls back to `search_with_policy` if `delta_rows > 0` or `.cvec` is used.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hot_filtered_with_scratch(
+        &self,
+        query: &[f32],
+        k: usize,
+        codec: QuantCodec,
+        rerank_k: usize,
+        filter: Option<&[MetaFilter]>,
+        rows_buf: &mut Vec<u32>,
+        scratch: &mut QuantScratch,
+        out_nbs: &mut Vec<Neighbor>,
+        out_hits: &mut Vec<Hit>,
+    ) -> Result<()> {
+        out_nbs.clear();
+        out_hits.clear();
+        rows_buf.clear();
+        if query.len() != self.dim {
+            return Err(VecError::Vector(VectorError::DimMismatch {
+                expected: self.dim,
+                got: query.len(),
+            }));
+        }
+        for (i, &v) in query.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(VecError::Vector(VectorError::NonFinite { index: i }));
+            }
+        }
+        let Some(preds) = filter.filter(|p| !p.is_empty()) else {
+            return self
+                .search_hot_with_scratch(query, k, codec, rerank_k, scratch, out_nbs, out_hits);
+        };
+        for p in preds {
+            if !self.meta_names.iter().any(|m| m == &p.column) {
+                return Err(VecError::UnknownMetaColumn(p.column.clone()));
+            }
+        }
+        let mt = self
+            .snapshot
+            .table(self.table)
+            .expect("collection table must exist");
+        let delta_rows = self
+            .delta_table
+            .and_then(|id| self.snapshot.rows(id))
+            .unwrap_or(0);
+        let ann =
+            self.mmap_ann.read().unwrap().clone().ok_or_else(|| {
+                VecError::Schema("no quantized ANN loaded on MmapCollection".into())
+            })?;
+        let has_codec = match codec {
+            QuantCodec::Sq4 => ann.sq4.is_some(),
+            QuantCodec::Sq8 => ann.sq8.is_some(),
+        };
+        if !has_codec {
+            return Err(VecError::Schema(format!(
+                "{codec:?} index not loaded on MmapCollection"
+            )));
+        }
+        let vec_col = mt.columns[2].as_vector().expect("layout checked at open");
+        if delta_rows > 0 || vec_col.raw_le_bytes().is_none() {
+            let outcome = self.search_with_policy(
+                query,
+                k,
+                AnnPolicy::high_99()
+                    .force(SearchBackend::QuantizedScan { codec })
+                    .with_rerank(rerank_k),
+                Some(preds),
+            )?;
+            out_hits.extend_from_slice(&outcome.hits);
+            return Ok(());
+        }
+        let raw_bytes = vec_col.raw_le_bytes().expect("checked is_some");
+        let base_n = mt.rows();
+        let tomb_words = ann.tomb_bits.as_ref().map(|(tb, _)| tb.as_slice());
+        self.run_filter_into(mt, base_n, preds, tomb_words, rows_buf)?;
+        // `rows_buf` is strictly ascending, in-bounds, and already tombstone-free.
+        match codec {
+            QuantCodec::Sq4 => {
+                let idx = ann.sq4.as_ref().expect("checked is_some");
+                idx.search_hot_filtered_with_scratch_le_bytes(
+                    base_n,
+                    self.dim,
+                    raw_bytes,
+                    query,
+                    k,
+                    self.metric,
+                    rerank_k,
+                    rows_buf,
+                    RowFilter::All,
+                    scratch,
+                    out_nbs,
+                )?;
+            }
+            QuantCodec::Sq8 => {
+                let idx = ann.sq8.as_ref().expect("checked is_some");
+                idx.search_hot_filtered_with_scratch_le_bytes(
+                    base_n,
+                    self.dim,
+                    raw_bytes,
+                    query,
+                    k,
+                    self.metric,
+                    rerank_k,
+                    rows_buf,
+                    RowFilter::All,
                     scratch,
                     out_nbs,
                 )?;
@@ -3991,5 +4296,123 @@ impl MmapCollection {
                     .collect())
             }
         }
+    }
+
+    /// Zero-allocation metadata filter evaluation directly into caller's `out_rows`.
+    /// Semantics are bit-identical IEEE-754 comparisons (`{Gt, Lt, Eq, Ge, Le}`,
+    /// where `NaN` always evaluates `false`) to `Rul::execute_mask`.
+    fn run_filter_into(
+        &self,
+        mt: &rulite_store::MmapTable,
+        n: usize,
+        preds: &[MetaFilter],
+        tomb_bits: Option<&[u64]>,
+        out_rows: &mut Vec<u32>,
+    ) -> Result<()> {
+        #[inline]
+        fn eval_pred(v: f64, pred: Pred, t: f64) -> bool {
+            match pred {
+                Pred::Gt => v > t,
+                Pred::Lt => v < t,
+                Pred::Eq => v == t,
+                Pred::Ge => v >= t,
+                Pred::Le => v <= t,
+            }
+        }
+
+        out_rows.clear();
+        if n == 0 || preds.is_empty() {
+            return Ok(());
+        }
+        // Fast 1-predicate specialization (0 heap allocations, tight linear scan).
+        if preds.len() == 1 {
+            let p = &preds[0];
+            let Some(ord) = self.meta_names.iter().position(|m| m == &p.column) else {
+                return Err(VecError::UnknownMetaColumn(p.column.clone()));
+            };
+            let col = mt.columns[3 + ord].as_f64();
+            let pred = p.pred;
+            let t = p.threshold;
+            match tomb_bits {
+                None => {
+                    for (r, &v) in col.iter().take(n).enumerate() {
+                        if eval_pred(v, pred, t) {
+                            out_rows.push(r as u32);
+                        }
+                    }
+                }
+                Some(tb) => {
+                    for (r, &v) in col.iter().take(n).enumerate() {
+                        if (tb.get(r >> 6).copied().unwrap_or(0) >> (r & 63)) & 1 == 0
+                            && eval_pred(v, pred, t)
+                        {
+                            out_rows.push(r as u32);
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // Stack-buffered up to 8 predicates (0 heap allocations).
+        let mut stack_cols: [(&[f64], Pred, f64); 8] = [(&[], Pred::Eq, 0.0); 8];
+        if preds.len() <= 8 {
+            for (idx, p) in preds.iter().enumerate() {
+                let Some(ord) = self.meta_names.iter().position(|m| m == &p.column) else {
+                    return Err(VecError::UnknownMetaColumn(p.column.clone()));
+                };
+                let col = mt.columns[3 + ord].as_f64();
+                debug_assert!(col.len() >= n);
+                stack_cols[idx] = (col, p.pred, p.threshold);
+            }
+            let active = &stack_cols[..preds.len()];
+            for r in 0..n {
+                if let Some(tb) = tomb_bits {
+                    if (tb.get(r >> 6).copied().unwrap_or(0) >> (r & 63)) & 1 != 0 {
+                        continue;
+                    }
+                }
+                let mut ok = true;
+                for &(col, pred, t) in active {
+                    if !eval_pred(col[r], pred, t) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    out_rows.push(r as u32);
+                }
+            }
+            return Ok(());
+        }
+
+        // General >8 predicate fallback.
+        let mut dyn_cols: Vec<(&[f64], Pred, f64)> = Vec::with_capacity(preds.len());
+        for p in preds {
+            let Some(ord) = self.meta_names.iter().position(|m| m == &p.column) else {
+                return Err(VecError::UnknownMetaColumn(p.column.clone()));
+            };
+            let col = mt.columns[3 + ord].as_f64();
+            debug_assert!(col.len() >= n);
+            dyn_cols.push((col, p.pred, p.threshold));
+        }
+        for r in 0..n {
+            if let Some(tb) = tomb_bits {
+                if (tb.get(r >> 6).copied().unwrap_or(0) >> (r & 63)) & 1 != 0 {
+                    continue;
+                }
+            }
+            let mut ok = true;
+            for &(col, pred, t) in &dyn_cols {
+                if !eval_pred(col[r], pred, t) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                out_rows.push(r as u32);
+            }
+        }
+        Ok(())
     }
 }

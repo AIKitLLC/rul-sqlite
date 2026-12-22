@@ -474,6 +474,138 @@ fn read_and_validate_zbits(
     Ok(out)
 }
 
+/// Fail-closed row-bounds check (zero allocations) used even when `k == 0` or `n == 0`
+/// so out-of-bounds row IDs are never silently accepted.
+#[inline]
+fn validate_hot_row_bounds(rows: &[u32], n: usize) -> Result<(), VectorError> {
+    for &r in rows {
+        if (r as usize) >= n {
+            return Err(VectorError::DimMismatch {
+                expected: n,
+                got: r as usize,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Bit-exact O(k) zero-alloc response for degenerate zero-norm Cosine queries
+/// over a pre-validated, sorted, deduplicated row list.
+fn fill_cosine_zero_query_rows_into(rows: &[u32], k: usize, out: &mut Vec<Neighbor>) {
+    out.clear();
+    for &ru in rows.iter().take(k) {
+        out.push(Neighbor {
+            row: ru,
+            distance: 1.0,
+        });
+    }
+}
+
+/// Validate, filter, and deduplicate caller-supplied `rows` without allocating
+/// when `rows` is already strictly ascending & in-bounds (the common case for
+/// `run_filter` / `execute_mask`) or when `scratch_rows` has sufficient capacity.
+/// Fails closed with `VectorError::DimMismatch` if any row index is `>= n`
+/// (matching `quant::materialize_rows`).
+fn prepare_hot_rows<'a>(
+    rows: &'a [u32],
+    n: usize,
+    filter: RowFilter<'_>,
+    scratch_rows: &'a mut Vec<u32>,
+) -> Result<&'a [u32], VectorError> {
+    if rows.is_empty() {
+        return Ok(&[]);
+    }
+    if matches!(filter, RowFilter::All) {
+        let mut strictly_sorted = true;
+        let mut prev: Option<u32> = None;
+        for &r in rows {
+            if (r as usize) >= n {
+                return Err(VectorError::DimMismatch {
+                    expected: n,
+                    got: r as usize,
+                });
+            }
+            if prev.is_some_and(|p| r <= p) {
+                strictly_sorted = false;
+            }
+            prev = Some(r);
+        }
+        if strictly_sorted {
+            return Ok(rows);
+        }
+    }
+    scratch_rows.clear();
+    for &r in rows {
+        if (r as usize) >= n {
+            return Err(VectorError::DimMismatch {
+                expected: n,
+                got: r as usize,
+            });
+        }
+        if filter.allows(r) {
+            scratch_rows.push(r);
+        }
+    }
+    scratch_rows.sort_unstable();
+    scratch_rows.dedup();
+    Ok(scratch_rows.as_slice())
+}
+
+/// Zero-alloc exact `f64` search directly over a validated, deduplicated row subset
+/// (adaptive exact crossover when `active_rows.len() <= rerank_k`).
+#[allow(clippy::too_many_arguments)]
+fn exact_f64_le_bytes_rows_into(
+    raw_bytes: &[u8],
+    dim: usize,
+    query: &[f32],
+    metric: Metric,
+    k: usize,
+    rows: &[u32],
+    exact: &mut Vec<ExactCand>,
+    out: &mut Vec<Neighbor>,
+) {
+    let row_stride = dim * 4;
+    exact.clear();
+    for &row in rows {
+        let off = (row as usize) * row_stride;
+        let d = distance_le_bytes(metric, &raw_bytes[off..off + row_stride], query);
+        exact.push(ExactCand { dist: d, row });
+    }
+    exact.sort_unstable();
+    out.clear();
+    for c in exact.iter().take(k) {
+        out.push(Neighbor {
+            row: c.row,
+            distance: c.dist,
+        });
+    }
+}
+
+/// Zero-alloc exact `f64` search over an in-RAM [`VectorColumn`] row subset.
+fn exact_f64_col_rows_into(
+    col: &VectorColumn,
+    query: &[f32],
+    metric: Metric,
+    k: usize,
+    rows: &[u32],
+    exact: &mut Vec<ExactCand>,
+    out: &mut Vec<Neighbor>,
+) {
+    exact.clear();
+    for &row in rows {
+        let d = distance(metric, col.row(row as usize), query);
+        exact.push(ExactCand { dist: d, row });
+    }
+    exact.sort_unstable();
+    out.clear();
+    for c in exact.iter().take(k) {
+        out.push(Neighbor {
+            row: c.row,
+            distance: c.dist,
+        });
+    }
+}
+
 /// Bit-exact O(k) zero-alloc response for degenerate zero-norm Cosine queries
 /// (Cosine distance from the zero vector is identically `1.0` for every row,
 /// so the normative `(distance, row)` order is simply the first `k` allowed rows).
@@ -653,6 +785,95 @@ impl Sq4Index {
         );
         Ok(())
     }
+
+    /// Zero-allocation pre-filtered hot-path search over raw LE `f32` bytes.
+    /// Automatically switches to direct exact `f64` when `active_rows.len() <= rerank_k`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hot_filtered_with_scratch_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows: &[u32],
+        filter: RowFilter<'_>,
+        scratch: &mut QuantScratch,
+        out: &mut Vec<Neighbor>,
+    ) -> Result<(), VectorError> {
+        validate_hot_le_bytes(
+            self.len(),
+            self.dim(),
+            self.metric(),
+            n,
+            dim,
+            raw_bytes,
+            query,
+            metric,
+        )?;
+        validate_hot_row_bounds(rows, self.len())?;
+        out.clear();
+        if k == 0 || self.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        let active_rows = prepare_hot_rows(rows, self.len(), filter, &mut scratch.rows_dedup)?;
+        if active_rows.is_empty() {
+            return Ok(());
+        }
+        let r_k = rerank_k.max(k).min(active_rows.len());
+        if active_rows.len() <= r_k {
+            exact_f64_le_bytes_rows_into(
+                raw_bytes,
+                self.dim(),
+                query,
+                self.metric(),
+                k,
+                active_rows,
+                &mut scratch.exact,
+                out,
+            );
+            return Ok(());
+        }
+        if !encode_sq4_query_into(
+            self.metric(),
+            self.dim(),
+            self.half(),
+            self.lo(),
+            self.inv_span(),
+            query,
+            &mut scratch.q_lo,
+            &mut scratch.q_hi,
+        ) {
+            fill_cosine_zero_query_rows_into(active_rows, k, out);
+            return Ok(());
+        }
+        scan_sq4_hot_rows_into(
+            self.half(),
+            self.metric() == Metric::Cosine && self.has_zero_norm(),
+            self.zero_norm_qdist(),
+            self.codes(),
+            self.zero_norm_bits(),
+            &scratch.q_lo,
+            &scratch.q_hi,
+            r_k,
+            active_rows,
+            &mut scratch.heap,
+            &mut scratch.cands,
+        );
+        rerank_exact_f64_le_bytes_into(
+            raw_bytes,
+            self.dim(),
+            query,
+            self.metric(),
+            k,
+            &mut scratch.cands,
+            &mut scratch.exact,
+            out,
+        );
+        Ok(())
+    }
 }
 
 impl Sq8Index {
@@ -792,6 +1013,163 @@ impl Sq8Index {
             &scratch.q_u8,
             r_k,
             filter,
+            &mut scratch.heap,
+            &mut scratch.cands,
+        );
+        rerank_exact_f64_le_bytes_into(
+            raw_bytes,
+            self.dim(),
+            query,
+            self.metric(),
+            k,
+            &mut scratch.cands,
+            &mut scratch.exact,
+            out,
+        );
+        Ok(())
+    }
+
+    /// Zero-allocation pre-filtered hot-path search over an in-RAM [`VectorColumn`].
+    /// Automatically switches to direct exact `f64` when `active_rows.len() <= rerank_k`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hot_filtered_with_scratch(
+        &self,
+        col: &VectorColumn,
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows: &[u32],
+        filter: RowFilter<'_>,
+        scratch: &mut QuantScratch,
+        out: &mut Vec<Neighbor>,
+    ) -> Result<(), VectorError> {
+        validate_hot_col(self.len(), self.dim(), self.metric(), col, query, metric)?;
+        validate_hot_row_bounds(rows, self.len())?;
+        out.clear();
+        if k == 0 || self.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        let active_rows = prepare_hot_rows(rows, self.len(), filter, &mut scratch.rows_dedup)?;
+        if active_rows.is_empty() {
+            return Ok(());
+        }
+        let r_k = rerank_k.max(k).min(active_rows.len());
+        if active_rows.len() <= r_k {
+            exact_f64_col_rows_into(
+                col,
+                query,
+                self.metric(),
+                k,
+                active_rows,
+                &mut scratch.exact,
+                out,
+            );
+            return Ok(());
+        }
+        if !encode_sq8_query_into(
+            self.metric(),
+            self.lo(),
+            self.inv_span(),
+            query,
+            &mut scratch.q_u8,
+        ) {
+            fill_cosine_zero_query_rows_into(active_rows, k, out);
+            return Ok(());
+        }
+        scan_sq8_hot_rows_into(
+            self.dim(),
+            self.metric() == Metric::Cosine && self.has_zero_norm(),
+            self.zero_norm_qdist(),
+            self.codes(),
+            self.zero_norm_bits(),
+            &scratch.q_u8,
+            r_k,
+            active_rows,
+            &mut scratch.heap,
+            &mut scratch.cands,
+        );
+        rerank_exact_f64_into(
+            col,
+            query,
+            self.metric(),
+            k,
+            &mut scratch.cands,
+            &mut scratch.exact,
+            out,
+        );
+        Ok(())
+    }
+
+    /// Zero-allocation pre-filtered hot-path search over raw LE `f32` bytes.
+    /// Automatically switches to direct exact `f64` when `active_rows.len() <= rerank_k`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hot_filtered_with_scratch_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows: &[u32],
+        filter: RowFilter<'_>,
+        scratch: &mut QuantScratch,
+        out: &mut Vec<Neighbor>,
+    ) -> Result<(), VectorError> {
+        validate_hot_le_bytes(
+            self.len(),
+            self.dim(),
+            self.metric(),
+            n,
+            dim,
+            raw_bytes,
+            query,
+            metric,
+        )?;
+        validate_hot_row_bounds(rows, self.len())?;
+        out.clear();
+        if k == 0 || self.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        let active_rows = prepare_hot_rows(rows, self.len(), filter, &mut scratch.rows_dedup)?;
+        if active_rows.is_empty() {
+            return Ok(());
+        }
+        let r_k = rerank_k.max(k).min(active_rows.len());
+        if active_rows.len() <= r_k {
+            exact_f64_le_bytes_rows_into(
+                raw_bytes,
+                self.dim(),
+                query,
+                self.metric(),
+                k,
+                active_rows,
+                &mut scratch.exact,
+                out,
+            );
+            return Ok(());
+        }
+        if !encode_sq8_query_into(
+            self.metric(),
+            self.lo(),
+            self.inv_span(),
+            query,
+            &mut scratch.q_u8,
+        ) {
+            fill_cosine_zero_query_rows_into(active_rows, k, out);
+            return Ok(());
+        }
+        scan_sq8_hot_rows_into(
+            self.dim(),
+            self.metric() == Metric::Cosine && self.has_zero_norm(),
+            self.zero_norm_qdist(),
+            self.codes(),
+            self.zero_norm_bits(),
+            &scratch.q_u8,
+            r_k,
+            active_rows,
             &mut scratch.heap,
             &mut scratch.cands,
         );
@@ -1131,6 +1509,95 @@ impl<B: AsRef<[u8]> + Send + Sync> MappedSq4<B> {
         );
         Ok(())
     }
+
+    /// Zero-allocation pre-filtered hot-path search over zero-copy mmap SQ4 codes
+    /// and raw LE `f32` bytes. Switches to direct exact `f64` when `active_rows.len() <= rerank_k`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hot_filtered_with_scratch_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows: &[u32],
+        filter: RowFilter<'_>,
+        scratch: &mut QuantScratch,
+        out: &mut Vec<Neighbor>,
+    ) -> Result<(), VectorError> {
+        validate_hot_le_bytes(
+            self.n,
+            self.dim,
+            self.metric,
+            n,
+            dim,
+            raw_bytes,
+            query,
+            metric,
+        )?;
+        validate_hot_row_bounds(rows, self.n)?;
+        out.clear();
+        if k == 0 || self.n == 0 || rows.is_empty() {
+            return Ok(());
+        }
+        let active_rows = prepare_hot_rows(rows, self.n, filter, &mut scratch.rows_dedup)?;
+        if active_rows.is_empty() {
+            return Ok(());
+        }
+        let r_k = rerank_k.max(k).min(active_rows.len());
+        if active_rows.len() <= r_k {
+            exact_f64_le_bytes_rows_into(
+                raw_bytes,
+                self.dim,
+                query,
+                self.metric,
+                k,
+                active_rows,
+                &mut scratch.exact,
+                out,
+            );
+            return Ok(());
+        }
+        if !encode_sq4_query_into(
+            self.metric,
+            self.dim,
+            self.half,
+            self.lo,
+            self.inv_span,
+            query,
+            &mut scratch.q_lo,
+            &mut scratch.q_hi,
+        ) {
+            fill_cosine_zero_query_rows_into(active_rows, k, out);
+            return Ok(());
+        }
+        scan_sq4_hot_rows_into(
+            self.half,
+            self.metric == Metric::Cosine && self.has_zero_norm,
+            self.zero_norm_qdist,
+            self.codes(),
+            &self.zero_norm_bits,
+            &scratch.q_lo,
+            &scratch.q_hi,
+            r_k,
+            active_rows,
+            &mut scratch.heap,
+            &mut scratch.cands,
+        );
+        rerank_exact_f64_le_bytes_into(
+            raw_bytes,
+            self.dim,
+            query,
+            self.metric,
+            k,
+            &mut scratch.cands,
+            &mut scratch.exact,
+            out,
+        );
+        Ok(())
+    }
 }
 
 /// Zero-copy read-only SQ8 index backed by an immutable byte buffer `B` (typically
@@ -1427,6 +1894,91 @@ impl<B: AsRef<[u8]> + Send + Sync> MappedSq8<B> {
         );
         Ok(())
     }
+
+    /// Zero-allocation pre-filtered hot-path search over zero-copy mmap SQ8 codes
+    /// and raw LE `f32` bytes. Switches to direct exact `f64` when `active_rows.len() <= rerank_k`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_hot_filtered_with_scratch_le_bytes(
+        &self,
+        n: usize,
+        dim: usize,
+        raw_bytes: &[u8],
+        query: &[f32],
+        k: usize,
+        metric: Metric,
+        rerank_k: usize,
+        rows: &[u32],
+        filter: RowFilter<'_>,
+        scratch: &mut QuantScratch,
+        out: &mut Vec<Neighbor>,
+    ) -> Result<(), VectorError> {
+        validate_hot_le_bytes(
+            self.n,
+            self.dim,
+            self.metric,
+            n,
+            dim,
+            raw_bytes,
+            query,
+            metric,
+        )?;
+        validate_hot_row_bounds(rows, self.n)?;
+        out.clear();
+        if k == 0 || self.n == 0 || rows.is_empty() {
+            return Ok(());
+        }
+        let active_rows = prepare_hot_rows(rows, self.n, filter, &mut scratch.rows_dedup)?;
+        if active_rows.is_empty() {
+            return Ok(());
+        }
+        let r_k = rerank_k.max(k).min(active_rows.len());
+        if active_rows.len() <= r_k {
+            exact_f64_le_bytes_rows_into(
+                raw_bytes,
+                self.dim,
+                query,
+                self.metric,
+                k,
+                active_rows,
+                &mut scratch.exact,
+                out,
+            );
+            return Ok(());
+        }
+        if !encode_sq8_query_into(
+            self.metric,
+            self.lo,
+            self.inv_span,
+            query,
+            &mut scratch.q_u8,
+        ) {
+            fill_cosine_zero_query_rows_into(active_rows, k, out);
+            return Ok(());
+        }
+        scan_sq8_hot_rows_into(
+            self.dim,
+            self.metric == Metric::Cosine && self.has_zero_norm,
+            self.zero_norm_qdist,
+            self.codes(),
+            &self.zero_norm_bits,
+            &scratch.q_u8,
+            r_k,
+            active_rows,
+            &mut scratch.heap,
+            &mut scratch.cands,
+        );
+        rerank_exact_f64_le_bytes_into(
+            raw_bytes,
+            self.dim,
+            query,
+            self.metric,
+            k,
+            &mut scratch.cands,
+            &mut scratch.exact,
+            out,
+        );
+        Ok(())
+    }
 }
 
 /// Reusable caller-owned workspace for zero-allocation single-thread hot-path
@@ -1439,12 +1991,20 @@ pub struct QuantScratch {
     heap: BinaryHeap<QCand>,
     cands: Vec<u32>,
     exact: Vec<ExactCand>,
+    rows_dedup: Vec<u32>,
 }
 
 impl QuantScratch {
     /// Pre-allocate all buffers once for `(dim, max_rerank_k)` so repeated hot
     /// queries perform **0 heap allocations**.
     pub fn with_capacity(dim: usize, max_rerank_k: usize) -> Self {
+        Self::with_capacity_and_rows(dim, max_rerank_k, 0)
+    }
+
+    /// Pre-allocate all buffers including `rows_dedup` for zero-alloc filtered
+    /// queries even when caller-supplied row slices are unsorted or need tombstone
+    /// exclusion.
+    pub fn with_capacity_and_rows(dim: usize, max_rerank_k: usize, max_rows: usize) -> Self {
         let half = dim.div_ceil(2);
         Self {
             q_u8: Vec::with_capacity(dim),
@@ -1453,6 +2013,7 @@ impl QuantScratch {
             heap: BinaryHeap::with_capacity(max_rerank_k.saturating_add(1)),
             cands: Vec::with_capacity(max_rerank_k),
             exact: Vec::with_capacity(max_rerank_k),
+            rows_dedup: Vec::with_capacity(max_rows),
         }
     }
 
@@ -1465,6 +2026,7 @@ impl QuantScratch {
             + self.heap.capacity() * std::mem::size_of::<QCand>()
             + self.cands.capacity() * std::mem::size_of::<u32>()
             + self.exact.capacity() * std::mem::size_of::<ExactCand>()
+            + self.rows_dedup.capacity() * std::mem::size_of::<u32>()
     }
 }
 
@@ -1748,6 +2310,142 @@ fn scan_sq4_hot_into(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn scan_sq8_hot_rows_into(
+    dim: usize,
+    is_cos: bool,
+    zero_qdist: u64,
+    codes: &[u8],
+    zbits: &[u64],
+    q_u8: &[u8],
+    r_k: usize,
+    rows: &[u32],
+    heap: &mut BinaryHeap<QCand>,
+    cands: &mut Vec<u32>,
+) {
+    heap.clear();
+    let mut cutoff = u64::MAX;
+    if !is_cos {
+        let mut i = 0usize;
+        let len = rows.len();
+        while i + 4 <= len {
+            let r0 = rows[i] as usize;
+            let r1 = rows[i + 1] as usize;
+            let r2 = rows[i + 2] as usize;
+            let r3 = rows[i + 3] as usize;
+            let d0 = sq8_l2_u8(&codes[r0 * dim..r0 * dim + dim], q_u8);
+            let d1 = sq8_l2_u8(&codes[r1 * dim..r1 * dim + dim], q_u8);
+            let d2 = sq8_l2_u8(&codes[r2 * dim..r2 * dim + dim], q_u8);
+            let d3 = sq8_l2_u8(&codes[r3 * dim..r3 * dim + dim], q_u8);
+            if d0 <= cutoff {
+                push_qcand(heap, &mut cutoff, r_k, d0, r0 as u32);
+            }
+            if d1 <= cutoff {
+                push_qcand(heap, &mut cutoff, r_k, d1, r1 as u32);
+            }
+            if d2 <= cutoff {
+                push_qcand(heap, &mut cutoff, r_k, d2, r2 as u32);
+            }
+            if d3 <= cutoff {
+                push_qcand(heap, &mut cutoff, r_k, d3, r3 as u32);
+            }
+            i += 4;
+        }
+        while i < len {
+            let r = rows[i] as usize;
+            let d = sq8_l2_u8(&codes[r * dim..r * dim + dim], q_u8);
+            if d <= cutoff {
+                push_qcand(heap, &mut cutoff, r_k, d, r as u32);
+            }
+            i += 1;
+        }
+    } else {
+        for &ru in rows {
+            let d = sq8_row_dist(codes, zbits, true, zero_qdist, dim, ru as usize, q_u8);
+            if d <= cutoff {
+                push_qcand(heap, &mut cutoff, r_k, d, ru);
+            }
+        }
+    }
+    cands.clear();
+    while let Some(c) = heap.pop() {
+        cands.push(c.row);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_sq4_hot_rows_into(
+    half: usize,
+    is_cos: bool,
+    zero_qdist: u64,
+    codes: &[u8],
+    zbits: &[u64],
+    q_lo: &[u8],
+    q_hi: &[u8],
+    r_k: usize,
+    rows: &[u32],
+    heap: &mut BinaryHeap<QCand>,
+    cands: &mut Vec<u32>,
+) {
+    heap.clear();
+    let mut cutoff = u64::MAX;
+    if !is_cos {
+        let mut i = 0usize;
+        let len = rows.len();
+        while i + 4 <= len {
+            let r0 = rows[i] as usize;
+            let r1 = rows[i + 1] as usize;
+            let r2 = rows[i + 2] as usize;
+            let r3 = rows[i + 3] as usize;
+            let d0 = sq4_l2_u8(&codes[r0 * half..r0 * half + half], q_lo, q_hi);
+            let d1 = sq4_l2_u8(&codes[r1 * half..r1 * half + half], q_lo, q_hi);
+            let d2 = sq4_l2_u8(&codes[r2 * half..r2 * half + half], q_lo, q_hi);
+            let d3 = sq4_l2_u8(&codes[r3 * half..r3 * half + half], q_lo, q_hi);
+            if d0 <= cutoff {
+                push_qcand(heap, &mut cutoff, r_k, d0, r0 as u32);
+            }
+            if d1 <= cutoff {
+                push_qcand(heap, &mut cutoff, r_k, d1, r1 as u32);
+            }
+            if d2 <= cutoff {
+                push_qcand(heap, &mut cutoff, r_k, d2, r2 as u32);
+            }
+            if d3 <= cutoff {
+                push_qcand(heap, &mut cutoff, r_k, d3, r3 as u32);
+            }
+            i += 4;
+        }
+        while i < len {
+            let r = rows[i] as usize;
+            let d = sq4_l2_u8(&codes[r * half..r * half + half], q_lo, q_hi);
+            if d <= cutoff {
+                push_qcand(heap, &mut cutoff, r_k, d, r as u32);
+            }
+            i += 1;
+        }
+    } else {
+        for &ru in rows {
+            let d = sq4_row_dist(
+                codes,
+                zbits,
+                true,
+                zero_qdist,
+                half,
+                ru as usize,
+                q_lo,
+                q_hi,
+            );
+            if d <= cutoff {
+                push_qcand(heap, &mut cutoff, r_k, d, ru);
+            }
+        }
+    }
+    cands.clear();
+    while let Some(c) = heap.pop() {
+        cands.push(c.row);
+    }
+}
+
 fn rerank_exact_f64_into(
     col: &VectorColumn,
     query: &[f32],
@@ -2009,5 +2707,239 @@ mod tests {
             mapped.verify_checksum(),
             Err(QuantSidecarError::PayloadChecksumMismatch)
         ));
+    }
+
+    #[test]
+    fn filtered_hot_search_parity_zero_alloc_adaptive_crossover_and_adversarial_rows() {
+        let col = gen_embeddings(4_096, 128, EMBED_SEED ^ 0xF177);
+        let raw = to_le_bytes(&col);
+        let queries = gen_embeddings(8, 128, EMBED_SEED ^ 0xD00D);
+        let vec_cs = 0x1234_5678_9abc_def0u64;
+
+        // 1. Large sorted subset (~12.5% = 512 rows > rerank_k=48 -> quantized scan)
+        let sorted_rows: Vec<u32> = (0..col.len() as u32).filter(|r| r % 8 == 3).collect();
+        // 2. Small selective subset (20 rows <= rerank_k=48 -> adaptive exact crossover)
+        let tiny_rows: Vec<u32> = (0..col.len() as u32).filter(|r| r % 200 == 7).collect();
+        // 3. Adversarial unsorted + duplicate rows + ExcludeBitset
+        let mut messy_rows = vec![3u32, 19, 11, 19, 3, 27, 35, 43, 51, 59, 67, 75, 83];
+        messy_rows.extend((100..600u32).step_by(3).rev());
+        let oob_rows = vec![3u32, 9999u32];
+        let mut excl = vec![0u64; col.len().div_ceil(64)];
+        excl[19 >> 6] |= 1u64 << (19 & 63);
+        excl[100 >> 6] |= 1u64 << (100 & 63);
+        let excl_filter = RowFilter::ExcludeBitset {
+            words: &excl,
+            excluded_count: 2,
+        };
+
+        for metric in [Metric::L2Squared, Metric::Cosine] {
+            let shape = probe_data_shape(&col, metric);
+            let sq8 = Sq8Index::build(&col, metric).unwrap();
+            let sq4 = Sq4Index::build(&col, metric).unwrap();
+            let mut b8 = Vec::new();
+            let mut b4 = Vec::new();
+            sq8.write_sidecar(&mut b8, vec_cs, shape).unwrap();
+            sq4.write_sidecar(&mut b4, vec_cs, shape).unwrap();
+            let m8 = MappedSq8::from_backing(b8, col.len(), col.dim(), metric, vec_cs).unwrap();
+            let m4 = MappedSq4::from_backing(b4, col.len(), col.dim(), metric, vec_cs).unwrap();
+
+            let mut scratch = QuantScratch::with_capacity_and_rows(128, 48, 1024);
+            let mut out = Vec::with_capacity(16);
+            let cap_before = scratch.capacity_bytes();
+
+            for qi in 0..8 {
+                let q = queries.row(qi);
+                // Sorted subset: bit-identical to search_filtered_le_bytes AND 0 B growth!
+                let ref8 = m8
+                    .search_filtered_le_bytes(
+                        col.len(),
+                        col.dim(),
+                        &raw,
+                        q,
+                        10,
+                        metric,
+                        48,
+                        Some(&sorted_rows),
+                        RowFilter::All,
+                    )
+                    .unwrap();
+                m8.search_hot_filtered_with_scratch_le_bytes(
+                    col.len(),
+                    col.dim(),
+                    &raw,
+                    q,
+                    10,
+                    metric,
+                    48,
+                    &sorted_rows,
+                    RowFilter::All,
+                    &mut scratch,
+                    &mut out,
+                )
+                .unwrap();
+                assert_eq!(
+                    out, ref8,
+                    "MappedSq8 filtered hot must equal search_filtered"
+                );
+
+                let ref4 = m4
+                    .search_filtered_le_bytes(
+                        col.len(),
+                        col.dim(),
+                        &raw,
+                        q,
+                        10,
+                        metric,
+                        48,
+                        Some(&sorted_rows),
+                        RowFilter::All,
+                    )
+                    .unwrap();
+                m4.search_hot_filtered_with_scratch_le_bytes(
+                    col.len(),
+                    col.dim(),
+                    &raw,
+                    q,
+                    10,
+                    metric,
+                    48,
+                    &sorted_rows,
+                    RowFilter::All,
+                    &mut scratch,
+                    &mut out,
+                )
+                .unwrap();
+                assert_eq!(
+                    out, ref4,
+                    "MappedSq4 filtered hot must equal search_filtered"
+                );
+
+                // Adaptive exact crossover (tiny_rows.len() <= rerank_k): 100% bit-exact vs nearest_k!
+                let exact_tiny = nearest_k_le_bytes(
+                    col.len(),
+                    col.dim(),
+                    &raw,
+                    &NearestK {
+                        vector_col: 0,
+                        query: q.to_vec(),
+                        k: 10,
+                        metric,
+                        filter: Some(tiny_rows.clone()),
+                    },
+                )
+                .unwrap();
+                m8.search_hot_filtered_with_scratch_le_bytes(
+                    col.len(),
+                    col.dim(),
+                    &raw,
+                    q,
+                    10,
+                    metric,
+                    48,
+                    &tiny_rows,
+                    RowFilter::All,
+                    &mut scratch,
+                    &mut out,
+                )
+                .unwrap();
+                assert_eq!(out, exact_tiny, "tiny filtered subset must be bit-exact");
+
+                // Adversarial unsorted/duplicate/OOB + ExcludeBitset: matches search_filtered_le_bytes!
+                let ref_messy = m8
+                    .search_filtered_le_bytes(
+                        col.len(),
+                        col.dim(),
+                        &raw,
+                        q,
+                        10,
+                        metric,
+                        48,
+                        Some(&messy_rows),
+                        excl_filter,
+                    )
+                    .unwrap();
+                m8.search_hot_filtered_with_scratch_le_bytes(
+                    col.len(),
+                    col.dim(),
+                    &raw,
+                    q,
+                    10,
+                    metric,
+                    48,
+                    &messy_rows,
+                    excl_filter,
+                    &mut scratch,
+                    &mut out,
+                )
+                .unwrap();
+                assert_eq!(out, ref_messy);
+                assert!(out.iter().all(|nb| nb.row != 19 && nb.row != 100));
+
+                // Out-of-bounds row IDs MUST fail closed identically to search_filtered_le_bytes,
+                // even when k == 0!
+                for k_test in [10usize, 0usize] {
+                    assert_eq!(
+                        m8.search_hot_filtered_with_scratch_le_bytes(
+                            col.len(),
+                            col.dim(),
+                            &raw,
+                            q,
+                            k_test,
+                            metric,
+                            48,
+                            &oob_rows,
+                            RowFilter::All,
+                            &mut scratch,
+                            &mut out,
+                        ),
+                        Err(VectorError::DimMismatch {
+                            expected: col.len(),
+                            got: 9999,
+                        })
+                    );
+                }
+            }
+            assert_eq!(
+                scratch.capacity_bytes(),
+                cap_before,
+                "filtered hot loop must cause 0 B scratch growth"
+            );
+
+            // Degenerate zero-norm Cosine query over filtered rows must match nearest_k_le_bytes.
+            if metric == Metric::Cosine {
+                let zero_q = vec![0.0f32; 128];
+                let exact_z = nearest_k_le_bytes(
+                    col.len(),
+                    col.dim(),
+                    &raw,
+                    &NearestK {
+                        vector_col: 0,
+                        query: zero_q.clone(),
+                        k: 10,
+                        metric: Metric::Cosine,
+                        filter: Some(sorted_rows.clone()),
+                    },
+                )
+                .unwrap();
+                m8.search_hot_filtered_with_scratch_le_bytes(
+                    col.len(),
+                    col.dim(),
+                    &raw,
+                    &zero_q,
+                    10,
+                    Metric::Cosine,
+                    48,
+                    &sorted_rows,
+                    RowFilter::All,
+                    &mut scratch,
+                    &mut out,
+                )
+                .unwrap();
+                assert_eq!(
+                    out, exact_z,
+                    "zero-norm Cosine filtered hot must be bit-exact"
+                );
+            }
+        }
     }
 }

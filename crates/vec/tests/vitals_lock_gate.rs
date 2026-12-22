@@ -678,16 +678,21 @@ fn vitals_lock_quant_hot_recall_zero_alloc_and_rulq1_zero_heap() {
         "scratch growth {growth}B exceeded locked cap {max_growth}B"
     );
 
-    // 2. Persisted RULQ1 L2 zero-heap lock
+    // 2. Persisted RULQ1 L2 zero-heap lock + zero-alloc pre-filtered hot search gate
+    let filtered_min_recall: f64 = sec
+        .get("filtered_hot_min_recall_at_10")
+        .as_num_str()
+        .parse()
+        .unwrap();
     let dir = fresh_dir("rulq1_heap");
     {
         let mut store = VecStore::open(&dir).unwrap();
         let c = store
-            .create_collection("v", dim, Metric::L2Squared, &[])
+            .create_collection("v", dim, Metric::L2Squared, &["seg"])
             .unwrap();
-        for i in 0..512usize {
+        for i in 0..1_024usize {
             let v = splitmix_vector(0x42_0000 + i as u64, dim);
-            c.insert((i + 1) as u64, &v, &[]).unwrap();
+            c.insert((i + 1) as u64, &v, &[(i % 4) as f64]).unwrap();
         }
         c.flush().unwrap();
     }
@@ -697,6 +702,9 @@ fn vitals_lock_quant_hot_recall_zero_alloc_and_rulq1_zero_heap() {
         mc.persist_ann(QuantBuildMode::Sq8Only).unwrap();
     }
     {
+        use rulite_frames::Pred;
+        use rulite_vec::MetaFilter;
+
         let ms = MmapVecStore::open(&dir).unwrap();
         let mc = ms.collection("v").unwrap();
         let load = mc
@@ -711,13 +719,56 @@ fn vitals_lock_quant_hot_recall_zero_alloc_and_rulq1_zero_heap() {
             l2_heap_cap
         );
         mc.verify_ann_checksums().unwrap();
-        let mut s = QuantScratch::with_capacity(dim, 32);
-        let mut nbs: Vec<Neighbor> = Vec::with_capacity(5);
-        let mut h: Vec<Hit> = Vec::with_capacity(5);
-        let q = splitmix_vector(0x99_0001, dim);
-        mc.search_hot_with_scratch(&q, 5, QuantCodec::Sq8, 32, &mut s, &mut nbs, &mut h)
+        let mut s = QuantScratch::with_capacity_and_rows(dim, 48, 1_024);
+        let mut rows_buf: Vec<u32> = Vec::with_capacity(1_024);
+        let mut nbs: Vec<Neighbor> = Vec::with_capacity(10);
+        let mut h: Vec<Hit> = Vec::with_capacity(10);
+        let cap0 = s.capacity_bytes();
+        let rows_cap0 = rows_buf.capacity();
+        let flt = [MetaFilter {
+            column: "seg".into(),
+            pred: Pred::Eq,
+            threshold: 2.0,
+        }];
+        let mut flt_hits = 0usize;
+        let flt_nq = 10usize;
+        for qi in 0..flt_nq {
+            let q = splitmix_vector(0x99_0001 + qi as u64, dim);
+            let exact = mc.search(&q, 10, Some(&flt)).unwrap();
+            let truth: HashSet<u64> = exact.iter().map(|x| x.id).collect();
+            mc.search_hot_filtered_with_scratch(
+                &q,
+                10,
+                QuantCodec::Sq8,
+                48,
+                Some(&flt),
+                &mut rows_buf,
+                &mut s,
+                &mut nbs,
+                &mut h,
+            )
             .unwrap();
-        assert_eq!(h.len(), 5);
+            assert_eq!(h.len(), 10);
+            for hit in &h {
+                if truth.contains(&hit.id) {
+                    flt_hits += 1;
+                }
+                if let Some(ex) = exact.iter().find(|e| e.id == hit.id) {
+                    assert_eq!(hit.distance.to_bits(), ex.distance.to_bits());
+                }
+            }
+        }
+        let flt_recall = flt_hits as f64 / (flt_nq * 10) as f64;
+        assert!(
+            flt_recall >= filtered_min_recall,
+            "filtered hot recall@10 {flt_recall:.4} < locked {filtered_min_recall}"
+        );
+        let flt_growth = (s.capacity_bytes() - cap0)
+            + (rows_buf.capacity() - rows_cap0) * std::mem::size_of::<u32>();
+        assert!(
+            flt_growth <= max_growth,
+            "filtered hot scratch/rows growth {flt_growth}B > locked {max_growth}B"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
