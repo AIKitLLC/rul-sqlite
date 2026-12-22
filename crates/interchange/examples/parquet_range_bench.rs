@@ -166,10 +166,107 @@ fn median(mut xs: Vec<f64>) -> f64 {
     xs[xs.len() / 2]
 }
 
+fn cold_and_warm(xs: &[f64]) -> (f64, f64) {
+    let cold = xs[0];
+    let warm = if xs.len() > 1 {
+        median(xs[1..].to_vec())
+    } else {
+        cold
+    };
+    (cold, warm)
+}
+
+fn run_sqlite_baseline(
+    num_rgs: usize,
+    rg_rows: usize,
+    iters: usize,
+    want_all_bits: u64,
+    want_rg4_bits: u64,
+) {
+    let t_load = Instant::now();
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY;
+         CREATE TABLE events (
+             id INTEGER PRIMARY KEY,
+             rg_key REAL NOT NULL,
+             amount REAL NOT NULL,
+             pad1 REAL NOT NULL,
+             pad2 REAL NOT NULL,
+             tag TEXT NOT NULL
+         );",
+    )
+    .unwrap();
+    {
+        let tx = conn.unchecked_transaction().unwrap();
+        let mut ins = tx
+            .prepare("INSERT INTO events VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+            .unwrap();
+        for rg in 0..num_rgs {
+            let base = rg * rg_rows;
+            for i in 0..rg_rows {
+                let id = (base + i) as i64;
+                let rg_key = (rg * 1000) as f64 + (i % 1000) as f64;
+                let amount = ((base + i) % 10_000) as f64 + 0.5;
+                let pad1 = (base + i) as f64 * 1.25;
+                let pad2 = (base + i) as f64 * -0.75;
+                let tag = format!("grp_{rg}_{}", i % 17);
+                ins.execute(rusqlite::params![id, rg_key, amount, pad1, pad2, tag])
+                    .unwrap();
+            }
+        }
+        drop(ins);
+        tx.commit().unwrap();
+    }
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+    let mut full_ms = Vec::with_capacity(iters);
+    let mut filt_ms = Vec::with_capacity(iters);
+    let mut pk_us = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let (cnt, sum): (i64, f64) = conn
+            .query_row("SELECT COUNT(*), SUM(amount) FROM events", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        full_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(cnt as usize, num_rgs * rg_rows);
+        assert_eq!(sum.to_bits(), want_all_bits);
+
+        let t1 = Instant::now();
+        let (fcnt, fsum): (i64, f64) = conn
+            .query_row(
+                "SELECT COUNT(*), SUM(amount) FROM events WHERE rg_key BETWEEN 4000.0 AND 4999.0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        filt_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(fcnt as usize, rg_rows);
+        assert_eq!(fsum.to_bits(), want_rg4_bits);
+
+        let t2 = Instant::now();
+        let amt: f64 = conn
+            .query_row("SELECT amount FROM events WHERE id = 42424", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        pk_us.push(t2.elapsed().as_secs_f64() * 1_000_000.0);
+        assert_eq!(amt.to_bits(), (2424.5f64).to_bits());
+    }
+    let (full_cold, full_warm) = cold_and_warm(&full_ms);
+    let (filt_cold, filt_warm) = cold_and_warm(&filt_ms);
+    let (pk_cold, pk_warm) = cold_and_warm(&pk_us);
+    println!(
+        "sqlite_inmem (100k rows, local B-Tree): load={load_ms:.2}ms full_scan_cold={full_cold:.2}ms full_scan_warm={full_warm:.2}ms rg4_scan_cold={filt_cold:.2}ms rg4_scan_warm={filt_warm:.2}ms pk_point_cold={pk_cold:.1}us pk_point_warm={pk_warm:.1}us parity=EXACT"
+    );
+}
+
 fn main() {
     let pq = build_fixture(10, 10_000);
     let total_bytes = pq.len() as u64;
-    let iters = 9usize;
+    let iters = 15usize;
 
     // Scenario A: 2-column projection across all 100k rows (no row-group filter).
     let opts_proj = ParquetRangeOptions {
@@ -401,12 +498,19 @@ fn main() {
     let (ra_rows, ra_sum) = ref_a.unwrap();
     let (rb_rows, rb_sum) = ref_b.unwrap();
     let (rc_rows, rc_sum) = ref_c.unwrap();
-    println!("fixture: 100,000 rows (10 RGs x 10,000), 6 columns, total_file_bytes={total_bytes}");
+    let (full_a_cold, full_a_warm) = cold_and_warm(&full_a_ms);
+    let (range_a_cold, range_a_warm) = cold_and_warm(&range_a_ms);
+    let (http_a_cold, http_a_warm) = cold_and_warm(&http_a_ms);
+    let (full_b_cold, full_b_warm) = cold_and_warm(&full_b_ms);
+    let (range_b_cold, range_b_warm) = cold_and_warm(&range_b_ms);
+    let (http_b_cold, http_b_warm) = cold_and_warm(&http_b_ms);
+    let (full_c_cold, full_c_warm) = cold_and_warm(&full_c_ms);
+    let (range_c_cold, range_c_warm) = cold_and_warm(&range_c_ms);
+    let (http_c_cold, http_c_warm) = cold_and_warm(&http_c_ms);
+
+    println!("fixture: 100,000 rows (10 RGs x 10,000), 6 columns, total_file_bytes={total_bytes}, single_rg_bytes={single_bytes}, iters={iters}");
     println!(
-        "scenario_A (10 RGs, 2-col projection, all 100k rows): full_med={:.2}ms range_mem_med={:.2}ms range_http206_med={:.2}ms reqs={} bytes={}/{} ({:.1}% saved) parity=EXACT(rows={},sum_bits={:#x})",
-        median(full_a_ms),
-        median(range_a_ms),
-        median(http_a_ms),
+        "scenario_A (10 RGs, 2-col projection, all 100k rows): full_cold={full_a_cold:.2}ms full_warm={full_a_warm:.2}ms range_mem_cold={range_a_cold:.2}ms range_mem_warm={range_a_warm:.2}ms range_http206_cold={http_a_cold:.2}ms range_http206_warm={http_a_warm:.2}ms reqs={} bytes={}/{} ({:.1}% saved) parity=EXACT(rows={},sum_bits={:#x})",
         sa.range_requests,
         sa.bytes_read,
         total_bytes,
@@ -415,10 +519,7 @@ fn main() {
         ra_sum.to_bits(),
     );
     println!(
-        "scenario_B (10 RGs, 2-col projection + 1/10 RG zone-map prune): full_med={:.2}ms range_mem_med={:.2}ms range_http206_med={:.2}ms reqs={} pruned={}/{} bytes={}/{} ({:.1}% saved) parity=EXACT(rows={},sum_bits={:#x})",
-        median(full_b_ms),
-        median(range_b_ms),
-        median(http_b_ms),
+        "scenario_B (10 RGs, 2-col projection + 1/10 RG zone-map prune): full_cold={full_b_cold:.2}ms full_warm={full_b_warm:.2}ms range_mem_cold={range_b_cold:.2}ms range_mem_warm={range_b_warm:.2}ms range_http206_cold={http_b_cold:.2}ms range_http206_warm={http_b_warm:.2}ms reqs={} pruned={}/{} bytes={}/{} ({:.1}% saved) parity=EXACT(rows={},sum_bits={:#x})",
         sb.range_requests,
         sb.pruned_row_groups,
         sb.total_row_groups,
@@ -429,10 +530,7 @@ fn main() {
         rb_sum.to_bits(),
     );
     println!(
-        "scenario_C (1 RG x 100k rows, 2-col projection): full_med={:.2}ms range_mem_med={:.2}ms range_http206_med={:.2}ms reqs={} bytes={}/{} ({:.1}% saved) parity=EXACT(rows={},sum_bits={:#x})",
-        median(full_c_ms),
-        median(range_c_ms),
-        median(http_c_ms),
+        "scenario_C (1 RG x 100k rows, 2-col projection): full_cold={full_c_cold:.2}ms full_warm={full_c_warm:.2}ms range_mem_cold={range_c_cold:.2}ms range_mem_warm={range_c_warm:.2}ms range_http206_cold={http_c_cold:.2}ms range_http206_warm={http_c_warm:.2}ms reqs={} bytes={}/{} ({:.1}% saved) parity=EXACT(rows={},sum_bits={:#x})",
         sc.range_requests,
         sc.bytes_read,
         single_bytes,
@@ -440,4 +538,5 @@ fn main() {
         rc_rows,
         rc_sum.to_bits(),
     );
+    run_sqlite_baseline(10, 10_000, iters, ra_sum.to_bits(), rb_sum.to_bits());
 }
