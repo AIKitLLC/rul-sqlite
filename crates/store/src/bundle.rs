@@ -307,7 +307,7 @@ fn encode_index(entries: &[BundleEntry]) -> Result<Vec<u8>, BundleError> {
     Ok(out)
 }
 
-fn decode_index(
+pub(crate) fn decode_index(
     index_bytes: &[u8],
     payload_len: usize,
 ) -> Result<BTreeMap<String, BundleEntry>, BundleError> {

@@ -104,12 +104,18 @@ use rulite_frames::Pred;
 use rulite_kernels::HyperLogLog;
 
 pub mod bundle;
+pub mod bundle_range;
 pub mod f_small;
 pub mod mmap;
 
 pub use bundle::{
     build_bundle_bytes, digest_to_hex, pack_store_dir_to_bundle, sha256_bytes, BundleEntry,
     BundleEntryKind, BundleError, BundleView, BUNDLE_MAGIC, BUNDLE_TRAILER_LEN,
+};
+pub use bundle_range::{
+    build_bundle_with_prune_meta, decode_prune_index, encode_prune_index, BundleBloom,
+    BundleRangeSource, PrefixBounds, RangeBundleClient, RangeReadMetrics, SliceBundleRangeSource,
+    SubGroupPruneEntry, PRUNE_INDEX_ENTRY, PRUNE_INDEX_MAGIC,
 };
 use f_small::{eval_generated_range, parse_gen_tokens, render_gen_line, validate_generated_expr};
 pub use f_small::{GenPredOp, GeneratedCol, GeneratedExpr, TableTtl};
