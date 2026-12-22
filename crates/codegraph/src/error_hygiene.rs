@@ -15,6 +15,7 @@
 //!   `GATE-BYPASS: owner=... reason=... scope=...` marker on the same or
 //!   immediately preceding line, recording them in [`HygieneReport::accepted_bypasses`].
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -22,7 +23,150 @@ use std::path::Path;
 /// pathological nested blocks stay strictly `O(N)`.
 const MAX_BODY_INSPECT_BYTES: usize = 512;
 
-/// Rule category reported by [`scan_source_error_hygiene`].
+/// Top-level static rule categories supported by `rulite-codegraph` (#365).
+///
+/// [`RuleCategory::Memory`] is explicitly reserved for future off-heap and
+/// ownership static checks without altering existing `arch` or `perf` rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuleCategory {
+    Arch,
+    Perf,
+    ErrorHygiene,
+    Memory,
+}
+
+impl RuleCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuleCategory::Arch => "arch",
+            RuleCategory::Perf => "perf",
+            RuleCategory::ErrorHygiene => "error_hygiene",
+            RuleCategory::Memory => "memory",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "arch" => Ok(RuleCategory::Arch),
+            "perf" => Ok(RuleCategory::Perf),
+            "error_hygiene" | "error-hygiene" => Ok(RuleCategory::ErrorHygiene),
+            "memory" => Ok(RuleCategory::Memory),
+            other => Err(format!(
+                "unknown rule category {other:?} (expected arch|perf|error_hygiene|memory)"
+            )),
+        }
+    }
+
+    /// Returns `true` for categories with active checks today (`Memory` is reserved).
+    pub fn is_active(self) -> bool {
+        !matches!(self, RuleCategory::Memory)
+    }
+}
+
+/// Static descriptor for one rule registered in [`rule_catalog`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleDescriptor {
+    pub id: &'static str,
+    pub category: RuleCategory,
+    pub active: bool,
+    pub summary: &'static str,
+}
+
+const RULE_CATALOG: &[RuleDescriptor] = &[
+    RuleDescriptor {
+        id: "arch-dependency-cycle",
+        category: RuleCategory::Arch,
+        active: true,
+        summary: "Component-level dependency cycle (Kosaraju SCC size >= 2)",
+    },
+    RuleDescriptor {
+        id: "arch-concern-overload",
+        category: RuleCategory::Arch,
+        active: true,
+        summary: "Oversized component with low internal cohesion",
+    },
+    RuleDescriptor {
+        id: "arch-scattered-functionality",
+        category: RuleCategory::Arch,
+        active: true,
+        summary: "Scattered parasitic functionality across >= 4 components",
+    },
+    RuleDescriptor {
+        id: "arch-link-overload",
+        category: RuleCategory::Arch,
+        active: true,
+        summary: "Hub component with excessive external fan concentration",
+    },
+    RuleDescriptor {
+        id: "arch-unused-interface",
+        category: RuleCategory::Arch,
+        active: true,
+        summary: "Trait/interface with zero incoming cross-file edges",
+    },
+    RuleDescriptor {
+        id: "perf-complexity-and-hotpath",
+        category: RuleCategory::Perf,
+        active: true,
+        summary: "Cyclomatic complexity & structural hotspot indicators",
+    },
+    RuleDescriptor {
+        id: "silent-error-swallow",
+        category: RuleCategory::ErrorHygiene,
+        active: true,
+        summary: "Silent catch-all / ignored Err / empty promise .catch() swallowing errors",
+    },
+    RuleDescriptor {
+        id: "unverified-gate-bypass",
+        category: RuleCategory::ErrorHygiene,
+        active: true,
+        summary: "Bare or incomplete GATE-BYPASS / @ts-ignore / #[ignore] / CI bypass",
+    },
+    RuleDescriptor {
+        id: "memory-offheap-ownership",
+        category: RuleCategory::Memory,
+        active: false,
+        summary: "Reserved category slot for future off-heap / ownership static rules",
+    },
+];
+
+/// Returns the canonical catalog of codegraph static rule categories (including
+/// the reserved [`RuleCategory::Memory`] extension slot).
+pub fn rule_catalog() -> &'static [RuleDescriptor] {
+    RULE_CATALOG
+}
+
+/// Configuration controlling which [`RuleCategory`] checks execute during a scan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaticCheckConfig {
+    pub enabled_categories: BTreeSet<RuleCategory>,
+}
+
+impl Default for StaticCheckConfig {
+    fn default() -> Self {
+        Self::all_active()
+    }
+}
+
+impl StaticCheckConfig {
+    pub fn all_active() -> Self {
+        let mut enabled_categories = BTreeSet::new();
+        enabled_categories.insert(RuleCategory::Arch);
+        enabled_categories.insert(RuleCategory::Perf);
+        enabled_categories.insert(RuleCategory::ErrorHygiene);
+        Self { enabled_categories }
+    }
+
+    pub fn with_category(mut self, category: RuleCategory) -> Self {
+        self.enabled_categories.insert(category);
+        self
+    }
+
+    pub fn is_enabled(&self, category: RuleCategory) -> bool {
+        self.enabled_categories.contains(&category)
+    }
+}
+
+/// Rule kind reported by [`scan_source_error_hygiene`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HygieneRuleKind {
     SilentErrorSwallow,
@@ -34,6 +178,14 @@ impl HygieneRuleKind {
         match self {
             HygieneRuleKind::SilentErrorSwallow => "silent-error-swallow",
             HygieneRuleKind::UnverifiedGateBypass => "unverified-gate-bypass",
+        }
+    }
+
+    pub fn category(self) -> RuleCategory {
+        match self {
+            HygieneRuleKind::SilentErrorSwallow | HygieneRuleKind::UnverifiedGateBypass => {
+                RuleCategory::ErrorHygiene
+            }
         }
     }
 }
@@ -58,6 +210,12 @@ pub struct HygieneFinding {
     pub message: String,
 }
 
+impl HygieneFinding {
+    pub fn category(&self) -> RuleCategory {
+        self.rule.category()
+    }
+}
+
 /// Aggregated violations and transparently recorded accepted bypasses.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HygieneReport {
@@ -68,6 +226,13 @@ pub struct HygieneReport {
 impl HygieneReport {
     pub fn has_violations(&self) -> bool {
         !self.findings.is_empty()
+    }
+
+    pub fn findings_in_category(&self, category: RuleCategory) -> Vec<&HygieneFinding> {
+        self.findings
+            .iter()
+            .filter(|f| f.category() == category)
+            .collect()
     }
 
     pub fn merge(&mut self, other: HygieneReport) {
@@ -334,6 +499,46 @@ fn check_brace_catch(
         }
         return;
     }
+    // Also catch silent Promise rejection swallowing: `.catch(() => {})` / `.catch((_) => null)`.
+    if let Some(dot_catch) = line.find(".catch(") {
+        let abs_after_dot_catch = line_start + dot_catch + ".catch(".len();
+        let win_end = (abs_after_dot_catch + MAX_BODY_INSPECT_BYTES).min(src.len());
+        let mut valid_end = win_end;
+        while !src.is_char_boundary(valid_end) {
+            valid_end -= 1;
+        }
+        let sub = &src[abs_after_dot_catch..valid_end];
+        if let Some(arrow_rel) = sub.find("=>") {
+            let rhs = sub[arrow_rel + 2..].trim_start();
+            let silent_promise = if rhs.starts_with('{') {
+                let brace_abs =
+                    abs_after_dot_catch + arrow_rel + 2 + (sub[arrow_rel + 2..].len() - rhs.len());
+                silent_brace_body_after(src, brace_abs).is_some()
+            } else {
+                let end_expr = rhs.find(')').unwrap_or(rhs.len());
+                let core = strip_comments_and_ws(&rhs[..end_expr], false);
+                let c = core.trim();
+                is_trivial_silent_stmt(c)
+                    || matches!(
+                        c,
+                        "null" | "undefined" | "false" | "true" | "0" | "\"\"" | "''" | "[]" | "{}"
+                    )
+            };
+            if silent_promise && bypass.is_none() {
+                report.findings.push(HygieneFinding {
+                    rule: HygieneRuleKind::SilentErrorSwallow,
+                    path: rel_path.to_string(),
+                    line: line_no,
+                    snippet: trimmed.to_string(),
+                    message:
+                        "silent .catch(...) handler swallows promise rejection without logging or rethrowing"
+                            .to_string(),
+                });
+            }
+        }
+        return;
+    }
+
     let Some(catch_pos) = line.find("catch") else {
         return;
     };
@@ -378,6 +583,18 @@ fn check_rust_err_arm(
     let trimmed = line.trim();
     if line_starts_comment(trimmed, false) {
         return;
+    }
+    // Flag bare `#[ignore]` without an explicit reason (`#[ignore = "..."]`) or GATE-BYPASS.
+    if trimmed == "#[ignore]" && bypass.is_none() {
+        report.findings.push(HygieneFinding {
+            rule: HygieneRuleKind::UnverifiedGateBypass,
+            path: rel_path.to_string(),
+            line: line_no,
+            snippet: trimmed.to_string(),
+            message:
+                "bare #[ignore] bypasses test gate; add #[ignore = \"reason\"] or a structured GATE-BYPASS marker"
+                    .to_string(),
+        });
     }
     let Some(err_pos) = line.find("Err(") else {
         return;
@@ -609,6 +826,33 @@ pub fn scan_source_error_hygiene(rel_path: &str, src: &str) -> HygieneReport {
     report
 }
 
+/// Scans a single source file using [`StaticCheckConfig`] in `O(N)` time.
+///
+/// Category dispatch is extensible for future [`RuleCategory::Memory`] rules
+/// without altering existing `arch`, `perf`, or `error_hygiene` checks.
+pub fn scan_source_with_config(
+    rel_path: &str,
+    src: &str,
+    config: &StaticCheckConfig,
+) -> HygieneReport {
+    if !config.is_enabled(RuleCategory::ErrorHygiene) {
+        return HygieneReport::default();
+    }
+    scan_source_error_hygiene(rel_path, src)
+}
+
+/// Scans an in-memory set of `(rel_path, source)` pairs using [`StaticCheckConfig`].
+pub fn scan_files_with_config(
+    files: &[(String, String)],
+    config: &StaticCheckConfig,
+) -> HygieneReport {
+    let mut out = HygieneReport::default();
+    for (path, src) in files {
+        out.merge(scan_source_with_config(path, src, config));
+    }
+    out
+}
+
 /// Scans an in-memory set of `(rel_path, source)` pairs deterministically.
 pub fn scan_files_error_hygiene(files: &[(String, String)]) -> HygieneReport {
     let mut out = HygieneReport::default();
@@ -780,5 +1024,87 @@ mod tests {
         let rep = scan_source_error_hygiene("big.ts", &big);
         assert_eq!(rep.findings.len(), 1);
         assert_eq!(rep.findings[0].line, 5001);
+    }
+
+    #[test]
+    fn catches_silent_promise_catch_and_bare_rust_ignore_while_accepting_reasoned_ignore() {
+        let js = "fetch(url).catch(() => {});\nfetch(url).catch((_) => null);\n";
+        let r_js = scan_source_error_hygiene("web/api.ts", js);
+        assert_eq!(r_js.findings.len(), 2);
+        assert!(r_js
+            .findings
+            .iter()
+            .all(|f| f.rule == HygieneRuleKind::SilentErrorSwallow));
+
+        let js_ok = "fetch(url).catch((e) => { console.error(e); throw e; });\n";
+        assert!(!scan_source_error_hygiene("web/ok.ts", js_ok).has_violations());
+
+        let rs_bare = "#[test]\n#[ignore]\nfn skipped() {}\n";
+        let r_bare = scan_source_error_hygiene("src/lib.rs", rs_bare);
+        assert_eq!(r_bare.findings.len(), 1);
+        assert_eq!(
+            r_bare.findings[0].rule,
+            HygieneRuleKind::UnverifiedGateBypass
+        );
+
+        let rs_reasoned = "#[test]\n#[ignore = \"known upstream bug #123\"]\nfn skipped() {}\n";
+        assert!(!scan_source_error_hygiene("src/lib.rs", rs_reasoned).has_violations());
+
+        let rs_bypass =
+            "#[test]\n// GATE-BYPASS: owner=qa reason=flaky-net scope=src/lib.rs:3\n#[ignore]\nfn skipped() {}\n";
+        let r_bp = scan_source_error_hygiene("src/lib.rs", rs_bypass);
+        assert!(!r_bp.has_violations());
+        assert_eq!(r_bp.accepted_bypasses.len(), 1);
+    }
+
+    #[test]
+    fn rule_categories_and_memory_extension_slot_preserve_arch_and_perf() {
+        assert_eq!(RuleCategory::parse("arch").unwrap(), RuleCategory::Arch);
+        assert_eq!(RuleCategory::parse("perf").unwrap(), RuleCategory::Perf);
+        assert_eq!(
+            RuleCategory::parse("error_hygiene").unwrap(),
+            RuleCategory::ErrorHygiene
+        );
+        assert_eq!(RuleCategory::parse("memory").unwrap(), RuleCategory::Memory);
+        assert!(RuleCategory::parse("unknown").is_err());
+
+        assert!(RuleCategory::Arch.is_active());
+        assert!(RuleCategory::Perf.is_active());
+        assert!(RuleCategory::ErrorHygiene.is_active());
+        assert!(!RuleCategory::Memory.is_active());
+
+        let catalog = rule_catalog();
+        assert!(catalog
+            .iter()
+            .any(|r| r.category == RuleCategory::Arch && r.active));
+        assert!(catalog
+            .iter()
+            .any(|r| r.category == RuleCategory::Perf && r.active));
+        assert!(catalog
+            .iter()
+            .any(|r| r.category == RuleCategory::ErrorHygiene && r.active));
+        assert!(catalog
+            .iter()
+            .any(|r| r.category == RuleCategory::Memory && !r.active));
+
+        // Enabling the future Memory category alongside ErrorHygiene works cleanly in O(N).
+        let cfg = StaticCheckConfig::all_active().with_category(RuleCategory::Memory);
+        let rep = scan_source_with_config("src/a.ts", "try { x(); } catch (e) {}\n", &cfg);
+        assert_eq!(
+            rep.findings_in_category(RuleCategory::ErrorHygiene).len(),
+            1
+        );
+        assert_eq!(rep.findings_in_category(RuleCategory::Memory).len(), 0);
+
+        // Disabling ErrorHygiene skips hygiene scan without disturbing other categories.
+        let arch_only = StaticCheckConfig {
+            enabled_categories: [RuleCategory::Arch, RuleCategory::Perf]
+                .into_iter()
+                .collect(),
+        };
+        assert!(
+            !scan_source_with_config("src/a.ts", "try { x(); } catch (e) {}\n", &arch_only)
+                .has_violations()
+        );
     }
 }
