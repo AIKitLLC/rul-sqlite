@@ -18,6 +18,12 @@ pub mod approx;
 /// Zero-lookahead point-in-time `ASOF JOIN` and fixed-point TCA kernels
 /// (issue #357 — High-Speed Quant & Trading Primitives).
 pub mod asof;
+/// Fixed-point `i64`/`i128` OHLCV bar aggregation and drift-free rolling VWAP
+/// (issue #357 Slice 2).
+pub mod ohlcv;
+/// Zero-allocation sliding-window in-memory SoA ring frames for live market data
+/// (issue #357 Slice 2).
+pub mod ring;
 
 pub use approx::{
     approx_count_distinct, approx_quantile, HyperLogLog, QuantileSketch, HLL_PRECISION,
@@ -27,6 +33,8 @@ pub use asof::{
     asof_join_backward_by_key_sorted, asof_join_backward_interleaved, asof_join_backward_single,
     tca_half_tick_slippage, AsofError, AsofScratch, TcaTickSummary, ASOF_NO_MATCH,
 };
+pub use ohlcv::{aggregate_ohlcv_bars_into, rolling_vwap_fixed_window, OhlcvBar, OhlcvError};
+pub use ring::{RingError, RingNeighbor, RingTick, TickRingFrame, VectorRingFrame};
 
 /// The group-by category column as u8 codes, built once by the caller
 /// (outside timing). Group keys must be integer-valued in 0..16.

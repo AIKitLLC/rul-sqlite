@@ -61,7 +61,30 @@ Workload: **`1,000,000` trades × `5,000,000` quotes** (`6,000,000` combined eve
 
 ---
 
-## 4. Adoption Lane for High-Speed Trading & Quant Libraries
+## 4. Slice 2: Fixed-Point `i64`/`i128` OHLCV Bars, Drift-Free Rolling VWAP & Sliding-Window Ring Frames
+
+Workload: **`1,000,000` ticks** (balanced 50/50 buy/sell, `0..1,999 ns` timestamp steps with frequent exact ties, `bar_width_ns = 1 ms`, `window_ns = 5 ms`), `11` timed runs after warmup, plus `1,000` exact `f64` queries over a live `1,024 × 128` `VectorRingFrame`.
+
+| Kernel (`crates/kernels/src/{ohlcv,ring}.rs`) | Latency (`p50` / `p99` / `p99.9`) | Throughput | Quality & 2-Way C99 Oracle Verification |
+|---|---:|---:|---|
+| **`aggregate_ohlcv_bars_into`** (`1M` ticks → `1,000` bars, Euclidean floor bucketing, checked `i128`) | **`5.05 ms`** / `6.47 ms` / — | **`197.9 M ticks/s`** | **100% C99 bit-exact:** `bars=1000`, `total_vol=98987232`, `total_vn=9898613064528`, `fnv1a=0xc20cfa50c97c195d`; **0 B** realloc |
+| **`rolling_vwap_fixed_window`** (`1M` ticks, `5 ms` window, checked `i128`) | **`10.08 ms`** / `17.39 ms` / — | **`99.2 M ticks/s`** | **100% C99 bit-exact:** `last_vol=498877`, `last_vn=49887953293`, `last_ofi=3431`, `fnv1a=0xa948dd0af328f084`; **0** float drift |
+| **`TickRingFrame::push`** (`cap = 4,096`, `1M` live pushes, `O(1)` running VWAP + OFI) | `12.99 ms` wall (`13.0 ns/tick`) | **`77.0 M pushes/s`** | **100% C99 bit-exact:** `vol=410648`, `vn=41064343704`, `ofi=5404`; **`drift = 0`**, **`0 B` alloc**, atomic overflow rollback |
+| **`VectorRingFrame::nearest_k_exact_into`** (`cap = 1,024 × 128`, exact `f64` L2, `1,000` queries) | **`90.5 µs`** / **`161.2 µs`** / **`240.7 µs`** | **`11,045 p50_qps`** | `100%` exact `f64` distance parity, **`0 B` alloc** |
+
+---
+
+## 5. Machine-Enforced Vitals & Measurement Lock (`docs/vitals_lock.json`)
+
+Every PR is now automatically gated in CI (`.github/workflows/ci.yml` → `scripts/check --self-test` + `scripts/check --guards-only` + `cargo test --workspace` running `crates/vec/tests/vitals_lock_gate.rs`) against [`docs/vitals_lock.json`](vitals_lock.json):
+- **`unsafe_budget`:** exact per-file `unsafe` cap across `crates/*/src/**/*.rs` (default **`0`** for all unlisted files — strictly `0` in `kernels`, `frames`, `index`, `vec`, `engine`, `sql`, `codegraph`, `mcp`).
+- **`zero_ext_dep_crates`:** blocks unapproved runtime dependencies in `kernels`, `frames`, `index`, and `vec`.
+- **`required_bench_docs` & `bench_report_anchors`:** blocks deletion or un-scoping of published benchmark reports and headline numbers.
+- **`golden_invariants` (`vitals_lock_gate.rs`):** enforces bit-for-bit `FNV-1a` & `i128` golden digests for `ASOF`, `TCA`, `OHLCV`, `rolling_vwap`, `TickRingFrame`, `VectorRingFrame`, `RULQ1` `heap_bytes == 0`, `recall@10 >= 0.99`, and `0 B` scratch growth on every test run.
+
+---
+
+## 6. Adoption Lane for High-Speed Trading & Quant Libraries
 
 Downstream Rust trading / quant frameworks can embed `rulite-kernels`, `rulite-index`, and `rulite-vec` directly in-process (zero network/IPC hop, zero external DB daemon, zero `unsafe` in compute kernels):
 
@@ -86,7 +109,10 @@ cargo build --release -p rulite-vec --example trading_lane_bench
 # 2. 1M trades x 5M quotes ASOF JOIN + checked i128 TCA
 ./target/release/examples/trading_lane_bench asof-bench 1000000 5000000 512 1000000
 
-# 3. 1M x 768 (2.86 GiB) persisted RULQ1 mmap cold reopen under /usr/bin/time -l
+# 3. 1M ticks OHLCV bars + rolling VWAP + sliding-window ring frames
+./target/release/examples/trading_lane_bench ohlcv-ring-bench 1000000 1000000 5000000
+
+# 4. 1M x 768 (2.86 GiB) persisted RULQ1 mmap cold reopen under /usr/bin/time -l
 ./target/release/examples/trading_lane_bench persist-1m /tmp/rulite_t_1m768 1000000 768 l2 both
 /usr/bin/time -l ./target/release/examples/trading_lane_bench isolated-persisted-sq8 /tmp/rulite_t_1m768 1000000 768 l2 16
 /usr/bin/time -l ./target/release/examples/trading_lane_bench isolated-persisted-sq4 /tmp/rulite_t_1m768 1000000 768 l2 16
