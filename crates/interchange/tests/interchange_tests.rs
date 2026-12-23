@@ -424,3 +424,141 @@ fn csv_and_tsv_preserve_integers_beyond_f64_exact_range() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn csv_ingest_with_refinements_enforces_eth_wei_erc20_addresses_and_safe_int53() {
+    use rulite_interchange::{
+        ingest_csv_file_with_refinements, ingest_csv_str_with_refinements, FixedSizeBinaryColumn,
+        FixedWidth, RefinementKind, U256Column, U256,
+    };
+
+    let dir = tmpdir("refinement_csv");
+    let csv_path = dir.join("eth_erc20.csv");
+    let tx_hash_0 = "0x4e3a3754410177e6937ef1f84bba68ea139e8d1a2258c5f85db9f1cd715a1bdd";
+    let tx_hash_1 = "0x9fc76417374aa880d4449a1f7f31ec597f00b1f6f3dd2d66f4c9c6c445836d8b";
+    let addr_0 = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
+    let addr_1 = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
+    // Note: small_erc20 has only small values ("42", "0") in this batch, yet pinning to U256
+    // MUST keep it as ColKind::Text (preventing schema drift across partitions!).
+    let csv = format!(
+        "block_num,wei_value,erc20_amount,small_erc20,from_addr,tx_hash,gas_price\n\
+         9007199254740992,1000000000000000001,1000000000000000000000000,42,{addr_0},{tx_hash_0},15.25\n\
+         21450000,345678901234567890123,115792089237316195423570985008687907853269984665640564039457584007913129639935,0,{addr_1},{tx_hash_1},18.5\n"
+    );
+    std::fs::write(&csv_path, &csv).unwrap();
+
+    let refinements = [
+        ("block_num", RefinementKind::SafeInt53),
+        ("wei_value", RefinementKind::U256),
+        ("erc20_amount", RefinementKind::U256),
+        ("small_erc20", RefinementKind::U256),
+        (
+            "from_addr",
+            RefinementKind::FixedSizeBinary(FixedWidth::Address20),
+        ),
+        (
+            "tx_hash",
+            RefinementKind::FixedSizeBinary(FixedWidth::Hash32),
+        ),
+    ];
+
+    let store = Store::open(&dir.join("store")).unwrap();
+    ingest_csv_file_with_refinements(&store, 1, "eth_erc20", &csv_path, &refinements).unwrap();
+
+    let t = store.reader().table(1).unwrap();
+    let kinds: Vec<ColKind> = t.defs.iter().map(|d| d.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ColKind::F64,  // SafeInt53
+            ColKind::Text, // U256 wei
+            ColKind::Text, // U256 ERC-20 max
+            ColKind::Text, // U256 pinned even for small integers
+            ColKind::Text, // FixedSizeBinary(20) validated
+            ColKind::Text, // FixedSizeBinary(32) validated
+            ColKind::F64,  // unlisted column inferred as F64
+        ]
+    );
+    assert_eq!(
+        t.columns[0].as_f64(),
+        &[9_007_199_254_740_992.0, 21_450_000.0]
+    );
+    assert_eq!(t.columns[6].as_f64(), &[15.25, 18.5]);
+
+    // Round-trip ingested lossless strings into compact U256Column & FixedSizeBinaryColumn.
+    let mut wei_col = U256Column::new();
+    let mut addr_col = FixedSizeBinaryColumn::new(FixedWidth::Address20);
+    let mut hash_col = FixedSizeBinaryColumn::new(FixedWidth::Hash32);
+    match (&t.columns[1], &t.columns[4], &t.columns[5]) {
+        (Column::Text(w), Column::Text(a), Column::Text(h)) => {
+            for r in 0..2 {
+                wei_col.push_decimal_str(w.value_at(r)).unwrap();
+                addr_col.push_hex(a.value_at(r)).unwrap();
+                hash_col.push_hex(h.value_at(r)).unwrap();
+            }
+        }
+        _ => panic!("expected lossless Text columns for refined U256/FixedSizeBinary"),
+    }
+    assert_eq!(
+        wei_col.get(0).unwrap(),
+        U256::from_decimal_str("1000000000000000001").unwrap()
+    );
+    assert_eq!(
+        wei_col.get(1).unwrap(),
+        U256::from_decimal_str("345678901234567890123").unwrap()
+    );
+    assert_eq!(addr_col.len(), 2);
+    assert_eq!(hash_col.len(), 2);
+
+    // Fail-closed checks: SafeInt53 overflow, U256 overflow, short address, unknown column.
+    let err_i53 = ingest_csv_str_with_refinements(
+        &store,
+        2,
+        "bad_i53",
+        "block_num\n9007199254740993\n",
+        &[("block_num", RefinementKind::SafeInt53)],
+    )
+    .unwrap_err();
+    assert!(err_i53.to_string().contains("SafeInt53"), "{err_i53}");
+
+    let err_u256 = ingest_csv_str_with_refinements(
+        &store,
+        3,
+        "bad_u256",
+        "wei\n115792089237316195423570985008687907853269984665640564039457584007913129639936\n",
+        &[("wei", RefinementKind::U256)],
+    )
+    .unwrap_err();
+    assert!(err_u256.to_string().contains("U256"), "{err_u256}");
+
+    let err_addr = ingest_csv_str_with_refinements(
+        &store,
+        4,
+        "bad_addr",
+        "addr\n0xdeadbeef\n",
+        &[(
+            "addr",
+            RefinementKind::FixedSizeBinary(FixedWidth::Address20),
+        )],
+    )
+    .unwrap_err();
+    assert!(
+        err_addr.to_string().contains("FixedSizeBinary"),
+        "{err_addr}"
+    );
+
+    let err_unknown = ingest_csv_str_with_refinements(
+        &store,
+        5,
+        "bad_col",
+        "a\n1\n",
+        &[("missing_col", RefinementKind::U256)],
+    )
+    .unwrap_err();
+    assert!(
+        err_unknown.to_string().contains("missing_col"),
+        "{err_unknown}"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -70,6 +70,10 @@ pub use range_reader::{
 pub use sqlite_import::{import_sqlite_table, list_sqlite_tables};
 #[cfg(all(feature = "import-sqlite", target_arch = "wasm32"))]
 compile_error!("feature `import-sqlite` requires a non-wasm32 target");
+pub use rulite_columns::{
+    validate_refinement_str, FixedSizeBinaryColumn, FixedWidth, RefinementError, RefinementKind,
+    SafeInt53, U256Column, MAX_SAFE_INT53, U256,
+};
 pub use tsv::{ingest_tsv_file, ingest_tsv_str};
 
 // ---------------------------------------------------------------------------
@@ -342,6 +346,126 @@ pub fn ingest_csv_str(store: &Store, id: u64, name: &str, text: &str) -> Result<
     }
     let (defs, cols) = infer_text_or_f64_columns(&header, &raw);
     land(store, id, name, InTable { defs, cols })
+}
+
+/// Ingest CSV text into a new store table with explicit per-column [`RefinementKind`]
+/// checks enforced fail-closed in a single `O(N)` pass at the ingest boundary (#361, #363).
+///
+/// - Columns listed in `refinements` are validated on every row before committing:
+///   - [`RefinementKind::SafeInt53`]: parsed via [`SafeInt53::parse_str`] and stored as exact
+///     `ColKind::F64` (rejecting any integer outside `[-2^53, 2^53]` or non-integer).
+///   - [`RefinementKind::U256`]: validated via [`validate_refinement_str`] and pinned to
+///     lossless `ColKind::Text` even when all rows in a batch are small integers (preventing
+///     cross-partition schema drift between `F64` and `Text`).
+///   - [`RefinementKind::FixedSizeBinary`]: validated via [`validate_refinement_str`] for exact
+///     20-byte address or 32-byte hash hex width and pinned to lossless `ColKind::Text`.
+/// - Unlisted columns fall back to [`infer_text_or_f64_columns`] (lossless for integers outside
+///   `[-2^53, 2^53]`).
+/// - Unknown or duplicate column names in `refinements` fail closed before writing to `store`.
+pub fn ingest_csv_str_with_refinements(
+    store: &Store,
+    id: u64,
+    name: &str,
+    text: &str,
+    refinements: &[(&str, RefinementKind)],
+) -> Result<u64> {
+    let records = parse_csv(text)?;
+    if records.is_empty() {
+        return Err(fmt_err("row 1: empty CSV (no header row)"));
+    }
+    let header = records[0].clone();
+    if header.iter().any(|h| h.is_empty()) {
+        return Err(fmt_err("row 1: empty column name in header"));
+    }
+    let ncol = header.len();
+
+    let mut col_refinements: Vec<Option<RefinementKind>> = vec![None; ncol];
+    for &(col_name, kind) in refinements {
+        let Some(idx) = header.iter().position(|h| h == col_name) else {
+            return Err(fmt_err(format!(
+                "refinement column {col_name:?} not found in CSV header"
+            )));
+        };
+        if col_refinements[idx].is_some() {
+            return Err(fmt_err(format!(
+                "duplicate refinement specified for column {col_name:?}"
+            )));
+        }
+        col_refinements[idx] = Some(kind);
+    }
+
+    let mut raw: Vec<Vec<String>> = vec![Vec::new(); ncol];
+    for (i, rec) in records.iter().enumerate().skip(1) {
+        let rowno = i + 1;
+        if rec.len() != ncol {
+            return Err(fmt_err(format!(
+                "row {rowno}: expected {ncol} fields, found {}",
+                rec.len()
+            )));
+        }
+        for (c, v) in rec.iter().enumerate() {
+            raw[c].push(v.clone());
+        }
+    }
+
+    let mut defs = Vec::with_capacity(ncol);
+    let mut cols = Vec::with_capacity(ncol);
+    for (c, colname) in header.iter().enumerate() {
+        match col_refinements[c] {
+            Some(RefinementKind::SafeInt53) => {
+                let mut vals = Vec::with_capacity(raw[c].len());
+                for (r, token) in raw[c].iter().enumerate() {
+                    let safe = SafeInt53::parse_str(token).map_err(|e| {
+                        fmt_err(format!(
+                            "row {} column {colname:?} failed SafeInt53 refinement: {e}",
+                            r + 2
+                        ))
+                    })?;
+                    vals.push(safe.as_f64());
+                }
+                defs.push(ColumnDef {
+                    name: colname.clone(),
+                    kind: ColKind::F64,
+                });
+                cols.push(InCol::F64(vals));
+            }
+            Some(kind @ (RefinementKind::U256 | RefinementKind::FixedSizeBinary(_))) => {
+                for (r, token) in raw[c].iter().enumerate() {
+                    validate_refinement_str(kind, token).map_err(|e| {
+                        fmt_err(format!(
+                            "row {} column {colname:?} failed {kind:?} refinement: {e}",
+                            r + 2
+                        ))
+                    })?;
+                }
+                defs.push(ColumnDef {
+                    name: colname.clone(),
+                    kind: ColKind::Text,
+                });
+                cols.push(InCol::Text(raw[c].clone()));
+            }
+            None => {
+                let (mut d, mut cs) =
+                    infer_text_or_f64_columns(std::slice::from_ref(colname), &raw[c..=c]);
+                defs.push(d.remove(0));
+                cols.push(cs.remove(0));
+            }
+        }
+    }
+
+    land(store, id, name, InTable { defs, cols })
+}
+
+/// File-backed wrapper around [`ingest_csv_str_with_refinements`].
+pub fn ingest_csv_file_with_refinements(
+    store: &Store,
+    id: u64,
+    name: &str,
+    path: &std::path::Path,
+    refinements: &[(&str, RefinementKind)],
+) -> Result<u64> {
+    let text = std::fs::read_to_string(path).map_err(|e| fmt_err(format!("csv read: {e}")))?;
+    ingest_csv_str_with_refinements(store, id, name, &text, refinements)
 }
 
 pub fn ingest_csv_file(store: &Store, id: u64, name: &str, path: &std::path::Path) -> Result<u64> {
