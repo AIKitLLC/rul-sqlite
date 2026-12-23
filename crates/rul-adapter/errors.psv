@@ -79,3 +79,5 @@ RUL-R013|ConstDataOutOfBounds|`ConstDataLoad` byte offset fell outside `[0, seg_
 RUL-R014|IndirectCallOutOfBounds|`CallIndirect` index fell outside `0..entry_count` (`AOT_EXIT_INDIRECT_CALL_OOB = 76`).|call index 3 of 2|call index 1 of 2
 RUL-R015|UnsupportedOpcode|Opcode is verified by the static verifier but not yet implemented in this execution tier.|opcode missing in selected tier|supported opcode
 RUL-R016|FfiBridgeFailed|Out-of-process `Tier 0` FFI bridge worker failed to spawn, link, or complete a foreign call.|unavailable foreign bridge|host with matching bridge
+RUL-R017|TileDecodeFailed|Caller-supplied `TileDecodeProvider::decode_tile` returned an error while decoding a surviving tile.|corrupt compressed tile|valid compressed tile matching arena length
+RUL-R018|TileDecodeRequiresL1Plan|A `TileDecodeProvider` was supplied for a program without a Tier 2 `L1TilePlan`.|provider on Tier 1 program|provider on Tier 2 program with L1 tile plan
