@@ -2090,4 +2090,233 @@ pub fn real_caller(
             "explicitly imported call must still resolve: {calls:?}"
         );
     }
+
+    #[test]
+    fn generic_receiver_and_test_script_adversarial_matrix() {
+        // 1. Path classification edge cases (Windows separators, near-misses, Rust files, extensions).
+        for should_be_test in [
+            "cloud\\__tests__\\helper.ts",
+            "a/b/__tests__/nested/util.mjs",
+            "web/app.test.tsx",
+            "web/app.spec.mjs",
+            "scripts/test_alpha.py",
+            "pkg/service_test.go",
+            "src/auth_test.php",
+            "web/.test.ts",
+            "cloud/check_launch.cjs",
+        ] {
+            assert!(
+                is_non_rust_test_script(should_be_test),
+                "expected test script: {should_be_test}"
+            );
+        }
+        for should_be_prod in [
+            "src/my_test_runner.ts",
+            "src/contest_app.js",
+            "src/checking.py",
+            "src/unchecked.ts",
+            "src/tests/integration.rs",
+            "crates/foo/test_helper.rs",
+            "docs/test_plan.md",
+            "scripts/test_runner",
+            "web/app.test.json",
+        ] {
+            assert!(
+                !is_non_rust_test_script(should_be_prod),
+                "expected production path: {should_be_prod}"
+            );
+        }
+
+        // 2. Adversarial resolution matrix: chained receivers, ambiguous same-module receivers,
+        //    cross-module non-generic receivers, test-to-test vs prod-to-test, self-scope & explicit imports.
+        //    Keep the default-stack inline chain at 120x (360 chained calls) so 2 MiB test threads
+        //    never hit oxc recursive-descent / visitor stack limits; 1100x (~50 KB) is checked on a
+        //    16 MiB stack below.
+        let minified_chain = format!(
+            "export function runHuge(p) {{ return p{}; }}\n",
+            ".then(x => x).catch(e => e).finally(() => 0)".repeat(120)
+        );
+        let files_fwd = vec![
+            (
+                "core/helpers.mjs".to_string(),
+                "export function map(x) { return x; }\n\
+                 export function has(x) { return x; }\n\
+                 export function listen(x) { return x; }\n\
+                 export function then(x) { return x; }\n\
+                 export function catch(x) { return x; }\n\
+                 export function finally(x) { return x; }\n\
+                 export function uniqueDomainOp(x) { return x; }\n\
+                 export function customAmbig(x) { return x; }\n"
+                    .to_string(),
+            ),
+            (
+                "core/helpers2.mjs".to_string(),
+                "export function customAmbig(x) { return x; }\n".to_string(),
+            ),
+            (
+                "core/chained.mjs".to_string(),
+                "export function runChained(a, getObj) {\n\
+                     return a.b.c.map(x => x) + getObj().has('k') + a.listen(80) + a.customAmbig(1);\n\
+                 }\n"
+                    .to_string(),
+            ),
+            (
+                "other/caller.mjs".to_string(),
+                "export function callRemote(obj) { return obj.uniqueDomainOp(1); }\n\
+                 export function callProdTest() { return testHelperOnly(1); }\n"
+                    .to_string(),
+            ),
+            (
+                "core/self_scope.mjs".to_string(),
+                "export class Box {\n\
+                     map(x) { return x; }\n\
+                     useSelf(x) { return this.map(x); }\n\
+                 }\n"
+                    .to_string(),
+            ),
+            (
+                "core/explicit.mjs".to_string(),
+                "import { map, uniqueDomainOp } from './helpers.mjs';\n\
+                 export function runExplicit(x) { return map(x) + uniqueDomainOp(x); }\n"
+                    .to_string(),
+            ),
+            (
+                "core/test_helper.mjs".to_string(),
+                "export function testHelperOnly(x) { return x; }\n".to_string(),
+            ),
+            (
+                "core/app.test.mjs".to_string(),
+                "export function runSpec() { return testHelperOnly(2); }\n".to_string(),
+            ),
+            (
+                "core/huge_utf8.mjs".to_string(),
+                format!("// café 🚀 日本語\n{minified_chain}"),
+            ),
+        ];
+        let mut files_rev = files_fwd.clone();
+        files_rev.reverse();
+
+        let g_fwd = ingest_auto::ingest_auto_files(&files_fwd);
+        let g_rev = ingest_auto::ingest_auto_files(&files_rev);
+        assert_eq!(
+            g_fwd, g_rev,
+            "CodeGraph must stay order-independent under adversarial matrix"
+        );
+        assert_eq!(
+            build_report(&g_fwd).to_json(),
+            build_report(&g_rev).to_json(),
+            "ARCADE report JSON must stay order-independent under adversarial matrix"
+        );
+
+        let calls: Vec<(&str, &str, &str, &str)> = g_fwd
+            .edges
+            .iter()
+            .filter(|e| g_fwd.edge_kind_name(e.kind) == "calls")
+            .map(|e| {
+                let s = &g_fwd.nodes[e.src as usize];
+                let d = &g_fwd.nodes[e.dst as usize];
+                (
+                    g_fwd.path_dict.value(s.path).unwrap_or(""),
+                    g_fwd.name_dict.value(s.name).unwrap_or(""),
+                    g_fwd.path_dict.value(d.path).unwrap_or(""),
+                    g_fwd.name_dict.value(d.name).unwrap_or(""),
+                )
+            })
+            .collect();
+
+        // Chained/generic/ambiguous receiver calls must NOT link to core/helpers*.mjs
+        for forbidden_dst in ["map", "has", "listen", "customAmbig"] {
+            assert!(
+                !calls.iter().any(|&(sp, _, dp, dn)| sp == "core/chained.mjs"
+                    && dp.starts_with("core/helpers")
+                    && dn == forbidden_dst),
+                "unexpected receiver fallback {forbidden_dst}: {calls:?}"
+            );
+        }
+        // 50KB chained .then/.catch/.finally must NOT link to core/helpers.mjs
+        assert!(
+            !calls
+                .iter()
+                .any(|&(sp, _, dp, _)| sp == "core/huge_utf8.mjs" && dp == "core/helpers.mjs"),
+            "minified promise chain must not resolve to unrelated helper fns: {calls:?}"
+        );
+        // Unimported cross-module receiver call and prod->test call must be blocked
+        assert!(
+            !calls.iter().any(|&(sp, _, dp, _)| sp == "other/caller.mjs"
+                && (dp == "core/helpers.mjs" || dp == "core/test_helper.mjs")),
+            "cross-module receiver or prod->test call leaked: {calls:?}"
+        );
+        // Same-scope this.map(), explicit imports, and test->test calls must remain intact
+        assert!(
+            calls
+                .iter()
+                .any(|&(sp, sn, dp, dn)| sp == "core/self_scope.mjs"
+                    && sn == "useSelf"
+                    && dp == "core/self_scope.mjs"
+                    && dn == "map"),
+            "same-scope this.map() must resolve: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|&(sp, sn, dp, dn)| sp == "core/explicit.mjs"
+                    && sn == "runExplicit"
+                    && dp == "core/helpers.mjs"
+                    && dn == "map"),
+            "explicit imported map() must resolve: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|&(sp, sn, dp, dn)| sp == "core/explicit.mjs"
+                    && sn == "runExplicit"
+                    && dp == "core/helpers.mjs"
+                    && dn == "uniqueDomainOp"),
+            "explicit imported uniqueDomainOp() must resolve: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|&(sp, sn, dp, dn)| sp == "core/app.test.mjs"
+                    && sn == "runSpec"
+                    && dp == "core/test_helper.mjs"
+                    && dn == "testHelperOnly"),
+            "test->test helper call must remain allowed: {calls:?}"
+        );
+
+        // 3. 50 KB single-line minified chain (3,300 nested calls) on an explicit 16 MiB stack:
+        //    confirms zero false edges and fast completion (note: default 2-4 MiB debug stacks
+        //    can SIGABRT in oxc recursive descent / AST walk on 3,300-deep chains).
+        let deep_ok = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let deep_files = vec![
+                    (
+                        "core/helpers.mjs".to_string(),
+                        "export function then(x) { return x; }\n\
+                         export function catch(x) { return x; }\n\
+                         export function finally(x) { return x; }\n"
+                            .to_string(),
+                    ),
+                    (
+                        "core/deep.mjs".to_string(),
+                        format!(
+                            "export function runDeep(p) {{ return p{}; }}\n",
+                            ".then(x => x).catch(e => e).finally(() => 0)".repeat(1100)
+                        ),
+                    ),
+                ];
+                let g = ingest_auto::ingest_auto_files(&deep_files);
+                !g.edges.iter().any(|e| {
+                    g.edge_kind_name(e.kind) == "calls"
+                        && g.path_dict.value(g.nodes[e.src as usize].path) == Some("core/deep.mjs")
+                        && g.path_dict.value(g.nodes[e.dst as usize].path)
+                            == Some("core/helpers.mjs")
+                })
+            })
+            .expect("spawn 16 MiB test thread")
+            .join()
+            .expect("deep chain thread panicked");
+        assert!(deep_ok, "50 KB minified chain leaked false helper edge");
+    }
 }

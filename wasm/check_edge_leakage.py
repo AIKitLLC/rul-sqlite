@@ -72,12 +72,12 @@ def check_interchange_manifest(text: str) -> None:
             section = sec_m.group(1).strip()
             continue
         if re.match(r"^\s*rusqlite\s*=", line):
-            if section == "dependencies":
+            if 'not(target_arch = "wasm32")' in section and section.endswith(".dependencies"):
+                found_non_wasm_rusqlite = True
+            elif not section.endswith("dev-dependencies"):
                 raise ValueError(
                     "crates/interchange/Cargo.toml must gate `rusqlite` under target.'cfg(not(target_arch = \"wasm32\"))'.dependencies"
                 )
-            if 'not(target_arch = "wasm32")' in section and section.endswith(".dependencies"):
-                found_non_wasm_rusqlite = True
     if not found_non_wasm_rusqlite:
         raise ValueError(
             "crates/interchange/Cargo.toml missing non-wasm32 target gate for optional `rusqlite`"
