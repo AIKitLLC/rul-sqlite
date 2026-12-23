@@ -378,6 +378,7 @@ impl McpServer {
         // Negotiate on each line. Never apply a previous caller's version.
         if let Some(requested) = version.and_then(Value::as_str) {
             if requested != MODERN {
+                let echoed = truncate_requested_version(requested);
                 return Some(json::stringify(&json::obj(vec![
                     ("jsonrpc", Value::Str("2.0".into())),
                     ("id", id),
@@ -390,7 +391,7 @@ impl McpServer {
                                 "data",
                                 json::obj(vec![
                                     ("supported", versions()),
-                                    ("requested", Value::Str(requested.into())),
+                                    ("requested", Value::Str(echoed)),
                                 ]),
                             ),
                         ]),
@@ -421,11 +422,18 @@ impl McpServer {
                 ("supportedVersions", versions()),
                 ("capabilities", capabilities()),
             ])),
-            "initialize" if !modern => Ok(json::obj(vec![
-                ("protocolVersion", Value::Str(LEGACY.into())),
-                ("capabilities", capabilities()),
-                ("serverInfo", info()),
-            ])),
+            "initialize" if !modern => {
+                let requested = req
+                    .get("params")
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(Value::as_str);
+                let negotiated = negotiate_legacy_protocol_version(requested);
+                Ok(json::obj(vec![
+                    ("protocolVersion", Value::Str(negotiated.into())),
+                    ("capabilities", capabilities()),
+                    ("serverInfo", info()),
+                ]))
+            }
             "ping" if !modern => Ok(json::obj(vec![])),
             "tools/list" => Ok(json::obj(vec![("tools", Value::Arr(self.tool_defs()))])),
             "tools/call" => self.tools_call(req.get("params")),
@@ -566,10 +574,77 @@ impl McpServer {
                 ("name", Value::Str(op.name.to_string())),
                 ("description", Value::Str(op.description.to_string())),
                 ("inputSchema", op.schema()),
+                (
+                    "annotations",
+                    json::obj(vec![(
+                        "readOnlyHint",
+                        Value::Bool(tool_read_only_hint(op.name)),
+                    )]),
+                ),
             ]));
         }
         defs
     }
+}
+
+/// Legacy MCP protocol versions negotiable via `initialize`, oldest first (cf. `rul#121`).
+const LEGACY_PROTOCOL_VERSIONS: [&str; 4] =
+    ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+const DEFAULT_LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
+const LATEST_LEGACY_PROTOCOL_VERSION: &str = "2025-11-25";
+const MAX_ECHOED_VERSION_CHARS: usize = 64;
+
+/// Picks the legacy `initialize` protocol version: echoes supported legacy versions, falls back
+/// to `2024-11-05` when omitted (historical behavior), and answers `2025-11-25` for any other
+/// version string (never returning stateless `2026-07-28` from `initialize`).
+fn negotiate_legacy_protocol_version(requested: Option<&str>) -> &'static str {
+    let Some(requested) = requested else {
+        return DEFAULT_LEGACY_PROTOCOL_VERSION;
+    };
+    LEGACY_PROTOCOL_VERSIONS
+        .iter()
+        .copied()
+        .find(|v| *v == requested)
+        .unwrap_or(LATEST_LEGACY_PROTOCOL_VERSION)
+}
+
+/// Truncates client-supplied unsupported protocol version strings in `-32022` errors to at most
+/// 64 Unicode scalar values so untrusted requests cannot force oversized error echoes.
+fn truncate_requested_version(requested: &str) -> String {
+    requested.chars().take(MAX_ECHOED_VERSION_CHARS).collect()
+}
+
+/// Fail-closed `annotations.readOnlyHint` classification (cf. `rul#121`).
+///
+/// Only tools that neither mutate persistent/session state nor write files return `true`.
+/// Notably `rulite.execute` (dispatches arbitrary catalog ops), `sql_query` (executes against
+/// the mutable per-session `SqlDb` bridge), `graph_ingest`/`graph_federate`/`graph_load` (mutate
+/// server handle state), `graph_save`/`bp_upsert`/`bp_template` (write disk files), and any
+/// unknown tool name all fail closed to `false`.
+pub fn tool_read_only_hint(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "rulite.search"
+            | "context"
+            | "describe"
+            | "run_frame"
+            | "run_rul"
+            | "vector_search"
+            | "graph_hotspots"
+            | "graph_explore"
+            | "graph_lookup"
+            | "graph_expand"
+            | "graph_blast_radius"
+            | "graph_dep_impact"
+            | "arcade_report"
+            | "arcade_delta"
+            | "arcade_analyze"
+            | "arcade_guard"
+            | "arcade_context"
+            | "arcade_changelog"
+            | "doc_search"
+            | "bp_search"
+    )
 }
 
 /// The MCP tool-error envelope: the message as text content with
@@ -616,6 +691,13 @@ fn meta_tool_defs() -> Vec<Value> {
                         Value::Arr(required.iter().map(|r| Value::Str(r.to_string())).collect()),
                     ),
                 ]),
+            ),
+            (
+                "annotations",
+                json::obj(vec![(
+                    "readOnlyHint",
+                    Value::Bool(tool_read_only_hint(name)),
+                )]),
             ),
         ])
     };

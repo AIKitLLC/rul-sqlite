@@ -140,3 +140,203 @@ fn plugin_manifest_version_matches_workspace() {
         );
     }
 }
+
+#[test]
+fn initialize_legacy_version_negotiation_and_32022_truncation() {
+    let s = McpServer::new(8);
+
+    // Every supported legacy version is echoed verbatim.
+    for v in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+        let req = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"{v}"}}}}"#
+        );
+        let resp = json::parse(&s.handle(&req).unwrap()).unwrap();
+        assert_eq!(
+            resp.get("result")
+                .and_then(|r| r.get("protocolVersion"))
+                .and_then(Value::as_str),
+            Some(v),
+            "initialize must echo supported legacy version {v}"
+        );
+    }
+
+    // Omitted or non-string protocolVersion keeps historical 2024-11-05 default.
+    for params in [
+        "{}",
+        r#"{"protocolVersion":123}"#,
+        r#"{"protocolVersion":null}"#,
+        r#"{"protocolVersion":true}"#,
+    ] {
+        let req = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{params}}}"#);
+        let resp = json::parse(&s.handle(&req).unwrap()).unwrap();
+        assert_eq!(
+            resp.get("result")
+                .and_then(|r| r.get("protocolVersion"))
+                .and_then(Value::as_str),
+            Some("2024-11-05"),
+            "params={params}"
+        );
+    }
+
+    // Unknown strings and stateless 2026-07-28 fall back to 2025-11-25 (never 2026-07-28).
+    let long_ascii = "v".repeat(10_240);
+    for requested in ["2026-07-28", "2099-99-99", "", long_ascii.as_str()] {
+        let req = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"{requested}"}}}}"#
+        );
+        let resp = json::parse(&s.handle(&req).unwrap()).unwrap();
+        assert_eq!(
+            resp.get("result")
+                .and_then(|r| r.get("protocolVersion"))
+                .and_then(Value::as_str),
+            Some("2025-11-25"),
+            "unexpected fallback for len={}",
+            requested.len()
+        );
+    }
+
+    // -32022 truncates oversized ASCII and multibyte UTF-8 requested versions to 64 Unicode chars.
+    let err_ascii = request(&s, "tools/list", &long_ascii);
+    let echoed_ascii = err_ascii
+        .get("error")
+        .unwrap()
+        .get("data")
+        .unwrap()
+        .get("requested")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        err_ascii
+            .get("error")
+            .unwrap()
+            .get("code")
+            .unwrap()
+            .as_f64(),
+        Some(-32022.)
+    );
+    assert_eq!(echoed_ascii.chars().count(), 64);
+    assert_eq!(echoed_ascii, "v".repeat(64));
+
+    let long_utf8 = "🚀界".repeat(60); // 120 Unicode chars, multi-byte boundaries
+    let err_utf8 = request(&s, "server/discover", &long_utf8);
+    let echoed_utf8 = err_utf8
+        .get("error")
+        .unwrap()
+        .get("data")
+        .unwrap()
+        .get("requested")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(echoed_utf8.chars().count(), 64);
+    assert_eq!(echoed_utf8, "🚀界".repeat(32));
+
+    // Per-line isolation: initialize(2025-11-25) -> modern(2026-07-28) -> legacy tools/list.
+    let _ = s.handle(r#"{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#);
+    let mod_resp = request(&s, "tools/list", "2026-07-28");
+    let mod_res = mod_resp.get("result").unwrap();
+    assert_eq!(
+        mod_res.get("resultType").and_then(Value::as_str),
+        Some("complete")
+    );
+    assert_eq!(mod_res.get("ttlMs").and_then(Value::as_f64), Some(0.));
+    assert_eq!(
+        mod_res.get("cacheScope").and_then(Value::as_str),
+        Some("private")
+    );
+
+    let leg_resp = json::parse(
+        &s.handle(r#"{"jsonrpc":"2.0","id":11,"method":"tools/list","params":{}}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(leg_resp.get("result").unwrap().get("resultType").is_none());
+}
+
+#[test]
+fn tools_list_emits_fail_closed_read_only_hints_across_all_modes() {
+    use rulite_mcp::catalog::{catalog, DirectToolsMode};
+
+    let expected_read_only = [
+        "rulite.search",
+        "context",
+        "describe",
+        "run_frame",
+        "run_rul",
+        "vector_search",
+        "graph_hotspots",
+        "graph_explore",
+        "graph_lookup",
+        "graph_expand",
+        "graph_blast_radius",
+        "graph_dep_impact",
+        "arcade_report",
+        "arcade_delta",
+        "arcade_analyze",
+        "arcade_guard",
+        "arcade_context",
+        "arcade_changelog",
+        "doc_search",
+        "bp_search",
+    ];
+    let expected_side_effect = [
+        "rulite.execute",
+        "sql_query", // mutates per-session SqlDb bridge
+        "graph_ingest",
+        "graph_federate",
+        "graph_save",
+        "graph_load",
+        "doc_ingest",
+        "bp_upsert",
+        "bp_template", // init=true writes overlay file
+    ];
+
+    // Unknown/future tools must fail closed to false.
+    assert!(!rulite_mcp::tool_read_only_hint("future_mutating_op"));
+    assert!(!rulite_mcp::tool_read_only_hint(""));
+
+    // Every tool across Off, Codegraph, and All modes carries boolean annotations.readOnlyHint.
+    for mode in [
+        DirectToolsMode::Off,
+        DirectToolsMode::Codegraph,
+        DirectToolsMode::All,
+    ] {
+        let s = McpServer::new(8).with_direct_tools(mode);
+        let resp = json::parse(
+            &s.handle(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        let tools = match resp.get("result").unwrap().get("tools").unwrap() {
+            Value::Arr(items) => items,
+            other => panic!("expected tools array, got {other:?}"),
+        };
+        let mut seen = Vec::new();
+        for t in tools {
+            let name = t.get("name").and_then(Value::as_str).unwrap();
+            let hint = match t.get("annotations").and_then(|a| a.get("readOnlyHint")) {
+                Some(Value::Bool(b)) => *b,
+                other => panic!("tool {name} missing boolean annotations.readOnlyHint: {other:?}"),
+            };
+            if expected_read_only.contains(&name) {
+                assert!(hint, "expected readOnlyHint=true for {name}");
+            } else if expected_side_effect.contains(&name) {
+                assert!(!hint, "expected readOnlyHint=false for {name}");
+            } else {
+                panic!("unclassified tool {name} in tools/list; classify explicitly");
+            }
+            seen.push(name);
+        }
+        if matches!(mode, DirectToolsMode::All) {
+            assert_eq!(seen.len(), catalog().len() + 2);
+            for op in catalog() {
+                assert!(
+                    seen.contains(&op.name),
+                    "catalog op {} missing from DirectToolsMode::All",
+                    op.name
+                );
+            }
+        }
+    }
+}
