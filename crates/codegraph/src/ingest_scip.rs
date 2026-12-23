@@ -3,7 +3,7 @@
 //! [`CodeGraph`].
 //!
 //! Accepts native `.scip` index files produced by each language's official
-//! compiler/type-checker (`scip-typescript` / `tsgo`, `rust-analyzer scip`,
+//! compiler/type-checker (`scip-typescript` via Bun/Node, `rust-analyzer scip`,
 //! `scip-java` for `javac`/`kotlinc`, `scip-go`, `scip-python`, `scip-clang`).
 //!
 //! Because SCIP symbols are globally canonicalized by the language's own
