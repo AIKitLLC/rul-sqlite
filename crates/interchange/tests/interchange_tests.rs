@@ -562,3 +562,265 @@ fn csv_ingest_with_refinements_enforces_eth_wei_erc20_addresses_and_safe_int53()
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn csv_ingest_with_refinements_exhaustive_boundaries_atomicity_and_10k_stress() {
+    use rulite_interchange::{
+        ingest_csv_str_with_refinements, FixedSizeBinaryColumn, FixedWidth, RefinementKind,
+        U256Column, MAX_SAFE_INT53, U256,
+    };
+
+    let dir = tmpdir("refinement_csv_intensive");
+    let store = Store::open(&dir.join("store")).unwrap();
+
+    // 1. SafeInt53 exact endpoints [-2^53, +2^53] and leading '+'.
+    let ok_i53 = format!("v\n-{MAX_SAFE_INT53}\n0\n+42\n{MAX_SAFE_INT53}\n");
+    ingest_csv_str_with_refinements(
+        &store,
+        10,
+        "safe_i53_bounds",
+        &ok_i53,
+        &[("v", RefinementKind::SafeInt53)],
+    )
+    .unwrap();
+    let t10 = store.reader().table(10).unwrap();
+    assert_eq!(t10.defs[0].kind, ColKind::F64);
+    assert_eq!(
+        t10.columns[0].as_f64(),
+        &[-(MAX_SAFE_INT53 as f64), 0.0, 42.0, MAX_SAFE_INT53 as f64,]
+    );
+    assert_eq!(t10.columns[0].as_f64()[0] as i128, -MAX_SAFE_INT53);
+    assert_eq!(t10.columns[0].as_f64()[3] as i128, MAX_SAFE_INT53);
+
+    // Every invalid SafeInt53 token fails closed AND writes NO table to store.
+    for (idx, bad) in [
+        format!("-{}", MAX_SAFE_INT53 + 1),
+        format!("{}", MAX_SAFE_INT53 + 1),
+        "1.5".to_string(),
+        "1e10".to_string(),
+        "NaN".to_string(),
+        "\"\"".to_string(),
+        " 42 ".to_string(),
+        "42abc".to_string(),
+        "9999999999999999999999999999999999999999".to_string(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let tid = 100 + idx as u64;
+        let csv = format!("v\n42\n{bad}\n42\n");
+        let err = ingest_csv_str_with_refinements(
+            &store,
+            tid,
+            "bad_i53",
+            &csv,
+            &[("v", RefinementKind::SafeInt53)],
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("row 3") && msg.contains("SafeInt53"),
+            "bad={bad:?} err={msg}"
+        );
+        assert!(
+            store.reader().table(tid).is_none(),
+            "failed ingest must not commit table {tid} for {bad:?}"
+        );
+    }
+
+    // 2. U256 rejects negative, overflow, decimal float, hex, and empty while keeping atomic rollback.
+    for (idx, bad) in [
+        "-1",
+        "115792089237316195423570985008687907853269984665640564039457584007913129639936",
+        "1.0",
+        "0x10",
+        "\"\"",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let tid = 200 + idx as u64;
+        let csv = format!("wei\n1\n{bad}\n1\n");
+        let err = ingest_csv_str_with_refinements(
+            &store,
+            tid,
+            "bad_u256",
+            &csv,
+            &[("wei", RefinementKind::U256)],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("row 3") && err.to_string().contains("U256"));
+        assert!(store.reader().table(tid).is_none());
+    }
+
+    // 3. FixedSizeBinary accepts 0x, 0X, and unprefixed hex; rejects odd len, non-hex, wrong width.
+    let addr_lower = "0xd8da6bf26964af9d7eed9e03e53415d37aa96045";
+    let addr_upper = "0XD8DA6BF26964AF9D7EED9E03E53415D37AA96045";
+    let addr_bare = "d8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
+    let hash32 = "0x4e3a3754410177e6937ef1f84bba68ea139e8d1a2258c5f85db9f1cd715a1bdd";
+    ingest_csv_str_with_refinements(
+        &store,
+        11,
+        "hex_forms",
+        &format!("addr,h\n{addr_lower},{hash32}\n{addr_upper},{hash32}\n{addr_bare},{hash32}\n"),
+        &[
+            (
+                "addr",
+                RefinementKind::FixedSizeBinary(FixedWidth::Address20),
+            ),
+            ("h", RefinementKind::FixedSizeBinary(FixedWidth::Hash32)),
+        ],
+    )
+    .unwrap();
+    for (idx, bad_addr) in [
+        "0x123",
+        "0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        hash32, // 32 bytes into Address20
+        "\"\"",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let tid = 300 + idx as u64;
+        assert!(ingest_csv_str_with_refinements(
+            &store,
+            tid,
+            "bad_hex",
+            &format!("addr\n{addr_lower}\n{bad_addr}\n{addr_lower}\n"),
+            &[(
+                "addr",
+                RefinementKind::FixedSizeBinary(FixedWidth::Address20)
+            )],
+        )
+        .is_err());
+        assert!(store.reader().table(tid).is_none());
+    }
+    // 20-byte address into Hash32 must fail.
+    assert!(ingest_csv_str_with_refinements(
+        &store,
+        310,
+        "wrong_width_32",
+        &format!("h\n{addr_lower}\n"),
+        &[("h", RefinementKind::FixedSizeBinary(FixedWidth::Hash32))],
+    )
+    .is_err());
+
+    // 4. Structural fail-closed cases: empty CSV, empty header, duplicate refinement, jagged row, header-only 0 rows.
+    assert!(ingest_csv_str_with_refinements(&store, 400, "empty", "", &[]).is_err());
+    assert!(ingest_csv_str_with_refinements(&store, 401, "bad_hdr", "a,,c\n1,2,3\n", &[]).is_err());
+    assert!(ingest_csv_str_with_refinements(
+        &store,
+        402,
+        "dup_ref",
+        "a\n1\n",
+        &[
+            ("a", RefinementKind::U256),
+            ("a", RefinementKind::SafeInt53)
+        ],
+    )
+    .is_err());
+    assert!(ingest_csv_str_with_refinements(
+        &store,
+        403,
+        "jagged",
+        "a,b\n1,2\n3\n",
+        &[("a", RefinementKind::SafeInt53)],
+    )
+    .is_err());
+    // Header-only 0-row CSV succeeds with pinned refinement schema.
+    ingest_csv_str_with_refinements(
+        &store,
+        12,
+        "zero_rows",
+        "blk,wei,addr\n",
+        &[
+            ("blk", RefinementKind::SafeInt53),
+            ("wei", RefinementKind::U256),
+            (
+                "addr",
+                RefinementKind::FixedSizeBinary(FixedWidth::Address20),
+            ),
+        ],
+    )
+    .unwrap();
+    let t12 = store.reader().table(12).unwrap();
+    assert_eq!(t12.rows(), 0);
+    assert_eq!(
+        t12.defs.iter().map(|d| d.kind).collect::<Vec<_>>(),
+        vec![ColKind::F64, ColKind::Text, ColKind::Text]
+    );
+
+    // 5. Unlisted column still obeys #361 lossless fallback (> 2^53 -> Text) + CRLF + quoted fields.
+    ingest_csv_str_with_refinements(
+        &store,
+        13,
+        "crlf_fallback",
+        "blk,big_unlisted,note\r\n12,9007199254740993,\"hello, world\"\r\n",
+        &[("blk", RefinementKind::SafeInt53)],
+    )
+    .unwrap();
+    let t13 = store.reader().table(13).unwrap();
+    assert_eq!(
+        t13.defs.iter().map(|d| d.kind).collect::<Vec<_>>(),
+        vec![ColKind::F64, ColKind::Text, ColKind::Text]
+    );
+    match (&t13.columns[1], &t13.columns[2]) {
+        (Column::Text(b), Column::Text(n)) => {
+            assert_eq!(b.value_at(0), "9007199254740993");
+            assert_eq!(n.value_at(0), "hello, world");
+        }
+        _ => panic!("expected Text fallback & quoted Text note"),
+    }
+
+    // 6. Cross-partition schema parity (small-int batch vs huge-wei batch) & 10,000-row stress.
+    let mut big_csv = String::from("blk,wei,addr,tx\n");
+    for i in 0..10_000u64 {
+        let wei = (1u128 << 100) + i as u128;
+        let addr = format!("0x{i:040x}");
+        let tx = format!("0x{i:064x}");
+        big_csv.push_str(&format!("{i},{wei},{addr},{tx}\n"));
+    }
+    ingest_csv_str_with_refinements(
+        &store,
+        14,
+        "stress_10k",
+        &big_csv,
+        &[
+            ("blk", RefinementKind::SafeInt53),
+            ("wei", RefinementKind::U256),
+            (
+                "addr",
+                RefinementKind::FixedSizeBinary(FixedWidth::Address20),
+            ),
+            ("tx", RefinementKind::FixedSizeBinary(FixedWidth::Hash32)),
+        ],
+    )
+    .unwrap();
+    let t14 = store.reader().table(14).unwrap();
+    assert_eq!(t14.rows(), 10_000);
+    assert_eq!(
+        t14.defs.iter().map(|d| d.kind).collect::<Vec<_>>(),
+        vec![ColKind::F64, ColKind::Text, ColKind::Text, ColKind::Text]
+    );
+    let mut u256_col = U256Column::new();
+    let mut addr_col = FixedSizeBinaryColumn::new(FixedWidth::Address20);
+    let mut tx_col = FixedSizeBinaryColumn::new(FixedWidth::Hash32);
+    match (&t14.columns[1], &t14.columns[2], &t14.columns[3]) {
+        (Column::Text(w), Column::Text(a), Column::Text(h)) => {
+            for r in [0usize, 5_000, 9_999] {
+                u256_col.push_decimal_str(w.value_at(r)).unwrap();
+                addr_col.push_hex(a.value_at(r)).unwrap();
+                tx_col.push_hex(h.value_at(r)).unwrap();
+            }
+        }
+        _ => panic!("expected Text columns"),
+    }
+    assert_eq!(
+        u256_col.get(2).unwrap(),
+        U256::from_decimal_str(&((1u128 << 100) + 9_999).to_string()).unwrap()
+    );
+    assert_eq!(addr_col.len(), 3);
+    assert_eq!(tx_col.len(), 3);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
