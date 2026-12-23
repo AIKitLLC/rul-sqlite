@@ -282,9 +282,17 @@ pub fn decode_prune_index(bytes: &[u8]) -> Result<Vec<SubGroupPruneEntry>, Bundl
         if bytes.len().saturating_sub(pos) < 8 + 8 + 1 + 8 + 8 + 1 + 4 {
             return Err(BundleError::CorruptIndex("truncated prune record".into()));
         }
-        let row_start = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        let row_start = u64::from_le_bytes(
+            bytes[pos..pos + 8]
+                .try_into()
+                .map_err(|_| BundleError::CorruptIndex("bad row_start".into()))?,
+        );
         pos += 8;
-        let row_count = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        let row_count = u64::from_le_bytes(
+            bytes[pos..pos + 8]
+                .try_into()
+                .map_err(|_| BundleError::CorruptIndex("bad row_count".into()))?,
+        );
         pos += 8;
         let empty = match bytes[pos] {
             0 => false,
@@ -304,7 +312,11 @@ pub fn decode_prune_index(bytes: &[u8]) -> Result<Vec<SubGroupPruneEntry>, Bundl
         pos += 8;
         let k = bytes[pos];
         pos += 1;
-        let bloom_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let bloom_len = u32::from_le_bytes(
+            bytes[pos..pos + 4]
+                .try_into()
+                .map_err(|_| BundleError::CorruptIndex("bad bloom length".into()))?,
+        ) as usize;
         pos += 4;
         let bloom_end = pos
             .checked_add(bloom_len)
@@ -345,7 +357,11 @@ fn read_len_prefixed_str(
             "truncated {field} length"
         )));
     }
-    let len = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap()) as usize;
+    let len = u32::from_le_bytes(
+        bytes[*pos..*pos + 4]
+            .try_into()
+            .map_err(|_| BundleError::CorruptIndex(format!("bad {field} length")))?,
+    ) as usize;
     *pos += 4;
     let end = pos
         .checked_add(len)
@@ -838,6 +854,285 @@ mod tests {
             Err(BundleError::EntryDigestMismatch {
                 name: PRUNE_INDEX_ENTRY.into()
             })
+        );
+    }
+
+    #[test]
+    fn prune_index_truncation_corruption_and_prefix_edge_sweep() {
+        let p_empty =
+            SubGroupPruneEntry::build("empty/c.bin", "k", 0, std::iter::empty::<&[u8]>(), 16);
+        assert!(p_empty.prefix_bounds.empty);
+        assert!(!p_empty.may_contain_key(b""));
+        assert!(!p_empty.may_contain_key(b"abc"));
+        assert!(!p_empty.may_contain_prefix(b""));
+        assert!(!p_empty.may_contain_prefix(b"a"));
+
+        let p_edges = SubGroupPruneEntry::build(
+            "edges/c.bin",
+            "k",
+            10,
+            [
+                b"".as_slice(),
+                b"ab".as_slice(),
+                b"ab\0".as_slice(),
+                b"1234567".as_slice(),
+                b"12345678".as_slice(),
+                b"123456789_tail_a".as_slice(),
+                b"123456789_tail_b".as_slice(),
+                &[0xFFu8; 12][..],
+            ],
+            32,
+        );
+        // Zero false negatives across all edge lengths & prefixes.
+        for k in [
+            b"".as_slice(),
+            b"ab".as_slice(),
+            b"ab\0".as_slice(),
+            b"1234567".as_slice(),
+            b"12345678".as_slice(),
+            b"123456789_tail_a".as_slice(),
+            b"123456789_tail_b".as_slice(),
+            &[0xFFu8; 12][..],
+        ] {
+            assert!(p_edges.may_contain_key(k), "false negative on {k:?}");
+        }
+        assert!(p_edges.may_contain_prefix(b""));
+        assert!(p_edges.may_contain_prefix(b"12345678"));
+        assert!(p_edges.may_contain_prefix(b"123456789_other"));
+        assert!(p_edges.may_contain_prefix(&[0xFF; 4]));
+
+        let raw = encode_prune_index(&[p_empty.clone(), p_edges.clone()]);
+        assert_eq!(decode_prune_index(&raw).unwrap(), vec![p_empty, p_edges]);
+
+        // Truncation at EVERY byte offset 0..raw.len() must fail closed without panicking.
+        for cut in 0..raw.len() {
+            assert!(
+                matches!(
+                    decode_prune_index(&raw[..cut]),
+                    Err(BundleError::CorruptIndex(_))
+                ),
+                "expected CorruptIndex at truncation {cut}/{}",
+                raw.len()
+            );
+        }
+
+        // Trailing unparsed byte rejected.
+        let mut with_tail = raw.clone();
+        with_tail.push(0x00);
+        assert!(matches!(
+            decode_prune_index(&with_tail),
+            Err(BundleError::CorruptIndex(_))
+        ));
+
+        // Bad magic, invalid empty flag, k=0, bloom_len=0, bloom_len=u32::MAX, invalid UTF-8 name.
+        let mut bad_magic = raw.clone();
+        bad_magic[0] ^= 0x01;
+        assert!(matches!(
+            decode_prune_index(&bad_magic),
+            Err(BundleError::CorruptIndex(_))
+        ));
+
+        // Construct malformed single record with empty=2.
+        let mut bad_empty = Vec::new();
+        bad_empty.extend_from_slice(PRUNE_INDEX_MAGIC);
+        bad_empty.extend_from_slice(&1u32.to_le_bytes());
+        bad_empty.extend_from_slice(&1u32.to_le_bytes());
+        bad_empty.extend_from_slice(b"a");
+        bad_empty.extend_from_slice(&1u32.to_le_bytes());
+        bad_empty.extend_from_slice(b"c");
+        bad_empty.extend_from_slice(&0u64.to_le_bytes());
+        bad_empty.extend_from_slice(&0u64.to_le_bytes());
+        bad_empty.push(2u8); // invalid
+        bad_empty.extend_from_slice(&[0u8; 16]);
+        bad_empty.push(7u8);
+        bad_empty.extend_from_slice(&64u32.to_le_bytes());
+        bad_empty.extend_from_slice(&[0u8; 64]);
+        assert!(matches!(
+            decode_prune_index(&bad_empty),
+            Err(BundleError::CorruptIndex(_))
+        ));
+
+        // k = 0 and bloom_len = 0 and bloom_len = u32::MAX all fail closed.
+        let mut bad_k = bad_empty.clone();
+        let len_pos = bad_k.len() - 64 - 4;
+        bad_k[len_pos - 1 - 16 - 1] = 0; // empty = 0
+        bad_k[len_pos - 1] = 0; // k = 0
+        assert!(matches!(
+            decode_prune_index(&bad_k),
+            Err(BundleError::CorruptIndex(_))
+        ));
+
+        let mut bad_blen = bad_k.clone();
+        bad_blen[len_pos - 1] = 7;
+        bad_blen[len_pos..len_pos + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_prune_index(&bad_blen),
+            Err(BundleError::CorruptIndex(_))
+        ));
+
+        let mut bad_utf8 = bad_k;
+        bad_utf8[16] = 0xFF; // entry_name byte
+        assert!(matches!(
+            decode_prune_index(&bad_utf8),
+            Err(BundleError::CorruptIndex(_))
+        ));
+    }
+
+    #[test]
+    fn bloom_10k_zero_false_negatives_and_bounded_fpr() {
+        let mut state = 0xDEAD_BEEF_CAFE_0364u64;
+        let mut next = || {
+            state = splitmix64(state);
+            state
+        };
+        let mut present = Vec::with_capacity(10_000);
+        for i in 0..10_000u32 {
+            let mut k = [0u8; 16];
+            k[..4].copy_from_slice(&i.to_le_bytes());
+            k[4..12].copy_from_slice(&next().to_le_bytes());
+            k[12..16].copy_from_slice(&0xA5A5_5A5Au32.to_le_bytes());
+            present.push(k);
+        }
+        let mut bloom = BundleBloom::for_items(present.len());
+        for k in &present {
+            bloom.insert(k);
+        }
+        for k in &present {
+            assert!(bloom.may_contain(k), "Bloom false negative!");
+        }
+        // Check empirical FPR on 10,000 disjoint keys (~10 bits/item, k=7 => theoretical ~0.8%).
+        let mut fps = 0usize;
+        for i in 0..10_000u32 {
+            let mut k = [0u8; 16];
+            k[..4].copy_from_slice(&(100_000 + i).to_le_bytes());
+            k[4..12].copy_from_slice(&next().to_le_bytes());
+            k[12..16].copy_from_slice(&0x5A5A_A5A5u32.to_le_bytes());
+            if bloom.may_contain(&k) {
+                fps += 1;
+            }
+        }
+        assert!(
+            fps < 300,
+            "Bloom FPR unexpectedly high: {fps}/10000 ({:.2}%)",
+            fps as f64 / 100.0
+        );
+    }
+
+    #[test]
+    fn range_client_hostile_source_tamper_matrix_caching_and_wire_compat() {
+        #[derive(Debug)]
+        struct HostileSource<'a> {
+            inner: &'a [u8],
+            mode: &'static str, // "short" | "over"
+        }
+        impl BundleRangeSource for HostileSource<'_> {
+            fn byte_len(&self) -> u64 {
+                self.inner.len() as u64
+            }
+            fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>, BundleError> {
+                let s = offset as usize;
+                let mut v = self.inner[s..s + len].to_vec();
+                match self.mode {
+                    "short" => {
+                        v.pop();
+                    }
+                    "over" => v.push(0x99),
+                    _ => {}
+                }
+                Ok(v)
+            }
+        }
+
+        let p_a = SubGroupPruneEntry::build(
+            "p1/a.bin",
+            "tx_hash",
+            0,
+            [b"alpha-001".as_slice(), b"alpha-002".as_slice()],
+            32,
+        );
+        let p_other_col =
+            SubGroupPruneEntry::build("p1/b.bin", "other_col", 0, [b"alpha-001".as_slice()], 32);
+        let bundle = build_bundle_with_prune_meta(
+            vec![
+                (
+                    "p1/a.bin".into(),
+                    BundleEntryKind::ColumnData,
+                    vec![0x11u8; 4096],
+                ),
+                (
+                    "p1/b.bin".into(),
+                    BundleEntryKind::ColumnData,
+                    vec![0x22u8; 4096],
+                ),
+            ],
+            &[p_a, p_other_col],
+        )
+        .unwrap();
+
+        // 1. Wire compatibility with `BundleView`.
+        let view = crate::bundle::BundleView::open(&bundle).unwrap();
+        view.verify_all().unwrap();
+        assert_eq!(
+            view.read_verified_entry("p1/a.bin").unwrap(),
+            vec![0x11u8; 4096].as_slice()
+        );
+        assert!(view.entry(PRUNE_INDEX_ENTRY).is_some());
+
+        // 2. Hostile short-read / over-read must fail closed.
+        assert_eq!(
+            RangeBundleClient::open(HostileSource {
+                inner: &bundle,
+                mode: "short",
+            })
+            .unwrap_err(),
+            BundleError::Truncated
+        );
+        assert_eq!(
+            RangeBundleClient::open(HostileSource {
+                inner: &bundle,
+                mode: "over",
+            })
+            .unwrap_err(),
+            BundleError::Truncated
+        );
+
+        // 3. Caching + column scoping: 5 repeated queries execute __prune_meta.bin read only ONCE (3 reqs total).
+        let mut client = RangeBundleClient::open(SliceBundleRangeSource::new(&bundle)).unwrap();
+        for _ in 0..5 {
+            let hits = client
+                .prune_entries_for_key("tx_hash", b"alpha-001")
+                .unwrap();
+            assert_eq!(hits, vec!["p1/a.bin".to_string()]);
+            let pfx = client.prune_entries_for_prefix("tx_hash", b"alp").unwrap();
+            assert_eq!(pfx, vec!["p1/a.bin".to_string()]);
+        }
+        assert_eq!(client.source().metrics().requests, 3);
+
+        // 4. Every byte in the 48-byte trailer flipped must be rejected by `RangeBundleClient::open`.
+        let trailer_start = bundle.len() - BUNDLE_TRAILER_LEN;
+        for i in 0..BUNDLE_TRAILER_LEN {
+            let mut bad = bundle.clone();
+            bad[trailer_start + i] ^= 0x01;
+            assert!(
+                RangeBundleClient::open(SliceBundleRangeSource::new(&bad)).is_err(),
+                "trailer flip at byte {i} was accepted!"
+            );
+        }
+
+        // 5. Bundle without prune_entries fails cleanly with EntryNotFound on load_prune_index.
+        let bare = build_bundle_with_prune_meta(
+            vec![(
+                "only.bin".into(),
+                BundleEntryKind::ColumnData,
+                vec![1, 2, 3],
+            )],
+            &[],
+        )
+        .unwrap();
+        let mut bare_client = RangeBundleClient::open(SliceBundleRangeSource::new(&bare)).unwrap();
+        assert_eq!(
+            bare_client.load_prune_index(),
+            Err(BundleError::EntryNotFound(PRUNE_INDEX_ENTRY.into()))
         );
     }
 }
