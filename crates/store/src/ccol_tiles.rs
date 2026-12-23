@@ -104,6 +104,13 @@ impl CcolTileIndex {
         Self::from_bytes(buf)
     }
 
+    /// Encodes `values` directly to a `RULC1` `.ccol` file on disk.
+    pub fn write_f64_file(path: &Path, values: &[f64]) -> Result<u64> {
+        let file = std::fs::File::create(path)?;
+        let mut w = std::io::BufWriter::new(file);
+        crate::write_ccol(&mut w, values)
+    }
+
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -127,6 +134,18 @@ impl CcolTileIndex {
     /// Decodes the exact range `[row_start..row_start + out.len())` into `out`.
     /// Only tiles overlapping the requested range are decompressed.
     pub fn decode_range_into(&self, row_start: usize, out: &mut [f64]) -> Result<()> {
+        let mut scratch = Vec::with_capacity(self.tile_size);
+        self.decode_range_into_with_scratch(row_start, out, &mut scratch)
+    }
+
+    /// Same as [`Self::decode_range_into`], reusing caller-provided `scratch`
+    /// to avoid per-tile heap allocations on repeated `TileDecodeProvider` calls.
+    pub fn decode_range_into_with_scratch(
+        &self,
+        row_start: usize,
+        out: &mut [f64],
+        scratch: &mut Vec<f64>,
+    ) -> Result<()> {
         let row_end = row_start
             .checked_add(out.len())
             .ok_or_else(|| StoreError::Corrupt("ccol decode range overflow".into()))?;
@@ -142,7 +161,9 @@ impl CcolTileIndex {
 
         let first_tile = row_start / self.tile_size;
         let last_tile = (row_end - 1) / self.tile_size;
-        let mut scratch = Vec::with_capacity(self.tile_size);
+        if scratch.capacity() < self.tile_size {
+            scratch.reserve(self.tile_size - scratch.capacity());
+        }
         let mut written = 0usize;
         for tile_idx in first_tile..=last_tile {
             let entry = self
@@ -150,7 +171,7 @@ impl CcolTileIndex {
                 .get(tile_idx)
                 .ok_or_else(|| StoreError::Corrupt("ccol tile index out of range".into()))?;
             let payload = &self.raw[entry.payload_offset..entry.payload_offset + entry.payload_len];
-            try_decode_tile(entry.codec, payload, entry.row_len, &mut scratch)
+            try_decode_tile(entry.codec, payload, entry.row_len, scratch)
                 .ok_or_else(|| StoreError::Corrupt(format!("invalid ccol tile {tile_idx}")))?;
             let tile_lo = row_start.saturating_sub(entry.row_start);
             let tile_hi = (row_end - entry.row_start).min(entry.row_len);

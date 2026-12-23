@@ -4,10 +4,28 @@
 //! Surviving tiles are decompressed on demand into `rul`'s stack scratch buffer;
 //! tiles skipped by zone-map / Bloom pruning incur **zero** decompression work.
 
+use std::cell::RefCell;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rulite_rul::{TileDecodeError, TileDecodeProvider};
+use rulite_rul::{ArenaZoneMap, TileDecodeError, TileDecodeProvider, VerifiedHandle};
 use rulite_store::CcolTileIndex;
+
+thread_local! {
+    static TILE_SCRATCH: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Telemetry returned by [`CcolTileProvider::execute_scalar_lazy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CcolLazyStats {
+    pub total_tiles: usize,
+    pub pruned_tiles: usize,
+    pub decoded_tiles: usize,
+    pub decoded_rows: usize,
+    pub compressed_bytes: usize,
+    pub raw_bytes: usize,
+    pub verify_ns: u64,
+}
 
 /// `Sync` per-tile decode provider backed by a compressed `RULC1` `.ccol` column.
 #[derive(Debug)]
@@ -24,6 +42,36 @@ impl CcolTileProvider {
             decoded_tiles: AtomicUsize::new(0),
             decoded_rows: AtomicUsize::new(0),
         }
+    }
+
+    /// Opens a `.ccol` file on disk in `O(tiles)` without decompressing payloads.
+    pub fn open_file(path: &Path) -> rulite_store::Result<Self> {
+        Ok(Self::new(CcolTileIndex::open_file(path)?))
+    }
+
+    /// Executes a single-arena `VerifiedHandle` lazily over this compressed `.ccol`
+    /// column using `zm` for tile pruning (zero full-column buffer allocated).
+    pub fn execute_scalar_lazy(
+        &self,
+        handle: &VerifiedHandle,
+        zm: &ArenaZoneMap,
+    ) -> Result<(f64, CcolLazyStats), String> {
+        self.reset_counters();
+        let pruned_tiles = handle.count_prunable_tiles(&[Some(zm)]);
+        let (val, rep) =
+            handle.execute_scalar_with_tile_providers(&[&[]], &[Some(zm)], &[Some(self)])?;
+        Ok((
+            val,
+            CcolLazyStats {
+                total_tiles: self.index.tile_count(),
+                pruned_tiles,
+                decoded_tiles: self.decoded_tiles(),
+                decoded_rows: self.decoded_rows(),
+                compressed_bytes: self.index.compressed_bytes(),
+                raw_bytes: self.index.rows() * std::mem::size_of::<f64>(),
+                verify_ns: rep.telemetry.verify_ns,
+            },
+        ))
     }
 
     pub fn index(&self) -> &CcolTileIndex {
@@ -55,9 +103,12 @@ impl TileDecodeProvider for CcolTileProvider {
     ) -> Result<(), TileDecodeError> {
         self.decoded_tiles.fetch_add(1, Ordering::Relaxed);
         self.decoded_rows.fetch_add(out.len(), Ordering::Relaxed);
-        self.index
-            .decode_range_into(tile_start, out)
-            .map_err(|e| TileDecodeError::new(e.to_string()))
+        TILE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            self.index
+                .decode_range_into_with_scratch(tile_start, out, &mut scratch)
+                .map_err(|e| TileDecodeError::new(e.to_string()))
+        })
     }
 }
 

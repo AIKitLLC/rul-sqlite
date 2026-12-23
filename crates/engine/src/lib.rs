@@ -48,7 +48,7 @@ pub use rulite_kernels::{
 pub use rulite_kernels::{categories_u8, group_by_parallel, group_by_single_pass};
 pub use rulite_kernels::{cmp_eq, cmp_ge, cmp_gt, cmp_le, cmp_lt, select_indices, PredSpec};
 pub mod ccol_provider;
-pub use ccol_provider::CcolTileProvider;
+pub use ccol_provider::{CcolLazyStats, CcolTileProvider};
 pub use rulite_rul::{
     assemble_rul, build_program, build_zone_map, build_zone_map_with_bloom, check_cap_none,
     count_distinct_sorted_f64, frame_hash, group_by_segmented_sorted_f64, mc_allowed,
