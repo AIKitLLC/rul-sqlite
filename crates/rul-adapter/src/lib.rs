@@ -33,7 +33,7 @@ use rulite_frames::{arena_of, layout, Agg, Pred, Query};
 pub const MINMAX_SENTINEL: f64 = 1e300;
 
 pub use rul::bytecode::RulProgram;
-pub use rul::engine::ArenaZoneMap;
+pub use rul::engine::{ArenaZoneMap, TileDecodeError, TileDecodeProvider, L1_TILE_LEN};
 
 /// Build a zone map over one column (for `execute_tier2_with_zonemap`).
 pub fn build_zone_map(col: &[f64]) -> ArenaZoneMap {
@@ -1259,6 +1259,87 @@ impl VerifiedHandle {
         }
     }
 
+    /// Execute with per-arena optional [`ArenaZoneMap`]s and [`TileDecodeProvider`]s
+    /// (Discussion #68 Gap E, `rul-lang/rul#115`).
+    ///
+    /// Provider-backed arenas may pass an empty slice (`&[]`) in `inputs` so callers
+    /// avoid allocating a full-column decoded buffer in RAM. Pruned tiles incur zero
+    /// `decode_tile` calls; provider failures fail closed with `[RUL-R017]`.
+    pub fn execute_value_report_with_tile_providers(
+        &self,
+        inputs: &[&[f64]],
+        zonemaps: &[Option<&ArenaZoneMap>],
+        providers: &[Option<&dyn TileDecodeProvider>],
+    ) -> Result<rul::engine::ExecutionReport, String> {
+        let prog = self.inner.program();
+        if inputs.len() != prog.arenas.len() {
+            return Err(format!(
+                "[RUL-H004] input count {} does not match program arena count {}",
+                inputs.len(),
+                prog.arenas.len()
+            ));
+        }
+        if zonemaps.len() != prog.arenas.len() {
+            return Err(format!(
+                "[RUL-H004] zonemap count {} does not match program arena count {}",
+                zonemaps.len(),
+                prog.arenas.len()
+            ));
+        }
+        if providers.len() != prog.arenas.len() {
+            return Err(format!(
+                "[RUL-H004] provider count {} does not match program arena count {}",
+                providers.len(),
+                prog.arenas.len()
+            ));
+        }
+        for (i, ((arena, col), prov)) in prog
+            .arenas
+            .iter()
+            .zip(inputs.iter())
+            .zip(providers.iter())
+            .enumerate()
+        {
+            let empty_ok = prov.is_some() && col.is_empty();
+            if !empty_ok && arena.element_count as usize != col.len() {
+                return Err(format!(
+                    "[RUL-H005] arena {i} expects {} rows, input column has {}",
+                    arena.element_count,
+                    col.len()
+                ));
+            }
+        }
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.inner
+                .execute_tier2_with_tile_providers(inputs, zonemaps, providers)
+        }));
+        match out {
+            Ok(Ok(rep)) => Ok(rep),
+            Ok(Err(e)) => Err(format!(
+                "[{}] rul execution failed: {e}",
+                diagnostics::runtime_code(&e)
+            )),
+            Err(_) => {
+                Err("[RUL-H006] rul execution panicked (caught at the host boundary)".to_string())
+            }
+        }
+    }
+
+    /// Execute with per-arena optional [`ArenaZoneMap`]s and [`TileDecodeProvider`]s
+    /// and return `(scalar, ExecutionReport)` (`telemetry.verify_ns == 0`).
+    pub fn execute_scalar_with_tile_providers(
+        &self,
+        inputs: &[&[f64]],
+        zonemaps: &[Option<&ArenaZoneMap>],
+        providers: &[Option<&dyn TileDecodeProvider>],
+    ) -> Result<(f64, rul::engine::ExecutionReport), String> {
+        let rep = self.execute_value_report_with_tile_providers(inputs, zonemaps, providers)?;
+        match rep.output {
+            rul::engine::RuntimeValue::Scalar(v) => Ok((v, rep)),
+            other => Err(format!("[RUL-H008] expected scalar output, got {other:?}")),
+        }
+    }
+
     /// Execute against `inputs` with host-boundary arena checks (`[RUL-H004]` /
     /// `[RUL-H005]`) and panic catching (`[RUL-H006]`), returning the full
     /// [`rul::engine::ExecutionReport`] (`telemetry.verify_ns == 0`).
@@ -1480,5 +1561,99 @@ mod verify_once_tests {
         assert!(VerifiedHandle::assemble(&cap_src)
             .unwrap_err()
             .starts_with("[RUL-H001]"));
+    }
+
+    #[test]
+    fn verified_handle_tile_decode_provider_skips_pruned_tiles_and_fails_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProvider<'a> {
+            data: &'a [f64],
+            decoded_tiles: AtomicUsize,
+            fail_tile: Option<usize>,
+        }
+
+        impl TileDecodeProvider for CountingProvider<'_> {
+            fn decode_tile(
+                &self,
+                _arena_id: usize,
+                tile_start: usize,
+                out: &mut [f64],
+            ) -> Result<(), TileDecodeError> {
+                if self.fail_tile == Some(tile_start) {
+                    return Err(TileDecodeError::new(format!(
+                        "corrupt tile at {tile_start}"
+                    )));
+                }
+                self.decoded_tiles.fetch_add(1, Ordering::Relaxed);
+                out.copy_from_slice(&self.data[tile_start..tile_start + out.len()]);
+                Ok(())
+            }
+        }
+
+        // 8 L1 tiles: only the final tile (index 7) exceeds threshold 5000.0.
+        let n = L1_TILE_LEN * 8;
+        let data: Vec<f64> = (0..n)
+            .map(|i| {
+                let tile = i / L1_TILE_LEN;
+                if tile == 7 {
+                    6_000.0 + (i % L1_TILE_LEN) as f64
+                } else {
+                    (tile as f64) * 100.0 + (i % 100) as f64
+                }
+            })
+            .collect();
+        let zm = build_zone_map(&data);
+
+        let q = Query::FilterReduce {
+            filter_col: 2,
+            pred: Pred::Gt,
+            thr: 5_000.0,
+            agg: Agg::Sum,
+        };
+        let prog = build_program(n, &q, false).0.expect("filter sum program");
+        let handle = VerifiedHandle::prepare(prog).expect("prepare filter sum");
+        let want = handle.execute_scalar(&[&data]).expect("full-column oracle");
+
+        // Empty `&[]` input slice: zero full-column decoded buffer allocated for arena 0!
+        let ok_provider = CountingProvider {
+            data: &data,
+            decoded_tiles: AtomicUsize::new(0),
+            fail_tile: None,
+        };
+        let (got, rep) = handle
+            .execute_scalar_with_tile_providers(&[&[]], &[Some(&zm)], &[Some(&ok_provider)])
+            .expect("provider execution");
+        assert_eq!(rep.telemetry.verify_ns, 0);
+        assert_eq!(got.to_bits(), want.to_bits());
+        assert_eq!(
+            ok_provider.decoded_tiles.load(Ordering::Relaxed),
+            1,
+            "only surviving tile 7 should be decoded; 7 pruned tiles must incur 0 decode calls"
+        );
+
+        // Corrupt surviving tile fails closed with [RUL-R017].
+        let bad_provider = CountingProvider {
+            data: &data,
+            decoded_tiles: AtomicUsize::new(0),
+            fail_tile: Some(7 * L1_TILE_LEN),
+        };
+        let err = handle
+            .execute_scalar_with_tile_providers(&[&[]], &[Some(&zm)], &[Some(&bad_provider)])
+            .unwrap_err();
+        assert!(
+            err.starts_with("[RUL-R017]"),
+            "expected [RUL-R017] TileDecodeFailed, got: {err}"
+        );
+
+        // Mismatched provider/zonemap slice lengths fail closed with [RUL-H004].
+        assert!(handle
+            .execute_scalar_with_tile_providers(&[&[]], &[], &[Some(&ok_provider)])
+            .unwrap_err()
+            .starts_with("[RUL-H004]"));
+        assert!(handle
+            .execute_scalar_with_tile_providers(&[&[]], &[Some(&zm)], &[])
+            .unwrap_err()
+            .starts_with("[RUL-H004]"));
     }
 }
