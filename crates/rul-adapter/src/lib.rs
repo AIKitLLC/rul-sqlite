@@ -40,6 +40,16 @@ pub fn build_zone_map(col: &[f64]) -> ArenaZoneMap {
     ArenaZoneMap::build(col)
 }
 
+/// Build a zone map enriched with per-tile 256-bit partitioned Bloom filters (`rul-lang/rul#108`)
+/// for `CmpEq` / point-lookup tile pruning even when `[min, max]` spans the whole domain.
+///
+/// Effective on low-cardinality tiles (e.g. status/category/bucket codes); high-cardinality
+/// tiles (~1,000+ distinct values per 1,024-row tile) saturate the 256-bit filter and
+/// gracefully fall back to scanning without false negatives.
+pub fn build_zone_map_with_bloom(col: &[f64]) -> ArenaZoneMap {
+    ArenaZoneMap::build_with_bloom(col)
+}
+
 /// Verify a built program with rul's verifier.
 pub fn verify_program(prog: &RulProgram) -> Result<(), String> {
     rul::verifier::verify_program(prog)

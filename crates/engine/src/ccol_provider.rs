@@ -118,4 +118,81 @@ mod tests {
         assert_eq!(rep_zm.telemetry.verify_ns, 0);
         assert_eq!(got_zm.to_bits(), want.to_bits());
     }
+
+    #[test]
+    fn bloom_zonemap_prunes_cmpeq_tiles_and_skips_ccol_decode() {
+        use rulite_rul::build_zone_map_with_bloom;
+
+        // Every tile spans [0.0, 10_000.0] with low cardinality (so plain (min, max)
+        // zone-map prunes 0 tiles while rul's 256-bit per-tile Bloom filter stays
+        // well below saturation); only tile 3 contains 4_242.5.
+        let n = L1_TILE_LEN * 8;
+        let col: Vec<f64> = (0..n)
+            .map(|i| {
+                let tile = i / L1_TILE_LEN;
+                let off = i % L1_TILE_LEN;
+                if off == 0 {
+                    0.0
+                } else if off == 1 {
+                    10_000.0
+                } else if tile == 3 && off == 77 {
+                    4_242.5
+                } else {
+                    // 4 distinct filler values per tile (disjoint by tile offset)
+                    ((tile * 10 + (off % 4)) * 2 + 2) as f64
+                }
+            })
+            .collect();
+
+        let zm_plain = build_zone_map(&col);
+        let zm_bloom = build_zone_map_with_bloom(&col);
+        let provider = CcolTileProvider::new(CcolTileIndex::from_f64_slice(&col).unwrap());
+
+        // Present key (only in tile 3)
+        let q_hit = Query::FilterReduce {
+            filter_col: 2,
+            pred: Pred::Eq,
+            thr: 4_242.5,
+            agg: Agg::Sum,
+        };
+        let h_hit = VerifiedHandle::prepare(build_program(n, &q_hit, false).0.unwrap()).unwrap();
+        assert_eq!(h_hit.count_prunable_tiles(&[Some(&zm_plain)]), 0);
+        let pruned_hit = h_hit.count_prunable_tiles(&[Some(&zm_bloom)]);
+        assert!(
+            pruned_hit >= 6,
+            "expected Bloom filter to prune most non-matching tiles, got {pruned_hit}/8"
+        );
+
+        let want_hit = h_hit.execute_scalar(&[&col]).unwrap();
+        let (got_hit, rep_hit) = h_hit
+            .execute_scalar_with_tile_providers(&[&[]], &[Some(&zm_bloom)], &[Some(&provider)])
+            .unwrap();
+        assert_eq!(rep_hit.telemetry.verify_ns, 0);
+        assert_eq!(got_hit.to_bits(), want_hit.to_bits());
+        assert_eq!(provider.decoded_tiles(), 8 - pruned_hit);
+
+        // Absent in-domain key (between 0.0 and 10_000.0): majority/all tiles pruned.
+        provider.reset_counters();
+        let q_miss = Query::FilterReduce {
+            filter_col: 2,
+            pred: Pred::Eq,
+            thr: 7_777.5,
+            agg: Agg::Sum,
+        };
+        let h_miss = VerifiedHandle::prepare(build_program(n, &q_miss, false).0.unwrap()).unwrap();
+        assert_eq!(h_miss.count_prunable_tiles(&[Some(&zm_plain)]), 0);
+        let pruned_miss = h_miss.count_prunable_tiles(&[Some(&zm_bloom)]);
+        assert!(
+            pruned_miss >= 6,
+            "expected Bloom filter to prune most tiles for absent key, got {pruned_miss}/8"
+        );
+
+        let want_miss = h_miss.execute_scalar(&[&col]).unwrap();
+        let (got_miss, rep_miss) = h_miss
+            .execute_scalar_with_tile_providers(&[&[]], &[Some(&zm_bloom)], &[Some(&provider)])
+            .unwrap();
+        assert_eq!(rep_miss.telemetry.verify_ns, 0);
+        assert_eq!(got_miss.to_bits(), want_miss.to_bits());
+        assert_eq!(provider.decoded_tiles(), 8 - pruned_miss);
+    }
 }

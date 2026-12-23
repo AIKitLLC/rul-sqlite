@@ -50,11 +50,12 @@ pub use rulite_kernels::{cmp_eq, cmp_ge, cmp_gt, cmp_le, cmp_lt, select_indices,
 pub mod ccol_provider;
 pub use ccol_provider::CcolTileProvider;
 pub use rulite_rul::{
-    assemble_rul, build_program, build_zone_map, check_cap_none, frame_hash, mc_allowed,
-    program_context, program_size_bytes, program_to_rls, program_to_rul, run_assembled, run_scalar,
-    run_scalar_report, run_scalar_zm, run_verified_scalar, run_verified_scalar_workers,
-    run_verified_scalar_zm, verify_program, AmountGt, ArenaZoneMap, PlanCache, PlanKey, RulProgram,
-    TileDecodeError, TileDecodeProvider, TileSum, VerifiedHandle, ERROR_CATALOG,
+    assemble_rul, build_program, build_zone_map, build_zone_map_with_bloom, check_cap_none,
+    frame_hash, mc_allowed, program_context, program_size_bytes, program_to_rls, program_to_rul,
+    run_assembled, run_scalar, run_scalar_report, run_scalar_zm, run_verified_scalar,
+    run_verified_scalar_workers, run_verified_scalar_zm, verify_program, AmountGt, ArenaZoneMap,
+    PlanCache, PlanKey, RulProgram, TileDecodeError, TileDecodeProvider, TileSum, VerifiedHandle,
+    ERROR_CATALOG,
 };
 pub use rulite_store::{
     CcolTileEntry, CcolTileIndex, ColKind, Column, ColumnBatch, ColumnDef, ForeignKey,
