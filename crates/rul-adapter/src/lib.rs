@@ -50,6 +50,98 @@ pub fn build_zone_map_with_bloom(col: &[f64]) -> ArenaZoneMap {
     ArenaZoneMap::build_with_bloom(col)
 }
 
+/// Result of [`group_by_segmented_sorted_f64`] (single-pass segmented group-by
+/// over a sorted `f64` key column, twin of `rul`'s `stdlib/group_by.rul`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SortedGroupBy {
+    pub keys: Vec<f64>,
+    pub counts: Vec<i64>,
+    pub sums: Vec<f64>,
+    pub mins: Vec<f64>,
+    pub maxs: Vec<f64>,
+}
+
+/// Exact `COUNT(DISTINCT keys)` over a **sorted** `f64` column via
+/// `rul::cas::exec_count_distinct_sorted_f64` (`O(N)` time, `O(1)` extra space;
+/// measured `16.91×` faster than hash-set on 100k sorted rows in `#387`).
+///
+/// Returns `None` (fail-closed, zero allocation) when the column is unsorted or
+/// contains a `NaN` key so the caller can fall back to `rulite_kernels::count_distinct`.
+/// `-0.0` and `+0.0` coalesce as one distinct key.
+pub fn count_distinct_sorted_f64(keys: &[f64]) -> Option<i64> {
+    if keys.len() >= 2
+        && !matches!(
+            keys[0].partial_cmp(&keys[1]),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        )
+    {
+        return None;
+    }
+    let n = rul::cas::exec_count_distinct_sorted_f64(keys);
+    (n >= 0).then_some(n)
+}
+
+/// Single-pass segmented `GROUP BY` over a **sorted** `f64` key column via
+/// `rul::cas::exec_group_by_segmented_f64` (twin of `stdlib/group_by.rul`;
+/// measured `2.22×`–`7.41×` faster on 100k sorted rows in `#387`).
+///
+/// Returns `None` (fail-closed, never truncates) when `keys` and `vals` differ
+/// in length, `keys` is unsorted, `keys` contains `NaN`, or the distinct group
+/// count exceeds `max_groups`. Emitted `-0.0` keys are canonicalized to `+0.0`
+/// (matching `stdlib/group_by.rul`). Checks `keys[0] <= keys[1]` before allocating
+/// output buffers so typical unsorted columns pay zero heap allocation.
+pub fn group_by_segmented_sorted_f64(
+    keys: &[f64],
+    vals: &[f64],
+    max_groups: usize,
+) -> Option<SortedGroupBy> {
+    if keys.len() != vals.len() {
+        return None;
+    }
+    if keys.is_empty() {
+        return Some(SortedGroupBy::default());
+    }
+    if keys.len() >= 2
+        && !matches!(
+            keys[0].partial_cmp(&keys[1]),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        )
+    {
+        return None;
+    }
+    let cap = max_groups.min(keys.len()).max(1);
+    let mut out_keys = vec![0.0f64; cap];
+    let mut out_counts = vec![0i64; cap];
+    let mut out_sums = vec![0.0f64; cap];
+    let mut out_mins = vec![0.0f64; cap];
+    let mut out_maxs = vec![0.0f64; cap];
+    let g = rul::cas::exec_group_by_segmented_f64(
+        keys,
+        vals,
+        &mut out_keys,
+        &mut out_counts,
+        &mut out_sums,
+        &mut out_mins,
+        &mut out_maxs,
+    );
+    if g < 0 {
+        return None;
+    }
+    let g = g as usize;
+    out_keys.truncate(g);
+    out_counts.truncate(g);
+    out_sums.truncate(g);
+    out_mins.truncate(g);
+    out_maxs.truncate(g);
+    Some(SortedGroupBy {
+        keys: out_keys,
+        counts: out_counts,
+        sums: out_sums,
+        mins: out_mins,
+        maxs: out_maxs,
+    })
+}
+
 /// Verify a built program with rul's verifier.
 pub fn verify_program(prog: &RulProgram) -> Result<(), String> {
     rul::verifier::verify_program(prog)

@@ -1,12 +1,28 @@
 # Rul program manifest — codegraph + ARCADE (issue #104)
 
-Owner directive (Tony, 2026-12-10): all logic authored in the
-Rul language and run by the rul engine; Rust is a thin host
+> **File extension convention: `.rl` vs `.rul`**
+> - **`.rl` (Rul text-assembly IR)** — the **28 files in this repo** (`crates/codegraph/rul/*.rl`, `crates/rul-adapter/rul/*.rl`, and `crates/rul-adapter/tests/corpus/*.rl`). They use the columnar DAG assembly syntax (`cap 0x0`, `arena ...`, `node $x = ...`, `output $out`) compiled by `rul::transpiler::assemble_rul` and run on Rul's Tier-2 fused columnar engine.
+> - **`.rul` (Rul high-level stdlib / module source)** — the **17 modules shipped inside `rul`** (`stdlib/*.rul`: `group_by.rul`, `hashmap.rul`, `sha256.rul`, `base64.rul`, `hex.rul`, `json_tape.rul`, `sqlite.rul`, `sqlite_stmt.rul`, `vec.rul`, `string.rul`, `str_buf.rul`, `slab.rul`, `io.rul`, `http.rul`, `http_client.rul`, `tls.rul`, `ws_frame.rul`), which use exported regions, functions, and bounded loops linked via `rul::linker` (run on Tier 0 or AOT). `rul-sqlite` currently has **0 `.rul` files**; where appropriate it uses verified `rul::cas` twins (e.g. `exec_count_distinct_sorted_f64` and `exec_group_by_segmented_f64` for sorted columns — twin of `stdlib/group_by.rul`).
+
+## Zoom-out: where Rul runs across `rul-sqlite`
+
+| Layer / Crate | Format / Mechanism | Status |
+|---|---|---|
+| `crates/codegraph` | 15 `.rl` text-assembly files (`VerifiedHandle::assemble`) + `rul::cas::group_by_bucket_sum_i64` | Active (SCC/self-loops/lexer/parser remain Rust) |
+| `crates/rul-adapter` | 1 prod `.rl` (`count_sum_gt.rl`), 12 corpus `.rl`, `build_program` DAG builder, `VerifiedHandle`, `ArenaZoneMap` (+ Bloom), `rul::cas` sorted fast-paths | Active (single native crate depending on `rul`) |
+| `crates/engine` | Delegates through `rulite-rul`: `VerifiedHandle`, `CcolTileProvider`, sorted `count_distinct` / single-col `group_by_multi` CAS fast-paths | Active (fail-closed fallback to `rulite-kernels`) |
+| `crates/vec` | `build_filter_mask_program` → `program_to_rul` → `VerifiedHandle::assemble` | Active |
+| `wasm` | `rul::transpiler::SymbolicGraphBuilder` + `assemble_rul` | Active |
+| `crates/store` | Pure Rust (`.ccol` lazy `CcolTileIndex`; `bundle::sha256_bytes` stays native Rust) | See `docs/bench_sha256_rul_ab_2026-12-22.md` |
+| `crates/kernels`, `columns`, `frames`, `index`, `sql`, `interchange` | Pure Rust glue / storage / SQL parsing / approximate & trading kernels | Active (no `rul` dep per `./xtask check-dag`) |
+
+Owner directive (Tony, 2026-12-10): all logic authored in Rul
+programs and run by the rul engine; Rust is a thin host
 only. The Rust implementation in `../src/` (PR #95) is the
 exact-equality **oracle** for these programs, not the
 destination.
 
-Every program below is hand-written `.rul` source in this
+Every program below is hand-written `.rl` (Rul text-assembly) source in this
 directory. The host (`../src/rul_host.rs` or `../src/bm25.rs`) assembles and
 verifies each one once via `rulite_rul::VerifiedHandle::assemble` (assemble →
 CAP_NONE gate → `VerifiedProgram::verify`) and executes it on the Tier-2 fused

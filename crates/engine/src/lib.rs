@@ -51,11 +51,11 @@ pub mod ccol_provider;
 pub use ccol_provider::CcolTileProvider;
 pub use rulite_rul::{
     assemble_rul, build_program, build_zone_map, build_zone_map_with_bloom, check_cap_none,
-    frame_hash, mc_allowed, program_context, program_size_bytes, program_to_rls, program_to_rul,
-    run_assembled, run_scalar, run_scalar_report, run_scalar_zm, run_verified_scalar,
-    run_verified_scalar_workers, run_verified_scalar_zm, verify_program, AmountGt, ArenaZoneMap,
-    PlanCache, PlanKey, RulProgram, TileDecodeError, TileDecodeProvider, TileSum, VerifiedHandle,
-    ERROR_CATALOG,
+    count_distinct_sorted_f64, frame_hash, group_by_segmented_sorted_f64, mc_allowed,
+    program_context, program_size_bytes, program_to_rls, program_to_rul, run_assembled, run_scalar,
+    run_scalar_report, run_scalar_zm, run_verified_scalar, run_verified_scalar_workers,
+    run_verified_scalar_zm, verify_program, AmountGt, ArenaZoneMap, PlanCache, PlanKey, RulProgram,
+    SortedGroupBy, TileDecodeError, TileDecodeProvider, TileSum, VerifiedHandle, ERROR_CATALOG,
 };
 pub use rulite_store::{
     CcolTileEntry, CcolTileIndex, ColKind, Column, ColumnBatch, ColumnDef, ForeignKey,
@@ -342,9 +342,14 @@ impl Engine {
         }
     }
 
-    /// Exact COUNT DISTINCT over a dataset column (glue kernel).
+    /// Exact COUNT DISTINCT over a dataset column.
+    ///
+    /// Tries the `O(1)`-space `rul::cas::exec_count_distinct_sorted_f64` fast-path
+    /// first (`16.91×` faster on 100k sorted rows; see `docs/bench_rul_cas_ab_2026-12-22.md`)
+    /// and falls back fail-closed to `rulite_kernels::count_distinct` if unsorted or `NaN`.
     pub fn count_distinct(&self, col: usize) -> i64 {
-        count_distinct(self.column(col))
+        let slice = self.column(col);
+        count_distinct_sorted_f64(slice).unwrap_or_else(|| count_distinct(slice))
     }
 
     // -- F4 approximate aggregates (issue #6) -------------------------
@@ -381,9 +386,25 @@ impl Engine {
         self.approx_quantile_sketch(col).quantile(q)
     }
 
-    /// Multi-column GROUP BY over dataset columns (glue kernel,
-    /// single pass), value = amount column.
+    /// Multi-column GROUP BY over dataset columns (single pass), value = amount column.
+    ///
+    /// For single-column group-by on sorted keys with `<= 4,096` distinct groups,
+    /// delegates to `rul::cas::exec_group_by_segmented_f64` (`2.22×`–`7.41×` faster on
+    /// 100k sorted rows; twin of `stdlib/group_by.rul`). Falls back fail-closed to
+    /// `rulite_kernels::group_by_multi` on unsorted, `NaN`, or high-cardinality keys.
     pub fn group_by_multi(&self, group_cols: &[usize]) -> Vec<(Vec<f64>, i64, f64)> {
+        if group_cols.len() == 1 {
+            let k = self.column(group_cols[0]);
+            if let Some(gb) = group_by_segmented_sorted_f64(k, &self.ds.amount, 4_096) {
+                return gb
+                    .keys
+                    .into_iter()
+                    .zip(gb.counts)
+                    .zip(gb.sums)
+                    .map(|((key, cnt), sum)| (vec![key], cnt, sum))
+                    .collect();
+            }
+        }
         let keys: Vec<&[f64]> = group_cols.iter().map(|&c| self.column(c)).collect();
         group_by_multi(&keys, &self.ds.amount)
     }
@@ -1384,5 +1405,69 @@ mod tests {
         assert_eq!(base[1], &ds.amount[..]);
         let clustered = inputs_for(&q, &ds, Some(&cl));
         assert_eq!(clustered[1], &cl.amount[..]);
+    }
+
+    #[test]
+    fn sorted_cas_fast_paths_exact_and_fail_closed_fallback() {
+        // Sorted column with -0.0 / +0.0 coalescing.
+        let sorted_keys = vec![-0.0, 0.0, 2.0, 2.0, 2.0, 5.0, 9.0, 9.0];
+        let ids: Vec<f64> = (0..sorted_keys.len()).map(|i| i as f64).collect();
+        let amts = vec![1.5, 2.25, 10.0, -3.5, 4.125, 8.0, 2.0, 9.5];
+        let eng_sorted = Engine::new(Dataset {
+            n: sorted_keys.len(),
+            id: ids,
+            category: sorted_keys.clone(),
+            amount: amts.clone(),
+        });
+        assert_eq!(eng_sorted.count_distinct(1), 4);
+        let gb = eng_sorted.group_by_multi(&[1]);
+        let ref_gb = rulite_kernels::group_by_multi(&[&sorted_keys], &amts);
+        assert_eq!(gb.len(), ref_gb.len());
+        for (got, want) in gb.iter().zip(ref_gb.iter()) {
+            // `rul::cas::exec_group_by_segmented_f64` canonicalizes -0.0 -> +0.0
+            // (whereas `rulite_kernels::group_by_multi` keeps the first raw key bit).
+            assert_eq!(got.0[0], want.0[0]);
+            if got.0[0] == 0.0 {
+                assert_eq!(got.0[0].to_bits(), 0.0f64.to_bits());
+            } else {
+                assert_eq!(got.0[0].to_bits(), want.0[0].to_bits());
+            }
+            assert_eq!(got.1, want.1);
+            assert_eq!(got.2.to_bits(), want.2.to_bits());
+        }
+
+        // Unsorted fallback (including out-of-order after sorted prefix).
+        let unsorted = vec![1.0, 2.0, 3.0, 1.0, 4.0];
+        assert_eq!(count_distinct_sorted_f64(&unsorted), None);
+        assert_eq!(
+            group_by_segmented_sorted_f64(&unsorted, &amts[..5], 16),
+            None
+        );
+        // NaN key fallback.
+        assert_eq!(count_distinct_sorted_f64(&[1.0, f64::NAN]), None);
+        assert_eq!(
+            group_by_segmented_sorted_f64(&[1.0, f64::NAN], &[1.0, 2.0], 16),
+            None
+        );
+        // Overflow capacity fails closed (never truncates).
+        assert_eq!(group_by_segmented_sorted_f64(&sorted_keys, &amts, 2), None);
+        // Empty input returns empty result.
+        assert_eq!(count_distinct_sorted_f64(&[]), Some(0));
+        assert_eq!(
+            group_by_segmented_sorted_f64(&[], &[], 8),
+            Some(SortedGroupBy::default())
+        );
+        // Engine produces exact answers on unsorted data too.
+        let eng_unsorted = Engine::new(Dataset {
+            n: unsorted.len(),
+            id: (0..unsorted.len()).map(|i| i as f64).collect(),
+            category: unsorted.clone(),
+            amount: amts[..5].to_vec(),
+        });
+        assert_eq!(eng_unsorted.count_distinct(1), 4);
+        assert_eq!(
+            eng_unsorted.group_by_multi(&[1]),
+            rulite_kernels::group_by_multi(&[&unsorted], &amts[..5])
+        );
     }
 }

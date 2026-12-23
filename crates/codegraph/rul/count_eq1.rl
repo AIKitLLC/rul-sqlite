@@ -1,6 +1,6 @@
 # count_eq1.rl — count rows of ONE column equal to a constant.
 #
-# Hand-written Rul program (issue #104). Authored in .rul source,
+# Hand-written Rul program (issue #104). Authored in .rl (Rul text-assembly) source,
 # assembled by rul::transpiler::assemble_rul, gated CAP_NONE,
 # verified, executed on the Tier-2 fused columnar engine.
 #
