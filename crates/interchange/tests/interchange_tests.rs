@@ -873,3 +873,328 @@ fn csv_preserves_trailing_quoted_empty_row_and_drops_blank_final_line() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn csv_adversarial_quotes_headers_collisions_utf8_and_500_fuzz_sweep() {
+    use rulite_interchange::{
+        ingest_csv_file_with_refinements, ingest_csv_str, ingest_csv_str_with_refinements,
+        FixedWidth, RefinementKind, MAX_SAFE_INT53,
+    };
+
+    let dir = tmpdir("csv_aggressive_matrix");
+    let store = Store::open(&dir.join("store")).unwrap();
+
+    // 1. Multi-column trailing empty/quoted rows, bare CR, escaped quotes, and UTF-8 / BOM / NUL.
+    for (tid, name, csv, want_rows, want_first, want_second) in [
+        (1, "multi_quoted", "a,b\n\"\",\"\"\n", 1, "", ""),
+        (2, "multi_unquoted", "a,b\n,\n", 1, "", ""),
+        (3, "multi_mixed_eof", "a,b\n1,\"\"", 1, "1", ""),
+        (4, "bare_cr_quoted", "v\r\"\"\r", 1, "", ""),
+        (5, "escaped_quote", "v\n\"\"\"\"\n", 1, "\"", ""),
+        (
+            6,
+            "utf8_emoji_cjk",
+            "a,b\n\"héllo, 🚀\",\"日本語\n行2\"\n",
+            1,
+            "héllo, 🚀",
+            "日本語\n行2",
+        ),
+        (7, "quoted_then_crlf_blank", "v\r\n\"\"\r\n\r\n", 1, "", ""),
+        (
+            8,
+            "multiline_escaped",
+            "a,b\n\"x\"\"y\nz\",ok\n",
+            1,
+            "x\"y\nz",
+            "ok",
+        ),
+    ] {
+        ingest_csv_str(&store, tid, name, csv).unwrap();
+        let t = store.reader().table(tid).unwrap();
+        assert_eq!(t.rows(), want_rows, "case {name}");
+        match &t.columns[0] {
+            Column::Text(c) => assert_eq!(c.value_at(0), want_first, "case {name} col 0"),
+            Column::F64(v) => {
+                assert_eq!(v[0].to_string(), want_first, "case {name} col 0")
+            }
+            other => panic!("case {name} col 0 unexpected: {other:?}"),
+        }
+        if t.columns.len() > 1 {
+            match &t.columns[1] {
+                Column::Text(c) => assert_eq!(c.value_at(0), want_second, "case {name} col 1"),
+                other => panic!("case {name} col 1 unexpected: {other:?}"),
+            }
+        }
+    }
+
+    // 2. Unterminated quotes across multiple lines report the starting row number.
+    let unterm = ingest_csv_str(&store, 50, "unterm", "a,b\nok,1\n\"line1\nline2\nline3")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        unterm.contains("row 3") && unterm.contains("unterminated"),
+        "expected row 3 unterminated error, got: {unterm}"
+    );
+    assert!(store.reader().table(50).is_none());
+
+    // 3. Duplicate CSV header fails closed with no partial table (even when refined!).
+    let dup_hdr = ingest_csv_str_with_refinements(
+        &store,
+        51,
+        "dup_hdr",
+        "a,a\n1,9007199254740993\n",
+        &[("a", RefinementKind::SafeInt53)],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(dup_hdr.contains("duplicate column"), "got: {dup_hdr}");
+    assert!(store.reader().table(51).is_none());
+
+    // 4. Existing table ID collision: failed refinement ingest must NOT corrupt or delete table 52.
+    ingest_csv_str_with_refinements(
+        &store,
+        52,
+        "original_good",
+        "blk,wei\n100,999999999999999999999\n",
+        &[
+            ("blk", RefinementKind::SafeInt53),
+            ("wei", RefinementKind::U256),
+        ],
+    )
+    .unwrap();
+    let bad_overwrite = ingest_csv_str_with_refinements(
+        &store,
+        52,
+        "bad_overwrite",
+        "blk,wei\n9007199254740993,1\n",
+        &[
+            ("blk", RefinementKind::SafeInt53),
+            ("wei", RefinementKind::U256),
+        ],
+    );
+    assert!(bad_overwrite.is_err());
+    let preserved = store.reader().table(52).unwrap();
+    assert_eq!(preserved.rows(), 1);
+    assert_eq!(preserved.columns[0].as_f64(), &[100.0]);
+    match &preserved.columns[1] {
+        Column::Text(c) => assert_eq!(c.value_at(0), "999999999999999999999"),
+        other => panic!("expected preserved Text column, got {other:?}"),
+    }
+
+    // 5. Refinement edge/DoS tokens: -0, +0, leading zeros, 1,000-digit integer, non-ASCII hex.
+    let ok_zero_edges =
+        "i,u\n-0,00000000000000000000000000000000000000000000000001\n+0,0\n00,000\n";
+    ingest_csv_str_with_refinements(
+        &store,
+        53,
+        "zero_edges",
+        ok_zero_edges,
+        &[
+            ("i", RefinementKind::SafeInt53),
+            ("u", RefinementKind::U256),
+        ],
+    )
+    .unwrap();
+    assert_eq!(store.reader().table(53).unwrap().rows(), 3);
+
+    let huge_1000 = "9".repeat(1000);
+    for (idx, bad) in [huge_1000.as_str(), "０x", "0x\u{00}", "NaN", "inf", "-inf"]
+        .iter()
+        .enumerate()
+    {
+        let tid = 600 + idx as u64;
+        assert!(ingest_csv_str_with_refinements(
+            &store,
+            tid,
+            "bad_i53_dos",
+            &format!("v\n{bad}\n"),
+            &[("v", RefinementKind::SafeInt53)],
+        )
+        .is_err());
+        assert!(store.reader().table(tid).is_none());
+        assert!(ingest_csv_str_with_refinements(
+            &store,
+            tid + 50,
+            "bad_u256_dos",
+            &format!("v\n{bad}\n"),
+            &[("v", RefinementKind::U256)],
+        )
+        .is_err());
+        assert!(store.reader().table(tid + 50).is_none());
+    }
+
+    // 6. FixedSizeBinary exact off-by-one widths, full-width Unicode digits, and embedded newline.
+    let addr_39 = format!("0x{}", "a".repeat(39));
+    let addr_41 = format!("0x{}", "a".repeat(41));
+    let hash_63 = format!("0x{}", "b".repeat(63));
+    let hash_65 = format!("0x{}", "b".repeat(65));
+    let addr_fullwidth = format!("0x{}", "０".repeat(40));
+    let addr_nl = format!("\"0x{}\n\"", "a".repeat(40));
+    let addr_signed = format!("+0x{}", "a".repeat(40));
+    for (idx, (width, bad)) in [
+        (FixedWidth::Address20, addr_39.as_str()),
+        (FixedWidth::Address20, addr_41.as_str()),
+        (FixedWidth::Address20, addr_fullwidth.as_str()),
+        (FixedWidth::Address20, addr_nl.as_str()),
+        (FixedWidth::Address20, addr_signed.as_str()),
+        (FixedWidth::Hash32, hash_63.as_str()),
+        (FixedWidth::Hash32, hash_65.as_str()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let tid = 700 + idx as u64;
+        assert!(
+            ingest_csv_str_with_refinements(
+                &store,
+                tid,
+                "bad_fsb",
+                &format!("h\n{bad}\n"),
+                &[("h", RefinementKind::FixedSizeBinary(*width))],
+            )
+            .is_err(),
+            "expected reject for {width:?}: {bad:?}"
+        );
+        assert!(store.reader().table(tid).is_none());
+    }
+
+    // 7. Late failure on row 10,000 in multi-column mixed refinement rolls back atomically.
+    let mut late_fail = String::from("blk,wei,addr\n");
+    for i in 0..9_999u64 {
+        late_fail.push_str(&format!("{i},{i},0x{i:040x}\n"));
+    }
+    late_fail.push_str(&format!(
+        "{},999,0x0000000000000000000000000000000000000000\n",
+        MAX_SAFE_INT53 + 1
+    ));
+    let late_err = ingest_csv_str_with_refinements(
+        &store,
+        799,
+        "late_fail_10k",
+        &late_fail,
+        &[
+            ("blk", RefinementKind::SafeInt53),
+            ("wei", RefinementKind::U256),
+            (
+                "addr",
+                RefinementKind::FixedSizeBinary(FixedWidth::Address20),
+            ),
+        ],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        late_err.contains("row 10001") && late_err.contains("SafeInt53"),
+        "expected row 10001 SafeInt53 error, got: {late_err}"
+    );
+    assert!(store.reader().table(799).is_none());
+
+    // 8. File-backed wrapper: missing file and invalid UTF-8 bytes fail closed without committing.
+    assert!(ingest_csv_file_with_refinements(
+        &store,
+        800,
+        "missing_file",
+        &dir.join("does_not_exist.csv"),
+        &[],
+    )
+    .is_err());
+    assert!(store.reader().table(800).is_none());
+
+    let bad_utf8 = dir.join("bad_utf8.csv");
+    std::fs::write(&bad_utf8, [b'v', b'\n', 0xff, 0xfe, b'\n']).unwrap();
+    assert!(ingest_csv_file_with_refinements(
+        &store,
+        801,
+        "bad_utf8",
+        &bad_utf8,
+        &[("v", RefinementKind::U256)],
+    )
+    .is_err());
+    assert!(store.reader().table(801).is_none());
+
+    // 9. Deterministic xorshift64 fuzz sweep (500 adversarial CSV payloads):
+    //    zero panics, exact atomic visibility on Err vs Ok.
+    let mut seed: u64 = 0x5EED_CAFE_BABE_1234;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let tokens = [
+        "",
+        "\"\"",
+        "\"\"\"\"",
+        "0",
+        "-0",
+        "42",
+        "9007199254740992",
+        "9007199254740993",
+        "-9007199254740993",
+        "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+        "115792089237316195423570985008687907853269984665640564039457584007913129639936",
+        "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
+        "0xdeadbeef",
+        "\"a,b\"",
+        "\"a\nb\"",
+        "\"unterm",
+        "héllo",
+        "🚀",
+        "NaN",
+        "inf",
+    ];
+    let seps = ["\n", "\r\n", "\r"];
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+    for case_idx in 0..500u64 {
+        let ncols = (next_u64() % 3 + 1) as usize;
+        let nrows = (next_u64() % 5) as usize;
+        let sep = seps[(next_u64() as usize) % seps.len()];
+        let mut csv = (0..ncols)
+            .map(|c| format!("c{c}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        csv.push_str(sep);
+        for _ in 0..nrows {
+            let mut row = Vec::with_capacity(ncols);
+            for _ in 0..ncols {
+                let tok = tokens[(next_u64() as usize) % tokens.len()];
+                row.push(tok);
+            }
+            csv.push_str(&row.join(","));
+            if next_u64() % 4 != 0 {
+                csv.push_str(sep);
+            }
+        }
+        let kind = match next_u64() % 4 {
+            0 => RefinementKind::SafeInt53,
+            1 => RefinementKind::U256,
+            2 => RefinementKind::FixedSizeBinary(FixedWidth::Address20),
+            _ => RefinementKind::FixedSizeBinary(FixedWidth::Hash32),
+        };
+        let tid = 10_000 + case_idx;
+        let res = ingest_csv_str_with_refinements(&store, tid, "fuzz", &csv, &[("c0", kind)]);
+        match res {
+            Ok(_) => {
+                ok_count += 1;
+                assert!(
+                    store.reader().table(tid).is_some(),
+                    "fuzz case {case_idx} Ok must commit table"
+                );
+            }
+            Err(_) => {
+                err_count += 1;
+                assert!(
+                    store.reader().table(tid).is_none(),
+                    "fuzz case {case_idx} Err must not commit table for {csv:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        ok_count > 0 && err_count > 0,
+        "fuzz must hit both Ok and Err"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
