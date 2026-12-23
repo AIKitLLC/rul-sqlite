@@ -30,7 +30,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - uses: Swatinem/rust-cache@v2
+      # Do NOT use rust-cache with RUSTFLAGS='-C target-cpu=native': cached
+      # libsqlite3-sys/rul objects compiled on a newer runner CPU can SIGILL
+      # on an older CPU SKU. A cold release build of rul-sqlite takes ~20-40s.
       - run: python -m pip install -r scripts/bench_compare/requirements.txt duckdb-cli==2.0.1
       - name: Generate the historical feature report on a clean checkout
         run: |

@@ -24,6 +24,8 @@ pub(crate) fn runtime_code(error: &ExecError) -> &'static str {
         ExecError::IndirectCallOutOfBounds { .. } => "RUL-R014",
         ExecError::UnsupportedOpcode(..) => "RUL-R015",
         ExecError::FfiBridgeFailed(..) => "RUL-R016",
+        ExecError::TileDecodeFailed { .. } => "RUL-R017",
+        ExecError::TileDecodeRequiresL1Plan => "RUL-R018",
     }
 }
 
@@ -39,7 +41,7 @@ fn catalog_covers_pinned_rul_and_host() {
     let expected: BTreeSet<_> = (14..=64)
         .chain([90, 93])
         .map(|n| format!("RUL-E{n:03}"))
-        .chain((1..=16).map(|n| format!("RUL-R{n:03}")))
+        .chain((1..=18).map(|n| format!("RUL-R{n:03}")))
         .chain((1..=12).map(|n| format!("RUL-H{n:03}")))
         .collect();
     let mut seen = BTreeSet::new();

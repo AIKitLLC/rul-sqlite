@@ -105,6 +105,7 @@ use rulite_kernels::HyperLogLog;
 
 pub mod bundle;
 pub mod bundle_range;
+pub mod ccol_tiles;
 pub mod f_small;
 pub mod mmap;
 
@@ -117,6 +118,7 @@ pub use bundle_range::{
     BundleRangeSource, PrefixBounds, RangeBundleClient, RangeReadMetrics, SliceBundleRangeSource,
     SubGroupPruneEntry, PRUNE_INDEX_ENTRY, PRUNE_INDEX_MAGIC,
 };
+pub use ccol_tiles::{CcolTileEntry, CcolTileIndex};
 use f_small::{eval_generated_range, parse_gen_tokens, render_gen_line, validate_generated_expr};
 pub use f_small::{GenPredOp, GeneratedCol, GeneratedExpr, TableTtl};
 pub use mmap::{

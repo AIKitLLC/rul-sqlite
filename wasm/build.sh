@@ -11,7 +11,7 @@
 #   pkg-vec-web/      wasm-bindgen --target web
 #   pkg-vec-bundler/  wasm-bindgen --target bundler
 #
-# Step 1 vendors rul: pristine AIKitLLC/rul @ bd5af990 compiles for
+# Step 1 vendors rul: pristine AIKitLLC/rul @ f42c7730 compiles for
 # wasm32-unknown-unknown as-is. Upstream rul-lang/rul #74 absorbed the
 # old spike patch (../wasm-spike/rul-wasm.patch, kept as a historical
 # artifact): engine.rs now ships its own monotonic_now() wasm clock
@@ -22,7 +22,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-RUL_REV="bd5af9906d32abcb6c21cfef3bcbdf03f9902278"
+RUL_REV="f42c773031bc4262c22e63131686c204289f114d"
 
 # --- 1. vendor patched rul -------------------------------------------------
 if [ ! -f vendor/rul-patched/src/engine.rs ]; then

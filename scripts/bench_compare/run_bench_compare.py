@@ -81,7 +81,9 @@ def run_native(skip_build: bool) -> dict:
     binary = os.path.join(REPO, "target", "release", "rul-sqlite")
     p = subprocess.run([binary], cwd=REPO, capture_output=True, text=True)
     if p.returncode != 0:
-        raise SystemExit(f"native harness failed:\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}")
+        raise SystemExit(
+            f"native harness failed (rc={p.returncode}):\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}"
+        )
     out = p.stdout
     passes = check_native_gates(out)
     ref = {}

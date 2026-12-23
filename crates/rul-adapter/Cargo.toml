@@ -16,3 +16,8 @@ verify-once-prototype = []
 [dependencies]
 rul = { workspace = true }
 rulite-frames = { path = "../frames" }
+
+[dev-dependencies]
+# Used only by `tests/cas_parity.rs` and `examples/rul_cas_ab.rs` for bit-exact
+# parity and A/B benchmarking against `rul::cas` (layer 1 -> layer 0; allowed by xtask check-dag).
+rulite-kernels = { path = "../kernels" }
