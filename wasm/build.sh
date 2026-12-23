@@ -11,7 +11,7 @@
 #   pkg-vec-web/      wasm-bindgen --target web
 #   pkg-vec-bundler/  wasm-bindgen --target bundler
 #
-# Step 1 vendors rul: pristine AIKitLLC/rul @ 459e1d69 (v1.3.2) compiles for
+# Step 1 vendors rul: pristine rul-lang/rul @ 459e1d69 (v1.3.2) compiles for
 # wasm32-unknown-unknown as-is. Upstream rul-lang/rul #74 absorbed the
 # old spike patch (../wasm-spike/rul-wasm.patch, kept as a historical
 # artifact): engine.rs now ships its own monotonic_now() wasm clock
@@ -31,7 +31,7 @@ if [ ! -f vendor/rul-patched/src/engine.rs ]; then
   if [ -d ../upstream-rul ]; then
     cp -r ../upstream-rul vendor/rul-patched
   else
-    git clone --quiet https://github.com/AIKitLLC/rul vendor/rul-patched
+    git clone --quiet https://github.com/rul-lang/rul vendor/rul-patched
     git -C vendor/rul-patched checkout --quiet "$RUL_REV"
   fi
   rm -rf vendor/rul-patched/.git

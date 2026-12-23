@@ -8,8 +8,8 @@
 [![Open in Magnet Player](https://aikitllc.github.io/rul-sqlite/magnet/badge-flywire.svg)](https://aikitllc.github.io/rul-sqlite/magnet/?dataset=flywire)
 
 A minimal, columnar, SQLite-*inspired* query engine built **on top of the real
-[rul](https://github.com/AIKitLLC/rul) binary language** (AI Kit LLC fork of
-`rul-lang/rul`, pinned at v1.3.1 commit `39bc11d810b2571eebbb9ecf8a80c6cbd6900691`),
+[rul](https://github.com/rul-lang/rul) binary language** (official upstream
+`rul-lang/rul`, pinned at v1.3.2 commit `459e1d695916e6b9d739f84e286f37c6e7943651`),
 honestly benchmarked against **real SQLite** on the same dataset, same machine,
 same process.
 
