@@ -183,6 +183,8 @@ fn parse_csv(text: &str) -> Result<Vec<Vec<String>>> {
     let mut record: Vec<String> = Vec::new();
     let mut in_quotes = false;
     let mut field_started = false;
+    let mut record_had_quotes = false;
+    let mut last_record_had_quotes = false;
     let mut chars = text.chars().peekable();
     let mut line = 1usize; // current 1-based line (header = 1)
     let mut record_start = 1usize;
@@ -196,6 +198,8 @@ fn parse_csv(text: &str) -> Result<Vec<Vec<String>>> {
         () => {{
             end_field!();
             records.push(std::mem::take(&mut record));
+            last_record_had_quotes = record_had_quotes;
+            record_had_quotes = false;
         }};
     }
     while let Some(c) = chars.next() {
@@ -220,6 +224,7 @@ fn parse_csv(text: &str) -> Result<Vec<Vec<String>>> {
                 '"' if !field_started => {
                     in_quotes = true;
                     field_started = true;
+                    record_had_quotes = true;
                 }
                 ',' => {
                     end_field!();
@@ -255,11 +260,12 @@ fn parse_csv(text: &str) -> Result<Vec<Vec<String>>> {
         // assignment here, as nothing reads it after the loop.
         record.push(std::mem::take(&mut field));
         records.push(std::mem::take(&mut record));
+        last_record_had_quotes = record_had_quotes;
     }
-    // Drop a trailing fully-empty record (file ending with newline
-    // already handled; this covers a blank final line).
+    // Drop a trailing fully-empty unquoted record (file ending with newline
+    // already handled; this covers a blank final line while preserving `""`).
     if let Some(last) = records.last() {
-        if last.len() == 1 && last[0].is_empty() && records.len() > 1 {
+        if last.len() == 1 && last[0].is_empty() && !last_record_had_quotes && records.len() > 1 {
             records.pop();
         }
     }
