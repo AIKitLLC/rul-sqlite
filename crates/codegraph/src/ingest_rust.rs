@@ -353,6 +353,33 @@ pub(crate) fn discover_cargo_workspace_deps(root: &Path) -> CargoWorkspaceDeps {
         raw_entries.push((rel, module, text));
     }
 
+    let ws_root_manifest = if root.join("Cargo.toml").is_file() {
+        Some(root.join("Cargo.toml"))
+    } else {
+        root.parent()
+            .map(|p| p.join("Cargo.toml"))
+            .filter(|p| p.is_file())
+    };
+    let ws_path_deps: BTreeMap<String, String> = ws_root_manifest
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|txt| {
+            let ws_dir = ws_root_manifest.as_deref().and_then(Path::parent);
+            parse_workspace_path_deps(&txt)
+                .into_iter()
+                .filter_map(|(name, rel_path)| {
+                    let full = ws_dir?.join(&rel_path);
+                    let rel_to_root = full.strip_prefix(root).ok()?;
+                    let target = module_of_path(&format!(
+                        "{}/src/lib.rs",
+                        rel_to_root.to_string_lossy().replace('\\', "/")
+                    ));
+                    (!target.is_empty()).then_some((name, target))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     for (rel, module, text) in &raw_entries {
         let mut deps = BTreeSet::new();
         for dep_path in parse_cargo_path_deps(text) {
@@ -360,6 +387,13 @@ pub(crate) fn discover_cargo_workspace_deps(root: &Path) -> CargoWorkspaceDeps {
             let target_mod = module_of_path(&format!("{resolved}/src/lib.rs"));
             if !target_mod.is_empty() && target_mod != *module {
                 deps.insert(target_mod);
+            }
+        }
+        for dep_name in parse_cargo_workspace_dep_names(text) {
+            if let Some(target_mod) = ws_path_deps.get(&dep_name) {
+                if target_mod != module {
+                    deps.insert(target_mod.clone());
+                }
             }
         }
         result
@@ -421,6 +455,77 @@ fn parse_cargo_path_deps(toml: &str) -> Vec<String> {
                             out.push(p.to_string());
                         }
                     }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_workspace_path_deps(toml: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut in_ws_deps = false;
+    for line in toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_ws_deps = trimmed == "[workspace.dependencies]";
+            continue;
+        }
+        if !in_ws_deps {
+            continue;
+        }
+        let Some((name, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        if let Some(idx) = rhs.find("path") {
+            let after = rhs[idx + 4..].trim_start();
+            if let Some(after) = after.strip_prefix('=') {
+                let after = after.trim_start();
+                if let Some(after) = after.strip_prefix('"') {
+                    if let Some(end) = after.find('"') {
+                        let p = &after[..end];
+                        if !name.is_empty() && !p.is_empty() {
+                            out.insert(name.to_string(), p.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_cargo_workspace_dep_names(toml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_deps = false;
+    for line in toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_deps = trimmed.contains("dependencies");
+            continue;
+        }
+        if !in_deps {
+            continue;
+        }
+        let Some((name, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if let Some(idx) = rhs.find("workspace") {
+            let after = rhs[idx + 9..].trim_start();
+            if after
+                .strip_prefix('=')
+                .is_some_and(|rest| rest.trim_start().starts_with("true"))
+            {
+                let name = name.trim();
+                if !name.is_empty() {
+                    out.push(name.to_string());
                 }
             }
         }

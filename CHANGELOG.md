@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 > Tag `v0.3.0` already exists at `e9f8ac9` (2026-12-21); this release bumps to `0.4.0` so crates.io and GitHub tags align cleanly.
 
 ### Added
-- **Rul `f42c7730` Alignment & Gap E Lazy Tile Decoding (#387):** Updated `rul` pin from `bd5af990` to `f42c773031bc4262c22e63131686c204289f114d` (`rul#114`, `rul#115`, `rul#117`), added append-only `RUL-R017`/`RUL-R018` diagnostics, exposed `TileDecodeProvider` on `VerifiedHandle`, multi-column `zonemaps` + `count_prunable_tiles`, `CcolTileIndex` (`rulite-store`) + `CcolTileProvider` (`rulite-engine`), and `build_zone_map_with_bloom` (`rul#108`).
+- **Rul `v1.3.2` (`459e1d69`) Alignment & Gap E Lazy Tile Decoding (#387, #395):** Updated `rul` pin from `bd5af990` → `f42c7730` → `459e1d695916e6b9d739f84e286f37c6e7943651` (`rul` v1.3.2: `#114`, `#115`, `#117`, `#118`, `#120`, `#121`, `#123`), added append-only `RUL-R017`/`RUL-R018` diagnostics, exposed `TileDecodeProvider` on `VerifiedHandle`, multi-column `zonemaps` + `count_prunable_tiles`, `CcolTileIndex` (`rulite-store`) + `CcolTileProvider` (`rulite-engine`), and `build_zone_map_with_bloom` (`rul#108`).
 - **`rul::cas` Parity Harness & Sorted Fast-Paths (#387, #393):** Added `tests/cas_parity.rs`, `examples/rul_cas_ab.rs` (`docs/bench_rul_cas_ab_2026-12-22.md`), and fail-closed `count_distinct_sorted_f64` / `group_by_segmented_sorted_f64` fast-paths wired into `Engine::count_distinct` and single-column `Engine::group_by_multi` (zero heap allocation when `keys[0] > keys[1]`, `-0.0` → `+0.0` canonicalization).
 - **`stdlib/sha256.rul` A/B Report & `.rl` vs `.rul` Convention (#393):** Added `examples/sha256_rul_ab.rs` (`docs/bench_sha256_rul_ab_2026-12-22.md`) confirming Tier 0 RLFX is `323×–591×` slower than pure-Rust `bundle::sha256_bytes` (kept native Rust), and clarified `.rl` vs `.rul` naming in `crates/codegraph/rul/MANIFEST.md`.
 - **Single-File Proof-Carrying Bundle `RULB1` (#380, #383):** Added per-chunk SHA-256 footer index, Bloom/prefix pruning metadata, HTTP Range client (`bundle_range.rs`), and `.dict` dominance benchmark (`docs/bench_bundle_dict_364.md`).
@@ -24,6 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - **Codegraph Receiver & Test-Script Resolution (#385):** Blocked generic/unimported receiver fallbacks and non-Rust test-script call targets.
 - **Packaged `rulite-columns` Test Self-Containment:** Moved `dictionary.rl` test fixture into `crates/columns/tests/fixtures/dictionary.rl` so packaged `.crate` tests do not read outside the crate root.
+- **Codegraph Workspace Dependency Inheritance:** Updated `discover_cargo_workspace_deps` (`crates/codegraph/src/ingest_rust.rs`) and `precision_hardening.rs` to resolve `{ workspace = true }` dependencies from root `[workspace.dependencies]` (fixes self-dogfooding when workspace manifests inherit deps).
 - **Feature Report CI Stability (#387):** Removed `Swatinem/rust-cache` from `feature-report.yml` where `RUSTFLAGS='-C target-cpu=native'` caused cross-CPU SIGILL, and logged child `returncode` in `scripts/bench_compare/run_bench_compare.py`.
 
 ### Packaging Note
