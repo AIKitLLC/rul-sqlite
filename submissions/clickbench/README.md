@@ -8,7 +8,7 @@ with the ClickBench dataset has taken place yet.
 ## What rul-sqlite is
 
 An embedded, frame-first columnar analytics engine in Rust, built
-on the rul binary data language (AIKitLLC/rul). Queries are typed
+on the rul binary data language (rul-lang/rul). Queries are typed
 binary frames executed over SoA f64 columns held in RAM — there is
 no SQL parser, no TEXT type, and no join in the engine today. The
 public roadmap adds, in order: dictionary-encoded TEXT (L1), hash

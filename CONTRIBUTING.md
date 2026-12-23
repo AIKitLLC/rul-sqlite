@@ -2,7 +2,7 @@
 
 Welcome — human and LLM-agent contributors alike. This project exists to
 make **honest, reproducible performance claims** about a frame-first
-columnar engine built on [rul](https://github.com/AIKitLLC/rul). Every
+columnar engine built on [rul](https://github.com/rul-lang/rul). Every
 rule below protects that one property: if a number is published here, it
 was measured, correctness-gated, and scoped.
 
