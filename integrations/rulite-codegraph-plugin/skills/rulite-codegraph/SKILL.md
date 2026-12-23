@@ -13,6 +13,7 @@ This skill drives the persistent `rulite-codegraph-mcp` sidecar server (backed b
    - Call `rulite.search` with `{"query": ""}` to list all operations across the `core`, `sql`, `vector`, `graph`, and `doc` channels.
 2. **Ingest once, query many times (`graph` channel):**
    - Single repo: `op: "graph_ingest"` with `{"path": "<abs-path-to-src>", "lang": "auto"}` (auto-detects Rust/TS/JVM/Python/Go/C/C++/PHP and automatically overlays top-level `index.scip` / `.scip/*.scip` compiler-verified edges when present).
+   - Optional compiler-exact TS/JS `.scip` via Bun (no Node required): `scripts/codegraph/gen_scip_ts.sh --low-memory <abs-path-to-repo>` (runs `bun x @sourcegraph/scip-typescript index --output <repo>/.scip/index.scip --no-global-caches`, falling back to `npx` only if `bun` is absent).
    - Multi-repo workspace: `op: "graph_federate"` with `{"manifest_path": "<abs-path>/rulite-codegraph.json"}` to load persisted compressed stores / `.scip` indexes across repos into one handle with cross-repo symbol links (100% local/offline, `<30 MiB` RSS).
    - Persist / refresh: `op: "graph_save"` writes compressed `.cvec`/`.ccol` store v3 via atomic multi-generation swap; reload cold in ~5 ms via `op: "graph_load"`.
    - Save the returned `handle` (e.g. `"g1"`). Reuse it across all subsequent calls in the same session.
