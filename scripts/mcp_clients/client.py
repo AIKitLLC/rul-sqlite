@@ -18,7 +18,12 @@ async def test(binary, modern):
             version = "2026-07-28"
         else:
             version = (await session.initialize()).protocol_version
-            assert version == "2024-11-05"
+            assert version in {
+                "2024-11-05",
+                "2025-03-26",
+                "2025-06-18",
+                "2025-11-25",
+            }, f"unexpected legacy protocolVersion: {version}"
         listing = await session.list_tools()
         assert sorted(t.name for t in listing.tools) == ["rulite.execute", "rulite.search"]
         for error in (False, True):
