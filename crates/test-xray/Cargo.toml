@@ -9,7 +9,7 @@ homepage.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-rulite-columns = { version = "0.3.0", path = "../columns" }
+rulite-columns = { workspace = true }
 
 [dev-dependencies]
 rusqlite = { workspace = true }

@@ -3,26 +3,42 @@
 All notable changes to `rul-sqlite` (`rulite`) are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] - 2026-12-22
+## [0.4.0] - 2026-12-23
+
+> Tag `v0.3.0` already exists at `e9f8ac9` (2026-12-21); this release bumps to `0.4.0` so crates.io and GitHub tags align cleanly.
 
 ### Added
-- **Rul `f42c7730` Alignment & Gap E Lazy Tile Decoding (#387):** Updated `rul` pin from `bd5af990` to `f42c773031bc4262c22e63131686c204289f114d` (`#114`, `#115`, `#117`), added append-only `RUL-R017`/`RUL-R018` diagnostics, exposed `TileDecodeProvider` on `VerifiedHandle`, multi-column `zonemaps` + `count_prunable_tiles`, `CcolTileIndex` (`rulite-store`) + `CcolTileProvider` (`rulite-engine`), and `build_zone_map_with_bloom` (`rul#108`).
-- **`rul::cas` Parity Harness & Sorted Fast-Paths (#387, #393):** Added `tests/cas_parity.rs`, `examples/rul_cas_ab.rs` (`docs/bench_rul_cas_ab_2026-12-22.md`), and fail-closed `count_distinct_sorted_f64` / `group_by_segmented_sorted_f64` fast-paths wired into `Engine::count_distinct` and single-column `Engine::group_by_multi` (zero heap allocation on unsorted columns, `-0.0` → `+0.0` canonicalization).
-- **`stdlib/sha256.rul` A/B Report & `.rl` vs `.rul` Convention (#393):** Added `examples/sha256_rul_ab.rs` (`docs/bench_sha256_rul_ab_2026-12-22.md`) confirming Tier 0 RLFX is 323×–591× slower than pure-Rust `bundle::sha256_bytes` (kept native Rust), and clarified `.rl` vs `.rul` naming in `crates/codegraph/rul/MANIFEST.md`.
+- **Rul `f42c7730` Alignment & Gap E Lazy Tile Decoding (#387):** Updated `rul` pin from `bd5af990` to `f42c773031bc4262c22e63131686c204289f114d` (`rul#114`, `rul#115`, `rul#117`), added append-only `RUL-R017`/`RUL-R018` diagnostics, exposed `TileDecodeProvider` on `VerifiedHandle`, multi-column `zonemaps` + `count_prunable_tiles`, `CcolTileIndex` (`rulite-store`) + `CcolTileProvider` (`rulite-engine`), and `build_zone_map_with_bloom` (`rul#108`).
+- **`rul::cas` Parity Harness & Sorted Fast-Paths (#387, #393):** Added `tests/cas_parity.rs`, `examples/rul_cas_ab.rs` (`docs/bench_rul_cas_ab_2026-12-22.md`), and fail-closed `count_distinct_sorted_f64` / `group_by_segmented_sorted_f64` fast-paths wired into `Engine::count_distinct` and single-column `Engine::group_by_multi` (zero heap allocation when `keys[0] > keys[1]`, `-0.0` → `+0.0` canonicalization).
+- **`stdlib/sha256.rul` A/B Report & `.rl` vs `.rul` Convention (#393):** Added `examples/sha256_rul_ab.rs` (`docs/bench_sha256_rul_ab_2026-12-22.md`) confirming Tier 0 RLFX is `323×–591×` slower than pure-Rust `bundle::sha256_bytes` (kept native Rust), and clarified `.rl` vs `.rul` naming in `crates/codegraph/rul/MANIFEST.md`.
 - **Single-File Proof-Carrying Bundle `RULB1` (#380, #383):** Added per-chunk SHA-256 footer index, Bloom/prefix pruning metadata, HTTP Range client (`bundle_range.rs`), and `.dict` dominance benchmark (`docs/bench_bundle_dict_364.md`).
-- **Lossless Ingestion & Refinement Types (#378, #382):** Added `SafeInt53`, `U256`, and `FixedSizeBinary(20/32)` refinements enforced at CSV ingest boundaries (`ingest_csv_*_with_refinements`).
+- **Lossless Ingestion & Refinement Types (#375, #378, #382, #386):** Preserved CSV/TSV integer tokens outside `[-2^53, 2^53]` as `Text`, added `SafeInt53`/`U256`/`FixedSizeBinary(20/32)` enforced at CSV ingest boundaries (`ingest_csv_*_with_refinements`), plus #382 boundary tests and trailing quoted empty CSV row fix (#386).
 - **Codegraph Static Hygiene & `Memory` Category (#377, #384):** Added `RuleCategory::{Arch, Perf, ErrorHygiene, Memory}`, banned silent `.catch()` swallowing and bare `#[ignore]` bypasses.
-- **WASM-Edge Isolation Guard & 100k Range Benchmark (#381):** Added CI/test guard preventing `import-sqlite` leakage into `rulite-wasm-edge` and published `docs/bench_range_reader_229.md`.
-- **PyO3/Maturin `rulite-vec` Package (#379):** Added Python bindings and 10k/100k/1M 5-engine benchmark.
+- **WASM `Sq8`/`Bq1` & Edge Isolation Guard (#373, #381):** Added feature-gated `Sq8`/`Bq1` vector search + npm metadata (`wasm/package.json`), CI/test guard preventing `import-sqlite` leakage into `rul-sqlite-wasm`, and `docs/bench_range_reader_229.md`.
+- **1-Bit Quantization, Metadata Filters & Hybrid RRF (#372, #374):** Added `Bq1Index` (4-bit asymmetric scoring) and dictionary String/UUID/Tag metadata filters with unified `hybrid_search` RRF.
+- **PyO3/Maturin `rulite-vec` Package & Scale Matrix (#368, #379):** Added Python bindings, 10k/100k/1M 5-engine benchmark, 1M/10M/100M scale matrix vs DuckDB & SQLite, block-packed Q2, and work-stealing Q1/Q5.
+- **Hardened Adversarial Suite (#376):** Promoted 12 fixed adversarial probes from `#[ignore]` to blocking.
+- **Post-Merge Benchmarks, Review Rebase Rule & CI Speedups (#396):** Enabled `push: branches: [main]` on `frame-delta.yml` and `feature-report.yml`, added pre-review/merge rebase rules in `CONTRIBUTING.md` and PR template, `CARGO_INCREMENTAL=0`, `line-tables-only`, concurrency cancellation on PRs, and `pip`/`npm`/`wasm-bindgen` caches.
+- **Dual License Parity with `rul`:** Added root `LICENSE-APACHE` alongside `LICENSE-MIT` matching `license = "MIT OR Apache-2.0"`.
 
 ### Fixed
 - **Codegraph Receiver & Test-Script Resolution (#385):** Blocked generic/unimported receiver fallbacks and non-Rust test-script call targets.
+- **Packaged `rulite-columns` Test Self-Containment:** Moved `dictionary.rl` test fixture into `crates/columns/tests/fixtures/dictionary.rl` so packaged `.crate` tests do not read outside the crate root.
 - **Feature Report CI Stability (#387):** Removed `Swatinem/rust-cache` from `feature-report.yml` where `RUSTFLAGS='-C target-cpu=native'` caused cross-CPU SIGILL, and logged child `returncode` in `scripts/bench_compare/run_bench_compare.py`.
 
 ### Packaging Note
-- Added explicit `version = "0.3.0"` to all internal workspace path dependencies across `crates/*/Cargo.toml` for `crates.io` publishing.
-- **8/14 crates** (`rulite-columns`, `rulite-frames`, `rulite-kernels`, `rulite-index`, `rulite-sql`, `rulite-store`, `rulite-test-xray`, `rulite-interchange`) have zero git dependencies and are ready for `crates.io` via `scripts/publish_crates.py`.
-- **6/14 crates** (`rulite-rul`, `rulite-codegraph`, `rulite-engine`, `rulite-vec`, `rulite-bench`, `rulite-mcp`) remain blocked until `rul` is published on `crates.io`.
+- Centralized all **39/43** non-dev internal workspace dependencies in root `Cargo.toml` `[workspace.dependencies]` (`version = "0.4.0"`); the 4 `[dev-dependencies]` (`bench->interchange`, `rul-adapter->kernels`, `store->index`, `vec->kernels`) intentionally stay path-only (stripped on publish, keeping Wave 1 decoupled).
+- **8/14 crates** (`rulite-columns`, `rulite-frames`, `rulite-kernels`, `rulite-index`, `rulite-sql`, `rulite-store`, `rulite-test-xray`, `rulite-interchange`) have zero git dependencies and are ready for `crates.io` via `scripts/publish_crates.py` (with clean-tree enforcement, sparse-index propagation wait, and idempotent skip/resume).
+- **6/14 crates** (`rulite-rul`, `rulite-codegraph`, `rulite-engine`, `rulite-vec`, `rulite-bench`, `rulite-mcp`) directly or transitively depend on `rul` (git dep) until `rul` is published on `crates.io`.
+- Extended `.github/workflows/release.yml` to verify `bindings/python/*`, `wasm/package.json`, `CHANGELOG.md`, `[workspace.dependencies]`, and dry-run `scripts/publish_crates.py`.
+
+## [0.3.0] - 2026-12-21
+
+> Tagged `v0.3.0` at `e9f8ac9` (175 commits after `v0.2.0`). Key highlights from git history:
+
+- **Vector & Quantization:** Wave-parallel deterministic HNSW & `RULH1` sidecars (#366), flat-`u32` SIMD SQ8/SQ4 (#362), persisted `RULQ1` mmap ANN (#358), mmap-backed `.col`/`.vec` readers (#341), Store v3 `.cvec` LZ4 & atomic multi-generation swap (#304).
+- **Quant & Streaming Primitives:** Fixed-point OHLCV, rolling VWAP, ring frames & CI vitals lock (#360), ASOF JOIN (#358), generated columns & snapshot/table TTL (#334).
+- **Interchange & Storage:** `AsyncRangeReader` with footer-first Parquet projection & row-group pruning (#344).
 
 ## [0.2.0] - 2026-12-14
 

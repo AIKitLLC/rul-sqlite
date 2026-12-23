@@ -9,14 +9,14 @@ homepage.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-rulite-columns = { version = "0.3.0", path = "../columns" }
-rulite-index = { version = "0.3.0", path = "../index" }
-rulite-store = { version = "0.3.0", path = "../store" }
+rulite-columns = { workspace = true }
+rulite-index = { workspace = true }
+rulite-store = { workspace = true }
 # Issue #104: the Rul host runs hand-written .rl programs via
 # the one crate allowed to depend on rul (assemble + CAP_NONE
 # gate + verify + Tier-2 execute). No direct rul dependency
 # here, by the workspace's own layering rule.
-rulite-rul = { version = "0.3.0", path = "../rul-adapter" }
+rulite-rul = { workspace = true }
 # Pure-Rust, WASM-safe TypeScript/JS/TSX AST parser (Tier 1 structural AST;
 # zero C FFI, compiles cleanly to wasm32-unknown-unknown, MSRV 1.97.0).
 oxc_allocator = "0.158"

@@ -9,10 +9,10 @@ homepage.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-rulite-engine = { version = "0.3.0", path = "../engine" }
-rulite-frames = { version = "0.3.0", path = "../frames" }
-rulite-store = { version = "0.3.0", path = "../store" }
-rulite-columns = { version = "0.3.0", path = "../columns" }
-rulite-sql = { version = "0.3.0", path = "../sql" }
-rulite-codegraph = { version = "0.3.0", path = "../codegraph" }
-rulite-index = { version = "0.3.0", path = "../index" }
+rulite-engine = { workspace = true }
+rulite-frames = { workspace = true }
+rulite-store = { workspace = true }
+rulite-columns = { workspace = true }
+rulite-sql = { workspace = true }
+rulite-codegraph = { workspace = true }
+rulite-index = { workspace = true }

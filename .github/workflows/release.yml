@@ -34,16 +34,35 @@ jobs:
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
           VER="${TAG#v}"
-          WS_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+          WS="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+          WS_VER="$WS"
           PLUGIN_VER="$(python3 -c 'import json; print(json.load(open("integrations/rulite-codegraph-plugin/plugin.json"))["version"])')"
           WASM_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("wasm/Cargo.toml","rb"))["package"]["version"])')"
+          WASM_PKG_VER="$(python3 -c 'import json; print(json.load(open("wasm/package.json"))["version"])')"
           MAGNET_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("integrations/magnet-iroh/Cargo.toml","rb"))["package"]["version"])')"
+          PY_CARGO_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("bindings/python/Cargo.toml","rb"))["package"]["version"])')"
+          PY_PROJ_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("bindings/python/pyproject.toml","rb"))["project"]["version"])')"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$WS_VER" >> "$GITHUB_OUTPUT"
-          if [[ "$VER" != "$WS_VER" || "$PLUGIN_VER" != "$WS_VER" || "$WASM_VER" != "$WS_VER" || "$MAGNET_VER" != "$WS_VER" ]]; then
-            echo "ERROR: version mismatch — tag=$TAG workspace=$WS_VER plugin=$PLUGIN_VER wasm=$WASM_VER magnet=$MAGNET_VER" >&2
+          if [[ "$VER" != "$WS_VER" || "$PLUGIN_VER" != "$WS_VER" || "$WASM_VER" != "$WS_VER" || "$WASM_PKG_VER" != "$WS_VER" || "$MAGNET_VER" != "$WS_VER" || "$PY_CARGO_VER" != "$WS_VER" || "$PY_PROJ_VER" != "$WS_VER" ]]; then
+            echo "ERROR: version mismatch — tag=$TAG workspace=$WS_VER plugin=$PLUGIN_VER wasm=$WASM_VER wasm_pkg=$WASM_PKG_VER magnet=$MAGNET_VER py_cargo=$PY_CARGO_VER py_proj=$PY_PROJ_VER" >&2
             exit 1
           fi
+          python3 - <<'PY'
+          import pathlib, sys, tomllib
+          ws = tomllib.load(open("Cargo.toml", "rb"))["workspace"]
+          ver = ws["package"]["version"]
+          bad = [
+              f"{k}={v.get('version')}"
+              for k, v in ws["dependencies"].items()
+              if k.startswith("rulite-") and v.get("version") != ver
+          ]
+          if bad:
+              sys.exit(f"ERROR: workspace internal dep version mismatch: {bad}")
+          if f"## [{ver}]" not in pathlib.Path("CHANGELOG.md").read_text():
+              sys.exit(f"ERROR: CHANGELOG.md missing heading ## [{ver}]")
+          PY
+      - run: python3 scripts/publish_crates.py
       - run: python3 scripts/check --guards-only
       - run: cargo fmt --all -- --check
       - run: cargo test --locked -p rulite-codegraph -p rulite-mcp

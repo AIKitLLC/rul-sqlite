@@ -647,7 +647,7 @@ mod tests {
 #[test]
 fn dictionary_corpus_boundaries() {
     let mut dict = Dictionary::new();
-    let row = include_str!("../../rul-adapter/tests/corpus/dictionary.rl")
+    let row = include_str!("../tests/fixtures/dictionary.rl")
         .lines()
         .next()
         .unwrap();
