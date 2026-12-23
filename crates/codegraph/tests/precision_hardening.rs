@@ -37,6 +37,30 @@ fn write_file(root: &Path, rel: &str, body: &str) {
 }
 
 fn parse_workspace_cargo_deps(crates_dir: &Path) -> BTreeMap<String, BTreeSet<String>> {
+    let mut ws_pkg_to_dir: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(root_manifest) = crates_dir.parent().map(|p| p.join("Cargo.toml")) {
+        if let Ok(root_text) = fs::read_to_string(root_manifest) {
+            let mut in_ws_deps = false;
+            for line in root_text.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('[') {
+                    in_ws_deps = trimmed == "[workspace.dependencies]";
+                    continue;
+                }
+                if !in_ws_deps {
+                    continue;
+                }
+                if let Some((pkg, rhs)) = trimmed.split_once('=') {
+                    if let Some(idx) = rhs.find("path = \"crates/") {
+                        let rest = &rhs[idx + "path = \"crates/".len()..];
+                        if let Some(end) = rest.find('"') {
+                            ws_pkg_to_dir.insert(pkg.trim().to_string(), rest[..end].to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for entry in fs::read_dir(crates_dir).unwrap() {
         let path = entry.unwrap().path();
@@ -59,6 +83,12 @@ fn parse_workspace_cargo_deps(crates_dir: &Path) -> BTreeMap<String, BTreeSet<St
                 let rest = &trimmed[idx + "path = \"../".len()..];
                 if let Some(end) = rest.find('"') {
                     deps.insert(rest[..end].to_string());
+                }
+            } else if let Some((pkg, rhs)) = trimmed.split_once('=') {
+                if rhs.contains("workspace = true") {
+                    if let Some(dir) = ws_pkg_to_dir.get(pkg.trim()) {
+                        deps.insert(dir.clone());
+                    }
                 }
             }
         }

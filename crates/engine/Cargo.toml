@@ -13,9 +13,9 @@ default = []
 verify-once-prototype = ["rulite-rul/verify-once-prototype"]
 
 [dependencies]
-rulite-frames = { path = "../frames" }
-rulite-columns = { path = "../columns" }
-rulite-index = { path = "../index" }
-rulite-kernels = { path = "../kernels" }
-rulite-rul = { path = "../rul-adapter" }
-rulite-store = { path = "../store" }
+rulite-frames = { workspace = true }
+rulite-columns = { workspace = true }
+rulite-index = { workspace = true }
+rulite-kernels = { workspace = true }
+rulite-rul = { workspace = true }
+rulite-store = { workspace = true }

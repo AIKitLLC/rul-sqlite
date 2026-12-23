@@ -9,11 +9,11 @@ homepage.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-rulite-columns = { path = "../columns" }
-rulite-frames = { path = "../frames" }
-rulite-index = { path = "../index" }
-rulite-rul = { path = "../rul-adapter" }
-rulite-store = { path = "../store" }
+rulite-columns = { workspace = true }
+rulite-frames = { workspace = true }
+rulite-index = { workspace = true }
+rulite-rul = { workspace = true }
+rulite-store = { workspace = true }
 
 [dev-dependencies]
 rulite-kernels = { path = "../kernels" }

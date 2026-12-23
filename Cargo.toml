@@ -7,7 +7,7 @@ members = ["crates/*"]
 exclude = ["wasm", "wasm-spike", "upstream-rul", "bindings/python"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AIKitLLC/rul-sqlite"
@@ -15,8 +15,17 @@ homepage = "https://aikitllc.github.io/rul-sqlite/"
 rust-version = "1.97.0"
 
 [workspace.dependencies]
-rul = { git = "https://github.com/AIKitLLC/rul", rev = "f42c773031bc4262c22e63131686c204289f114d" }
+rul = { git = "https://github.com/AIKitLLC/rul", rev = "459e1d695916e6b9d739f84e286f37c6e7943651" }
 rusqlite = { version = "0.44", features = ["bundled"] }
+rulite-columns = { version = "0.4.0", path = "crates/columns" }
+rulite-frames = { version = "0.4.0", path = "crates/frames" }
+rulite-kernels = { version = "0.4.0", path = "crates/kernels" }
+rulite-index = { version = "0.4.0", path = "crates/index" }
+rulite-rul = { version = "0.4.0", path = "crates/rul-adapter" }
+rulite-sql = { version = "0.4.0", path = "crates/sql" }
+rulite-store = { version = "0.4.0", path = "crates/store" }
+rulite-codegraph = { version = "0.4.0", path = "crates/codegraph" }
+rulite-engine = { version = "0.4.0", path = "crates/engine" }
 
 [profile.release]
 opt-level = 3

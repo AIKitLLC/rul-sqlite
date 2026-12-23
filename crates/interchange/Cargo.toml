@@ -13,9 +13,9 @@ default = []
 import-sqlite = ["dep:rusqlite"]
 
 [dependencies]
-rulite-columns = { path = "../columns" }
-rulite-kernels = { path = "../kernels" }
-rulite-store = { path = "../store" }
+rulite-columns = { workspace = true }
+rulite-kernels = { workspace = true }
+rulite-store = { workspace = true }
 arrow-array = "57"
 arrow-schema = "57"
 arrow-ipc = "57"

@@ -1,6 +1,6 @@
 # Author Rul snapshot queries
 
-Schema 1 | Rul 1.3.1 | f42c773031bc4262c22e63131686c204289f114d
+Schema 1 | Rul 1.3.2 | 459e1d695916e6b9d739f84e286f37c6e7943651
 
 ## snapshot
 Use rulite.search to discover describe and run_rul. Execute describe first.
