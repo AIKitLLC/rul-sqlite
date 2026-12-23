@@ -2,7 +2,7 @@
 //!
 //! Parses only the 21-byte header and 5-byte per-tile headers in a single `O(tiles)`
 //! pass without decompressing any tile payloads into RAM. Individual tiles are
-//! decoded on demand via [`CcolTileIndex::decode_tile_into`], enabling zero-decode
+//! decoded on demand via [`CcolTileIndex::decode_range_into`], enabling zero-decode
 //! pruning when paired with `rul::engine::TileDecodeProvider` (Discussion #68 Gap E).
 
 use std::path::Path;
@@ -104,11 +104,24 @@ impl CcolTileIndex {
         Self::from_bytes(buf)
     }
 
-    /// Encodes `values` directly to a `RULC1` `.ccol` file on disk.
+    /// Atomically encodes `values` to a `RULC1` `.ccol` file on disk
+    /// (temp file -> flush -> `sync_all` -> rename -> parent dir sync) and
+    /// returns the FNV-1a checksum over the encoded `f64` values.
     pub fn write_f64_file(path: &Path, values: &[f64]) -> Result<u64> {
-        let file = std::fs::File::create(path)?;
-        let mut w = std::io::BufWriter::new(file);
-        crate::write_ccol(&mut w, values)
+        let mut checksum = 0u64;
+        let mut encode_err: Option<StoreError> = None;
+        crate::write_atomic_bytes_with(path, |bw| match crate::write_ccol_to_writer(bw, values) {
+            Ok(h) => {
+                checksum = h;
+                Ok(())
+            }
+            Err(e) => {
+                encode_err = Some(e);
+                Err(std::io::Error::other("ccol encode failed"))
+            }
+        })
+        .map_err(|io_err| encode_err.take().unwrap_or(io_err))?;
+        Ok(checksum)
     }
 
     pub fn rows(&self) -> usize {
@@ -140,6 +153,9 @@ impl CcolTileIndex {
 
     /// Same as [`Self::decode_range_into`], reusing caller-provided `scratch`
     /// to avoid per-tile heap allocations on repeated `TileDecodeProvider` calls.
+    ///
+    /// On error, `scratch` is cleared and `out` may contain a partial prefix of
+    /// earlier successfully decoded tiles.
     pub fn decode_range_into_with_scratch(
         &self,
         row_start: usize,
@@ -161,8 +177,9 @@ impl CcolTileIndex {
 
         let first_tile = row_start / self.tile_size;
         let last_tile = (row_end - 1) / self.tile_size;
+        scratch.clear();
         if scratch.capacity() < self.tile_size {
-            scratch.reserve(self.tile_size - scratch.capacity());
+            scratch.reserve(self.tile_size);
         }
         let mut written = 0usize;
         for tile_idx in first_tile..=last_tile {
@@ -171,8 +188,10 @@ impl CcolTileIndex {
                 .get(tile_idx)
                 .ok_or_else(|| StoreError::Corrupt("ccol tile index out of range".into()))?;
             let payload = &self.raw[entry.payload_offset..entry.payload_offset + entry.payload_len];
-            try_decode_tile(entry.codec, payload, entry.row_len, scratch)
-                .ok_or_else(|| StoreError::Corrupt(format!("invalid ccol tile {tile_idx}")))?;
+            if try_decode_tile(entry.codec, payload, entry.row_len, scratch).is_none() {
+                scratch.clear();
+                return Err(StoreError::Corrupt(format!("invalid ccol tile {tile_idx}")));
+            }
             let tile_lo = row_start.saturating_sub(entry.row_start);
             let tile_hi = (row_end - entry.row_start).min(entry.row_len);
             let take = tile_hi - tile_lo;
@@ -234,5 +253,49 @@ mod tests {
         let mut ok_buf = vec![0.0; TILE];
         assert!(bad.decode_range_into(0, &mut ok_buf).is_ok());
         assert!(bad.decode_range_into(TILE * 2, &mut ok_buf).is_err());
+    }
+
+    #[test]
+    fn write_f64_file_open_file_roundtrip_and_scratch_reuse() {
+        let vals: Vec<f64> = (0..(TILE * 2 + 19))
+            .map(|i| (i as f64) * 0.5 - 3.0)
+            .collect();
+        let dir =
+            std::env::temp_dir().join(format!("rulite_ccol_tiles_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("col.ccol");
+
+        let csum = CcolTileIndex::write_f64_file(&path, &vals).unwrap();
+        assert_ne!(csum, 0);
+        let idx = CcolTileIndex::open_file(&path).unwrap();
+        assert_eq!(idx.rows(), vals.len());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Dirty scratch + capacity smaller than tile_size (previously hit reserve bug:
+        // cap=600, tile_size=1024 made reserve(424) a no-op).
+        let mut scratch = Vec::with_capacity(600);
+        scratch.extend(std::iter::repeat_n(999.0, 200));
+        let mut out = vec![0.0; TILE];
+        idx.decode_range_into_with_scratch(0, &mut out, &mut scratch)
+            .unwrap();
+        assert!(scratch.capacity() >= TILE);
+        for i in 0..TILE {
+            assert_eq!(out[i].to_bits(), vals[i].to_bits());
+        }
+
+        // Failed decode clears scratch; subsequent decode still succeeds cleanly.
+        let mut bad = idx.clone();
+        bad.flip_tile_bit_for_test(1);
+        assert!(bad
+            .decode_range_into_with_scratch(TILE, &mut out, &mut scratch)
+            .is_err());
+        assert!(scratch.is_empty());
+        let mut tail = vec![0.0; 19];
+        idx.decode_range_into_with_scratch(TILE * 2, &mut tail, &mut scratch)
+            .unwrap();
+        for i in 0..19 {
+            assert_eq!(tail[i].to_bits(), vals[TILE * 2 + i].to_bits());
+        }
     }
 }

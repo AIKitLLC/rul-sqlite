@@ -8,8 +8,11 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rulite_rul::{ArenaZoneMap, TileDecodeError, TileDecodeProvider, VerifiedHandle};
+use rulite_rul::{ArenaZoneMap, TileDecodeError, TileDecodeProvider, VerifiedHandle, L1_TILE_LEN};
 use rulite_store::CcolTileIndex;
+
+// Lock the 1:1 tile alignment between compressed `.ccol` tiles and `rul` L1 execution tiles.
+const _: () = assert!(rulite_columns::codec::TILE == L1_TILE_LEN);
 
 thread_local! {
     static TILE_SCRATCH: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
@@ -23,8 +26,30 @@ pub struct CcolLazyStats {
     pub decoded_tiles: usize,
     pub decoded_rows: usize,
     pub compressed_bytes: usize,
-    pub raw_bytes: usize,
+    pub raw_bytes: u64,
     pub verify_ns: u64,
+}
+
+/// Stack-local per-call counter adapter so concurrent callers sharing `&CcolTileProvider`
+/// never race on or reset each other's `CcolLazyStats`.
+struct LocalCountingProvider<'a> {
+    inner: &'a CcolTileProvider,
+    decoded_tiles: AtomicUsize,
+    decoded_rows: AtomicUsize,
+}
+
+impl TileDecodeProvider for LocalCountingProvider<'_> {
+    fn decode_tile(
+        &self,
+        arena_id: usize,
+        tile_start: usize,
+        out: &mut [f64],
+    ) -> Result<(), TileDecodeError> {
+        self.inner.decode_tile(arena_id, tile_start, out)?;
+        self.decoded_tiles.fetch_add(1, Ordering::Relaxed);
+        self.decoded_rows.fetch_add(out.len(), Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 /// `Sync` per-tile decode provider backed by a compressed `RULC1` `.ccol` column.
@@ -50,25 +75,59 @@ impl CcolTileProvider {
     }
 
     /// Executes a single-arena `VerifiedHandle` lazily over this compressed `.ccol`
-    /// column using `zm` for tile pruning (zero full-column buffer allocated).
+    /// column using `zm` for tile pruning (no decoded full-column buffer allocated;
+    /// compressed bytes remain in RAM inside `CcolTileIndex`).
+    ///
+    /// Safe for concurrent calls on a shared `&CcolTileProvider` (per-call stats use a
+    /// stack-local counter adapter instead of mutating shared counters).
+    ///
+    /// Note: calls `count_prunable_tiles` as a separate pruning pass because
+    /// `rul::engine::ExecutionReport` does not yet expose `pruned_tiles` directly.
+    /// Hot callers that do not need `pruned_tiles` should call
+    /// `handle.execute_scalar_with_tile_providers` directly.
     pub fn execute_scalar_lazy(
         &self,
         handle: &VerifiedHandle,
         zm: &ArenaZoneMap,
     ) -> Result<(f64, CcolLazyStats), String> {
-        self.reset_counters();
+        let arenas = &handle.program().arenas;
+        if arenas.len() != 1 {
+            return Err(format!(
+                "execute_scalar_lazy requires a single-arena program, got {} arenas",
+                arenas.len()
+            ));
+        }
+        let arena_rows = arenas[0].element_count as usize;
+        if self.index.rows() != arena_rows {
+            return Err(format!(
+                "ccol row count ({}) does not match program arena length ({arena_rows})",
+                self.index.rows()
+            ));
+        }
+        if self.index.tile_size() != L1_TILE_LEN {
+            return Err(format!(
+                "ccol tile size ({}) does not match rul L1_TILE_LEN ({L1_TILE_LEN})",
+                self.index.tile_size()
+            ));
+        }
+        let local = LocalCountingProvider {
+            inner: self,
+            decoded_tiles: AtomicUsize::new(0),
+            decoded_rows: AtomicUsize::new(0),
+        };
         let pruned_tiles = handle.count_prunable_tiles(&[Some(zm)]);
         let (val, rep) =
-            handle.execute_scalar_with_tile_providers(&[&[]], &[Some(zm)], &[Some(self)])?;
+            handle.execute_scalar_with_tile_providers(&[&[]], &[Some(zm)], &[Some(&local)])?;
         Ok((
             val,
             CcolLazyStats {
                 total_tiles: self.index.tile_count(),
                 pruned_tiles,
-                decoded_tiles: self.decoded_tiles(),
-                decoded_rows: self.decoded_rows(),
+                decoded_tiles: local.decoded_tiles.load(Ordering::Relaxed),
+                decoded_rows: local.decoded_rows.load(Ordering::Relaxed),
                 compressed_bytes: self.index.compressed_bytes(),
-                raw_bytes: self.index.rows() * std::mem::size_of::<f64>(),
+                raw_bytes: (self.index.rows() as u64)
+                    .saturating_mul(std::mem::size_of::<f64>() as u64),
                 verify_ns: rep.telemetry.verify_ns,
             },
         ))
@@ -101,14 +160,15 @@ impl TileDecodeProvider for CcolTileProvider {
         tile_start: usize,
         out: &mut [f64],
     ) -> Result<(), TileDecodeError> {
-        self.decoded_tiles.fetch_add(1, Ordering::Relaxed);
-        self.decoded_rows.fetch_add(out.len(), Ordering::Relaxed);
         TILE_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             self.index
                 .decode_range_into_with_scratch(tile_start, out, &mut scratch)
                 .map_err(|e| TileDecodeError::new(e.to_string()))
-        })
+        })?;
+        self.decoded_tiles.fetch_add(1, Ordering::Relaxed);
+        self.decoded_rows.fetch_add(out.len(), Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -245,5 +305,74 @@ mod tests {
         assert_eq!(rep_miss.telemetry.verify_ns, 0);
         assert_eq!(got_miss.to_bits(), want_miss.to_bits());
         assert_eq!(provider.decoded_tiles(), 8 - pruned_miss);
+    }
+
+    #[test]
+    fn execute_scalar_lazy_file_roundtrip_tail_errors_and_concurrency() {
+        // Partial tail tile (2 full tiles + 19 rows) written atomically & reopened.
+        let n = L1_TILE_LEN * 2 + 19;
+        let col: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let dir =
+            std::env::temp_dir().join(format!("rulite_ccol_provider_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tail.ccol");
+        let _ = CcolTileIndex::write_f64_file(&path, &col).unwrap();
+        let provider = CcolTileProvider::open_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let zm = build_zone_map(&col);
+        let q = Query::FilterReduce {
+            filter_col: 2,
+            pred: Pred::Gt,
+            thr: (L1_TILE_LEN * 2) as f64,
+            agg: Agg::Sum,
+        };
+        let handle = VerifiedHandle::prepare(build_program(n, &q, false).0.unwrap()).unwrap();
+        let want = handle.execute_scalar(&[&col]).unwrap();
+
+        // Concurrent callers share &CcolTileProvider without racing on CcolLazyStats.
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        for _ in 0..8 {
+                            let (got, stats) = provider.execute_scalar_lazy(&handle, &zm).unwrap();
+                            assert_eq!(got.to_bits(), want.to_bits());
+                            assert_eq!(stats.total_tiles, 3);
+                            assert_eq!(stats.pruned_tiles, 2);
+                            assert_eq!(stats.decoded_tiles, 1);
+                            assert_eq!(stats.decoded_rows, 19);
+                            assert_eq!(stats.raw_bytes, (n as u64) * 8);
+                            assert_eq!(stats.verify_ns, 0);
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert_eq!(provider.decoded_tiles(), 32);
+
+        // Multi-arena query rejected before pruning.
+        let q_multi = Query::MultiFilterAgg {
+            preds: vec![(1, Pred::Gt, 0.0), (2, Pred::Gt, 0.0)],
+            agg: Agg::Sum,
+        };
+        let h_multi =
+            VerifiedHandle::prepare(build_program(n, &q_multi, false).0.unwrap()).unwrap();
+        assert!(provider
+            .execute_scalar_lazy(&h_multi, &zm)
+            .unwrap_err()
+            .contains("single-arena"));
+
+        // Row-count mismatch rejected.
+        let h_wrong_len =
+            VerifiedHandle::prepare(build_program(n + 1, &q, false).0.unwrap()).unwrap();
+        assert!(provider
+            .execute_scalar_lazy(&h_wrong_len, &zm)
+            .unwrap_err()
+            .contains("row count"));
     }
 }

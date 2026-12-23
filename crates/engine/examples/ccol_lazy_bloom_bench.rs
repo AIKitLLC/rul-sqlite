@@ -1,13 +1,19 @@
-//! End-to-end release benchmark over real on-disk `RULC1` `.ccol` files comparing:
+//! In-memory `RULC1` `.ccol` tile-decode benchmark (after upfront `std::fs::read`)
+//! comparing:
 //!   1. Eager full-column `.ccol` decode + `VerifiedHandle::execute_scalar`
-//!   2. Plain `ArenaZoneMap` + lazy `CcolTileProvider::execute_scalar_lazy`
+//!   2. Plain `ArenaZoneMap` + lazy `CcolTileProvider` (`execute_scalar_with_tile_providers`)
 //!   3. Bloom `ArenaZoneMap` (`build_zone_map_with_bloom`) + lazy `CcolTileProvider`
+//!
+//! Includes 3 warmup iterations, rotated mode order per iteration to cancel
+//! cache/scheduler bias, and a `TempDir` drop guard. Does NOT measure disk
+//! I/O (`pread`/`mmap`): `CcolTileIndex::open_file` loads the compressed bytes
+//! into `raw: Vec<u8>` before timing starts.
 //!
 //! Run:
 //!   cargo run --locked --release -p rulite-engine --example ccol_lazy_bloom_bench
 
 use std::hint::black_box;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rulite_engine::{
@@ -19,23 +25,38 @@ use rulite_rul::L1_TILE_LEN;
 
 const TILES: usize = 256;
 const N: usize = L1_TILE_LEN * TILES; // 262,144 rows (2.0 MiB raw f64)
-const ITERS: usize = 15;
+const WARMUP: usize = 3;
+const ITERS: usize = 25;
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn median_us(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
 }
 
-fn write_temp_ccol(dir: &std::path::Path, name: &str, col: &[f64]) -> PathBuf {
+fn write_temp_ccol(dir: &Path, name: &str, col: &[f64]) -> PathBuf {
     let p = dir.join(name);
-    let _ = CcolTileIndex::write_f64_file(&p, col).expect("write ccol");
+    let csum = CcolTileIndex::write_f64_file(&p, col).expect("write ccol");
+    assert_ne!(csum, 0, "expected non-zero FNV checksum");
     p
 }
 
-fn bench_shape(label: &str, path: &std::path::Path, col: &[f64], q: &Query) {
+fn bench_shape(label: &str, path: &Path, col: &[f64], q: &Query) {
     let raw_bytes = std::mem::size_of_val(col);
+    let t_zm = Instant::now();
     let zm_plain = build_zone_map(col);
+    let zm_plain_us = t_zm.elapsed().as_secs_f64() * 1e6;
+    let t_zmb = Instant::now();
     let zm_bloom = build_zone_map_with_bloom(col);
+    let zm_bloom_us = t_zmb.elapsed().as_secs_f64() * 1e6;
+
     let provider = CcolTileProvider::open_file(path).expect("open ccol");
     let cbytes = provider.index().compressed_bytes();
     let ratio = raw_bytes as f64 / cbytes as f64;
@@ -44,71 +65,116 @@ fn bench_shape(label: &str, path: &std::path::Path, col: &[f64], q: &Query) {
     let handle = VerifiedHandle::prepare(prog).expect("prepare");
     let want = handle.execute_scalar(black_box(&[col])).expect("oracle");
 
-    let mut t_eager = Vec::with_capacity(ITERS);
-    let mut t_plain = Vec::with_capacity(ITERS);
-    let mut t_bloom = Vec::with_capacity(ITERS);
-    let mut plain_stats = None;
-    let mut bloom_stats = None;
+    let (_, sp) = provider
+        .execute_scalar_lazy(&handle, &zm_plain)
+        .expect("plain stats");
+    let (_, sb) = provider
+        .execute_scalar_lazy(&handle, &zm_bloom)
+        .expect("bloom stats");
+    assert_eq!(sp.verify_ns, 0);
+    assert_eq!(sb.verify_ns, 0);
 
     let mut eager_buf = vec![0.0f64; col.len()];
-    for _ in 0..ITERS {
-        let t0 = Instant::now();
+    let mut run_eager = || {
+        let t = Instant::now();
         provider
             .index()
             .decode_range_into(0, black_box(&mut eager_buf))
             .expect("eager decode");
-        let got_e = handle
+        let got = handle
             .execute_scalar(black_box(&[eager_buf.as_slice()]))
             .expect("eager exec");
-        t_eager.push(t0.elapsed().as_secs_f64() * 1e6);
-        assert_eq!(got_e.to_bits(), want.to_bits());
-
-        let t1 = Instant::now();
-        let (got_p, sp) = provider
-            .execute_scalar_lazy(black_box(&handle), black_box(&zm_plain))
+        let us = t.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(got.to_bits(), want.to_bits());
+        us
+    };
+    let run_plain = || {
+        let t = Instant::now();
+        let (got, _) = handle
+            .execute_scalar_with_tile_providers(
+                black_box(&[&[]]),
+                black_box(&[Some(&zm_plain)]),
+                black_box(&[Some(&provider)]),
+            )
             .expect("plain lazy");
-        t_plain.push(t1.elapsed().as_secs_f64() * 1e6);
-        assert_eq!(got_p.to_bits(), want.to_bits());
-        assert_eq!(sp.verify_ns, 0);
-        plain_stats = Some(sp);
-
-        let t2 = Instant::now();
-        let (got_b, sb) = provider
-            .execute_scalar_lazy(black_box(&handle), black_box(&zm_bloom))
+        let us = t.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(got.to_bits(), want.to_bits());
+        us
+    };
+    let run_bloom = || {
+        let t = Instant::now();
+        let (got, _) = handle
+            .execute_scalar_with_tile_providers(
+                black_box(&[&[]]),
+                black_box(&[Some(&zm_bloom)]),
+                black_box(&[Some(&provider)]),
+            )
             .expect("bloom lazy");
-        t_bloom.push(t2.elapsed().as_secs_f64() * 1e6);
-        assert_eq!(got_b.to_bits(), want.to_bits());
-        assert_eq!(sb.verify_ns, 0);
-        bloom_stats = Some(sb);
+        let us = t.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(got.to_bits(), want.to_bits());
+        us
+    };
+
+    for _ in 0..WARMUP {
+        let _ = run_eager();
+        let _ = run_plain();
+        let _ = run_bloom();
     }
 
-    let sp = plain_stats.unwrap();
-    let sb = bloom_stats.unwrap();
+    let mut t_eager = Vec::with_capacity(ITERS);
+    let mut t_plain = Vec::with_capacity(ITERS);
+    let mut t_bloom = Vec::with_capacity(ITERS);
+    for i in 0..ITERS {
+        match i % 3 {
+            0 => {
+                t_eager.push(run_eager());
+                t_plain.push(run_plain());
+                t_bloom.push(run_bloom());
+            }
+            1 => {
+                t_plain.push(run_plain());
+                t_bloom.push(run_bloom());
+                t_eager.push(run_eager());
+            }
+            _ => {
+                t_bloom.push(run_bloom());
+                t_eager.push(run_eager());
+                t_plain.push(run_plain());
+            }
+        }
+    }
+
     let me = median_us(t_eager);
     let mp = median_us(t_plain);
     let mb = median_us(t_bloom);
     println!(
-        "| {label} | {cbytes} B ({ratio:.2}×) | {me:.1} µs | {mp:.1} µs ({pd}/{tot} tiles) | {mb:.1} µs ({bd}/{tot} tiles) | {sp_gain:.2}× | PASS |",
+        "| {label} | {cbytes} B ({ratio:.2}×) | {me:.1} µs | {mp:.1} µs ({pd}/{tot}) | {mb:.1} µs ({bd}/{tot}) | {sp_gain:.2}× | PASS |",
         pd = sp.decoded_tiles,
         bd = sb.decoded_tiles,
         tot = sb.total_tiles,
         sp_gain = me / mb.max(0.001),
     );
+    eprintln!(
+        "  one-time zone-map build: plain={zm_plain_us:.1} µs, bloom={zm_bloom_us:.1} µs ({label})"
+    );
 }
 
 fn main() {
-    let dir = std::env::temp_dir().join(format!("rulite_ccol_lazy_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("mkdir temp");
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("rulite_ccol_lazy_{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).expect("mkdir temp");
 
-    println!("# Lazy `.ccol` + ZoneMap/Bloom End-to-End Benchmark (N={N}, {TILES} tiles × {L1_TILE_LEN}, iters={ITERS})");
-    println!("| Shape | `.ccol` size (ratio) | Eager full decode | Plain ZM + lazy | Bloom ZM + lazy | Eager / Bloom | Parity |");
+    println!(
+        "# In-Memory `.ccol` Tile-Decode + ZoneMap/Bloom Benchmark (N={N}, {TILES} tiles × {L1_TILE_LEN}, warmup={WARMUP}, iters={ITERS}, rotated)"
+    );
+    println!("| Shape | `.ccol` size (ratio) | Eager full decode | Plain ZM + lazy (tiles) | Bloom ZM + lazy (tiles) | Eager / Bloom | Parity |");
     println!("|---|---:|---:|---:|---:|---:|---|");
 
-    // 1. Range-clustered Gt (only 2/256 tiles > 253,000)
+    // 1. Range-clustered Gt (only 2/256 tiles > 260,095; note: fast_predicated path skips Bloom)
     let range_col: Vec<f64> = (0..N).map(|i| i as f64).collect();
-    let p1 = write_temp_ccol(&dir, "range.ccol", &range_col);
+    let p1 = write_temp_ccol(&dir.0, "range.ccol", &range_col);
     bench_shape(
-        "Range-clustered `Gt` (2/256 tiles match)",
+        "Range-clustered `Gt` (2/256 match, no Bloom consulted)",
         &p1,
         &range_col,
         &Query::FilterReduce {
@@ -135,9 +201,9 @@ fn main() {
             }
         })
         .collect();
-    let p2 = write_temp_ccol(&dir, "lowcard.ccol", &lowcard_col);
+    let p2 = write_temp_ccol(&dir.0, "lowcard.ccol", &lowcard_col);
     bench_shape(
-        "Low-card `Eq` (wide [0,10k], 1/256 tile hit)",
+        "Low-card `Eq` (wide [0,10k], 1/256 hit)",
         &p2,
         &lowcard_col,
         &Query::FilterReduce {
@@ -148,7 +214,7 @@ fn main() {
         },
     );
 
-    // 3. High-cardinality Eq (1,024 distinct values/tile -> honest 256-bit Bloom saturation)
+    // 3. High-cardinality Eq (1,024 distinct values/tile -> 256-bit Bloom saturates)
     let hicard_col: Vec<f64> = (0..N)
         .map(|i| {
             let tile = i / L1_TILE_LEN;
@@ -164,7 +230,7 @@ fn main() {
             }
         })
         .collect();
-    let p3 = write_temp_ccol(&dir, "hicard.ccol", &hicard_col);
+    let p3 = write_temp_ccol(&dir.0, "hicard.ccol", &hicard_col);
     bench_shape(
         "High-card `Eq` (1024 uniq/tile, Bloom saturates)",
         &p3,
@@ -176,6 +242,4 @@ fn main() {
             agg: Agg::Sum,
         },
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
