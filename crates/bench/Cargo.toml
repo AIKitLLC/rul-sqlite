@@ -13,11 +13,11 @@ default = []
 verify-once-prototype = ["rulite-engine/verify-once-prototype"]
 
 [dependencies]
-rulite-columns = { path = "../columns" }
-rulite-engine = { path = "../engine" }
-rulite-index = { path = "../index" }
-rulite-kernels = { path = "../kernels" }
-rulite-store = { path = "../store" }
+rulite-columns = { version = "0.3.0", path = "../columns" }
+rulite-engine = { version = "0.3.0", path = "../engine" }
+rulite-index = { version = "0.3.0", path = "../index" }
+rulite-kernels = { version = "0.3.0", path = "../kernels" }
+rulite-store = { version = "0.3.0", path = "../store" }
 rusqlite = { workspace = true }
 
 [dev-dependencies]

@@ -9,9 +9,9 @@ homepage.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-rulite-columns = { path = "../columns" }
-rulite-frames = { path = "../frames" }
-rulite-kernels = { path = "../kernels" }
+rulite-columns = { version = "0.3.0", path = "../columns" }
+rulite-frames = { version = "0.3.0", path = "../frames" }
+rulite-kernels = { version = "0.3.0", path = "../kernels" }
 sqlparser = "0.59"
 
 [dev-dependencies]

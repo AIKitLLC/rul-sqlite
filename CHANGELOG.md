@@ -3,6 +3,27 @@
 All notable changes to `rul-sqlite` (`rulite`) are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-22
+
+### Added
+- **Rul `f42c7730` Alignment & Gap E Lazy Tile Decoding (#387):** Updated `rul` pin from `bd5af990` to `f42c773031bc4262c22e63131686c204289f114d` (`#114`, `#115`, `#117`), added append-only `RUL-R017`/`RUL-R018` diagnostics, exposed `TileDecodeProvider` on `VerifiedHandle`, multi-column `zonemaps` + `count_prunable_tiles`, `CcolTileIndex` (`rulite-store`) + `CcolTileProvider` (`rulite-engine`), and `build_zone_map_with_bloom` (`rul#108`).
+- **`rul::cas` Parity Harness & Sorted Fast-Paths (#387, #393):** Added `tests/cas_parity.rs`, `examples/rul_cas_ab.rs` (`docs/bench_rul_cas_ab_2026-12-22.md`), and fail-closed `count_distinct_sorted_f64` / `group_by_segmented_sorted_f64` fast-paths wired into `Engine::count_distinct` and single-column `Engine::group_by_multi` (zero heap allocation on unsorted columns, `-0.0` → `+0.0` canonicalization).
+- **`stdlib/sha256.rul` A/B Report & `.rl` vs `.rul` Convention (#393):** Added `examples/sha256_rul_ab.rs` (`docs/bench_sha256_rul_ab_2026-12-22.md`) confirming Tier 0 RLFX is 323×–591× slower than pure-Rust `bundle::sha256_bytes` (kept native Rust), and clarified `.rl` vs `.rul` naming in `crates/codegraph/rul/MANIFEST.md`.
+- **Single-File Proof-Carrying Bundle `RULB1` (#380, #383):** Added per-chunk SHA-256 footer index, Bloom/prefix pruning metadata, HTTP Range client (`bundle_range.rs`), and `.dict` dominance benchmark (`docs/bench_bundle_dict_364.md`).
+- **Lossless Ingestion & Refinement Types (#378, #382):** Added `SafeInt53`, `U256`, and `FixedSizeBinary(20/32)` refinements enforced at CSV ingest boundaries (`ingest_csv_*_with_refinements`).
+- **Codegraph Static Hygiene & `Memory` Category (#377, #384):** Added `RuleCategory::{Arch, Perf, ErrorHygiene, Memory}`, banned silent `.catch()` swallowing and bare `#[ignore]` bypasses.
+- **WASM-Edge Isolation Guard & 100k Range Benchmark (#381):** Added CI/test guard preventing `import-sqlite` leakage into `rulite-wasm-edge` and published `docs/bench_range_reader_229.md`.
+- **PyO3/Maturin `rulite-vec` Package (#379):** Added Python bindings and 10k/100k/1M 5-engine benchmark.
+
+### Fixed
+- **Codegraph Receiver & Test-Script Resolution (#385):** Blocked generic/unimported receiver fallbacks and non-Rust test-script call targets.
+- **Feature Report CI Stability (#387):** Removed `Swatinem/rust-cache` from `feature-report.yml` where `RUSTFLAGS='-C target-cpu=native'` caused cross-CPU SIGILL, and logged child `returncode` in `scripts/bench_compare/run_bench_compare.py`.
+
+### Packaging Note
+- Added explicit `version = "0.3.0"` to all internal workspace path dependencies across `crates/*/Cargo.toml` for `crates.io` publishing.
+- **8/14 crates** (`rulite-columns`, `rulite-frames`, `rulite-kernels`, `rulite-index`, `rulite-sql`, `rulite-store`, `rulite-test-xray`, `rulite-interchange`) have zero git dependencies and are ready for `crates.io` via `scripts/publish_crates.py`.
+- **6/14 crates** (`rulite-rul`, `rulite-codegraph`, `rulite-engine`, `rulite-vec`, `rulite-bench`, `rulite-mcp`) remain blocked until `rul` is published on `crates.io`.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

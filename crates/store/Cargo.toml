@@ -10,9 +10,9 @@ rust-version.workspace = true
 
 [dependencies]
 zerocopy = "0.8"
-rulite-columns = { path = "../columns" }
-rulite-frames = { path = "../frames" }
-rulite-kernels = { path = "../kernels" }
+rulite-columns = { version = "0.3.0", path = "../columns" }
+rulite-frames = { version = "0.3.0", path = "../frames" }
+rulite-kernels = { version = "0.3.0", path = "../kernels" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 memmap2 = "0.9"

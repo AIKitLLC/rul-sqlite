@@ -15,7 +15,7 @@ verify-once-prototype = []
 
 [dependencies]
 rul = { workspace = true }
-rulite-frames = { path = "../frames" }
+rulite-frames = { version = "0.3.0", path = "../frames" }
 
 [dev-dependencies]
 # Used only by `tests/cas_parity.rs` and `examples/rul_cas_ab.rs` for bit-exact
