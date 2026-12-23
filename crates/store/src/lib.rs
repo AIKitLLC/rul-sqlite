@@ -827,9 +827,17 @@ fn write_fsynced(path: &Path, bytes: &[u8]) -> Result<()> {
 /// and returns the FNV-1a checksum over the decoded values, keeping
 /// extra RAM O(1 tile) instead of O(column).
 fn write_ccol(writer: impl Write, col: &[f64]) -> Result<u64> {
+    let mut bw = BufWriter::with_capacity(64 * 1024, writer);
+    let checksum = write_ccol_to_writer(&mut bw, col)?;
+    bw.flush()?;
+    Ok(checksum)
+}
+
+/// Streams a `RULC1` `.ccol` column into an already-buffered writer, returning
+/// the FNV-1a checksum over the encoded `f64` values (no inner `BufWriter`).
+pub(crate) fn write_ccol_to_writer(bw: &mut impl Write, col: &[f64]) -> Result<u64> {
     let n_tiles = u32::try_from(col.len().div_ceil(TILE))
         .map_err(|_| StoreError::Schema("ccol tile count exceeds u32".into()))?;
-    let mut bw = BufWriter::with_capacity(64 * 1024, writer);
     let mut header = [0u8; 21];
     header[0..5].copy_from_slice(b"RULC1");
     header[5..13].copy_from_slice(&(col.len() as u64).to_le_bytes());
@@ -848,7 +856,6 @@ fn write_ccol(writer: impl Write, col: &[f64]) -> Result<u64> {
         bw.write_all(&th)?;
         bw.write_all(&t.data)?;
     }
-    bw.flush()?;
     Ok(h.0)
 }
 
