@@ -13,14 +13,22 @@ on:
 permissions:
   contents: read
 
+env:
+  # Disable incremental compilation in CI: faster cold/cached builds and
+  # far smaller Swatinem/rust-cache archives.
+  CARGO_INCREMENTAL: '0'
+  # Keep file:line backtraces while cutting debuginfo size/link time (~40-60%).
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   fmt:
     name: fmt
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned toolchain (rust-toolchain.toml)
@@ -30,6 +38,7 @@ jobs:
   clippy:
     name: clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned toolchain (rust-toolchain.toml)
@@ -40,6 +49,7 @@ jobs:
   test:
     name: test
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -125,6 +135,7 @@ jobs:
   mcp-package:
     name: Linux MCP package smoke
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@v2
@@ -133,9 +144,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: scripts/mcp_clients/requirements.txt
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+          cache: npm
+          cache-dependency-path: scripts/mcp_clients/package-lock.json
       - name: Check the unpacked release binary in isolation
         shell: bash
         run: |
@@ -169,6 +184,7 @@ jobs:
   wasm:
     name: wasm build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned toolchain (rust-toolchain.toml)
@@ -176,14 +192,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: wasm
+      - name: Cache pinned wasm-bindgen CLI
+        id: bindgen-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen
+          key: wasm-bindgen-0.2.130-x86_64-linux-musl
       - name: Install pinned wasm-bindgen CLI
         working-directory: ${{ runner.temp }}
         run: |
           archive=wasm-bindgen-0.2.130-x86_64-unknown-linux-musl
-          curl --fail --location --retry 3 -o bindgen.tar.gz \
-            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/$archive.tar.gz"
-          echo '9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  bindgen.tar.gz' | sha256sum --check
-          tar -xzf bindgen.tar.gz "$archive/wasm-bindgen"
+          if [ ! -x "$archive/wasm-bindgen" ]; then
+            curl --fail --location --retry 3 -o bindgen.tar.gz \
+              "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/$archive.tar.gz"
+            echo '9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  bindgen.tar.gz' | sha256sum --check
+            tar -xzf bindgen.tar.gz "$archive/wasm-bindgen"
+          fi
           echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
       - name: Build and package WASM
         run: bash wasm/build.sh
@@ -215,6 +239,7 @@ jobs:
   benchmark:
     name: Reproduce Q1–Q5 (native and WASM)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       # Full history: snapshot.py --verify checks the published snapshot
       # revision is an ancestor of HEAD (#270); a shallow clone lacks it.
@@ -224,6 +249,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: scripts/bench_compare/requirements.txt
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'

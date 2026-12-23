@@ -7,23 +7,29 @@ on:
       - 'crates/kernels/src/**'
       - 'scripts/bench_compare/frames/**'
       - '.github/workflows/frame-delta.yml'
+  # Always measure paired frame delta on every merge to main (no paths filter).
+  push:
+    branches: [main]
 permissions:
   contents: read
 concurrency:
   group: frame-delta-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   paired:
     name: Same-host frame delta
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    # Skip only on an initial zero-SHA push where there is no parent commit.
+    if: github.event_name != 'push' || github.event.before != '0000000000000000000000000000000000000000'
     env:
       RUSTFLAGS: '-C target-cpu=native'
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: before
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

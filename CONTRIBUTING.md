@@ -135,11 +135,13 @@ No timing is accepted from any run whose results are not first proven
 
 ## The benchmark gate (non-negotiable)
 
-After **every** feature, before its issue may close — full protocol in
+After **every** feature — **and on every merge to `main`** — full protocol in
 [`docs/benchmark_protocol.md`](docs/benchmark_protocol.md):
 
 1. run `python3 scripts/bench_compare/run_bench_compare.py` from a
-   clean tree;
+   clean tree (automated on every merge to `main` via
+   `.github/workflows/frame-delta.yml` and
+   `.github/workflows/feature-report.yml`);
 2. commit the generated `docs/bench_compare_<date>.md` (+ `.json`) and
    read its delta section;
 3. a **>3% regression on the frame path (Q1/Q2/Q5) blocks the change**
@@ -148,7 +150,8 @@ After **every** feature, before its issue may close — full protocol in
    run or an attribution test, not a single number;
 4. update the Pages tables (`docs/index.html`) after merge and verify
    the live site serves the new numbers;
-5. comment the delta verdict on the feature's issue.
+5. comment the delta verdict on the feature's issue (and flag any
+   post-merge `frame-delta` / `feature-report` regression on `main`).
 
 ## Claim rules
 
@@ -187,11 +190,17 @@ concept (see the layout in `README.md`).
 
 ## Pull requests
 
+- **Always rebase / update onto latest `origin/main` before reviewing or merging**
+  (`git fetch origin main && git rebase origin/main` in an isolated worktree).
+  Stale review or CI results on an outdated base must be re-verified after rebase.
 - One PR per issue / per phase. Never bundle unrelated work.
 - The PR body **must** contain a **BEFORE/AFTER section**: benchmark
   table before vs after (or “no perf-relevant change” stated plainly),
   gates status, and — for capability work — the feature-matrix delta
   (`docs/feature_matrix_sqlite_2026-12-09.md`).
+- Every merge to `main` triggers paired `frame-delta` and `feature-report`
+  benchmark runs automatically; inspect their artifacts if a merge shifts
+  latency or throughput.
 - Docs-only PRs follow the same rule with a claim-by-claim table when
   they touch published claims.
 - Keep the frame path canonical: SQL or API conveniences compile

@@ -3,7 +3,16 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - 'crates/**'
+      - 'crates/mcp/**'
+      - 'crates/codegraph/**'
+      - 'crates/engine/**'
+      - 'crates/rul-adapter/**'
+      - 'crates/sql/**'
+      - 'crates/store/**'
+      - 'crates/index/**'
+      - 'crates/columns/**'
+      - 'crates/frames/**'
+      - 'crates/kernels/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'integrations/rulite-codegraph-plugin/**'
@@ -15,7 +24,16 @@ on:
   push:
     branches: [main]
     paths:
-      - 'crates/**'
+      - 'crates/mcp/**'
+      - 'crates/codegraph/**'
+      - 'crates/engine/**'
+      - 'crates/rul-adapter/**'
+      - 'crates/sql/**'
+      - 'crates/store/**'
+      - 'crates/index/**'
+      - 'crates/columns/**'
+      - 'crates/frames/**'
+      - 'crates/kernels/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'integrations/rulite-codegraph-plugin/**'
@@ -26,6 +44,9 @@ on:
       - 'scripts/smoke_mcp.py'
 permissions:
   contents: read
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   archive:
     name: Verify MCP on ${{ matrix.os }}
@@ -35,6 +56,8 @@ jobs:
         os: [ubuntu-latest, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,6 +68,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+          cache: npm
+          cache-dependency-path: scripts/mcp_clients/package-lock.json
       - uses: Swatinem/rust-cache@v2
       - run: npm ci --prefix scripts/mcp_clients --ignore-scripts --no-audit --no-fund
       - run: cargo build --locked --release -p rulite-mcp --bin rulite-mcp --example mime_store
