@@ -27,8 +27,10 @@ For docs/CI/non-perf PRs: state "No perf-relevant change" and summarize the exac
 ## Checklist
 
 - [ ] Read [`CONTRIBUTING.md`](CONTRIBUTING.md) (rubric, invariants & crate routing table)
+- [ ] Rebased / updated onto latest `origin/main` before review & merge (`git fetch origin main && git rebase origin/main`)
 - [ ] Searched open & closed issues/PRs to confirm no duplicate
 - [ ] `python3 scripts/check --guards-only` passes
 - [ ] Tests & exact-equality gates pass (`RUSTFLAGS="-C target-cpu=native"`)
+- [ ] Benchmark delta captured (PR + automatic post-merge `frame-delta` & `feature-report` runs on `main`)
 - [ ] No unscoped speed claims; overhead-dominated rows (Q3/Q4) stay labelled `†`
 - [ ] Crate boundaries intact (`rul` only in `crates/rul-adapter`; runtime `rusqlite` only in `crates/bench`)

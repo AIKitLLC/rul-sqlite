@@ -13,10 +13,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: python-wheels-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-wheels:
     name: Build wheel (${{ matrix.os }} / ${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
     strategy:
       fail-fast: false
       matrix:

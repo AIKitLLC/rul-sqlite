@@ -10,10 +10,17 @@ on:
       - 'scripts/bench_compare/frames/**'
       - '.github/workflows/frame-delta.yml'
       - .github/workflows/feature-report.yml
+  # Always record historical benchmark report on every merge to main (no paths filter).
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: feature-report-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   report:
@@ -22,6 +29,7 @@ jobs:
     timeout-minutes: 20
     env:
       RUSTFLAGS: '-C target-cpu=native'
+      CARGO_INCREMENTAL: '0'
       RULITE_N: '1000000'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,6 +38,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: scripts/bench_compare/requirements.txt
       # Do NOT use rust-cache with RUSTFLAGS='-C target-cpu=native': cached
       # libsqlite3-sys/rul objects compiled on a newer runner CPU can SIGILL
       # on an older CPU SKU. A cold release build of rul-sqlite takes ~20-40s.
