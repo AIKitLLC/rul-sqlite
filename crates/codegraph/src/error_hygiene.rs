@@ -401,29 +401,15 @@ fn line_starts_comment(trimmed: &str, hash_comments: bool) -> bool {
         || (hash_comments && trimmed.starts_with('#'))
 }
 
-fn has_word(haystack: &str, word: &str) -> bool {
-    let mut offset = 0usize;
-    let hb = haystack.as_bytes();
-    while let Some(rel) = haystack[offset..].find(word) {
-        let start = offset + rel;
-        let end = start + word.len();
-        let left_ok =
-            start == 0 || !(hb[start - 1].is_ascii_alphanumeric() || hb[start - 1] == b'_');
-        let right_ok = end == hb.len() || !(hb[end].is_ascii_alphanumeric() || hb[end] == b'_');
-        if left_ok && right_ok {
-            return true;
-        }
-        offset = end;
-    }
-    false
-}
-
 /// Inspects a bounded brace-delimited body starting at `open_brace_idx` in `src`.
 /// Returns `Some(compact_body)` iff the body is closed within `MAX_BODY_INSPECT_BYTES`
 /// and is empty/comment-only/trivial-default.
 fn silent_brace_body_after(src: &str, open_brace_idx: usize) -> Option<String> {
     let rest = &src[open_brace_idx + 1..];
-    let limit = rest.len().min(MAX_BODY_INSPECT_BYTES);
+    let mut limit = rest.len().min(MAX_BODY_INSPECT_BYTES);
+    while limit > 0 && !rest.is_char_boundary(limit) {
+        limit -= 1;
+    }
     let slice = &rest[..limit];
     let mut depth = 1usize;
     let bytes = slice.as_bytes();
@@ -464,6 +450,216 @@ fn silent_brace_body_after(src: &str, open_brace_idx: usize) -> Option<String> {
     }
 }
 
+/// Finds the byte offset of the `)` matching an opening `(` right before `after_open_idx`,
+/// ignoring parens inside quotes or JS/TS comments, bounded by `MAX_BODY_INSPECT_BYTES`.
+fn find_matching_paren(src: &str, after_open_idx: usize) -> Option<usize> {
+    let rest = &src[after_open_idx..];
+    let mut limit = rest.len().min(MAX_BODY_INSPECT_BYTES);
+    while limit > 0 && !rest.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    let bytes = &rest.as_bytes()[..limit];
+    let mut depth = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let q = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(after_open_idx + i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds a top-level `=>` token (paren/brace depth 0, outside quotes/comments) in `arg`.
+fn find_top_level_arrow(arg: &str) -> Option<usize> {
+    let bytes = arg.as_bytes();
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let q = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'=' if paren == 0 && brace == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
+                return Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_silent_promise_catch_arg(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    if let Some(arrow_pos) = find_top_level_arrow(trimmed) {
+        let rhs = trimmed[arrow_pos + 2..].trim_start();
+        if rhs.starts_with('{') {
+            return silent_brace_body_after(
+                trimmed,
+                arrow_pos + 2 + (trimmed[arrow_pos + 2..].len() - rhs.len()),
+            )
+            .is_some();
+        }
+        let mut core = strip_comments_and_ws(rhs, false);
+        while core.starts_with('(') && core.ends_with(')') && core.len() >= 2 {
+            // Only strip outer parens if they wrap the entire expression.
+            let inner = &core[1..core.len() - 1];
+            let mut d = 0isize;
+            let mut balanced = true;
+            for b in inner.bytes() {
+                if b == b'(' {
+                    d += 1;
+                } else if b == b')' {
+                    d -= 1;
+                    if d < 0 {
+                        balanced = false;
+                        break;
+                    }
+                }
+            }
+            if balanced && d == 0 {
+                core = inner.trim().to_string();
+            } else {
+                break;
+            }
+        }
+        let c = core.trim_end_matches(';').trim();
+        return is_trivial_silent_stmt(c)
+            || matches!(
+                c,
+                "null" | "undefined" | "false" | "true" | "0" | "\"\"" | "''" | "[]" | "{}"
+            );
+    }
+    // Also detect anonymous silent `function(...) { ... }` rejection handlers.
+    let compact_lead = trimmed.trim_start();
+    if let Some(after_fn) = compact_lead.strip_prefix("function") {
+        let after_ws = after_fn.trim_start();
+        if after_fn.len() != after_ws.len() || after_ws.starts_with('(') {
+            if let Some(open_brace_rel) = compact_lead.find('{') {
+                return silent_brace_body_after(compact_lead, open_brace_rel).is_some();
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether a Rust attribute line is `#[ignore]` without a non-empty reason string.
+fn is_unreasoned_rust_ignore(trimmed: &str) -> bool {
+    let code_only = trimmed.split("//").next().unwrap_or(trimmed).trim();
+    let code_only = match code_only.find("/*") {
+        Some(idx) => code_only[..idx].trim(),
+        None => code_only,
+    };
+    let Some(rest) = code_only.strip_prefix("#[ignore") else {
+        return false;
+    };
+    let Some(inner) = rest.strip_suffix(']') else {
+        return false;
+    };
+    let inner = inner.trim();
+    if inner.is_empty() || inner == "()" {
+        return true;
+    }
+    if let Some(val) = inner.strip_prefix('=') {
+        let v = val.trim();
+        if let Some(unquoted) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            return unquoted.trim().is_empty();
+        }
+    }
+    false
+}
+
+fn find_non_method_catch(line: &str, start_from: usize) -> Option<usize> {
+    let hb = line.as_bytes();
+    let mut offset = start_from;
+    while let Some(rel) = line[offset..].find("catch") {
+        let start = offset + rel;
+        let end = start + "catch".len();
+        let left_ok = start == 0
+            || !(hb[start - 1].is_ascii_alphanumeric()
+                || hb[start - 1] == b'_'
+                || hb[start - 1] == b'.');
+        let right_ok = end == hb.len() || !(hb[end].is_ascii_alphanumeric() || hb[end] == b'_');
+        if left_ok && right_ok {
+            return Some(start);
+        }
+        offset = end;
+    }
+    None
+}
+
 fn check_brace_catch(
     rel_path: &str,
     src: &str,
@@ -499,32 +695,16 @@ fn check_brace_catch(
         }
         return;
     }
-    // Also catch silent Promise rejection swallowing: `.catch(() => {})` / `.catch((_) => null)`.
-    if let Some(dot_catch) = line.find(".catch(") {
-        let abs_after_dot_catch = line_start + dot_catch + ".catch(".len();
-        let win_end = (abs_after_dot_catch + MAX_BODY_INSPECT_BYTES).min(src.len());
-        let mut valid_end = win_end;
-        while !src.is_char_boundary(valid_end) {
-            valid_end -= 1;
-        }
-        let sub = &src[abs_after_dot_catch..valid_end];
-        if let Some(arrow_rel) = sub.find("=>") {
-            let rhs = sub[arrow_rel + 2..].trim_start();
-            let silent_promise = if rhs.starts_with('{') {
-                let brace_abs =
-                    abs_after_dot_catch + arrow_rel + 2 + (sub[arrow_rel + 2..].len() - rhs.len());
-                silent_brace_body_after(src, brace_abs).is_some()
-            } else {
-                let end_expr = rhs.find(')').unwrap_or(rhs.len());
-                let core = strip_comments_and_ws(&rhs[..end_expr], false);
-                let c = core.trim();
-                is_trivial_silent_stmt(c)
-                    || matches!(
-                        c,
-                        "null" | "undefined" | "false" | "true" | "0" | "\"\"" | "''" | "[]" | "{}"
-                    )
-            };
-            if silent_promise && bypass.is_none() {
+
+    // Check every `.catch(...)` call on this line, strictly bounded to its matching `)`.
+    let line_end = line_start + line.len();
+    let mut scan_pos = 0usize;
+    while let Some(rel) = line[scan_pos..].find(".catch(") {
+        let hit = scan_pos + rel;
+        let abs_after = line_start + hit + ".catch(".len();
+        if let Some(close_abs) = find_matching_paren(src, abs_after) {
+            let arg = &src[abs_after..close_abs];
+            if is_silent_promise_catch_arg(arg) && bypass.is_none() {
                 report.findings.push(HygieneFinding {
                     rule: HygieneRuleKind::SilentErrorSwallow,
                     path: rel_path.to_string(),
@@ -535,39 +715,44 @@ fn check_brace_catch(
                             .to_string(),
                 });
             }
+            if close_abs >= line_end {
+                break;
+            }
+            scan_pos = (close_abs + 1) - line_start;
+        } else {
+            break;
         }
-        return;
     }
 
-    let Some(catch_pos) = line.find("catch") else {
-        return;
-    };
-    if !has_word(line, "catch") {
-        return;
-    }
-    let abs_after_catch = line_start + catch_pos + "catch".len();
-    let window_end = (abs_after_catch + MAX_BODY_INSPECT_BYTES).min(src.len());
-    let mut valid_window_end = window_end;
-    while !src.is_char_boundary(valid_window_end) {
-        valid_window_end -= 1;
-    }
-    let after = &src[abs_after_catch..valid_window_end];
-    let Some(open_rel) = after.find('{') else {
-        return;
-    };
-    // Ensure only whitespace or a parenthesized binding sits between `catch` and `{`.
-    let between = after[..open_rel].trim();
-    if !between.is_empty() && !(between.starts_with('(') && between.ends_with(')')) {
-        return;
-    }
-    if silent_brace_body_after(src, abs_after_catch + open_rel).is_some() && bypass.is_none() {
-        report.findings.push(HygieneFinding {
-            rule: HygieneRuleKind::SilentErrorSwallow,
-            path: rel_path.to_string(),
-            line: line_no,
-            snippet: trimmed.to_string(),
-            message: "silent catch block swallows errors without logging or rethrowing".to_string(),
-        });
+    // Do not return early after `.catch(...)` so same-line `try { ... } catch (...) {}` is still checked.
+    let mut catch_offset = 0usize;
+    while let Some(catch_pos) = find_non_method_catch(line, catch_offset) {
+        let abs_after_catch = line_start + catch_pos + "catch".len();
+        catch_offset = catch_pos + "catch".len();
+        let window_end = (abs_after_catch + MAX_BODY_INSPECT_BYTES).min(src.len());
+        let mut valid_window_end = window_end;
+        while valid_window_end > abs_after_catch && !src.is_char_boundary(valid_window_end) {
+            valid_window_end -= 1;
+        }
+        let after = &src[abs_after_catch..valid_window_end];
+        let Some(open_rel) = after.find('{') else {
+            continue;
+        };
+        // Ensure only whitespace or a parenthesized binding sits between `catch` and `{`.
+        let between = after[..open_rel].trim();
+        if !between.is_empty() && !(between.starts_with('(') && between.ends_with(')')) {
+            continue;
+        }
+        if silent_brace_body_after(src, abs_after_catch + open_rel).is_some() && bypass.is_none() {
+            report.findings.push(HygieneFinding {
+                rule: HygieneRuleKind::SilentErrorSwallow,
+                path: rel_path.to_string(),
+                line: line_no,
+                snippet: trimmed.to_string(),
+                message: "silent catch block swallows errors without logging or rethrowing"
+                    .to_string(),
+            });
+        }
     }
 }
 
@@ -584,8 +769,8 @@ fn check_rust_err_arm(
     if line_starts_comment(trimmed, false) {
         return;
     }
-    // Flag bare `#[ignore]` without an explicit reason (`#[ignore = "..."]`) or GATE-BYPASS.
-    if trimmed == "#[ignore]" && bypass.is_none() {
+    // Flag bare `#[ignore]`, `#[ignore()]`, or empty-reason `#[ignore = ""]` without GATE-BYPASS.
+    if is_unreasoned_rust_ignore(trimmed) && bypass.is_none() {
         report.findings.push(HygieneFinding {
             rule: HygieneRuleKind::UnverifiedGateBypass,
             path: rel_path.to_string(),
@@ -1106,5 +1291,131 @@ mod tests {
             !scan_source_with_config("src/a.ts", "try { x(); } catch (e) {}\n", &arch_only)
                 .has_violations()
         );
+    }
+
+    #[test]
+    fn promise_catch_scoping_chaining_same_line_and_utf8_boundaries() {
+        // Regression: `.catch(handler)` followed by an unrelated arrow function MUST NOT false-positive.
+        let non_silent_neighbor = "fetch(a).catch(handleErr); const noop = () => {};\n";
+        assert!(
+            !scan_source_error_hygiene("web/neighbor.ts", non_silent_neighbor).has_violations()
+        );
+
+        // Regression: arrow inside nested factory argument is not a top-level silent handler.
+        let nested_factory = "fetch(a).catch(makeHandler(() => {}));\n";
+        assert!(!scan_source_error_hygiene("web/factory.ts", nested_factory).has_violations());
+
+        // Regression: `)` and `=> {}` inside a quoted string must not confuse paren/arrow matching.
+        let quoted_paren = "fetch(a).catch((e) => log(\") => {}\", e));\n";
+        assert!(!scan_source_error_hygiene("web/quoted.ts", quoted_paren).has_violations());
+
+        // Regression: `.catch(log)` early-return must NOT mask a same-line `catch (e) {}`.
+        let mixed = "p.catch((e) => log(e)); try { g(); } catch (e) {}\n";
+        let r_mixed = scan_source_error_hygiene("web/mixed.ts", mixed);
+        assert_eq!(r_mixed.findings.len(), 1);
+        assert!(
+            r_mixed.findings[0].message.contains("catch block"),
+            "{r_mixed:?}"
+        );
+
+        // Chained `.catch(...)`: only the second silent `.catch(() => {})` fires.
+        let chained = "p.catch(logErr).catch(() => {});\n";
+        let r_chain = scan_source_error_hygiene("web/chain.ts", chained);
+        assert_eq!(r_chain.findings.len(), 1);
+        assert!(
+            r_chain.findings[0].message.contains(".catch(...)"),
+            "{r_chain:?}"
+        );
+
+        // Multi-line `.catch(...)`, anonymous `function`, wrapped `({})`, and `async () => undefined`.
+        let variants = "\
+p.catch(\n  () => {\n    // swallow\n  }\n);\n\
+p.catch(function (e) {});\n\
+p.catch(function (e) { report(e); });\n\
+p.catch(() => ({}));\n\
+p.catch(async () => undefined);\n";
+        let r_var = scan_source_error_hygiene("web/variants.ts", variants);
+        assert_eq!(r_var.findings.len(), 4, "got {:?}", r_var.findings);
+
+        // Multi-byte UTF-8 near the 512-byte inspection boundary must never panic.
+        let utf8_pad = "đ".repeat(255); // 510 UTF-8 bytes
+        let utf8_src = format!(
+            "try {{ x(); }} catch (e) {{ /* {utf8_pad} */ }}\nfetch(u).catch(() => {{ /* {utf8_pad} */ }});\n"
+        );
+        let _ = scan_source_error_hygiene("web/utf8.ts", &utf8_src);
+
+        // Single-line 100 KB stress: linear scan, zero false positives, catches trailing silent `.catch`.
+        let mut long_line = String::with_capacity(110_000);
+        for _ in 0..3_500 {
+            long_line.push_str("p.catch(handleErr); ");
+        }
+        long_line.push_str("p.catch(() => {});\n");
+        let r_long = scan_source_error_hygiene("web/min.js", &long_line);
+        assert_eq!(r_long.findings.len(), 1, "got {:?}", r_long.findings);
+    }
+
+    #[test]
+    fn rust_ignore_variants_and_config_dir_scan_edges() {
+        let rs = "\
+#[ignore]
+fn a() {}
+#[ignore] // TODO later
+fn b() {}
+#[ignore()]
+fn c() {}
+#[ignore = \"\"]
+fn d() {}
+#[ignore = \"   \"]
+fn e() {}
+#[ignore = \"known issue #42\"]
+fn ok1() {}
+// GATE-BYPASS: owner=qa reason=hw-only scope=src/t.rs:15
+#[ignore]
+fn ok2() {}
+";
+        let rep = scan_source_error_hygiene("src/t.rs", rs);
+        assert_eq!(rep.findings.len(), 5, "got {:?}", rep.findings);
+        assert!(rep
+            .findings
+            .iter()
+            .all(|f| f.rule == HygieneRuleKind::UnverifiedGateBypass));
+        assert_eq!(rep.accepted_bypasses.len(), 1);
+
+        // `scan_files_with_config` with only `Memory` enabled skips ErrorHygiene rules.
+        let files = vec![
+            ("src/a.ts".to_string(), "p.catch(() => {});\n".to_string()),
+            ("src/b.rs".to_string(), "#[ignore]\nfn x() {}\n".to_string()),
+        ];
+        let mem_only = StaticCheckConfig {
+            enabled_categories: [RuleCategory::Memory].into_iter().collect(),
+        };
+        assert!(!scan_files_with_config(&files, &mem_only).has_violations());
+        assert_eq!(
+            scan_files_with_config(&files, &StaticCheckConfig::all_active())
+                .findings
+                .len(),
+            2
+        );
+
+        // `scan_dir_error_hygiene` skips target/ and node_modules/ deterministically.
+        let tmp = std::env::temp_dir().join(format!(
+            "rulite_codegraph_hygiene_384_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join("target")).unwrap();
+        fs::create_dir_all(tmp.join("node_modules/pkg")).unwrap();
+        fs::write(tmp.join("src/live.ts"), "p.catch(() => {});\n").unwrap();
+        fs::write(tmp.join("target/gen.rs"), "#[ignore]\nfn x() {}\n").unwrap();
+        fs::write(
+            tmp.join("node_modules/pkg/index.js"),
+            "p.catch(() => {});\n",
+        )
+        .unwrap();
+        let dir_rep = scan_dir_error_hygiene(&tmp).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(dir_rep.findings.len(), 1);
+        assert_eq!(dir_rep.findings[0].path, "src/live.ts");
     }
 }
