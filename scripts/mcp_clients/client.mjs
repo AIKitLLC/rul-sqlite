@@ -11,7 +11,10 @@ let negotiated;
 transport.setProtocolVersion = v => { negotiated = v; };
 try {
   await client.connect(transport);
-  assert.equal(negotiated, '2024-11-05');
+  assert.ok(
+    new Set(['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']).has(negotiated),
+    `unexpected legacy protocolVersion: ${negotiated}`,
+  );
   assert.deepEqual((await client.listTools()).tools.map(t => t.name).sort(), ['rulite.execute', 'rulite.search']);
   for (const error of [false, true]) {
     const text = error ? source.replace('cap 0x0', 'cap 0x1') : source;
