@@ -668,6 +668,7 @@ pub(crate) struct ResolutionContext<'a> {
 /// Ubiquitous cross-language stdlib method/helper names that must never resolve
 /// across module boundaries via bare/unqualified call heuristics.
 const GENERIC_CROSS_MODULE_CALLS: &[&str] = &[
+    // Rust / shared stdlib
     "len",
     "is_empty",
     "push",
@@ -701,6 +702,7 @@ const GENERIC_CROSS_MODULE_CALLS: &[&str] = &[
     "clear",
     "as_str",
     "to_string",
+    // JS / TS / Web / DOM / Playwright built-in methods
     "toString",
     "valueOf",
     "equals",
@@ -712,9 +714,82 @@ const GENERIC_CROSS_MODULE_CALLS: &[&str] = &[
     "key",
     "keys",
     "values",
+    "entries",
+    "fromEntries",
     "peek",
     "from",
     "into",
+    "test",
+    "has",
+    "match",
+    "exec",
+    "click",
+    "json",
+    "text",
+    "slice",
+    "splice",
+    "replace",
+    "replaceAll",
+    "includes",
+    "indexOf",
+    "lastIndexOf",
+    "startsWith",
+    "endsWith",
+    "toLowerCase",
+    "toUpperCase",
+    "padStart",
+    "padEnd",
+    "forEach",
+    "reduce",
+    "reduceRight",
+    "some",
+    "every",
+    "findIndex",
+    "flat",
+    "flatMap",
+    "sort",
+    "reverse",
+    "concat",
+    "fill",
+    "shift",
+    "unshift",
+    "assign",
+    "freeze",
+    "stringify",
+    "add",
+    "delete",
+    "size",
+    "then",
+    "catch",
+    "finally",
+    "resolve",
+    "reject",
+    "all",
+    "race",
+    "focus",
+    "blur",
+    "submit",
+    "reset",
+    "select",
+    "listen",
+    "emit",
+    "on",
+    "off",
+    "once",
+    "send",
+    "end",
+    "flush",
+    "abort",
+    // Python built-in container/str methods
+    "items",
+    "copy",
+    "strip",
+    "lower",
+    "upper",
+    "startswith",
+    "endswith",
+    "count",
+    "index",
 ];
 
 /// Ingest a directory tree of Rust sources into a [`CodeGraph`].
@@ -850,6 +925,35 @@ fn is_rust_leaf_target(path: &str) -> bool {
         prev = seg;
     }
     false
+}
+
+/// True when `path` is a non-Rust test or check harness script (`test_*`,
+/// `check_*`, `*_test.*`, `*.test.*`, `*.spec.*`, or under `__tests__/`).
+/// Production code must never resolve unimported calls into these files.
+fn is_non_rust_test_script(path: &str) -> bool {
+    if path.ends_with(".rs") {
+        return false;
+    }
+    let norm = path.replace('\\', "/");
+    let mut parts = norm.rsplit('/');
+    let file = parts.next().unwrap_or("");
+    if parts.any(|seg| seg == "__tests__") {
+        return true;
+    }
+    let is_script_ext = [
+        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".go", ".php",
+    ]
+    .iter()
+    .any(|ext| file.ends_with(ext));
+    if !is_script_ext {
+        return false;
+    }
+    let stem = file.rsplit_once('.').map_or(file, |(b, _)| b);
+    stem.starts_with("test_")
+        || stem.starts_with("check_")
+        || stem.ends_with("_test")
+        || stem.ends_with(".test")
+        || stem.ends_with(".spec")
 }
 
 /// Shared graph assembly for all ingest frontends (Rust, TypeScript, Python,
@@ -1024,6 +1128,7 @@ pub(crate) fn assemble_graph_from_parts(
     let mut mod_files: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut node_modules: Vec<String> = Vec::with_capacity(keys.len());
     let mut node_is_leaf: Vec<bool> = Vec::with_capacity(keys.len());
+    let mut node_is_test_script: Vec<bool> = Vec::with_capacity(keys.len());
     for (i, key) in keys.iter().enumerate() {
         let id = i as u32;
         by_name.entry(key.2.as_str()).or_default().push(id);
@@ -1047,6 +1152,7 @@ pub(crate) fn assemble_graph_from_parts(
         }
         node_modules.push(module_of_path(&key.0));
         node_is_leaf.push(is_rust_leaf_target(&key.0));
+        node_is_test_script.push(is_non_rust_test_script(&key.0));
     }
 
     // Inheritance adjacency keyed by (path, type_name) -> Vec<(parent_path, parent_name)>
@@ -1103,7 +1209,14 @@ pub(crate) fn assemble_graph_from_parts(
         // Rust leaf targets (`tests/`, `examples/`, `benches/`, `src/bin/`)
         // are standalone compilation roots: library code and other leaf targets
         // cannot call into them.
-        !node_is_leaf[dst as usize]
+        if node_is_leaf[dst as usize] {
+            return false;
+        }
+        // Non-Rust test/check scripts must never be call targets of production code.
+        if node_is_test_script[dst as usize] && !is_non_rust_test_script(src_path) {
+            return false;
+        }
+        true
     };
 
     let is_module_allowed = |src_mod: &str, dst_mod: &str| -> bool {
@@ -1441,20 +1554,25 @@ pub(crate) fn assemble_graph_from_parts(
                 if call.is_other_receiver && raw_same_mod_count > 1 {
                     None
                 } else {
+                    let is_generic_receiver = call.is_other_receiver
+                        && GENERIC_CROSS_MODULE_CALLS.contains(&call.name.as_str());
                     let mut same_mod_iter = fns
                         .iter()
                         .copied()
                         .filter(|&c| is_legal_fallback(c) && node_modules[c as usize] == src_mod);
                     let first_same = same_mod_iter.next();
                     let second_same = same_mod_iter.next();
-                    if let (Some(c), None) = (first_same, second_same) {
+                    if is_generic_receiver {
+                        None
+                    } else if let (Some(c), None) = (first_same, second_same) {
                         Some(c)
                     } else if first_same.is_some()
+                        || call.is_other_receiver
                         || GENERIC_CROSS_MODULE_CALLS.contains(&call.name.as_str())
                     {
                         None
                     } else {
-                        // 4. Globally unique legal cross-module candidate.
+                        // 4. Globally unique legal cross-module candidate (bare/unqualified calls only).
                         let mut legal_iter = fns.iter().copied().filter(|&c| is_legal_fallback(c));
                         let first_legal = legal_iter.next();
                         let second_legal = legal_iter.next();
@@ -1879,6 +1997,97 @@ pub fn real_caller(
             build_report(&g1).to_json(),
             build_report(&g2).to_json(),
             "ARCADE report JSON must be byte-identical regardless of input order"
+        );
+    }
+
+    #[test]
+    fn generic_receiver_and_non_rust_test_script_guards() {
+        assert!(is_non_rust_test_script("cloud/check_launch.cjs"));
+        assert!(is_non_rust_test_script("cloud/test_worker.mjs"));
+        assert!(is_non_rust_test_script("web/app.test.ts"));
+        assert!(is_non_rust_test_script("web/app.spec.js"));
+        assert!(is_non_rust_test_script("web/__tests__/helper.js"));
+        assert!(is_non_rust_test_script("scripts/test_pipeline.py"));
+        assert!(is_non_rust_test_script("pkg/handler_test.go"));
+        assert!(!is_non_rust_test_script("cloud/worker.mjs"));
+        assert!(!is_non_rust_test_script("cloud/site/arcade-view.mjs"));
+        assert!(!is_non_rust_test_script("crates/foo/tests/integration.rs"));
+
+        let files = vec![
+            (
+                "site/view.mjs".to_string(),
+                "export function map(x) { return x; }\nexport function has(x) { return Boolean(x); }\nexport function join(a) { return a; }\nexport function refreshView() { return 1; }\n".to_string(),
+            ),
+            (
+                "database/pack.mjs".to_string(),
+                "export function build(hash) { return hash.refreshView(); }\n".to_string(),
+            ),
+            (
+                "site/consumer.mjs".to_string(),
+                "export function render(items, set, parts) { return items.map(x => x).join('') + set.has('a'); }\n".to_string(),
+            ),
+            (
+                "check_launch.cjs".to_string(),
+                "function test(name, fn) { return fn(name); }\n".to_string(),
+            ),
+            (
+                "agents.mjs".to_string(),
+                "export function run(re, s) { return re.test(s); }\n".to_string(),
+            ),
+            (
+                "site/explicit.mjs".to_string(),
+                "import { map } from './view.mjs';\nexport function runExplicit(x) { return map(x); }\n".to_string(),
+            ),
+        ];
+        let g = ingest_auto::ingest_auto_files(&files);
+        let calls: Vec<(&str, &str, &str, &str)> = g
+            .edges
+            .iter()
+            .filter(|e| g.edge_kind_name(e.kind) == "calls")
+            .map(|e| {
+                let s = &g.nodes[e.src as usize];
+                let d = &g.nodes[e.dst as usize];
+                (
+                    g.path_dict.value(s.path).unwrap_or(""),
+                    g.name_dict.value(s.name).unwrap_or(""),
+                    g.path_dict.value(d.path).unwrap_or(""),
+                    g.name_dict.value(d.name).unwrap_or(""),
+                )
+            })
+            .collect();
+        // False built-in receiver calls MUST NOT resolve into unrelated helpers or test scripts
+        assert!(
+            !calls
+                .iter()
+                .any(|&(sp, _, dp, dn)| sp == "site/consumer.mjs"
+                    && dp == "site/view.mjs"
+                    && matches!(dn, "map" | "has" | "join")),
+            "unexpected built-in receiver edge: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|&(sp, _, dp, _)| sp == "agents.mjs" && dp == "check_launch.cjs"),
+            "production code must not call into check_*.cjs test script: {calls:?}"
+        );
+        // Unimported receiver call with domain-like name MUST NOT jump across modules (Step 4 invariant)
+        assert!(
+            !calls
+                .iter()
+                .any(|&(sp, _, dp, dn)| sp == "database/pack.mjs"
+                    && dp == "site/view.mjs"
+                    && dn == "refreshView"),
+            "unimported obj.refreshView() must not resolve across modules via Step 4: {calls:?}"
+        );
+        // Explicit imported call MUST still resolve
+        assert!(
+            calls
+                .iter()
+                .any(|&(sp, sn, dp, dn)| sp == "site/explicit.mjs"
+                    && sn == "runExplicit"
+                    && dp == "site/view.mjs"
+                    && dn == "map"),
+            "explicitly imported call must still resolve: {calls:?}"
         );
     }
 }
