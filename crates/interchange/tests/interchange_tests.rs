@@ -824,3 +824,52 @@ fn csv_ingest_with_refinements_exhaustive_boundaries_atomicity_and_10k_stress() 
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn csv_preserves_trailing_quoted_empty_row_and_drops_blank_final_line() {
+    use rulite_interchange::{ingest_csv_str, ingest_csv_str_with_refinements, RefinementKind};
+
+    let dir = tmpdir("csv_trailing_quoted_empty");
+    let store = Store::open(&dir.join("store")).unwrap();
+
+    // Quoted empty 1-column trailing row must NOT be dropped (with or without trailing LF / CRLF).
+    for (tid, name, csv) in [
+        (1, "quoted_lf", "v\n\"\"\n"),
+        (2, "quoted_eof", "v\n\"\""),
+        (3, "quoted_crlf", "v\r\n\"\"\r\n"),
+        (4, "quoted_then_blank", "v\n\"\"\n\n"),
+    ] {
+        ingest_csv_str(&store, tid, name, csv).unwrap();
+        let t = store.reader().table(tid).unwrap();
+        assert_eq!(t.rows(), 1, "case {name} must preserve quoted empty row");
+        match &t.columns[0] {
+            Column::Text(c) => assert_eq!(c.value_at(0), "", "case {name}"),
+            other => panic!("case {name}: expected Text column, got {other:?}"),
+        }
+        // Fail-closed refinement checks must also see that trailing quoted empty row.
+        assert!(
+            ingest_csv_str_with_refinements(
+                &store,
+                tid + 100,
+                &format!("bad_{name}"),
+                csv,
+                &[("v", RefinementKind::SafeInt53)],
+            )
+            .is_err(),
+            "case {name}: SafeInt53 must reject trailing quoted empty row"
+        );
+        assert!(store.reader().table(tid + 100).is_none());
+    }
+
+    // Unquoted blank trailing line must still be dropped.
+    ingest_csv_str(&store, 10, "blank_final", "v\n42\n\n").unwrap();
+    let t10 = store.reader().table(10).unwrap();
+    assert_eq!(t10.rows(), 1);
+    assert_eq!(t10.columns[0].as_f64(), &[42.0]);
+
+    // Header followed by unquoted blank line yields 0 rows.
+    ingest_csv_str(&store, 11, "hdr_blank", "v\n\n").unwrap();
+    assert_eq!(store.reader().table(11).unwrap().rows(), 0);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
