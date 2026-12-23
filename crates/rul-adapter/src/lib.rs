@@ -1259,6 +1259,72 @@ impl VerifiedHandle {
         }
     }
 
+    /// Execute with per-arena optional [`ArenaZoneMap`]s (`verify_ns == 0`), enabling
+    /// multi-column tile pruning across `AND`-ed predicates on different arenas.
+    pub fn execute_value_report_with_zonemaps(
+        &self,
+        inputs: &[&[f64]],
+        zonemaps: &[Option<&ArenaZoneMap>],
+    ) -> Result<rul::engine::ExecutionReport, String> {
+        let prog = self.inner.program();
+        if inputs.len() != prog.arenas.len() {
+            return Err(format!(
+                "[RUL-H004] input count {} does not match program arena count {}",
+                inputs.len(),
+                prog.arenas.len()
+            ));
+        }
+        if zonemaps.len() != prog.arenas.len() {
+            return Err(format!(
+                "[RUL-H004] zonemap count {} does not match program arena count {}",
+                zonemaps.len(),
+                prog.arenas.len()
+            ));
+        }
+        for (i, (arena, col)) in prog.arenas.iter().zip(inputs.iter()).enumerate() {
+            if arena.element_count as usize != col.len() {
+                return Err(format!(
+                    "[RUL-H005] arena {i} expects {} rows, input column has {}",
+                    arena.element_count,
+                    col.len()
+                ));
+            }
+        }
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.inner.execute_tier2_with_zonemaps(inputs, zonemaps)
+        }));
+        match out {
+            Ok(Ok(rep)) => Ok(rep),
+            Ok(Err(e)) => Err(format!(
+                "[{}] rul execution failed: {e}",
+                diagnostics::runtime_code(&e)
+            )),
+            Err(_) => {
+                Err("[RUL-H006] rul execution panicked (caught at the host boundary)".to_string())
+            }
+        }
+    }
+
+    /// Execute with per-arena optional [`ArenaZoneMap`]s and return
+    /// `(scalar, ExecutionReport)` (`telemetry.verify_ns == 0`).
+    pub fn execute_scalar_with_zonemaps(
+        &self,
+        inputs: &[&[f64]],
+        zonemaps: &[Option<&ArenaZoneMap>],
+    ) -> Result<(f64, rul::engine::ExecutionReport), String> {
+        let rep = self.execute_value_report_with_zonemaps(inputs, zonemaps)?;
+        match rep.output {
+            rul::engine::RuntimeValue::Scalar(v) => Ok((v, rep)),
+            other => Err(format!("[RUL-H008] expected scalar output, got {other:?}")),
+        }
+    }
+
+    /// Count how many `L1_TILE_LEN` execution tiles in this verified program's Tier 2
+    /// plan can be skipped entirely using `zonemaps` without reading column payloads.
+    pub fn count_prunable_tiles(&self, zonemaps: &[Option<&ArenaZoneMap>]) -> usize {
+        self.inner.count_prunable_tiles(zonemaps)
+    }
+
     /// Execute with per-arena optional [`ArenaZoneMap`]s and [`TileDecodeProvider`]s
     /// (Discussion #68 Gap E, `rul-lang/rul#115`).
     ///
