@@ -1277,6 +1277,7 @@ version = "0.3.0"
 dependencies = [
  "rul",
  "rulite-frames",
+ "rulite-kernels",
 ]
 
 [[package]]
