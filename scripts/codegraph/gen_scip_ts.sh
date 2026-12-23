@@ -10,6 +10,7 @@ output=""
 dry_run=0
 low_memory=0
 infer_tsconfig=0
+force_bun=0
 extra_args=""
 
 usage() {
@@ -18,6 +19,7 @@ Usage: gen_scip_ts.sh [OPTIONS] [REPO_DIR]
 
 Options:
   --output PATH      Output .scip path (default: <REPO_DIR>/.scip/index.scip)
+  --bun              Force Bun runtime (`bun x --bun`) even when Node is installed (0 Node, lower RSS)
   --low-memory       Pass --no-global-caches to cut peak RAM on large repos
   --infer-tsconfig   Allow indexing JS repos without tsconfig.json/jsconfig.json
   --dry-run          Print the resolved command without executing it
@@ -34,6 +36,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --low-memory)
       low_memory=1
+      shift
+      ;;
+    --bun)
+      force_bun=1
       shift
       ;;
     --infer-tsconfig)
@@ -79,8 +85,16 @@ if [ "$infer_tsconfig" -eq 0 ] \
 fi
 
 if command -v bun >/dev/null 2>&1; then
-  runner="bun x"
+  if [ "$force_bun" -eq 1 ] || ! command -v node >/dev/null 2>&1; then
+    runner="bun x --bun"
+  else
+    runner="bun x"
+  fi
 elif command -v npx >/dev/null 2>&1; then
+  if [ "$force_bun" -eq 1 ]; then
+    echo "error: --bun specified, but 'bun' was not found on PATH" >&2
+    exit 1
+  fi
   runner="npx --yes"
 else
   echo "error: neither 'bun' nor 'npx' found on PATH" >&2
