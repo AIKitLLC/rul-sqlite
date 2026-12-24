@@ -12,7 +12,7 @@ categories = ["database-implementations", "data-structures", "encoding"]
 rust-version.workspace = true
 
 [dependencies]
-lz4_flex = "0.12"
+lz4_flex = "0.14"
 zerocopy = "0.8"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
