@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "description": "Offline analytics on derived snapshots for agents: MCP search then execute over frames, no server.",
+  "name": "io.github.aikitllc/rulite-mcp",
+  "packages": [
+    {
+      "identifier": "rulite-mcp",
+      "registryType": "cargo",
+      "transport": {
+        "type": "stdio"
+      },
+      "version": "0.4.0"
+    }
+  ],
+  "repository": {
+    "source": "github",
+    "url": "https://github.com/AIKitLLC/rul-sqlite"
+  },
+  "title": "rulite-mcp",
+  "version": "0.4.0"
+}
