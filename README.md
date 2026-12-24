@@ -9,7 +9,7 @@
 
 A minimal, columnar, SQLite-*inspired* query engine built **on top of the real
 [rul](https://github.com/rul-lang/rul) binary language** (official upstream
-`rul-lang/rul`, pinned at v1.3.2 commit `459e1d695916e6b9d739f84e286f37c6e7943651`),
+`rul-lang/rul`, pinned at v1.3.3 commit `e63c76b5af0c539a3f598c9ca81a812d28ad1fe4`),
 honestly benchmarked against **real SQLite** on the same dataset, same machine,
 same process.
 
