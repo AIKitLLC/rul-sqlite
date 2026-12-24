@@ -1,5 +1,8 @@
 name: Portable MCP packages
 on:
+  # Weekly macOS leg (see macos job below) — #401.
+  schedule:
+    - cron: '17 6 * * 1'
   workflow_dispatch:
   pull_request:
     paths:
@@ -53,7 +56,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        # macos-15 is NOT in the gating matrix (#401): the GitHub macOS
+        # runner pool repeatedly cancelled that leg at ~15 min before the
+        # runner ever started (3 consecutive red runs on main, no job log),
+        # making this workflow red with zero signal about the packages.
+        # macOS still runs weekly + on demand in the `macos` job below;
+        # ubuntu + windows remain the gating legs, steps unchanged.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
@@ -77,5 +86,36 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rulite-mcp-${{ matrix.os }}-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+
+  macos:
+    # Non-gating macOS coverage (#401): scheduled / manual only, so a
+    # runner-pool cancellation can never redden main or a PR again.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    name: Verify MCP on macos-15 (non-gating, scheduled/manual)
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: scripts/mcp_clients/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci --prefix scripts/mcp_clients --ignore-scripts --no-audit --no-fund
+      - run: cargo build --locked --release -p rulite-mcp --bin rulite-mcp --example mime_store
+      - run: python scripts/bundle.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rulite-mcp-macos-15-${{ github.sha }}
           path: dist/
           if-no-files-found: error
