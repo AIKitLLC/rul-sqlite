@@ -1,6 +1,14 @@
 {
   "runs": [
     {
+      "file": "bench_compare_2026-12-24_run0002.json",
+      "date": "2026-12-24",
+      "host": "Linux 7.0.0-1024-azure x86_64, 4 logical CPUs",
+      "rows": 1000000,
+      "checks": 9,
+      "measurements": 58
+    },
+    {
       "file": "bench_compare_2026-12-24.json",
       "date": "2026-12-24",
       "host": "Linux 7.0.0-58-generic x86_64, 4 logical CPUs",
