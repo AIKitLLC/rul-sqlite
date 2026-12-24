@@ -1,0 +1,99 @@
+name: Publish npm (@aikitllc/rul-sqlite-wasm)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run npm pack --dry-run instead of publishing'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-npm-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build, test & publish @aikitllc/rul-sqlite-wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@aikitllc/rul-sqlite-wasm
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Add wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wasm
+      - name: Install pinned wasm-bindgen CLI
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=wasm-bindgen-0.2.130-x86_64-unknown-linux-musl
+          curl --fail --location --retry 3 -o bindgen.tar.gz \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/$archive.tar.gz"
+          echo '9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  bindgen.tar.gz' | sha256sum --check
+          tar -xzf bindgen.tar.gz "$archive/wasm-bindgen"
+          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
+      - name: Build and test WASM package
+        working-directory: wasm
+        run: |
+          bash ./build.sh
+          npm test
+      - name: Check version parity with tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(node -p "require('./wasm/package.json').version")"
+          test "$TAG_VER" = "$PKG_VER" || { echo "ERROR: tag $TAG_VER != package.json $PKG_VER" >&2; exit 1; }
+      - name: Check if version already exists on npm
+        id: check
+        working-directory: wasm
+        run: |
+          VER="$(node -p "require('./package.json').version")"
+          NAME="$(node -p "require('./package.json').name")"
+          if npm view "${NAME}@${VER}" version >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "${NAME}@${VER} is already published; skipping."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Dry-run pack
+        if: inputs.dry_run == true
+        working-directory: wasm
+        run: npm pack --dry-run
+      - name: Publish via npm Trusted Publishing (OIDC + provenance)
+        if: inputs.dry_run != true && steps.check.outputs.exists != 'true'
+        working-directory: wasm
+        env:
+          # Optional fallback for initial bootstrap before OIDC is linked on npmjs.com.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            unset NODE_AUTH_TOKEN
+            npm publish --access public --provenance
+          else
+            npm config set //registry.npmjs.org/:_authToken "$NODE_AUTH_TOKEN"
+            npm publish --access public --provenance
+          fi

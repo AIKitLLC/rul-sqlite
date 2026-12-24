@@ -2,6 +2,12 @@ name: Python Wheels (rulite-vec)
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: 'Publish built wheels to PyPI via Trusted Publishing (OIDC)'
+        required: false
+        default: false
+        type: boolean
   push:
     tags:
       - "v*"
@@ -67,3 +73,27 @@ jobs:
         with:
           name: rulite-vec-wheel-${{ matrix.os }}-${{ matrix.target }}
           path: bindings/python/dist/*.whl
+
+  publish-pypi:
+    name: Publish rulite-vec to PyPI (OIDC)
+    needs: build-wheels
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+      || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true)
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/rulite-vec
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: rulite-vec-wheel-*
+          path: dist/
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          skip-existing: true
