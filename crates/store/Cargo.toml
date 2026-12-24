@@ -6,6 +6,9 @@ description = "rul-sqlite L4: on-disk column store with manifest, crash-safe epo
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/rulite-store"
+keywords = ["rulite", "columnar", "storage", "epoch", "snapshots"]
+categories = ["database-implementations", "data-structures"]
 rust-version.workspace = true
 
 [dependencies]

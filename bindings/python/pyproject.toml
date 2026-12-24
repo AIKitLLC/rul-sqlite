@@ -8,6 +8,8 @@ version = "0.4.0"
 description = "Embeddable vector search on rul-sqlite: Bq1/Sq4/Sq8/Hnsw, zero-copy mmap, CAP_NONE metadata filters, and exact f64 rerank."
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }
+authors = [{ name = "AI Kit LLC" }]
+keywords = ["rulite", "vector-search", "ann", "hnsw", "mmap"]
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.26"]
 classifiers = [
@@ -28,6 +30,8 @@ classifiers = [
 [project.urls]
 Repository = "https://github.com/AIKitLLC/rul-sqlite"
 Homepage = "https://aikitllc.github.io/rul-sqlite/"
+Issues = "https://github.com/AIKitLLC/rul-sqlite/issues"
+Documentation = "https://github.com/AIKitLLC/rul-sqlite/blob/main/bindings/python/README.md"
 
 [tool.maturin]
 module-name = "rulite"

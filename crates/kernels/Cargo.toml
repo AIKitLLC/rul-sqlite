@@ -6,4 +6,7 @@ description = "rul-sqlite glue compute kernels over raw slices: single-pass and 
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/rulite-kernels"
+keywords = ["rulite", "columnar", "group-by", "analytics", "kernels"]
+categories = ["algorithms", "database-implementations"]
 rust-version.workspace = true

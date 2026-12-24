@@ -2,10 +2,14 @@
 name = "rulite-mcp"
 version.workspace = true
 edition.workspace = true
-description = "rul-sqlite MCP frame extension (issue #93, Slice 1 + issue #141 external snapshot loader): stdio JSON-RPC 2.0 MCP server exposing a rulite snapshot to agents via the rulite.search / rulite.execute meta-tool pair over an operation catalog (core frame engine + SQL / vector / graph channels + namespaced describe/lookup operations per verified external snapshot pack). Hand-rolled JSON + base64 + SHA-256, no new dependencies; all rul contact stays in rulite-rul via the rulite-engine facade."
+description = "Offline stdio JSON-RPC 2.0 MCP server exposing rul-sqlite snapshots (frames, SQL, vector, codegraph, docs) via rulite.search and rulite.execute."
+readme = "README.md"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/rulite-mcp"
+keywords = ["rulite", "mcp", "ai-agents", "codegraph", "analytics"]
+categories = ["command-line-utilities", "database-implementations", "development-tools"]
 rust-version.workspace = true
 
 [dependencies]

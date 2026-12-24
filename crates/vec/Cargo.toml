@@ -6,6 +6,9 @@ description = "Embeddable vector database on rulite (issue #102): collections of
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/rulite-vec"
+keywords = ["rulite", "vector-search", "ann", "hnsw", "embeddings"]
+categories = ["database-implementations", "algorithms", "science"]
 rust-version.workspace = true
 
 [dependencies]

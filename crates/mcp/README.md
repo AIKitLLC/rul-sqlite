@@ -1,5 +1,7 @@
 # rulite-mcp
 
+mcp-name: io.github.aikitllc/rulite-mcp
+
 ## Bootstrap an agent offline
 
 **Why** — Use the prompt shipped with the installed binary to match its Rul revision.

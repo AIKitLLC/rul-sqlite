@@ -6,6 +6,9 @@ description = "rul-sqlite v2 PK sorted-array index: build, binary-search point l
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/rulite-index"
+keywords = ["rulite", "index", "bloom-filter", "vector-search", "hnsw"]
+categories = ["algorithms", "data-structures", "database-implementations"]
 rust-version.workspace = true
 
 [dependencies]

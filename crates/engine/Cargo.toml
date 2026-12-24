@@ -6,6 +6,9 @@ description = "rul-sqlite thin facade: composes frames/columns/index/kernels/rul
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/rulite-engine"
+keywords = ["rulite", "columnar", "analytics", "query-engine", "embedded"]
+categories = ["database-implementations"]
 rust-version.workspace = true
 
 [features]

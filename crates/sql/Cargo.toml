@@ -6,6 +6,9 @@ description = "rul-sqlite L3: SQL frontend (sqlparser-rs) compiling the roadmap 
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/rulite-sql"
+keywords = ["rulite", "sql", "sqlparser", "columnar", "analytics"]
+categories = ["database-implementations", "parser-implementations"]
 rust-version.workspace = true
 
 [dependencies]

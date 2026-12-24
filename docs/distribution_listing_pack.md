@@ -10,9 +10,9 @@ creating a GitHub Release. Each of those stays a separate Tony GO.
 | Channel | Status | Why |
 |---|---|---|
 | crates.io | BLOCKED (2 blockers, see below) | `rulite-rul` cannot publish until upstream `rul` is on crates.io with a version requirement; the remaining crates publish only in leaf-first order because workspace deps are not on crates.io yet |
-| MCP Registry | BLOCKED (depends on crates.io) + NEEDS-TONY-GO | `server.json` at repo root is drafted and schema-valid (below), but the registry verifies the cargo package, so `rulite-mcp` must exist on crates.io first; the crate README also needs the `mcp-name:` ownership line |
+| MCP Registry | BLOCKED (depends on crates.io) + NEEDS-TONY-GO | `server.json` at repo root is drafted and schema-valid (below), and `crates/mcp/README.md` now carries `mcp-name: io.github.aikitllc/rulite-mcp`; the registry still verifies the cargo package, so `rulite-mcp` must exist on crates.io first |
 | awesome-rust / awesome-wasm drafts | READY (drafts below) + NEEDS-TONY-GO to submit | Drafts use only numbers linked to bench docs on `main` |
-| npm / PyPI | NEEDS-TONY-GO (not audited) | Out of scope for this pack; no package exists yet |
+| npm / PyPI | PRE-PUBLISH HARDENED + NEEDS-TONY-GO | `wasm/package.json` (`publishConfig.access: "public"`, `homepage`/`bugs`/`author`/`keywords`, `LICENSE-*` in `files`, `prepublishOnly` guard) and `bindings/python/` (`authors`/`keywords`/`Issues`/`Documentation`, `LICENSE-*` copied) are ready; no package is published yet (HTTP 404) |
 
 ## crates.io dry-run audit
 
@@ -46,18 +46,22 @@ graph are published. Leaf-first publish order when the GO arrives:
 ### Metadata audit
 
 All 14 crates inherit `description`, `license` (`MIT OR Apache-2.0`),
-`repository` and `homepage` from `[workspace.package]` — present and
-consistent. No crate sets `keywords`, `categories`, or `readme`: these are
-not publish blockers (the dry-runs above pass without them) but should be
-added before the real publish for discoverability.
+`repository`, `homepage`, and `rust-version` from `[workspace.package]`,
+and now declare `documentation` (`docs.rs`), `keywords` (≤5), valid
+`categories`, and byte-identical `LICENSE-MIT` + `LICENSE-APACHE` copies
+packed inside every `.crate` tarball (enforced by `.github/workflows/release.yml`).
+`rulite-mcp` additionally sets `readme = "README.md"` with a concise
+description and the `mcp-name: io.github.aikitllc/rulite-mcp` line.
 
 ### Hard blocker detail — upstream `rul`
 
 `rulite-rul` is the only native crate that depends on `rul`
 (`rul = { git = "https://github.com/rul-lang/rul", rev = "459e1d6…" }` in the
-workspace `Cargo.toml`). crates.io will not accept a dependency without a
-version requirement, and the version must resolve to a crate published on
-crates.io. Publishing the rulite stack therefore needs one of:
+workspace `Cargo.toml`; note upstream `rul-lang/rul` `v1.3.3` @ `e63c76b5`
+landed after `v1.3.2` with `#126` and `#127` soundness fixes, while
+crates.io still serves only `rul 0.1.0`). crates.io will not accept a
+dependency without a version requirement, and the version must resolve to a
+crate published on crates.io. Publishing the rulite stack therefore needs one of:
 
 1. upstream `rul` published on crates.io (upstream owner's decision), then
    `rul = { version = "…", git = "…", rev = "…" }` here; or
@@ -87,8 +91,7 @@ VALID
 Remaining before a registry publish (all post-GO):
 
 - `rulite-mcp` must be live on crates.io (registry verifies the package).
-- Add the ownership line `mcp-name: io.github.aikitllc/rulite-mcp` to the
-  `rulite-mcp` crate README (registry checks it for cargo packages).
+- Ownership line `mcp-name: io.github.aikitllc/rulite-mcp` is already added to `crates/mcp/README.md` (wired via `readme = "README.md"` in `crates/mcp/Cargo.toml` and enforced by `.github/workflows/release.yml`).
 - Publish runs as the `AIKitLLC` GitHub identity (`io.github.aikitllc/*`
   namespace) via `mcp-publisher login github` + `mcp-publisher publish`.
 
