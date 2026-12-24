@@ -16,4 +16,4 @@ lz4_flex = "0.14"
 zerocopy = "0.8"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-zstd = "0.13"
+zstd = "0.14"
