@@ -2,10 +2,13 @@
 name = "rulite-test-xray"
 version.workspace = true
 edition.workspace = true
-description = "rul-test X-Ray (issue #100, Slice 1): test-execution trace schema, JSONL -> rullite snapshot loader, and the exact first-divergence / flake-statistics frame analyses with naive reference oracles. No JVM agent yet (Slice 2)."
+description = "rul-test X-Ray (issue #100, Slice 1): test-execution trace schema, JSONL -> rulite snapshot loader, and exact first-divergence / flake-statistics frame analyses."
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/rulite-test-xray"
+keywords = ["rulite", "testing", "flaky-tests", "trace-analysis", "jsonl"]
+categories = ["development-tools::testing", "database-implementations"]
 rust-version.workspace = true
 
 [dependencies]

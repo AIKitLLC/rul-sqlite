@@ -6,4 +6,7 @@ description = "rul-sqlite frame types: query shapes and the 16-byte query-frame 
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/rulite-frames"
+keywords = ["rulite", "columnar", "query-frame", "codec", "analytics"]
+categories = ["data-structures", "encoding", "database-implementations"]
 rust-version.workspace = true

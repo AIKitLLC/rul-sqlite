@@ -6,6 +6,9 @@ description = "rul-sqlite SoA column storage: dataset generation, clustered layo
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/rulite-columns"
+keywords = ["rulite", "columnar", "soa", "compression", "storage"]
+categories = ["database-implementations", "data-structures", "encoding"]
 rust-version.workspace = true
 
 [dependencies]

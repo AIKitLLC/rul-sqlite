@@ -6,6 +6,9 @@ description = "Code graph on rulite: nodes/edges as frame/SoA tables with f32 ve
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/rulite-codegraph"
+keywords = ["rulite", "codegraph", "arcade", "static-analysis", "bm25"]
+categories = ["development-tools", "database-implementations", "algorithms"]
 rust-version.workspace = true
 
 [dependencies]

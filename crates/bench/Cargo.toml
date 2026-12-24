@@ -6,6 +6,9 @@ description = "rul-sqlite benchmark harness binaries (rul-sqlite, parallel_bench
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/rulite-bench"
+keywords = ["rulite", "benchmark", "sqlite", "columnar", "analytics"]
+categories = ["database-implementations", "development-tools::profiling"]
 rust-version.workspace = true
 
 [features]

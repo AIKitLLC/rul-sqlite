@@ -49,7 +49,7 @@ jobs:
             exit 1
           fi
           python3 - <<'PY'
-          import pathlib, sys, tomllib
+          import json, pathlib, sys, tomllib
           ws = tomllib.load(open("Cargo.toml", "rb"))["workspace"]
           ver = ws["package"]["version"]
           bad = [
@@ -61,6 +61,27 @@ jobs:
               sys.exit(f"ERROR: workspace internal dep version mismatch: {bad}")
           if f"## [{ver}]" not in pathlib.Path("CHANGELOG.md").read_text():
               sys.exit(f"ERROR: CHANGELOG.md missing heading ## [{ver}]")
+          srv = json.loads(pathlib.Path("server.json").read_text())
+          srv_pkgs = srv.get("packages", [])
+          if srv.get("version") != ver or not srv_pkgs or srv_pkgs[0].get("version") != ver:
+              sys.exit(f"ERROR: server.json version mismatch vs {ver}: {srv.get('version')} / {srv_pkgs}")
+          mcp_name = srv.get("name", "")
+          mcp_readme = pathlib.Path("crates/mcp/README.md").read_text()
+          if f"mcp-name: {mcp_name}" not in mcp_readme:
+              sys.exit(f"ERROR: crates/mcp/README.md missing ownership line 'mcp-name: {mcp_name}'")
+          wpkg = json.loads(pathlib.Path("wasm/package.json").read_text())
+          if wpkg.get("publishConfig", {}).get("access") != "public":
+              sys.exit("ERROR: wasm/package.json missing publishConfig.access == 'public'")
+          for lic in ("LICENSE-MIT", "LICENSE-APACHE"):
+              if lic not in wpkg.get("files", []):
+                  sys.exit(f"ERROR: wasm/package.json files missing {lic}")
+              root_bytes = pathlib.Path(lic).read_bytes()
+              for pkg_dir in sorted(pathlib.Path("crates").iterdir()) + [pathlib.Path("wasm"), pathlib.Path("bindings/python")]:
+                  if not pkg_dir.is_dir():
+                      continue
+                  target = pkg_dir / lic
+                  if not target.is_file() or target.read_bytes() != root_bytes:
+                      sys.exit(f"ERROR: {target} missing or out of sync with root {lic}")
           PY
       - run: python3 scripts/publish_crates.py
       - run: python3 scripts/check --guards-only

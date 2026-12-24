@@ -3,6 +3,23 @@
   "version": "0.4.0",
   "description": "rul-sqlite WebAssembly engine: columnar frames (.) and quantized Sq8/Bq1 filtered vector search with exact f64 rerank (./vec). Single-threaded, no COOP/COEP required.",
   "license": "MIT OR Apache-2.0",
+  "author": "AI Kit LLC <https://github.com/AIKitLLC>",
+  "homepage": "https://aikitllc.github.io/rul-sqlite/",
+  "bugs": {
+    "url": "https://github.com/AIKitLLC/rul-sqlite/issues"
+  },
+  "keywords": [
+    "rul-sqlite",
+    "rulite",
+    "wasm",
+    "columnar",
+    "vector-search",
+    "analytics",
+    "cloudflare-workers"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/AIKitLLC/rul-sqlite.git",
@@ -74,10 +91,13 @@
     "pkg-vec-web",
     "pkg-vec-bundler",
     "types",
-    "README.md"
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
   ],
   "scripts": {
     "build": "bash ./build.sh",
-    "test": "node ./cache.test.mjs && node ./smoke.mjs && node ./vec.test.mjs"
+    "test": "node ./cache.test.mjs && node ./smoke.mjs && node ./vec.test.mjs",
+    "prepublishOnly": "node -e \"const fs=require('fs'); const req=['pkg-node','pkg-web','pkg-bundler','pkg-vec-node','pkg-vec-web','pkg-vec-bundler','LICENSE-MIT','LICENSE-APACHE']; const miss=req.filter(p=>!fs.existsSync(p)); if(miss.length){console.error('Missing build/license artifacts:',miss.join(', '));process.exit(1);}\""
   }
 }

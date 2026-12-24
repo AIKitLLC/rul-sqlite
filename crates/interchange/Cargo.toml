@@ -6,6 +6,9 @@ description = "rul-sqlite F7: data interchange — CSV/TSV/JSONL ingest, Arrow I
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/rulite-interchange"
+keywords = ["rulite", "parquet", "arrow", "csv", "jsonl"]
+categories = ["database-implementations", "encoding", "parser-implementations"]
 rust-version.workspace = true
 
 [features]

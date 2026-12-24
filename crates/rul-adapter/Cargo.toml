@@ -6,6 +6,9 @@ description = "The ONLY native crate that depends on rul: frame->rul program tra
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/rulite-rul"
+keywords = ["rulite", "rul", "columnar", "verifier", "analytics"]
+categories = ["database-implementations", "compilers"]
 rust-version.workspace = true
 
 [features]

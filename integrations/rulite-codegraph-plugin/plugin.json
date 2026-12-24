@@ -3,6 +3,7 @@
   "displayName": "Rulite Codegraph Sidecar",
   "description": "Persistent rul-sqlite (rulite-mcp) sidecar for sub-second TypeScript/Rust/JVM codegraph ingestion, ARCADE architecture & PR delta reports, semantic+BFS blast radius, and 3-way hybrid doc search.",
   "version": "0.4.0",
+  "license": "MIT OR Apache-2.0",
   "author": {
     "name": "AI Kit LLC",
     "url": "https://github.com/AIKitLLC/rul-sqlite"
