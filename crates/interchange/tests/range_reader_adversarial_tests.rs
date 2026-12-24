@@ -45,7 +45,7 @@ fn build_parquet(num_rgs: usize, rg_rows: usize, stats: EnabledStatistics) -> By
         Field::new("tag", DataType::Utf8, false),
     ]));
     let props = WriterProperties::builder()
-        .set_max_row_group_size(rg_rows.max(1))
+        .set_max_row_group_row_count(Some(rg_rows.max(1)))
         .set_statistics_enabled(stats)
         .build();
     let mut buf = Vec::new();
@@ -84,7 +84,7 @@ fn build_single_f64_parquet(rgs: &[Vec<f64>]) -> Bytes {
     ]));
     let max_rg = rgs.iter().map(Vec::len).max().unwrap_or(1).max(1);
     let props = WriterProperties::builder()
-        .set_max_row_group_size(max_rg)
+        .set_max_row_group_row_count(Some(max_rg))
         .build();
     let mut buf = Vec::new();
     let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).unwrap();
@@ -116,7 +116,7 @@ fn build_i64_parquet(rgs: &[Vec<i64>]) -> Bytes {
     let schema = Arc::new(Schema::new(vec![Field::new("big", DataType::Int64, false)]));
     let max_rg = rgs.iter().map(Vec::len).max().unwrap_or(1).max(1);
     let props = WriterProperties::builder()
-        .set_max_row_group_size(max_rg)
+        .set_max_row_group_row_count(Some(max_rg))
         .build();
     let mut buf = Vec::new();
     let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).unwrap();

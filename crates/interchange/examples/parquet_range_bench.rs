@@ -35,7 +35,7 @@ fn build_fixture(num_rgs: usize, rg_rows: usize) -> Bytes {
         Field::new("tag", DataType::Utf8, false),
     ]));
     let props = WriterProperties::builder()
-        .set_max_row_group_size(rg_rows)
+        .set_max_row_group_row_count(Some(rg_rows))
         .build();
     let mut buf = Vec::new();
     let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).unwrap();
