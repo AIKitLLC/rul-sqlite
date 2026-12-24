@@ -15,7 +15,7 @@ rust-version.workspace = true
 rulite-columns = { workspace = true }
 rulite-frames = { workspace = true }
 rulite-kernels = { workspace = true }
-sqlparser = "0.59"
+sqlparser = "0.64"
 
 [dev-dependencies]
 rusqlite = { workspace = true }
