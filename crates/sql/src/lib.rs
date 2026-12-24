@@ -454,7 +454,12 @@ fn parse_where(expr: &Expr, scope: &Scope) -> Result<Vec<Conj>> {
             }
             unsupported(format!("WHERE predicate `{expr}` (expected column <op> literal)"))
         }
-        Expr::InList { expr, list, negated } => {
+        Expr::In { expr, target, negated, .. } => {
+            let list = match target {
+                InTarget::List(list) => list,
+                InTarget::Subquery(_) => return unsupported("subquery in WHERE"),
+                other => return unsupported(format!("IN {other} (only a literal list is in the L3 subset)")),
+            };
             if *negated {
                 return unsupported("NOT IN (outside the L3 subset)");
             }
@@ -485,7 +490,7 @@ fn parse_where(expr: &Expr, scope: &Scope) -> Result<Vec<Conj>> {
             unsupported("IS [NOT] NULL (L3 columns store no NULLs)")
         }
         Expr::UnaryOp { op: UnaryOperator::Not, .. } => unsupported("NOT in WHERE"),
-        Expr::Exists { .. } | Expr::Subquery(_) | Expr::InSubquery { .. } => {
+        Expr::Exists { .. } | Expr::Subquery(_) => {
             unsupported("subquery in WHERE")
         }
         other => unsupported(format!("WHERE predicate `{other}`")),
@@ -585,6 +590,9 @@ fn parse_projection(items: &[SelectItem], scope: &Scope) -> Result<Vec<ProjItem>
             }),
             SelectItem::QualifiedWildcard(_, _) => {
                 return unsupported("qualified wildcard (t.*) in SELECT");
+            }
+            SelectItem::ExprWithAliases { .. } => {
+                return unsupported("multi-alias projection (expr AS (a, b)) in SELECT");
             }
         }
     }
@@ -774,12 +782,9 @@ impl SqlDb {
             Statement::Query(q) => Ok(ExecResult::Rows(self.exec_query(q)?)),
             Statement::CreateTable(ct) => self.exec_create(ct),
             Statement::Insert(ins) => self.exec_insert(ins),
-            Statement::Update {
-                table,
-                assignments,
-                selection,
-                ..
-            } => self.exec_update(table, assignments, selection.as_ref()),
+            Statement::Update(u) => {
+                self.exec_update(&u.table, &u.assignments, u.selection.as_ref())
+            }
             Statement::Delete(d) => self.exec_delete(d),
             other => unsupported(format!(
                 "statement {} (only SELECT/CREATE TABLE/INSERT/UPDATE/DELETE are in the subset)",
@@ -798,12 +803,9 @@ impl SqlDb {
                 Statement::Query(q) => ExecResult::Rows(self.exec_query(q)?),
                 Statement::CreateTable(ct) => self.exec_create(ct)?,
                 Statement::Insert(ins) => self.exec_insert(ins)?,
-                Statement::Update {
-                    table,
-                    assignments,
-                    selection,
-                    ..
-                } => self.exec_update(table, assignments, selection.as_ref())?,
+                Statement::Update(u) => {
+                    self.exec_update(&u.table, &u.assignments, u.selection.as_ref())?
+                }
                 Statement::Delete(d) => self.exec_delete(d)?,
                 other => return unsupported(format!("statement {} (only SELECT/CREATE TABLE/INSERT/UPDATE/DELETE are in the subset)", stmt_kind(other))),
             });
@@ -890,7 +892,7 @@ impl SqlDb {
             .source
             .as_ref()
             .ok_or_else(|| SqlError::Schema("INSERT without VALUES".into()))?;
-        let rows_expr: &Vec<Vec<Expr>> = match &*src.body {
+        let rows_expr: &Vec<Parens<Vec<Expr>>> = match &*src.body {
             SetExpr::Values(v) => &v.rows,
             SetExpr::Select(_) => {
                 return unsupported("INSERT INTO ... SELECT (only VALUES rows load data)")
@@ -904,18 +906,20 @@ impl SqlDb {
             .table_mut(&name)
             .ok_or_else(|| SqlError::Schema(format!("no such table: {name}")))?;
         // Target column order.
-        let target: Vec<usize> =
-            if ins.columns.is_empty() {
-                (0..table.cols.len()).collect()
-            } else {
-                let mut v = Vec::new();
-                for id in &ins.columns {
-                    v.push(table.col_index(&id.value).ok_or_else(|| {
-                        SqlError::Schema(format!("no such column: {}", id.value))
-                    })?);
-                }
-                v
-            };
+        let target: Vec<usize> = if ins.columns.is_empty() {
+            (0..table.cols.len()).collect()
+        } else {
+            let mut v = Vec::new();
+            for id in &ins.columns {
+                let cname = object_name_string(id)?;
+                v.push(
+                    table
+                        .col_index(&cname)
+                        .ok_or_else(|| SqlError::Schema(format!("no such column: {cname}")))?,
+                );
+            }
+            v
+        };
         if target.len() != table.cols.len() {
             return unsupported("partial-column INSERT (every column needs a value: L3 columns have no defaults/NULLs)");
         }
@@ -939,7 +943,7 @@ impl SqlDb {
                     target.len()
                 )));
             }
-            for (&ci, e) in target.iter().zip(row) {
+            for (&ci, e) in target.iter().zip(&row.content) {
                 let lit = literal(e)?;
                 match (&table.data[ci], &lit) {
                     (ColData::Num(_), Lit::Num(_)) | (ColData::Txt(_), Lit::Text(_)) => {
@@ -1164,7 +1168,8 @@ impl SqlDb {
             return unsupported("TOP / SELECT INTO / PREWHERE");
         }
         let distinct = match &sel.distinct {
-            None => false,
+            // `ALL` is the SQL default (keep duplicates), same as omitted.
+            None | Some(Distinct::All) => false,
             Some(Distinct::Distinct) => true,
             Some(Distinct::On(_)) => return unsupported("SELECT DISTINCT ON"),
         };
@@ -1213,7 +1218,7 @@ impl SqlDb {
             };
             let on_expr = match constraint {
                 JoinConstraint::On(e) => e,
-                JoinConstraint::Using(_) => {
+                JoinConstraint::Using(_) | JoinConstraint::UsingAlias(..) => {
                     return unsupported("JOIN ... USING (use ON a.x = b.y)")
                 }
                 JoinConstraint::Natural => return unsupported("NATURAL JOIN"),
@@ -1747,7 +1752,13 @@ fn parse_order_by(q: &Query, scope: &Scope, proj: &[ProjItem]) -> Result<Vec<Ord
             })
             .sum();
         for (ti, t) in exprs.iter().enumerate() {
-            let desc = t.options.asc == Some(false);
+            let desc = match &t.options.sort {
+                Some(OrderBySort::Using(_)) => {
+                    return unsupported("ORDER BY ... USING <operator> (Postgres extension)")
+                }
+                Some(OrderBySort::Desc) => true,
+                Some(OrderBySort::Asc) | None => false,
+            };
             if t.options.nulls_first.is_some() {
                 return unsupported(
                     "ORDER BY ... NULLS FIRST/LAST (no NULL ordering in the subset)",
