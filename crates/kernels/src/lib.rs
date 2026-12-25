@@ -241,8 +241,12 @@ pub fn group_by_multi(key_cols: &[&[f64]], value: &[f64]) -> Vec<(Vec<f64>, i64,
     rows.sort_by(|a, b| {
         a.0.iter()
             .zip(b.0.iter())
-            .fold(std::cmp::Ordering::Equal, |ord, (x, y)| {
-                ord.then_with(|| x.partial_cmp(y).unwrap())
+            .fold(std::cmp::Ordering::Equal, |ord, (&x, &y)| {
+                ord.then_with(|| {
+                    let cx = if x == 0.0 { 0.0 } else { x };
+                    let cy = if y == 0.0 { 0.0 } else { y };
+                    cx.total_cmp(&cy)
+                })
             })
     });
     rows
@@ -754,5 +758,38 @@ mod tests {
     fn categories_u8_roundtrip() {
         let f: Vec<f64> = (0..16).map(|i| i as f64).collect();
         assert_eq!(categories_u8(&f), (0..16u8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn group_by_multi_handles_nan_and_canonical_zero_tiebreak() {
+        let k0 = [
+            2.0,
+            -0.0,
+            1.0,
+            f64::NAN,
+            0.0,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            2.0,
+        ];
+        let k1 = [1.0, 2.0, 0.0, 5.0, 1.0, 0.0, 0.0, 1.0];
+        let vals = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
+        let rows = group_by_multi(&[&k0, &k1], &vals);
+        assert_eq!(rows.len(), 7);
+        let total_cnt: i64 = rows.iter().map(|r| r.1).sum();
+        assert_eq!(total_cnt, vals.len() as i64);
+        let total_sum: f64 = rows.iter().map(|r| r.2).sum();
+        assert_eq!(total_sum, vals.iter().sum::<f64>());
+        // Secondary key tie-break treats -0.0 and +0.0 as equal: (0.0, 1.0) sorts before (-0.0, 2.0).
+        let zero_rows: Vec<_> = rows.iter().filter(|r| r.0[0] == 0.0).collect();
+        assert_eq!(zero_rows.len(), 2);
+        assert_eq!(zero_rows[0].0[1], 1.0);
+        assert_eq!(zero_rows[1].0[1], 2.0);
+        // Raw key bit preservation: first key seen for (-0.0, 2.0) keeps -0.0.
+        assert_eq!(zero_rows[1].0[0].to_bits(), (-0.0_f64).to_bits());
+        // Single-column NaN fallback path used by Engine::group_by_multi also succeeds.
+        let single = group_by_multi(&[&k0], &vals);
+        assert_eq!(single.len(), 6);
+        assert_eq!(single.iter().filter(|r| r.0[0].is_nan()).count(), 1);
     }
 }
