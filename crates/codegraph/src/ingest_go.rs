@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
+use crate::lexical::{is_ident, leading_ident, param_list, split_top_level, Binding, BraceScopes};
 use crate::{
     assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
     NodeKey, NodeKind, RawNode, ResolvedCall,
@@ -266,7 +267,7 @@ fn go_calls(line: &str, recv_var: &str, imported_pkgs: &BTreeSet<String>) -> Vec
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: false,
-                        target: CallTarget::FreeFunction,
+                        target: CallTarget::Bare,
                     }
                 };
                 out.push(call);
@@ -276,6 +277,70 @@ fn go_calls(line: &str, recv_var: &str, imported_pkgs: &BTreeSet<String>) -> Vec
         }
     }
     out
+}
+
+/// Parameter names of a `func` declaration or literal.
+fn go_params(sig: &str) -> Vec<String> {
+    // Skip the receiver of a method.
+    let sig = match sig.strip_prefix("func (") {
+        Some(rest) => rest.split_once(')').map_or("", |(_, after)| after),
+        None => sig,
+    };
+    split_top_level(param_list(sig))
+        .into_iter()
+        .map(leading_ident)
+        .filter(|name| is_ident(name))
+        .map(str::to_string)
+        .collect()
+}
+
+type GoBindings = Vec<(String, Binding)>;
+
+/// The names a line binds: for the statements after it (`:=`, `var`), and for the block
+/// it opens (the header of `if` / `for` / `switch`, parameters of a `func` literal).
+fn go_bindings(
+    line: &str,
+    recv_var: &str,
+    imported_pkgs: &BTreeSet<String>,
+) -> (GoBindings, GoBindings) {
+    let head = line.strip_prefix("} else ").unwrap_or(line);
+    let header = ["if ", "for ", "switch ", "select "]
+        .iter()
+        .find_map(|kw| head.strip_prefix(kw));
+    let (left, value) = if let Some(rest) = head.strip_prefix("var ") {
+        // One name only; `var a, b T` is left alone.
+        let (left, value) = rest.split_once('=').unwrap_or((rest, ""));
+        (leading_ident(left), value)
+    } else {
+        let rest = header.unwrap_or(head);
+        let rest = rest.strip_prefix("case ").unwrap_or(rest);
+        rest.split_once(":=").unwrap_or(("", ""))
+    };
+    let names: Vec<&str> = left.split(',').map(str::trim).collect();
+    let mut bound: GoBindings = Vec::new();
+    if names.iter().all(|n| is_ident(n)) {
+        let member = value.trim().split_once('.').filter(|(_, m)| is_ident(m));
+        let binding = match member {
+            Some((obj, m)) if obj == recv_var => Some(Binding::OwnMethod(m.to_string())),
+            // `Total := calc.Total` is still that function.
+            Some((obj, m)) if m == names[0] && imported_pkgs.contains(obj) => None,
+            _ => Some(Binding::Opaque),
+        };
+        if let Some(binding) = binding.filter(|_| names.len() == 1) {
+            bound.push((names[0].to_string(), binding));
+        } else if names.len() > 1 {
+            bound.extend(names.iter().map(|n| (n.to_string(), Binding::Opaque)));
+        }
+    }
+    let mut block: GoBindings = Vec::new();
+    if let Some(at) = line.find("func(") {
+        let params = go_params(&line[at..]).into_iter();
+        block.extend(params.map(|n| (n, Binding::Opaque)));
+    }
+    if header.is_some() {
+        block.append(&mut bound);
+    }
+    (bound, block)
 }
 
 fn parse_go_func(trimmed: &str) -> Option<(String, String, String)> {
@@ -414,6 +479,8 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
         let mut stack: Vec<(NodeKey, i32)> = Vec::new();
         let mut fn_trackers: Vec<(NodeKey, CStyleFnTracker)> = Vec::new();
         let mut imported_pkgs: BTreeSet<String> = BTreeSet::new();
+        let mut scopes = BraceScopes::default();
+        let first_call = pending_calls.len();
 
         for (line_idx, raw_line) in src.lines().enumerate() {
             let line_no = (line_idx + 1) as u32;
@@ -481,6 +548,8 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                         let mut tracker = CStyleFnTracker::new(line_no, i64::from(depth));
                         tracker.scan_line(raw_line, line_no, LangFlavor::Go, false);
                         fn_trackers.push((key.clone(), tracker));
+                        let params = go_params(trimmed);
+                        scopes.enter_fn(pending_calls.len(), i64::from(close_depth), &params);
                         stack.push((key, close_depth));
                     } else if opens > 0 && opens == closes {
                         let mut tracker = CStyleFnTracker::new(line_no, i64::from(depth));
@@ -492,9 +561,11 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                         }
                         if let Some(body_off) = trimmed.find('{') {
                             let body = &trimmed[body_off + 1..];
+                            scopes.enter_fn(pending_calls.len(), 0, &go_params(trimmed));
                             for callee in go_calls(body, &recv_var, &imported_pkgs) {
                                 pending_calls.push((key.clone(), callee));
                             }
+                            scopes.leave_fn(pending_calls.len());
                             if let Some(node) = raw.get_mut(&key) {
                                 node.tokens.extend(tokenize(body));
                             }
@@ -556,6 +627,18 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                 }
             }
 
+            let recv_var = stack
+                .last()
+                .and_then(|(k, _)| fn_recv_vars.get(k))
+                .map_or("", String::as_str);
+            let (statement, block) = go_bindings(trimmed, recv_var, &imported_pkgs);
+            let calls = pending_calls.len();
+            let ends_stmt = !trimmed.ends_with([',', '.', '=', '+', '&', '|']);
+            scopes.end_line(calls, trimmed, i64::from(depth), statement, ends_stmt);
+            if opens > closes {
+                scopes.open_block(calls, i64::from(depth + opens - closes), block);
+            }
+
             depth = (depth + opens - closes).max(0);
             while let Some(&(_, close_depth)) = stack.last() {
                 if depth < close_depth {
@@ -573,6 +656,11 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                 }
             }
         }
+        scopes
+            .lexical
+            .resolve(&mut pending_calls, first_call, &raw, |(caller, call)| {
+                (caller, call)
+            });
         while let Some((fkey, tracker)) = fn_trackers.pop() {
             if let Some(node) = raw.get_mut(&fkey) {
                 if node.complexity.loc == 0 {

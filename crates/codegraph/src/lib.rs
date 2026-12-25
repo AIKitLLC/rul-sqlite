@@ -83,6 +83,7 @@ pub mod ingest_scip;
 #[cfg(feature = "ts-ast")]
 pub mod ingest_ts;
 pub mod ingest_wasm;
+mod lexical;
 pub mod metrics;
 pub mod recover;
 pub mod rul_host;
@@ -653,62 +654,15 @@ pub(crate) enum CallTarget {
     /// `super.name()` / `super().name()` / `parent::name()`: only a method of an
     /// ancestor, never of the caller's own type (#453).
     Ancestor,
-}
-
-/// Named functions declared inside another function's body. Under a method they carry
-/// the enclosing type's scope, like a method, but are called bare (#452).
-#[derive(Default)]
-pub(crate) struct LocalFns {
-    /// Name -> `(function, function whose body declares it)`; `None` = visible file-wide.
-    by_name: HashMap<String, Vec<(NodeKey, Option<NodeKey>)>>,
-}
-
-impl LocalFns {
-    pub(crate) fn declare(&mut self, local: &NodeKey, parent: Option<&NodeKey>) {
-        self.by_name
-            .entry(local.2.clone())
-            .or_default()
-            .push((local.clone(), parent.cloned()));
-    }
-
-    /// True when a bare `name` in `caller` can mean a local function: one declared in
-    /// `caller`, in a function around it, or `caller` itself.
-    fn visible_from(&self, caller: &NodeKey, name: &str) -> bool {
-        let Some(decls) = self.by_name.get(name) else {
-            return false;
-        };
-        let mut around = vec![caller];
-        let mut next = 0;
-        while let Some(&at) = around.get(next) {
-            next += 1;
-            if decls
-                .iter()
-                .any(|(local, parent)| local == at || parent.as_ref().is_none_or(|p| p == at))
-            {
-                return true;
-            }
-            for (local, parent) in self.by_name.get(&at.2).into_iter().flatten() {
-                if let Some(parent) = parent {
-                    if local == at && !around.contains(&parent) {
-                        around.push(parent);
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    /// Lift the free-function restriction from calls that reach a local function.
-    pub(crate) fn admit<'c>(
-        &self,
-        calls: impl Iterator<Item = (&'c NodeKey, &'c mut ResolvedCall)>,
-    ) {
-        for (caller, call) in calls {
-            if call.target == CallTarget::FreeFunction && self.visible_from(caller, &call.name) {
-                call.target = CallTarget::Any;
-            }
-        }
-    }
+    /// Exactly the function of that name in the caller's file whose scope is `qualifier`.
+    Local,
+    /// A member of some object: only a function that has a scope.
+    Method,
+    /// An export of a file: a free function, or else a member of the exported object.
+    Exported,
+    /// Bare `name()` as a frontend records it. [`lexical::Lexical::resolve`] turns it into
+    /// one of the above, so the resolver and the unit cache never see it.
+    Bare,
 }
 
 /// One call site extracted by an ingest frontend.
@@ -1192,13 +1146,14 @@ pub(crate) fn assemble_graph_from_parts(
     // Pre-index candidates ONCE (zero per-call heap allocations):
     // - `by_name`: all node ids with that symbol name
     // - `fns_by_name`: function node ids with that symbol name
-    // - `free_fns_by_name`: the subset without a scope, i.e. not methods
+    // - `free_fns_by_name` / `methods_by_name`: the subsets without and with a scope
     // - `type_or_mod_files`: paths that declare a Type or Module with a given name
     // - `node_modules`: cached `module_of_path` per node id
     // - `node_is_leaf`: cached `is_rust_leaf_target` per node id
     let mut by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len());
     let mut fns_by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len() / 2);
     let mut free_fns_by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len() / 2);
+    let mut methods_by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len() / 2);
     let mut type_or_trait_files: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut mod_files: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut node_modules: Vec<String> = Vec::with_capacity(keys.len());
@@ -1210,9 +1165,12 @@ pub(crate) fn assemble_graph_from_parts(
         match key.1 {
             NodeKind::Function => {
                 fns_by_name.entry(key.2.as_str()).or_default().push(id);
-                if key.3.is_empty() {
-                    free_fns_by_name.entry(key.2.as_str()).or_default().push(id);
-                }
+                let by_scope = if key.3.is_empty() {
+                    &mut free_fns_by_name
+                } else {
+                    &mut methods_by_name
+                };
+                by_scope.entry(key.2.as_str()).or_default().push(id);
             }
             NodeKind::Type | NodeKind::Trait => {
                 type_or_trait_files
@@ -1403,8 +1361,12 @@ pub(crate) fn assemble_graph_from_parts(
             continue;
         };
         let candidates = match call.target {
-            CallTarget::Any | CallTarget::Ancestor => &fns_by_name,
-            CallTarget::FreeFunction => &free_fns_by_name,
+            CallTarget::Any | CallTarget::Ancestor | CallTarget::Local => &fns_by_name,
+            CallTarget::Exported if !free_fns_by_name.contains_key(call.name.as_str()) => {
+                &methods_by_name
+            }
+            CallTarget::FreeFunction | CallTarget::Exported | CallTarget::Bare => &free_fns_by_name,
+            CallTarget::Method => &methods_by_name,
         };
         let Some(fns) = candidates.get(call.name.as_str()) else {
             continue;
@@ -1420,7 +1382,11 @@ pub(crate) fn assemble_graph_from_parts(
                 && is_module_allowed(src_mod, &node_modules[c as usize])
         };
 
-        let dst_opt: Option<u32> = if call.target == CallTarget::Ancestor {
+        let dst_opt: Option<u32> = if call.target == CallTarget::Local {
+            let scope = call.qualifier.clone().unwrap_or_default();
+            let key = (caller.0.clone(), caller.1, call.name.clone(), scope);
+            id_of.get(&key).copied()
+        } else if call.target == CallTarget::Ancestor {
             find_inherited_same_scope(fns, src, caller, call.target)
         } else if call.same_file_only {
             fns.iter()

@@ -42,7 +42,7 @@ use crate::unit_cache::{load_ts_units, save_ts_units_atomic};
 use crate::{CodeGraph, EMBED_DIM};
 
 /// Bump whenever `CodeGraph` schema, parser output, or embedding format changes.
-pub const CACHE_SCHEMA_VERSION: u32 = 3;
+pub const CACHE_SCHEMA_VERSION: u32 = 4;
 
 const RACY_WINDOW_NS: u128 = 2_000_000_000;
 

@@ -15,29 +15,33 @@
 //! `BTreeMap<NodeKey, RawNode>` + pending-edges representation the Rust
 //! frontend uses, and hands off to [`crate::assemble_graph`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    ArrowFunctionExpression, BindingPattern, CallExpression, CatchClause, Class,
-    ConditionalExpression, Declaration, DoWhileStatement, ExportAllDeclaration,
-    ExportDefaultDeclaration, ExportDefaultDeclarationKind, ExportFromDeclaration,
-    ExportNamedDeclaration, Expression, ForInStatement, ForOfStatement, ForStatement, Function,
-    IfStatement, ImportDeclaration, ImportDeclarationSpecifier, JSXElementName, JSXOpeningElement,
-    LogicalExpression, MethodDefinition, NewExpression, ObjectPropertyKind, PropertyDefinition,
-    Statement, SwitchStatement, TSEnumDeclaration, TSInterfaceDeclaration, TSTypeAliasDeclaration,
-    TSTypeName, VariableDeclaration, VariableDeclarator, WhileStatement,
+    ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, AssignmentTargetProperty,
+    BindingPattern, CallExpression, CatchClause, CatchParameter, Class, ConditionalExpression,
+    Declaration, DoWhileStatement, ExportAllDeclaration, ExportDefaultDeclaration,
+    ExportDefaultDeclarationKind, ExportFromDeclaration, ExportNamedDeclaration, Expression,
+    ForInStatement, ForOfStatement, ForStatement, FormalParameterKind, FormalParameters, Function,
+    FunctionBody, IfStatement, ImportDeclaration, ImportDeclarationSpecifier, JSXElementName,
+    JSXOpeningElement, LogicalExpression, MethodDefinition, NewExpression, ObjectPropertyKind,
+    PropertyDefinition, Statement, SwitchStatement, TSEnumDeclaration, TSInterfaceDeclaration,
+    TSTypeAliasDeclaration, TSTypeName, VariableDeclaration, VariableDeclarator, WhileStatement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::operator::LogicalOperator;
+use oxc_syntax::scope::{ScopeFlags, ScopeId};
 
+use crate::lexical::{Binding, Lexical};
 use crate::{
     assemble_graph_from_parts, assemble_graph_with_resolution, embed_tokens_into, tokenize,
-    CallTarget, CodeGraph, EdgeKind, FnComplexity, LocalFns, NodeKey, NodeKind, RawNode,
-    ResolvedCall, UnitNode, EMBED_DIM,
+    CallTarget, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode, ResolvedCall,
+    UnitNode, EMBED_DIM,
 };
 
 const MAX_NODE_SLICE_BYTES: usize = 8 * 1024;
@@ -181,12 +185,45 @@ fn resolved_call_from_object(obj: &Expression<'_>, method: String) -> ResolvedCa
     }
 }
 
-/// `require(..)`, `import(..)` or `await ..`: destructuring it yields module exports.
-fn is_module_load(init: &Expression<'_>) -> bool {
-    match init {
-        Expression::AwaitExpression(_) | Expression::ImportExpression(_) => true,
-        Expression::CallExpression(c) => callee_name(&c.callee).as_deref() == Some("require"),
+/// `require(..)` or `await import(..)`: its members are the exports of a file.
+fn is_module_load(expr: &Expression<'_>) -> bool {
+    match unwrap_expr(expr) {
+        Expression::AwaitExpression(a) => is_module_load(&a.argument),
+        Expression::ImportExpression(_) => true,
+        Expression::CallExpression(c) => {
+            matches!(unwrap_expr(&c.callee), Expression::Identifier(id) if id.name == "require")
+        }
         _ => false,
+    }
+}
+
+/// What `name` stands for when it is the member `name` of `object`.
+fn member_binding(object: &Expression<'_>, name: &str) -> Binding {
+    if matches!(unwrap_expr(object), Expression::ThisExpression(_)) {
+        Binding::OwnMethod(name.to_string())
+    } else if is_module_load(object) {
+        Binding::Named(name.to_string(), CallTarget::Exported)
+    } else {
+        Binding::Named(name.to_string(), CallTarget::Method)
+    }
+}
+
+/// What a variable initialised with `init` stands for when it is called.
+fn value_binding(init: &Expression<'_>) -> Binding {
+    match unwrap_expr(init) {
+        Expression::StaticMemberExpression(m) => member_binding(&m.object, &m.property.name),
+        Expression::PrivateFieldExpression(m) => member_binding(&m.object, &m.field.name),
+        // `this.step.bind(this)`
+        Expression::CallExpression(c) => match unwrap_expr(&c.callee) {
+            Expression::StaticMemberExpression(m) if m.property.name == "bind" => {
+                match unwrap_expr(&m.object) {
+                    Expression::CallExpression(_) => Binding::Opaque,
+                    bound => value_binding(bound),
+                }
+            }
+            _ => Binding::Opaque,
+        },
+        _ => Binding::Opaque,
     }
 }
 
@@ -198,7 +235,7 @@ fn callee_resolved_call(expr: &Expression<'_>) -> Option<ResolvedCall> {
             same_file_only: false,
             same_scope_only: false,
             is_other_receiver: false,
-            target: CallTarget::FreeFunction,
+            target: CallTarget::Bare,
         }),
         Expression::StaticMemberExpression(m) => Some(resolved_call_from_object(
             &m.object,
@@ -345,10 +382,8 @@ struct TsFileVisitor<'s, 'g> {
     pending_export_all: &'g mut Vec<(NodeKey, String)>,
     pending_extends: &'g mut Vec<(NodeKey, String)>,
     pending_news: &'g mut Vec<(NodeKey, String)>,
-    /// `function` declarations under a method, which carry the class scope.
-    local_fns: LocalFns,
-    /// Names bound by `const { name } = object`: a bare call may mean a member of it.
-    destructured: HashSet<String>,
+    /// What bare names stand for, scope by scope.
+    lexical: Lexical,
 }
 
 impl<'s, 'g> TsFileVisitor<'s, 'g> {
@@ -384,6 +419,79 @@ impl<'s, 'g> TsFileVisitor<'s, 'g> {
         let snippet = bounded_slice(self.source, body_span);
         if !snippet.is_empty() {
             entry.tokens.extend(tokenize(snippet));
+        }
+    }
+
+    /// Bind a declared name. What a module-level name holds is not tracked, except for
+    /// members of objects, which no lookup of a free function would find.
+    fn bind(&mut self, name: &str, binding: Binding, is_var: bool) {
+        if self.lexical.depth() == 1 && !matches!(binding, Binding::Named(..)) {
+            return;
+        }
+        if is_var && self.lexical.in_fn() {
+            self.lexical.bind_in_fn(name, binding);
+        } else {
+            self.lexical.bind(name, binding);
+        }
+    }
+
+    fn bind_opaque(&mut self, pattern: &BindingPattern<'_>, is_var: bool) {
+        for id in pattern.get_binding_identifiers() {
+            self.bind(&id.name, Binding::Opaque, is_var);
+        }
+    }
+
+    fn bind_declarator(&mut self, it: &VariableDeclarator<'_>, is_var: bool) {
+        match (&it.id, &it.init) {
+            (BindingPattern::BindingIdentifier(id), Some(init)) => {
+                let binding = match unwrap_expr(init) {
+                    Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                        Binding::Function(String::new())
+                    }
+                    _ => value_binding(init),
+                };
+                self.bind(&id.name, binding, is_var);
+            }
+            (BindingPattern::ObjectPattern(p), Some(init)) => {
+                for prop in &p.properties {
+                    let target = match &prop.value {
+                        BindingPattern::AssignmentPattern(a) => &a.left,
+                        value => value,
+                    };
+                    let key = prop.key.static_name();
+                    match (target, key.as_ref().and_then(|k| k.as_str())) {
+                        (BindingPattern::BindingIdentifier(id), Some(key)) => {
+                            self.bind(&id.name, member_binding(init, key), is_var);
+                        }
+                        _ => self.bind_opaque(target, is_var),
+                    }
+                }
+                if let Some(rest) = &p.rest {
+                    self.bind_opaque(&rest.argument, is_var);
+                }
+            }
+            (pattern, _) => self.bind_opaque(pattern, is_var),
+        }
+    }
+
+    /// Walk a function whose parameters are not walked: calls in their defaults are not
+    /// recorded, but the names still belong to the body.
+    fn walk_body<'a>(&mut self, params: &FormalParameters<'a>, body: &FunctionBody<'a>)
+    where
+        Self: Visit<'a>,
+    {
+        self.lexical.enter(self.pending_calls.len(), true);
+        self.bind_params(params);
+        walk::walk_function_body(self, body);
+        self.lexical.leave(self.pending_calls.len());
+    }
+
+    fn bind_params(&mut self, params: &FormalParameters<'_>) {
+        for param in &params.items {
+            self.bind_opaque(&param.pattern, false);
+        }
+        if let Some(rest) = &params.rest {
+            self.bind_opaque(&rest.rest.argument, false);
         }
     }
 
@@ -452,6 +560,41 @@ impl<'s, 'g> TsFileVisitor<'s, 'g> {
 }
 
 impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
+    fn enter_scope(&mut self, flags: ScopeFlags, _: &Cell<Option<ScopeId>>) {
+        self.lexical
+            .enter(self.pending_calls.len(), flags.is_function());
+    }
+
+    fn leave_scope(&mut self) {
+        self.lexical.leave(self.pending_calls.len());
+    }
+
+    fn visit_formal_parameters(&mut self, it: &FormalParameters<'a>) {
+        // The parameters of a function type bind nothing.
+        if it.kind != FormalParameterKind::Signature {
+            self.bind_params(it);
+        }
+        walk::walk_formal_parameters(self, it);
+    }
+
+    fn visit_catch_parameter(&mut self, it: &CatchParameter<'a>) {
+        self.bind_opaque(&it.pattern, false);
+        walk::walk_catch_parameter(self, it);
+    }
+
+    /// `({ save } = api)`
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        if let AssignmentTarget::ObjectAssignmentTarget(target) = &it.left {
+            for prop in &target.properties {
+                if let AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) = prop {
+                    let name = &p.binding.name;
+                    self.lexical.assign(name, member_binding(&it.right, name));
+                }
+            }
+        }
+        walk::walk_assignment_expression(self, it);
+    }
+
     fn visit_statement(&mut self, it: &Statement<'a>) {
         let prev = self.outer_stmt_start;
         self.outer_stmt_start = Some(it.span().start);
@@ -481,10 +624,10 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                 self.fn_stack.push(key.clone());
                 if f.body.is_some() {
                     self.push_fn_complexity(key, f.span.start, f.span, f.span);
-                    walk::walk_function(self, f, oxc_syntax::scope::ScopeFlags::empty());
+                    walk::walk_function(self, f, ScopeFlags::Function);
                     self.pop_fn_complexity();
                 } else {
-                    walk::walk_function(self, f, oxc_syntax::scope::ScopeFlags::empty());
+                    walk::walk_function(self, f, ScopeFlags::Function);
                 }
                 self.fn_stack.pop();
                 self.outer_stmt_start = prev;
@@ -545,7 +688,7 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                             self.fn_stack.push(key.clone());
                             if let Some(body) = &f.body {
                                 self.push_fn_complexity(key, f.span.start, it.span, f.span);
-                                walk::walk_function_body(self, body);
+                                self.walk_body(&f.params, body);
                                 self.pop_fn_complexity();
                             }
                             self.fn_stack.pop();
@@ -603,6 +746,9 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
         if prev.is_none() {
             self.outer_stmt_start = Some(it.span.start);
         }
+        for declarator in &it.declarations {
+            self.bind_declarator(declarator, it.kind.is_var());
+        }
         walk::walk_variable_declaration(self, it);
         self.outer_stmt_start = prev;
     }
@@ -640,7 +786,7 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                         // duplicate or shadow `ident`.
                         if let Some(body) = &f.body {
                             self.push_fn_complexity(key, ident.span.start, it.span, f.span);
-                            walk::walk_function_body(self, body);
+                            self.walk_body(&f.params, body);
                             self.pop_fn_complexity();
                         }
                         self.fn_stack.pop();
@@ -715,19 +861,11 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                     _ => {}
                 }
             }
-        } else if let (BindingPattern::ObjectPattern(p), Some(init)) = (&it.id, &it.init) {
-            if !is_module_load(unwrap_expr(init)) {
-                for prop in &p.properties {
-                    if let BindingPattern::BindingIdentifier(id) = &prop.value {
-                        self.destructured.insert(id.name.to_string());
-                    }
-                }
-            }
         }
         walk::walk_variable_declarator(self, it);
     }
 
-    fn visit_function(&mut self, it: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
         if let Some(ident) = &it.id {
             let key = (
                 self.rel.to_string(),
@@ -735,8 +873,13 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                 ident.name.to_string(),
                 self.scope_stack.last().cloned().unwrap_or_default(),
             );
-            if !key.3.is_empty() {
-                self.local_fns.declare(&key, self.fn_stack.last());
+            // The name of a function expression is only visible inside it.
+            let is_expression = it.is_expression();
+            if is_expression {
+                self.lexical.enter(self.pending_calls.len(), false);
+                self.bind(&key.2, Binding::Function(key.3.clone()), false);
+            } else {
+                self.lexical.bind_nested_fn(&key);
             }
             self.register_node(key.clone(), ident.span.start, it.span);
             self.fn_stack.push(key.clone());
@@ -748,6 +891,9 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                 walk::walk_function(self, it, flags);
             }
             self.fn_stack.pop();
+            if is_expression {
+                self.lexical.leave(self.pending_calls.len());
+            }
         } else if let Some(t) = self.complexity_stack.last_mut() {
             if t.expr_span != it.span {
                 t.nesting = t.nesting.saturating_add(1);
@@ -970,7 +1116,7 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
             self.fn_stack.push(key.clone());
             if let Some(body) = &it.value.body {
                 self.push_fn_complexity(key, it.key.span().start, it.span, it.value.span);
-                walk::walk_function_body(self, body);
+                self.walk_body(&it.value.params, body);
                 self.pop_fn_complexity();
             }
             self.fn_stack.pop();
@@ -1077,7 +1223,7 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                     same_file_only: false,
                     same_scope_only: false,
                     is_other_receiver: false,
-                    target: CallTarget::FreeFunction,
+                    target: CallTarget::Bare,
                 }),
                 JSXElementName::MemberExpression(m) => {
                     let obj_name = match &m.object {
@@ -1581,31 +1727,16 @@ fn parse_ts_slice(slice: &[(String, &str)], allocator: &mut Allocator, out: &mut
             pending_export_all: &mut out.pending_export_all,
             pending_extends: &mut out.pending_extends,
             pending_news: &mut out.pending_news,
-            local_fns: LocalFns::default(),
-            destructured: HashSet::new(),
+            lexical: Lexical::default(),
         };
         visitor.visit_program(&parsed.program);
-        let TsFileVisitor {
-            local_fns,
-            destructured,
-            ..
-        } = visitor;
-        let calls = &mut out.pending_calls[first_call..];
-        local_fns.admit(calls.iter_mut().map(|(k, c)| (&*k, c)));
-        for (caller, call) in calls {
-            // `const { save } = api; save()` is `api.save()`, still never the own method.
-            if call.target == CallTarget::FreeFunction && destructured.contains(&call.name) {
-                let own = (
-                    caller.0.clone(),
-                    caller.1,
-                    call.name.clone(),
-                    caller.3.clone(),
-                );
-                if caller.3.is_empty() || !out.raw.contains_key(&own) {
-                    call.target = CallTarget::Any;
-                }
-            }
-        }
+        let lexical = visitor.lexical;
+        lexical.resolve(
+            &mut out.pending_calls,
+            first_call,
+            &out.raw,
+            |(caller, call)| (caller, call),
+        );
 
         drop(parsed);
         allocator.reset();

@@ -19,13 +19,13 @@
 //! (`ingest_php_dir`) entry points are deterministic and feed
 //! [`crate::assemble_graph`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
 use crate::{
     assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
-    LocalFns, NodeKey, NodeKind, RawNode, ResolvedCall,
+    NodeKey, NodeKind, RawNode, ResolvedCall,
 };
 
 const NOT_CALLS: &[&str] = &[
@@ -377,7 +377,9 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
                 }
                 continue;
             }
-            if j < bytes.len() && bytes[j] == b'(' && !NOT_CALLS.contains(&ident) {
+            // `$f()` calls whatever the variable holds, not a function named `f`.
+            let is_variable = start > 0 && bytes[start - 1] == b'$';
+            if j < bytes.len() && bytes[j] == b'(' && !is_variable && !NOT_CALLS.contains(&ident) {
                 let mut p = start;
                 while p > 0 && bytes[p - 1].is_ascii_whitespace() {
                     p -= 1;
@@ -499,6 +501,8 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
     let mut pending_requires: Vec<(NodeKey, String, String)> = Vec::new();
     let mut pending_inherits: Vec<(NodeKey, String)> = Vec::new();
     let mut pending_uses: Vec<(NodeKey, String)> = Vec::new();
+    // Functions declared in a method body: PHP makes them global once the method has run.
+    let mut nested_fns: BTreeMap<String, BTreeSet<NodeKey>> = BTreeMap::new();
     let mut file_set: HashMap<String, NodeKey> = HashMap::new();
     let mut suffix_index: HashMap<String, Option<NodeKey>> = HashMap::new();
 
@@ -540,8 +544,6 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
         let mut heredoc_label: Option<String> = None;
         let mut pending_doc: Vec<String> = Vec::new();
         let mut in_block_comment = false;
-        let mut local_fns = LocalFns::default();
-        let first_call = pending_calls.len();
 
         for (idx, line) in text.lines().enumerate() {
             let line_no = (idx + 1) as u32;
@@ -626,11 +628,13 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                     .map(|(k, _)| k.2.clone())
                     .unwrap_or_default();
                 let key = (rel.clone(), NodeKind::Function, name, scope);
-                // A named function in a method body is global once the method has run.
                 if trimmed.starts_with("function ")
                     && stack.last().is_some_and(|(k, _)| k.1 == NodeKind::Function)
                 {
-                    local_fns.declare(&key, None);
+                    nested_fns
+                        .entry(key.2.clone())
+                        .or_default()
+                        .insert(key.clone());
                 }
                 declared = Some(key);
             }
@@ -814,14 +818,39 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                 }
             }
         }
-        local_fns.admit(
-            pending_calls[first_call..]
-                .iter_mut()
-                .map(|(k, c)| (&*k, c)),
-        );
     }
 
     let mut extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)> = Vec::new();
+    let free_fns: BTreeSet<&str> = raw
+        .keys()
+        .filter(|k| k.1 == NodeKind::Function && k.3.is_empty())
+        .map(|k| k.2.as_str())
+        .collect();
+    for (caller, call) in &mut pending_calls {
+        let Some(nested) = nested_fns.get(&call.name) else {
+            continue;
+        };
+        if call.target != CallTarget::FreeFunction {
+            continue;
+        }
+        let from_file = (
+            caller.0.clone(),
+            NodeKind::File,
+            String::new(),
+            String::new(),
+        );
+        let same_file = nested.range(from_file..).next().filter(|k| k.0 == caller.0);
+        if let Some(local) = same_file {
+            call.qualifier = Some(local.3.clone());
+            call.target = CallTarget::Local;
+        } else if nested.len() == 1 && !free_fns.contains(call.name.as_str()) {
+            extra_edges.extend(
+                nested
+                    .iter()
+                    .map(|k| (caller.clone(), EdgeKind::Calls, k.clone())),
+            );
+        }
+    }
     for (file_key, rel, rp) in &pending_requires {
         let folder = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         let joined = if folder.is_empty() {

@@ -525,3 +525,421 @@ fn cached_ts_ingest_resolves_bare_calls_like_uncached() {
         ],
     );
 }
+
+// ---- Functions declared around the caller ----
+
+const PY_DECOY: (&str, &str) = (
+    "lib/other.py",
+    "def step(x):\n    return x\n\ndef log(x):\n    return x\n",
+);
+#[cfg(feature = "ts-ast")]
+const TS_DECOY: (&str, &str) = (
+    "lib/other.ts",
+    "export function step() {}\nexport function save(x) { return x; }\nexport function Row() { return null; }\n",
+);
+const RS_DECOY: (&str, &str) = (
+    "crates/other/src/lib.rs",
+    "pub fn step(x: u8) -> u8 { x }\n",
+);
+
+/// Each `src` is ingested next to a free function of the called name in an unrelated
+/// file; the calls must be exactly `want`.
+#[cfg(feature = "ts-ast")]
+#[track_caller]
+fn assert_ts(src: &str, want: &[&str]) {
+    assert_calls(
+        &ingest_ts_files(&files(&[TS_DECOY, ("src/a.tsx", src)])),
+        want,
+    );
+}
+
+#[track_caller]
+fn assert_py(src: &str, want: &[&str]) {
+    assert_calls(
+        &ingest_py_files(&files(&[PY_DECOY, ("app/a.py", src)])),
+        want,
+    );
+}
+
+#[track_caller]
+fn assert_rs(src: &str, want: &[&str]) {
+    assert_calls(
+        &ingest_rust_files(&files(&[RS_DECOY, ("crates/a/src/lib.rs", src)])),
+        want,
+    );
+}
+
+#[track_caller]
+fn assert_go(src: &str, want: &[&str]) {
+    let decoy = (
+        "other/b.go",
+        "package other\n\nfunc step(x int) int {\n\treturn x\n}\n",
+    );
+    assert_calls(&ingest_go_files(&files(&[decoy, ("calc/a.go", src)])), want);
+}
+
+#[cfg(feature = "ts-ast")]
+#[test]
+fn ts_closures_reach_a_function_nested_in_the_method() {
+    // An arrow const, declared above the function it calls.
+    assert_ts(
+        "export class A {\n  run() {\n    const go = () => { step(); };\n    function step() {}\n    go();\n  }\n}\n",
+        &[
+            "src/a.tsx#A.run -> src/a.tsx#go",
+            "src/a.tsx#go -> src/a.tsx#A.step",
+        ],
+    );
+    // An object-literal handler.
+    assert_ts(
+        "export class A {\n  run() {\n    function step() {}\n    const h = { click: () => step() };\n    return h;\n  }\n}\n",
+        &["src/a.tsx#h.click -> src/a.tsx#A.step"],
+    );
+    // A method of a local class.
+    assert_ts(
+        "export class A {\n  run() {\n    function step() {}\n    class H { go() { step(); } }\n    return new H();\n  }\n}\n",
+        &["src/a.tsx#H.go -> src/a.tsx#A.step"],
+    );
+    // JSX in an arrow component.
+    assert_ts(
+        "export class Page {\n  render() {\n    function Row() { return null; }\n    const Table = () => <Row />;\n    return <Table />;\n  }\n}\n",
+        &[
+            "src/a.tsx#Page.render -> src/a.tsx#Table",
+            "src/a.tsx#Table -> src/a.tsx#Page.Row",
+        ],
+    );
+}
+
+#[test]
+fn python_local_class_method_reaches_a_nested_def() {
+    assert_py(
+        "class T:\n    def test_it(self):\n        def log(x):\n            return x\n        class H:\n            def do_GET(self):\n                log(1)\n        return H\n",
+        &["app/a.py#H.do_GET -> app/a.py#T.log"],
+    );
+}
+
+#[test]
+fn rust_local_trait_and_mod_reach_a_nested_fn() {
+    assert_rs(
+        "pub struct A;\nimpl A {\n    pub fn go(&self) {\n        fn step(x: u8) -> u8 {\n            x\n        }\n        trait T {\n            fn hop(&self) {\n                step(1);\n            }\n        }\n    }\n}\n",
+        &["crates/a/src/lib.rs#A.hop -> crates/a/src/lib.rs#A.step"],
+    );
+    assert_rs(
+        "pub struct A;\nimpl A {\n    pub fn go(&self) {\n        mod m {\n            pub fn hop() {\n                step(1);\n            }\n            fn step(x: u8) -> u8 {\n                x\n            }\n        }\n        m::hop();\n    }\n}\n",
+        &[
+            "crates/a/src/lib.rs#A.go -> crates/a/src/lib.rs#A.hop",
+            "crates/a/src/lib.rs#A.hop -> crates/a/src/lib.rs#A.step",
+        ],
+    );
+}
+
+// ---- Local names for a function ----
+
+#[test]
+fn a_local_alias_of_an_own_method_is_that_method() {
+    assert_py(
+        "class A:\n    def run(self):\n        step = self.step\n        for i in range(3):\n            step(i)\n    def step(self, i):\n        return i\n",
+        &["app/a.py#A.run -> app/a.py#A.step"],
+    );
+    assert_go(
+        "package calc\n\ntype E struct{}\n\nfunc (e *E) Run() int {\n\tstep := e.step\n\treturn step(1)\n}\n\nfunc (e *E) step(x int) int {\n\treturn x\n}\n",
+        &["calc/a.go#E.Run -> calc/a.go#E.step"],
+    );
+    assert_rs(
+        "pub struct A;\nimpl A {\n    pub fn run(&self) -> u8 {\n        let step = Self::step;\n        step(1)\n    }\n    fn step(x: u8) -> u8 {\n        x\n    }\n}\n",
+        &["crates/a/src/lib.rs#A.run -> crates/a/src/lib.rs#A.step"],
+    );
+}
+
+#[cfg(feature = "ts-ast")]
+#[test]
+fn ts_local_alias_of_an_own_method_is_that_method() {
+    for bind in [
+        "const step = this.step;",
+        "const step = this.step.bind(this);",
+        "const { step } = this;",
+        "const { step: other, step } = this;",
+    ] {
+        assert_ts(
+            &format!("export class A {{\n  run() {{ {bind} step(); }}\n  step() {{}}\n}}\n"),
+            &["src/a.tsx#A.run -> src/a.tsx#A.step"],
+        );
+    }
+    // Inherited, and under another name.
+    assert_ts(
+        "class B { step() {} }\nexport class A extends B {\n  run() { const { step: next } = this; next(); }\n}\n",
+        &["src/a.tsx#A.run -> src/a.tsx#B.step"],
+    );
+}
+
+#[test]
+fn python_local_value_is_not_a_free_function_of_that_name() {
+    for body in [
+        "def run(step):\n    step(1)\n",
+        "def run(a, *, step=None):\n    step(1)\n",
+        "def run(\n    a,\n    step,\n):\n    step(1)\n",
+        "def run(xs):\n    for step in xs:\n        step(1)\n",
+        "def run(xs):\n    for i, step in xs:\n        step(1)\n",
+        "def run(xs):\n    with xs as step:\n        step(1)\n",
+        "def run(xs):\n    step = xs.pop()\n    step(1)\n",
+        "def run(xs):\n    step, rest = xs\n    step(1)\n",
+        "def run(xs):\n    return [step(1) for step in xs]\n",
+        "def run(step):\n    def inner():\n        step(1)\n    return inner\n",
+    ] {
+        assert_py(body, &[]);
+    }
+}
+
+#[test]
+fn control_python_free_function_is_still_called() {
+    let edge = &["app/a.py#run -> lib/other.py#step"][..];
+    for body in [
+        // Not bindings of `step`.
+        "from lib.other import step\ndef run(x):\n    y = step(x)\n    return y\n",
+        "from lib.other import step\ndef run(x):\n    return step(\n        step = x,\n    )\n",
+        "from lib.other import step\ndef run(x):\n    x.step = 1\n    return step(x)\n",
+        "from lib.other import step\ndef other(step):\n    return 1\ndef run(x):\n    return step(x)\n",
+        // The same function under its own name.
+        "from lib import other\ndef run(x, step=other.step):\n    return step(x)\n",
+    ] {
+        assert_py(body, edge);
+    }
+}
+
+#[test]
+fn rust_local_value_is_not_a_free_function_of_that_name() {
+    for body in [
+        "pub fn run(step: impl Fn(u8) -> u8) {\n    step(1);\n}\n",
+        "pub fn run<F: Fn(u8) -> u8>(step: F) {\n    step(1);\n}\n",
+        "pub fn run() {\n    let step = |x: u8| x;\n    step(1);\n}\n",
+        "pub fn run() {\n    let step = |x: u8| {\n        x\n    };\n    step(1);\n}\n",
+        "pub fn run(fs: Vec<fn(u8) -> u8>) {\n    for step in fs {\n        step(1);\n    }\n}\n",
+        "pub fn run(f: Option<fn(u8) -> u8>) {\n    if let Some(step) = f {\n        step(1);\n    }\n}\n",
+        "pub fn run(f: Option<fn(u8) -> u8>) {\n    let Some(step) = f else {\n        return;\n    };\n    step(1);\n}\n",
+    ] {
+        assert_rs(body, &[]);
+    }
+}
+
+#[test]
+fn control_rust_free_function_is_still_called() {
+    let edge = &["crates/a/src/lib.rs#run -> crates/other/src/lib.rs#step"][..];
+    for body in [
+        // The initialiser runs before the name is bound.
+        "use other::step;\npub fn run() -> u8 {\n    let step = step(1);\n    step\n}\n",
+        "use other::step;\npub fn run() -> u8 {\n    let step = [1]\n        .iter()\n        .map(|x| step(*x))\n        .sum();\n    step\n}\n",
+        // The binding ended with its block.
+        "use other::step;\npub fn run(ok: bool) {\n    if ok {\n        let step = 1;\n        drop(step);\n    }\n    step(1);\n}\n",
+        "use other::step;\npub fn run() {\n    let brace = \"}\";\n    step(1);\n}\n",
+        "pub fn run() {\n    let step = other::step;\n    step(1);\n}\n",
+    ] {
+        assert_rs(body, edge);
+    }
+}
+
+#[test]
+fn go_local_value_is_not_a_package_function_of_that_name() {
+    for body in [
+        "func Run(step func(int) int) {\n\tstep(1)\n}\n",
+        "func Run(a int, step func(int) int) {\n\tstep(1)\n}\n",
+        "func Run() {\n\tstep := func(x int) int { return x }\n\tstep(1)\n}\n",
+        "func Run() {\n\tvar step func(int) int\n\tstep(1)\n}\n",
+        "func Run(fs []func(int) int) {\n\tfor _, step := range fs {\n\t\tstep(1)\n\t}\n}\n",
+        "func Run() {\n\tif step, ok := get(); ok {\n\t\tstep(1)\n\t}\n}\n",
+    ] {
+        assert_go(&format!("package calc\n\n{body}"), &[]);
+        // Also next to a function of that name in the same file.
+        let own = format!("package calc\n\n{body}\nfunc step(x int) int {{\n\treturn x\n}}\n");
+        assert_go(&own, &[]);
+    }
+}
+
+#[test]
+fn control_go_package_function_is_still_called() {
+    for body in [
+        "func Run() {\n\tstep := step(1)\n\t_ = step\n}\n",
+        "func Run(ok bool) {\n\tif ok {\n\t\tstep := 1\n\t\t_ = step\n\t}\n\tstep(1)\n}\n",
+    ] {
+        assert_go(
+            &format!("package calc\n\n{body}\nfunc step(x int) int {{\n\treturn x\n}}\n"),
+            &["calc/a.go#Run -> calc/a.go#step"],
+        );
+    }
+}
+
+#[cfg(feature = "ts-ast")]
+#[test]
+fn ts_local_value_is_not_a_free_function_of_that_name() {
+    for body in [
+        "export function run(save) { save(1); }\n",
+        "export function run({ save }) { save(1); }\n",
+        "export const run = (save) => save(1);\n",
+        "export function run() { const save = make(); save(1); }\n",
+        "export function run() { let save; save(1); }\n",
+        "export function run(xs) { for (const save of xs) { save(1); } }\n",
+        "export function run() { try { } catch (save) { save(1); } }\n",
+        "export class A { run(save) { save(1); } }\n",
+        "export class A { run(save) { return [1].map((x) => save(x)); } }\n",
+    ] {
+        assert_ts(body, &[]);
+    }
+}
+
+#[cfg(feature = "ts-ast")]
+#[test]
+fn control_ts_free_function_is_still_called() {
+    for body in [
+        // The binding ended with its block, or was in another function.
+        "import { save } from '../lib/other';\nexport function run(ok) { if (ok) { const save = 1; } save(1); }\n",
+        "import { save } from '../lib/other';\nexport function other(save) {}\nexport function run() { save(1); }\n",
+        // A function type binds nothing.
+        "import { save } from '../lib/other';\nexport function run(f: (save: number) => void) { save(1); }\n",
+    ] {
+        assert_ts(body, &["src/a.tsx#run -> lib/other.ts#save"]);
+    }
+    // A closure is a function node of its own.
+    assert_ts(
+        "export function run() { const save = (x) => x; save(1); }\n",
+        &["src/a.tsx#run -> src/a.tsx#save"],
+    );
+}
+
+#[cfg(feature = "ts-ast")]
+#[test]
+fn ts_destructured_member_is_called_bare() {
+    let api = "const api = { save: (x) => x };\n";
+    for body in [
+        "export function run() { const { save = null } = api; save(1); }\n",
+        "export function run() { let save; ({ save } = api); save(1); }\n",
+        "export function run() { const { save: put } = api; put(1); }\n",
+        "export function run() { const save = api.save; save(1); }\n",
+        "const { save } = api;\nexport function run() { save(1); }\n",
+    ] {
+        assert_ts(
+            &format!("{api}{body}"),
+            &["src/a.tsx#run -> src/a.tsx#api.save"],
+        );
+    }
+}
+
+#[cfg(feature = "ts-ast")]
+#[test]
+fn js_required_member_is_the_exported_one() {
+    for (api, member) in [
+        (
+            "const api = { store: (x) => x };\nmodule.exports = api;\n",
+            "api.store",
+        ),
+        (
+            "class Api { static store(x) { return x; } }\nmodule.exports = Api;\n",
+            "Api.store",
+        ),
+        (
+            "function store(x) { return x; }\nmodule.exports = { store };\n",
+            "store",
+        ),
+    ] {
+        let g = ingest_ts_files(&files(&[
+            ("src/api.js", api),
+            (
+                "src/run.js",
+                "const { store } = require('./api');\nfunction run() { return store(1); }\n",
+            ),
+        ]));
+        assert_calls(&g, &[&format!("src/run.js#run -> src/api.js#{member}")]);
+    }
+}
+
+#[test]
+fn php_function_nested_in_a_method_is_global() {
+    let nested = (
+        "a.php",
+        "<?php\nclass V {\n    public function boot() {\n        function render_row($x) {\n            return $x;\n        }\n    }\n}\n",
+    );
+    let caller = ("b.php", "<?php\nfunction run() {\n    render_row(1);\n}\n");
+    let g = ingest_php_files(&files(&[nested, caller]));
+    assert_calls(&g, &["b.php#run -> a.php#V.render_row"]);
+
+    // An unscoped function of that name comes first.
+    let global = (
+        "c.php",
+        "<?php\nfunction render_row($x) {\n    return $x;\n}\n",
+    );
+    let g = ingest_php_files(&files(&[nested, caller, global]));
+    assert_calls(&g, &["b.php#run -> c.php#render_row"]);
+
+    // A variable function is not a function of the variable's name.
+    let variable = (
+        "b.php",
+        "<?php\nfunction run($render_row) {\n    $render_row(1);\n}\n",
+    );
+    let g = ingest_php_files(&files(&[nested, variable, global]));
+    assert_calls(&g, &[]);
+}
+
+#[test]
+fn cached_rust_ingest_resolves_local_names_like_uncached() {
+    assert_cached_calls(
+        "rs-local-cache",
+        "rust",
+        &[
+            ("lib.rs", RS_DECOY.1),
+            (
+                "engine.rs",
+                "pub struct Engine;\nimpl Engine {\n    pub fn run(&self) {\n        let step = Self::step;\n        step(1);\n    }\n    pub fn go(&self, step: fn(u8) -> u8) {\n        step(1);\n    }\n    pub fn hop(&self) {\n        fn step() {}\n        step();\n    }\n    fn step(x: u8) -> u8 {\n        x\n    }\n}\npub fn free() {\n    step(1);\n}\n",
+            ),
+        ],
+        &[
+            "engine.rs#Engine.run -> engine.rs#Engine.step",
+            "engine.rs#Engine.hop -> engine.rs#Engine.step",
+            "engine.rs#free -> lib.rs#step",
+        ],
+    );
+}
+
+#[cfg(feature = "ts-ast")]
+#[test]
+fn cached_ts_ingest_resolves_local_names_like_uncached() {
+    assert_cached_calls(
+        "ts-local-cache",
+        "ts",
+        &[
+            ("other.ts", TS_DECOY.1),
+            ("api.ts", "const api = { store: (x) => x };\nexport = api;\n"),
+            (
+                "a.ts",
+                "const { store } = require('./api');\nexport class A {\n  run() {\n    const go = () => { hop(); };\n    function hop() {}\n    const { step } = this;\n    step();\n    store(1);\n    go();\n  }\n  step() {}\n  put(save) { save(1); }\n}\nexport function one(db) { const { load } = db; load(1); }\nexport class Db { load(x) {} }\n",
+            ),
+        ],
+        &[
+            "a.ts#A.run -> a.ts#A.step",
+            "a.ts#A.run -> a.ts#go",
+            "a.ts#A.run -> api.ts#api.store",
+            "a.ts#go -> a.ts#A.hop",
+            "a.ts#one -> a.ts#Db.load",
+        ],
+    );
+}
+
+// ---- Cost ----
+
+/// Nested functions that share a name share a node; looking one up used to walk all of
+/// them, for minutes at this size. The limit only has to tell seconds from minutes.
+#[test]
+fn many_nested_functions_of_one_name_stay_cheap() {
+    let n = 6_000;
+    let deco = |i| {
+        format!("def deco_{i}(f):\n    def log():\n        return 1\n    def wrapper(*a):\n        log()\n        return f(*a)\n    return wrapper\n\n")
+    };
+    let nest = |i| {
+        format!("pub fn t{i}() {{\n    fn log() {{\n    }}\n    fn check() {{\n        log();\n    }}\n    check();\n}}\n")
+    };
+    let py: String = (0..n).map(deco).collect();
+    let rs: String = (0..n).map(nest).collect();
+    let start = std::time::Instant::now();
+    let g = ingest_py_files(&files(&[("deco.py", &py)]));
+    assert_calls(&g, &["deco.py#wrapper -> deco.py#log"]);
+    let g = ingest_rust_files(&files(&[("nest.rs", &rs)]));
+    assert_eq!(redteam::calls(&g).len(), n + 1);
+    let took = start.elapsed();
+    assert!(took.as_secs() < 60, "took {took:?}");
+}

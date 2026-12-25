@@ -211,6 +211,9 @@ impl<'a> Dec<'a> {
             0 => CallTarget::Any,
             1 => CallTarget::FreeFunction,
             2 => CallTarget::Ancestor,
+            3 => CallTarget::Local,
+            4 => CallTarget::Method,
+            5 => CallTarget::Exported,
             _ => return None,
         };
         Some(ResolvedCall {
