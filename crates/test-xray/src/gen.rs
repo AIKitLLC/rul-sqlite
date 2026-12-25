@@ -101,7 +101,7 @@ pub fn plant_divergence(trace: &mut Trace, run: &str, test: &str, position: usiz
         .collect();
     idxs.sort_by_key(|&i| trace.events[i].logical_seq);
     let at = idxs[position];
-    trace.events[at].payload_i64 += 1;
+    trace.events[at].payload_i64 = trace.events[at].payload_i64.wrapping_add(1);
 }
 
 /// Serialise a trace to the JSONL format [`crate::parse_jsonl`]

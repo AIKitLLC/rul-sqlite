@@ -312,156 +312,479 @@ pub fn parse_jsonl(input: &str) -> Result<Trace, LoadError> {
             continue;
         }
         let lineno = idx + 1;
-        let err = |m: &str| LoadError {
-            line: lineno,
-            message: m.to_string(),
-        };
-        if !line.starts_with('{') || !line.ends_with('}') {
-            return Err(err("not a flat JSON object"));
-        }
-        if get_string(line, "type").as_deref() == Some("result") {
-            let run_id =
-                get_string(line, "run").ok_or_else(|| err("result line missing \"run\""))?;
-            let test_id =
-                get_string(line, "test").ok_or_else(|| err("result line missing \"test\""))?;
-            let outcome = get_string(line, "outcome")
-                .ok_or_else(|| err("result line missing \"outcome\""))?;
-            let passed = match outcome.as_str() {
-                "pass" => true,
-                "fail" => false,
-                other => return Err(err(&format!("unknown outcome {other:?}"))),
-            };
-            trace.results.push(TestResult {
-                run_id,
-                test_id,
-                passed,
-            });
-        } else {
-            trace.events.push(Event {
-                run_id: get_string(line, "run").ok_or_else(|| err("event line missing \"run\""))?,
-                test_id: get_string(line, "test")
-                    .ok_or_else(|| err("event line missing \"test\""))?,
-                thread_id: parse_i64_field(line, "thread", lineno)?,
-                logical_seq: parse_u64_field(line, "seq", lineno)?,
-                event_kind: get_string(line, "kind").unwrap_or_default(),
-                object_id: parse_i64_field(line, "object", lineno)?,
-                field_id: parse_i64_field(line, "field", lineno)?,
-                location_id: get_string(line, "loc").unwrap_or_default(),
-                vc_hash: parse_u64_field(line, "vc", lineno)?,
-                payload_i64: parse_i64_field(line, "payload", lineno)?,
-            });
+        let mut cursor = JsonCursor::new(line, lineno);
+        match cursor.parse_record()? {
+            ParsedRecord::Event(ev) => trace.events.push(ev),
+            ParsedRecord::Result(res) => trace.results.push(res),
         }
     }
     Ok(trace)
 }
 
-/// Find `"key"` in a flat JSON object and return its string value
-/// (with the standard escapes decoded), or None if absent/not a
-/// string. Deliberately minimal: the trace writer is ours, the
-/// object is flat, keys are unique.
-fn get_string(line: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
-    let at = line.find(&pat)? + pat.len();
-    let rest = line[at..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    if !rest.starts_with('"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut chars = rest[1..].chars();
-    loop {
-        match chars.next()? {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
-                'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    let cp = u32::from_str_radix(&hex, 16).ok()?;
-                    out.push(char::from_u32(cp)?);
-                }
-                _ => return None,
-            },
-            c => out.push(c),
+enum ParsedRecord {
+    Event(Event),
+    Result(TestResult),
+}
+
+const KEY_TYPE: u16 = 1 << 0;
+const KEY_RUN: u16 = 1 << 1;
+const KEY_TEST: u16 = 1 << 2;
+const KEY_OUTCOME: u16 = 1 << 3;
+const KEY_THREAD: u16 = 1 << 4;
+const KEY_SEQ: u16 = 1 << 5;
+const KEY_KIND: u16 = 1 << 6;
+const KEY_OBJECT: u16 = 1 << 7;
+const KEY_FIELD: u16 = 1 << 8;
+const KEY_LOC: u16 = 1 << 9;
+const KEY_VC: u16 = 1 << 10;
+const KEY_PAYLOAD: u16 = 1 << 11;
+
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    line: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(src: &'a str, line: usize) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+            line,
         }
     }
+
+    fn err(&self, message: impl Into<String>) -> LoadError {
+        LoadError {
+            line: self.line,
+            message: message.into(),
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_record(&mut self) -> Result<ParsedRecord, LoadError> {
+        if self.bytes.first() != Some(&b'{') || self.bytes.last() != Some(&b'}') {
+            return Err(self.err("not a flat JSON object"));
+        }
+        self.pos += 1;
+        self.skip_ws();
+
+        let mut seen_known: u16 = 0;
+        let mut seen_extra: Option<std::collections::HashSet<String>> = None;
+
+        let mut rec_type: Option<String> = None;
+        let mut run_id: Option<String> = None;
+        let mut test_id: Option<String> = None;
+        let mut outcome: Option<String> = None;
+        let mut thread_id: i64 = 0;
+        let mut logical_seq: u64 = 0;
+        let mut event_kind = String::new();
+        let mut object_id: i64 = 0;
+        let mut field_id: i64 = 0;
+        let mut location_id = String::new();
+        let mut vc_hash: u64 = 0;
+        let mut payload_i64: i64 = 0;
+
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.skip_ws();
+            if self.pos != self.bytes.len() {
+                return Err(self.err("not a flat JSON object"));
+            }
+            return Err(self.err("event line missing \"run\""));
+        }
+
+        loop {
+            if self.peek() != Some(b'"') {
+                return Err(self.err("expected string key in JSON object"));
+            }
+            let key = self.read_string("key")?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(self.err(format!("expected ':' after key {key:?}")));
+            }
+            self.pos += 1;
+            self.skip_ws();
+
+            let bit = match key.as_str() {
+                "type" => KEY_TYPE,
+                "run" => KEY_RUN,
+                "test" => KEY_TEST,
+                "outcome" => KEY_OUTCOME,
+                "thread" => KEY_THREAD,
+                "seq" => KEY_SEQ,
+                "kind" => KEY_KIND,
+                "object" => KEY_OBJECT,
+                "field" => KEY_FIELD,
+                "loc" => KEY_LOC,
+                "vc" => KEY_VC,
+                "payload" => KEY_PAYLOAD,
+                _ => 0,
+            };
+
+            if bit != 0 {
+                if seen_known & bit != 0 {
+                    return Err(self.err(format!("duplicate key \"{key}\"")));
+                }
+                seen_known |= bit;
+            } else {
+                let extra = seen_extra.get_or_insert_with(std::collections::HashSet::new);
+                if !extra.insert(key.clone()) {
+                    return Err(self.err(format!("duplicate key \"{key}\"")));
+                }
+            }
+
+            if matches!(self.peek(), Some(b'{' | b'[')) {
+                return Err(self.err("not a flat JSON object"));
+            }
+
+            match key.as_str() {
+                "type" => rec_type = Some(self.read_string("type")?),
+                "run" => {
+                    if self.peek() != Some(b'"') {
+                        return Err(self.err("missing \"run\" (expected string)"));
+                    }
+                    run_id = Some(self.read_string("run")?);
+                }
+                "test" => {
+                    if self.peek() != Some(b'"') {
+                        return Err(self.err("missing \"test\" (expected string)"));
+                    }
+                    test_id = Some(self.read_string("test")?);
+                }
+                "outcome" => {
+                    if self.peek() != Some(b'"') {
+                        return Err(self.err("missing \"outcome\" (expected string)"));
+                    }
+                    outcome = Some(self.read_string("outcome")?);
+                }
+                "kind" => event_kind = self.read_string("kind")?,
+                "loc" => location_id = self.read_string("loc")?,
+                "thread" => thread_id = self.read_i64_field("thread")?,
+                "seq" => logical_seq = self.read_u64_field("seq")?,
+                "object" => object_id = self.read_i64_field("object")?,
+                "field" => field_id = self.read_i64_field("field")?,
+                "vc" => vc_hash = self.read_u64_field("vc")?,
+                "payload" => payload_i64 = self.read_i64_field("payload")?,
+                _ => self.skip_flat_value(&key)?,
+            }
+
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        return Err(self.err("trailing comma in JSON object"));
+                    }
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.pos != self.bytes.len() {
+                        return Err(self.err("not a flat JSON object"));
+                    }
+                    break;
+                }
+                _ => return Err(self.err("expected ',' or '}' in JSON object")),
+            }
+        }
+
+        match rec_type.as_deref() {
+            Some("result") => {
+                let run_id = run_id.ok_or_else(|| self.err("result line missing \"run\""))?;
+                let test_id = test_id.ok_or_else(|| self.err("result line missing \"test\""))?;
+                let outcome = outcome.ok_or_else(|| self.err("result line missing \"outcome\""))?;
+                let passed = match outcome.as_str() {
+                    "pass" => true,
+                    "fail" => false,
+                    other => return Err(self.err(format!("unknown outcome {other:?}"))),
+                };
+                Ok(ParsedRecord::Result(TestResult {
+                    run_id,
+                    test_id,
+                    passed,
+                }))
+            }
+            Some(other) => Err(self.err(format!("unknown record type {other:?}"))),
+            None => {
+                let run_id = run_id.ok_or_else(|| self.err("event line missing \"run\""))?;
+                let test_id = test_id.ok_or_else(|| self.err("event line missing \"test\""))?;
+                Ok(ParsedRecord::Event(Event {
+                    run_id,
+                    test_id,
+                    thread_id,
+                    logical_seq,
+                    event_kind,
+                    object_id,
+                    field_id,
+                    location_id,
+                    vc_hash,
+                    payload_i64,
+                }))
+            }
+        }
+    }
+
+    /// Decode a strict RFC-8259 JSON string (no unescaped control chars,
+    /// strict 4-hex-digit `\uXXXX`, proper UTF-16 surrogate-pair decoding,
+    /// and `\b`/`\f` support).
+    fn read_string(&mut self, field: &str) -> Result<String, LoadError> {
+        if self.peek() != Some(b'"') {
+            return Err(self.err(format!("expected string for \"{field}\"")));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        let mut chunk_start = self.pos;
+
+        while let Some(b) = self.peek() {
+            if b == b'"' {
+                self.push_utf8_chunk(&mut out, chunk_start)?;
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b < 0x20 {
+                return Err(self.err(format!(
+                    "unescaped control character in string for \"{field}\""
+                )));
+            }
+            if b == b'\\' {
+                self.push_utf8_chunk(&mut out, chunk_start)?;
+                self.pos += 1;
+                let esc = self
+                    .peek()
+                    .ok_or_else(|| self.err(format!("unterminated escape for \"{field}\"")))?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.read_hex4(field)?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err(
+                                    self.err(format!("unpaired UTF-16 surrogate in \"{field}\""))
+                                );
+                            }
+                            self.pos += 2;
+                            let low = self.read_hex4(field)?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(
+                                    self.err(format!("unpaired UTF-16 surrogate in \"{field}\""))
+                                );
+                            }
+                            let combined = 0x10000
+                                + (((code as u32) - 0xD800) << 10)
+                                + ((low as u32) - 0xDC00);
+                            let ch = char::from_u32(combined).ok_or_else(|| {
+                                self.err(format!("invalid unicode scalar in \"{field}\""))
+                            })?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err(
+                                self.err(format!("unpaired UTF-16 surrogate in \"{field}\""))
+                            );
+                        } else {
+                            let ch = char::from_u32(code as u32).ok_or_else(|| {
+                                self.err(format!("invalid unicode scalar in \"{field}\""))
+                            })?;
+                            out.push(ch);
+                        }
+                    }
+                    _ => return Err(self.err(format!("invalid escape sequence in \"{field}\""))),
+                }
+                chunk_start = self.pos;
+            } else {
+                self.pos += 1;
+            }
+        }
+        Err(self.err(format!("unterminated string for \"{field}\"")))
+    }
+
+    fn push_utf8_chunk(&self, out: &mut String, start: usize) -> Result<(), LoadError> {
+        if start < self.pos {
+            let slice = self
+                .bytes
+                .get(start..self.pos)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .ok_or_else(|| self.err("invalid UTF-8 boundary in string"))?;
+            out.push_str(slice);
+        }
+        Ok(())
+    }
+
+    fn read_hex4(&mut self, field: &str) -> Result<u16, LoadError> {
+        let end = self.pos.saturating_add(4);
+        let bytes = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| self.err(format!("truncated \\u escape in \"{field}\"")))?;
+        let mut val: u16 = 0;
+        for &b in bytes {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => {
+                    return Err(self.err(format!("invalid \\u hex digit in \"{field}\"")));
+                }
+            };
+            val = (val << 4) | digit;
+        }
+        self.pos = end;
+        Ok(val)
+    }
+
+    /// Extract a raw scalar token immediately after `:`, verifying it
+    /// ends cleanly at `,`, `}`, or RFC-8259 whitespace followed by `,`/`}`.
+    fn read_scalar_token(&mut self, key: &str) -> Result<&'a str, LoadError> {
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b == b',' || b == b'}' || matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                break;
+            }
+            self.pos += 1;
+        }
+        let token = self
+            .bytes
+            .get(start..self.pos)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .ok_or_else(|| self.err(format!("invalid UTF-8 in value for \"{key}\"")))?;
+        if token.is_empty() {
+            return Err(self.err(format!("empty numeric value for \"{key}\"")));
+        }
+        let saved = self.pos;
+        self.skip_ws();
+        if !matches!(self.peek(), Some(b',' | b'}')) {
+            return Err(self.err(format!(
+                "malformed trailing characters after \"{key}\" value {token:?}"
+            )));
+        }
+        self.pos = saved;
+        Ok(token)
+    }
+
+    /// Parse a strict RFC-8259 unsigned integer (`0` or `[1-9][0-9]*`) as `u64`.
+    fn read_u64_field(&mut self, key: &str) -> Result<u64, LoadError> {
+        let token = self.read_scalar_token(key)?;
+        if !is_valid_unsigned_json_int(token) {
+            return Err(self.err(format!("invalid u64 value {token:?} for \"{key}\"")));
+        }
+        token
+            .parse::<u64>()
+            .map_err(|_| self.err(format!("u64 overflow {token:?} for \"{key}\"")))
+    }
+
+    /// Parse a strict RFC-8259 signed integer (`-?(0|[1-9][0-9]*)`) as `i64`.
+    fn read_i64_field(&mut self, key: &str) -> Result<i64, LoadError> {
+        let token = self.read_scalar_token(key)?;
+        let digits = token.strip_prefix('-').unwrap_or(token);
+        if !is_valid_unsigned_json_int(digits) {
+            return Err(self.err(format!("invalid i64 value {token:?} for \"{key}\"")));
+        }
+        token
+            .parse::<i64>()
+            .map_err(|_| self.err(format!("i64 overflow {token:?} for \"{key}\"")))
+    }
+
+    /// Validate and skip an unknown flat JSON scalar value (rejecting nested
+    /// `{...}` objects and `[...]` arrays).
+    fn skip_flat_value(&mut self, key: &str) -> Result<(), LoadError> {
+        match self.peek() {
+            Some(b'"') => {
+                let _ = self.read_string(key)?;
+                Ok(())
+            }
+            Some(b'{' | b'[') => Err(self.err("not a flat JSON object")),
+            Some(b't') => self.expect_literal(b"true", key),
+            Some(b'f') => self.expect_literal(b"false", key),
+            Some(b'n') => self.expect_literal(b"null", key),
+            Some(b'-' | b'0'..=b'9') => {
+                let token = self.read_scalar_token(key)?;
+                if !is_valid_json_number(token) {
+                    return Err(self.err(format!("invalid JSON number {token:?} for \"{key}\"")));
+                }
+                Ok(())
+            }
+            _ => Err(self.err(format!("invalid JSON value for \"{key}\""))),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8], key: &str) -> Result<(), LoadError> {
+        let end = self.pos.saturating_add(lit.len());
+        if self.bytes.get(self.pos..end) != Some(lit) {
+            return Err(self.err(format!("invalid JSON literal for \"{key}\"")));
+        }
+        self.pos = end;
+        Ok(())
+    }
 }
 
-/// Locate `"key":` in a flat JSON object and return the trimmed slice
-/// starting at its value, or `None` if the key is absent.
-fn find_field_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("\"{key}\"");
-    let at = line.find(&pat)? + pat.len();
-    let rest = line[at..].trim_start();
-    Some(rest.strip_prefix(':')?.trim_start())
+fn is_valid_unsigned_json_int(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    match bytes {
+        [b'0'] => true,
+        [b'1'..=b'9', rest @ ..] => rest.iter().all(|b| b.is_ascii_digit()),
+        _ => false,
+    }
 }
 
-/// Extract a raw scalar token immediately after `"key":`, verifying it
-/// ends cleanly at `,` or `}` (after optional whitespace).
-fn extract_number_token<'a>(rest: &'a str, key: &str, line: usize) -> Result<&'a str, LoadError> {
-    let err = |message: String| LoadError { line, message };
-    let end = rest
-        .find(|c: char| c == ',' || c == '}' || c.is_ascii_whitespace())
-        .unwrap_or(rest.len());
-    let token = &rest[..end];
-    if token.is_empty() {
-        return Err(err(format!("empty numeric value for \"{key}\"")));
+fn is_valid_json_number(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = usize::from(bytes.first() == Some(&b'-'));
+    match bytes.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        _ => return false,
     }
-    let after = rest[end..].trim_start();
-    if !after.starts_with(',') && !after.starts_with('}') {
-        return Err(err(format!(
-            "malformed trailing characters after \"{key}\" value {token:?}"
-        )));
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let frac_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
     }
-    Ok(token)
-}
-
-/// Find `"key"` and parse its value strictly as `u64`. Missing keys
-/// default to `0`; present-but-invalid values (negative, overflow,
-/// float, string, non-numeric) return [`LoadError`]. `vc_hash` and
-/// `logical_seq` are full 64-bit unsigned integers: routing either
-/// through `i64`/`f64` clamps values above `i64::MAX` or wraps
-/// negatives silently.
-fn parse_u64_field(line: &str, key: &str, lineno: usize) -> Result<u64, LoadError> {
-    let Some(rest) = find_field_value(line, key) else {
-        return Ok(0);
-    };
-    let token = extract_number_token(rest, key, lineno)?;
-    if !token.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(LoadError {
-            line: lineno,
-            message: format!("invalid u64 value {token:?} for \"{key}\""),
-        });
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let exp_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
     }
-    token.parse::<u64>().map_err(|_| LoadError {
-        line: lineno,
-        message: format!("u64 overflow {token:?} for \"{key}\""),
-    })
-}
-
-/// Find `"key"` and parse its value strictly as `i64`. Missing keys
-/// default to `0`; present-but-invalid values (overflow, float,
-/// exponent, leading `+`, string, non-numeric) return [`LoadError`].
-fn parse_i64_field(line: &str, key: &str, lineno: usize) -> Result<i64, LoadError> {
-    let Some(rest) = find_field_value(line, key) else {
-        return Ok(0);
-    };
-    let token = extract_number_token(rest, key, lineno)?;
-    let digits = token.strip_prefix('-').unwrap_or(token);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(LoadError {
-            line: lineno,
-            message: format!("invalid i64 value {token:?} for \"{key}\""),
-        });
-    }
-    token.parse::<i64>().map_err(|_| LoadError {
-        line: lineno,
-        message: format!("i64 overflow {token:?} for \"{key}\""),
-    })
+    i == bytes.len()
 }
 
 #[cfg(test)]
