@@ -908,7 +908,14 @@ fn build_index(overlay_path: PathBuf) -> Result<CachedIndex, String> {
 
     let mut fts_texts = Vec::with_capacity(entries.len());
     let mut bm25 = Bm25Index::new()?;
-    let mut flat_vecs = Vec::with_capacity(entries.len() * EMBED_DIM);
+    let flat_cap = entries
+        .len()
+        .checked_mul(EMBED_DIM)
+        .ok_or_else(|| "best-practices embedding capacity overflow".to_string())?;
+    let mut flat_vecs = Vec::new();
+    flat_vecs
+        .try_reserve_exact(flat_cap)
+        .map_err(|_| "best-practices embedding allocation failed".to_string())?;
     for e in &entries {
         let body = format!(
             "{} {} {} {} {} {} {} {}",

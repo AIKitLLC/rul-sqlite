@@ -162,13 +162,14 @@ impl<'a> Parser<'a> {
     }
 
     fn value_at(&mut self, depth: usize) -> Result<Value, String> {
-        if depth > MAX_DEPTH {
+        if depth >= MAX_DEPTH {
             return Err(format!("nesting deeper than {MAX_DEPTH} levels"));
         }
         match self.peek().ok_or("unexpected end of input")? {
             b'{' => {
                 self.pos += 1;
-                let mut m = Vec::new();
+                let mut m: Vec<(String, Value)> = Vec::new();
+                let mut seen_keys: Option<std::collections::HashSet<String>> = None;
                 self.ws();
                 if self.peek() == Some(b'}') {
                     self.pos += 1;
@@ -180,6 +181,20 @@ impl<'a> Parser<'a> {
                         Value::Str(s) => s,
                         _ => return Err("object key must be a string".into()),
                     };
+                    let is_dup = if let Some(set) = seen_keys.as_mut() {
+                        !set.insert(k.clone())
+                    } else if m.len() < 16 {
+                        m.iter().any(|(prev, _)| prev == &k)
+                    } else {
+                        let mut set: std::collections::HashSet<String> =
+                            m.iter().map(|(prev, _)| prev.clone()).collect();
+                        let dup = !set.insert(k.clone());
+                        seen_keys = Some(set);
+                        dup
+                    };
+                    if is_dup {
+                        return Err(format!("duplicate object key {k:?}"));
+                    }
                     self.ws();
                     if self.peek() != Some(b':') {
                         return Err("expected ':' in object".into());
@@ -241,13 +256,42 @@ impl<'a> Parser<'a> {
 
     fn number(&mut self) -> Result<Value, String> {
         let start = self.pos;
-        while self.pos < self.bytes.len()
-            && matches!(
-                self.bytes[self.pos],
-                b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
-            )
-        {
+        // Strict RFC 8259 number grammar: [ "-" ] int [ frac ] [ exp ].
+        if self.peek() == Some(b'-') {
             self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("bad number at {}", start)),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!("bad number fraction at {}", start));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!("bad number exponent at {}", start));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad number")?;
         let v: f64 = s.parse().map_err(|_| format!("bad number {s:?}"))?;
@@ -307,6 +351,9 @@ impl<'a> Parser<'a> {
                         _ => return Err("invalid escape".into()),
                     }
                 }
+                b if b < 0x20 => {
+                    return Err(format!("unescaped control byte {b:#x} in string"));
+                }
                 _ => {
                     // consume the rest of this UTF-8 code point verbatim
                     let start = self.pos - 1;
@@ -324,11 +371,12 @@ impl<'a> Parser<'a> {
     }
 
     fn hex4(&mut self) -> Result<u32, String> {
-        if self.pos + 4 > self.bytes.len() {
-            return Err("bad \\u escape".into());
-        }
-        let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|_| "bad \\u escape")?;
+        let slice = self
+            .bytes
+            .get(self.pos..)
+            .and_then(|s| s.get(..4))
+            .ok_or_else(|| "bad \\u escape".to_string())?;
+        let s = std::str::from_utf8(slice).map_err(|_| "bad \\u escape")?;
         let v = u32::from_str_radix(s, 16).map_err(|_| "bad \\u escape")?;
         self.pos += 4;
         Ok(v)

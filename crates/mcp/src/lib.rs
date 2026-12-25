@@ -87,6 +87,12 @@ pub const TABLE_NAME: &str = "events";
 /// multi-filter query is one frame per predicate) and bounds the
 /// worst case to ~512 × rows kernel work per call.
 pub const MAX_FRAMES_PER_CALL: usize = 512;
+/// Maximum base64 length matching `MAX_FRAMES_PER_CALL * 16` raw bytes.
+pub const MAX_FRAMES_B64_LEN: usize = (MAX_FRAMES_PER_CALL * 16).div_ceil(3) * 4;
+/// Maximum `.rul` source size accepted by `run_rul` before assembly.
+pub const MAX_RUL_SOURCE_BYTES: usize = 256 * 1024;
+/// Maximum column bindings accepted by `run_rul` before allocation.
+const MAX_RUL_COLUMNS: usize = 64;
 
 pub struct McpServer {
     engine: OnceCell<Engine>,
@@ -271,6 +277,13 @@ impl McpServer {
     /// (a range query is its lo/hi frame pair, a multi-filter query
     /// one frame per predicate — exactly `Query::encode`'s output).
     pub fn run_frame(&self, frames_b64: &str) -> Result<Value, String> {
+        if frames_b64.len() > MAX_FRAMES_B64_LEN {
+            return Err(format!(
+                "frame stream encoded length {} exceeds per-call cap of {MAX_FRAMES_PER_CALL} \
+                 frames ({MAX_FRAMES_B64_LEN} base64 chars); split the query",
+                frames_b64.len()
+            ));
+        }
         let bytes = base64::decode(frames_b64).map_err(|e| format!("frames_b64: {e}"))?;
         if bytes.is_empty() || bytes.len() % 16 != 0 {
             return Err(format!(
@@ -298,6 +311,18 @@ impl McpServer {
     /// `columns` names the snapshot columns fed to the program's
     /// arenas, in arena order (one entry per arena).
     pub fn run_rul(&self, source: &str, columns: &[String]) -> Result<Value, String> {
+        if source.len() > MAX_RUL_SOURCE_BYTES {
+            return Err(format!(
+                "[RUL-H010] rul source length {} exceeds cap of {MAX_RUL_SOURCE_BYTES} bytes",
+                source.len()
+            ));
+        }
+        if columns.len() > MAX_RUL_COLUMNS {
+            return Err(format!(
+                "[RUL-H010] rul column count {} exceeds cap of {MAX_RUL_COLUMNS}",
+                columns.len()
+            ));
+        }
         let ds = self.engine().dataset();
         let mut inputs: Vec<&[f64]> = Vec::with_capacity(columns.len());
         for name in columns {
@@ -362,6 +387,20 @@ impl McpServer {
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         // No id = a notification: no response is sent.
         let id = id?;
+        // JSON-RPC 2.0 §4: request `id` must be string, number, or null.
+        if !matches!(id, Value::Null | Value::Num(_) | Value::Str(_)) {
+            return Some(json::stringify(&json::obj(vec![
+                ("jsonrpc", Value::Str("2.0".into())),
+                ("id", Value::Null),
+                (
+                    "error",
+                    json::obj(vec![
+                        ("code", json::num(-32600.0)),
+                        ("message", Value::Str("invalid request id".into())),
+                    ]),
+                ),
+            ])));
+        }
         const MODERN: &str = "2026-07-28";
         const LEGACY: &str = "2024-11-05";
         let meta = req.get("params").and_then(|params| params.get("_meta"));
@@ -786,18 +825,26 @@ pub fn execute_query(engine: &Engine, q: &Query) -> Result<Value, String> {
     }
     let opt = |v: Option<f64>| v.map(json::num).unwrap_or(Value::Null);
     match q {
+        Query::MultiFilterAgg { preds, .. } if preds.is_empty() => {
+            Err("empty MultiFilterAgg predicate list is not supported by run_frame".to_string())
+        }
         Query::FilterReduce { .. } | Query::MultiFilterAgg { .. } => {
             Ok(opt(engine.filter_reduce(q)))
         }
         Query::MinMaxAll { value_col, max } => Ok(opt(engine.minmax_all(*value_col, *max))),
         Query::AvgAll { value_col } => Ok(opt(engine.avg_all(*value_col))),
         Query::CountDistinct { col } => Ok(json::num(engine.count_distinct(*col) as f64)),
-        Query::GroupMulti { .. } => {
+        Query::GroupMulti { group_cols } => {
+            // Deduplicate in first-appearance order before calling `group_by_multi`
+            // so duplicate wire frames cannot trigger O(MAX_FRAMES_PER_CALL * rows) DoS.
+            let mut dedup_cols = Vec::with_capacity(group_cols.len().min(COLUMN_NAMES.len()));
+            for &c in group_cols {
+                if !dedup_cols.contains(&c) {
+                    dedup_cols.push(c);
+                }
+            }
             let groups: Vec<Value> = engine
-                .group_by_multi(&match q {
-                    Query::GroupMulti { group_cols } => group_cols.clone(),
-                    _ => unreachable!(),
-                })
+                .group_by_multi(&dedup_cols)
                 .into_iter()
                 .map(|(keys, cnt, sum)| {
                     Value::Arr(vec![
