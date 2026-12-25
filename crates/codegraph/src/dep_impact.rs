@@ -202,6 +202,24 @@ fn php_hit(line: &str, name: &str) -> bool {
     matches!(t.strip_prefix("use "), Some(r) if r.trim_start().trim_start_matches('\\').starts_with(&format!("{name}\\")))
 }
 
+fn alien_hit(line: &str, name: &str) -> bool {
+    let t = line.trim_start();
+    if t.starts_with(';') {
+        return false;
+    }
+    let Some(rest) = t.strip_prefix("(import ") else {
+        return false;
+    };
+    let mod_tok = rest
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == ')')
+        .next()
+        .unwrap_or("");
+    let mod_lower = mod_tok.to_ascii_lowercase();
+    let name_lower = name.to_ascii_lowercase();
+    mod_lower == name_lower || mod_lower.starts_with(&format!("{name_lower}."))
+}
+
 /// Direct reference lines of package `name` in one file (1-based lines).
 /// Pure: no IO, so every language rule is unit-testable.
 pub fn find_refs(path: &str, text: &str, name: &str) -> Vec<(u32, String)> {
@@ -232,6 +250,7 @@ pub fn find_refs(path: &str, text: &str, name: &str) -> Vec<(u32, String)> {
             "java" | "kt" | "kts" | "scala" => jvm_hit(line, name),
             "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => c_hit(line, name),
             "php" => php_hit(line, name),
+            "aln" => alien_hit(line, name),
             _ => false,
         };
         if hit {

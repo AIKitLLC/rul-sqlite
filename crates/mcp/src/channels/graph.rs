@@ -40,11 +40,12 @@ impl McpServer {
             "php" => rulite_codegraph::ingest_php::ingest_php_dir(Path::new(path)),
             "python" | "py" => rulite_codegraph::ingest_py::ingest_py_dir(Path::new(path)),
             "go" => rulite_codegraph::ingest_go::ingest_go_dir(Path::new(path)),
+            "alien" | "aln" => rulite_codegraph::ingest_alien::ingest_alien_dir(Path::new(path)),
             "scip" => rulite_codegraph::ingest_scip::ingest_scip_path(Path::new(path)),
             "auto" => rulite_codegraph::ingest_auto::ingest_auto_dir(Path::new(path)),
             other => {
                 return Err(format!(
-                    "graph_ingest: unknown lang {other:?} (expected \"rust\", \"ts\", \"jvm\", \"python\", \"go\", \"c\", \"cpp\", \"php\", \"scip\", or \"auto\")"
+                    "graph_ingest: unknown lang {other:?} (expected \"rust\", \"ts\", \"jvm\", \"python\", \"go\", \"c\", \"cpp\", \"php\", \"alien\", \"scip\", or \"auto\")"
                 ))
             }
         }

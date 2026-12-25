@@ -275,13 +275,13 @@ pub fn catalog() -> Vec<OpDef> {
         OpDef {
             name: "graph_ingest",
             channel: "graph",
-            description: "Graph channel: ingest a repo directory (or .scip compiler index) into a code graph (rulite-codegraph). lang selects the frontend: rust (default, .rs), ts (.ts/.tsx/.js/.jsx via oxc AST), jvm/kotlin/java (.kt/.java), python/py (.py), go (.go), c (.c/.h), cpp/c++/cxx (.c/.h/.cpp/.hpp/.cc/.cxx/.cu), php (.php), scip (.scip compiler-resolved index), or auto (polyglot). Pass cache: true (or cache_dir) for disk-cached incremental ingest via Compact Store v3. Returns a handle naming the immutable graph + its ingest epoch.",
+            description: "Graph channel: ingest a repo directory (or .scip compiler index) into a code graph (rulite-codegraph). lang selects the frontend: rust (default, .rs), ts (.ts/.tsx/.js/.jsx via oxc AST), jvm/kotlin/java (.kt/.java), python/py (.py), go (.go), c (.c/.h), cpp/c++/cxx (.c/.h/.cpp/.hpp/.cc/.cxx/.cu), php (.php), alien/aln (.aln), scip (.scip compiler-resolved index), or auto (polyglot). Pass cache: true (or cache_dir) for disk-cached incremental ingest via Compact Store v3. Returns a handle naming the immutable graph + its ingest epoch.",
             properties: vec![
                 ("path", str_prop("path to a repo directory or .scip file")),
                 (
                     "lang",
                     str_prop(
-                        "ingest frontend: rust | ts | jvm | python | go | c | cpp | php | scip | auto (default rust)",
+                        "ingest frontend: rust | ts | jvm | python | go | c | cpp | php | alien | scip | auto (default rust)",
                     ),
                 ),
                 (

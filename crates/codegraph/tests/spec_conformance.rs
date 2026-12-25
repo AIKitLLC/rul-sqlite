@@ -198,6 +198,10 @@ fn spec_polyglot_file_node_line_convention_consistent() {
     let cpp = ingest_c_cpp_files(&[("a.cpp".into(), "void f() {\n}\n".into())]);
     let php = ingest_php_files(&[("a.php".into(), "<?php\nfunction f() {\n}\n".into())]);
     let jvm = ingest_jvm_files(&[("A.java".into(), "class A {\n  void f() {\n  }\n}\n".into())]);
+    let alien = rulite_codegraph::ingest_alien::ingest_alien_files(&[(
+        "a.aln".into(),
+        "(def f () -> i64 1)\n".into(),
+    )]);
 
     let file_line = |g: &CodeGraph| -> u32 {
         let id = (0..g.node_count() as u32)
@@ -213,6 +217,7 @@ fn spec_polyglot_file_node_line_convention_consistent() {
         ("cpp", &cpp),
         ("php", &php),
         ("jvm", &jvm),
+        ("alien", &alien),
     ] {
         assert_eq!(
             file_line(g),

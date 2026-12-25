@@ -40,7 +40,8 @@ pub const ALL_RECOVERY_ALGORITHMS: [RecoveryAlgorithm; 5] = [
 /// Supported language selectors (case-insensitive):
 /// `"rust"` (`"rs"`), `"ts"` (`"typescript"`, `"js"`, `"javascript"`),
 /// `"jvm"` (`"kotlin"`, `"java"`), `"python"` (`"py"`), `"go"` (`"golang"`),
-/// `"c"`, `"cpp"` (`"c++"`, `"cxx"`), `"php"`, `"scip"`, and `"auto"`.
+/// `"c"`, `"cpp"` (`"c++"`, `"cxx"`), `"php"`, `"wasm"` (`"wit"`, `"wat"`),
+/// `"alien"` (`"aln"`), `"scip"`, and `"auto"`.
 pub fn ingest_dir_for_lang(root: &Path, lang: &str) -> io::Result<CodeGraph> {
     match lang.trim().to_ascii_lowercase().as_str() {
         "rust" | "rs" => crate::ingest_dir(root),
@@ -52,12 +53,13 @@ pub fn ingest_dir_for_lang(root: &Path, lang: &str) -> io::Result<CodeGraph> {
         "cpp" | "c++" | "cxx" => crate::ingest_c_cpp::ingest_cpp_dir(root),
         "php" => crate::ingest_php::ingest_php_dir(root),
         "wasm" | "wit" | "wat" => crate::ingest_wasm::ingest_wasm_dir(root),
+        "alien" | "aln" => crate::ingest_alien::ingest_alien_dir(root),
         "scip" => crate::ingest_scip::ingest_scip_path(root),
         "auto" => crate::ingest_auto::ingest_auto_dir(root),
         other => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "unknown lang {other:?} (expected rust|ts|jvm|kotlin|java|python|py|go|c|cpp|c++|cxx|php|wasm|wit|wat|scip|auto)"
+                "unknown lang {other:?} (expected rust|ts|jvm|kotlin|java|python|py|go|c|cpp|c++|cxx|php|wasm|wit|wat|alien|aln|scip|auto)"
             ),
         )),
     }
@@ -69,7 +71,8 @@ pub fn ingest_dir_for_lang(root: &Path, lang: &str) -> io::Result<CodeGraph> {
 /// Supported language selectors (case-insensitive):
 /// `"rust"` (`"rs"`), `"ts"` (`"typescript"`, `"js"`, `"javascript"`),
 /// `"jvm"` (`"kotlin"`, `"java"`), `"python"` (`"py"`), `"go"` (`"golang"`),
-/// `"c"`, `"cpp"` (`"c++"`, `"cxx"`), `"php"`, and `"auto"` (default fallback).
+/// `"c"`, `"cpp"` (`"c++"`, `"cxx"`), `"php"`, `"wasm"` (`"wit"`, `"wat"`),
+/// `"alien"` (`"aln"`), and `"auto"` (default fallback).
 pub fn ingest_memory_files(files: &[(String, String)], lang: &str) -> CodeGraph {
     match lang.trim().to_ascii_lowercase().as_str() {
         "rust" | "rs" => crate::ingest_rust_files(files),
@@ -80,6 +83,7 @@ pub fn ingest_memory_files(files: &[(String, String)], lang: &str) -> CodeGraph 
         "c" | "cpp" | "c++" | "cxx" => crate::ingest_c_cpp::ingest_c_cpp_files(files),
         "php" => crate::ingest_php::ingest_php_files(files),
         "wasm" | "wit" | "wat" => crate::ingest_wasm::ingest_wasm_files(files),
+        "alien" | "aln" => crate::ingest_alien::ingest_alien_files(files),
         _ => crate::ingest_auto::ingest_auto_files(files),
     }
 }
