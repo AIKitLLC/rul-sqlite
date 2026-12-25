@@ -87,6 +87,32 @@ pub enum Value {
     Null,
 }
 
+/// Maximum integer magnitude exactly representable in IEEE-754 `f64` (`2^53`).
+pub(crate) const MAX_EXACT_INT_F64: f64 = 9_007_199_254_740_992.0;
+
+fn canonical_f64_bits(n: f64) -> u64 {
+    if n.is_nan() {
+        f64::NAN.to_bits()
+    } else if n == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        n.to_bits()
+    }
+}
+
+fn cmp_f64_total(a: f64, b: f64) -> std::cmp::Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => {
+            let ca = if a == 0.0 { 0.0 } else { a };
+            let cb = if b == 0.0 { 0.0 } else { b };
+            ca.total_cmp(&cb)
+        }
+    }
+}
+
 impl Value {
     fn cmp_key(&self, other: &Value) -> std::cmp::Ordering {
         use std::cmp::Ordering::*;
@@ -94,7 +120,7 @@ impl Value {
             (Value::Null, Value::Null) => Equal,
             (Value::Null, _) => Less,
             (_, Value::Null) => Greater,
-            (Value::Num(a), Value::Num(b)) => a.partial_cmp(b).unwrap_or(Equal),
+            (Value::Num(a), Value::Num(b)) => cmp_f64_total(*a, *b),
             (Value::Text(a), Value::Text(b)) => a.cmp(b),
             // SQLite type ordering: numbers sort before text.
             (Value::Num(_), Value::Text(_)) => Less,
@@ -291,10 +317,15 @@ enum Lit {
 fn literal(expr: &Expr) -> Result<Lit> {
     match expr {
         Expr::Value(v) => match &v.value {
-            SqlValue::Number(s, _) => s
-                .parse::<f64>()
-                .map(Lit::Num)
-                .map_err(|_| SqlError::Parse(format!("bad number literal {s}"))),
+            SqlValue::Number(s, _) => {
+                let n = s
+                    .parse::<f64>()
+                    .map_err(|_| SqlError::Parse(format!("bad number literal {s}")))?;
+                if !n.is_finite() {
+                    return Err(SqlError::Parse(format!("non-finite number literal {s}")));
+                }
+                Ok(Lit::Num(n))
+            }
             SqlValue::SingleQuotedString(s) => Ok(Lit::Text(s.clone())),
             SqlValue::Null => unsupported("NULL literal (L3 columns store no NULLs)"),
             other => unsupported(format!("literal {other}")),
@@ -641,10 +672,21 @@ fn parse_projection(items: &[SelectItem], scope: &Scope) -> Result<Vec<ProjItem>
                 proj: parse_proj_expr(expr, scope)?,
                 alias: Some(alias.value.clone()),
             }),
-            SelectItem::Wildcard(_) => out.push(ProjItem {
-                proj: Proj::Star,
-                alias: None,
-            }),
+            SelectItem::Wildcard(opts) => {
+                if opts.opt_ilike.is_some()
+                    || opts.opt_exclude.is_some()
+                    || opts.opt_except.is_some()
+                    || opts.opt_replace.is_some()
+                    || opts.opt_rename.is_some()
+                    || opts.opt_alias.is_some()
+                {
+                    return unsupported("SELECT * modifier");
+                }
+                out.push(ProjItem {
+                    proj: Proj::Star,
+                    alias: None,
+                });
+            }
             SelectItem::QualifiedWildcard(_, _) => {
                 return unsupported("qualified wildcard (t.*) in SELECT");
             }
@@ -682,12 +724,23 @@ fn parse_proj_expr(e: &Expr, scope: &Scope) -> Result<Proj> {
                     "window function {fname}() OVER (...) (window functions are deferred post-L3)"
                 ));
             }
+            if f.filter.is_some()
+                || !f.within_group.is_empty()
+                || f.null_treatment.is_some()
+                || f.uses_odbc_syntax
+                || !matches!(f.parameters, FunctionArguments::None)
+            {
+                return unsupported(format!("function modifier on {fname}()"));
+            }
             let args: Vec<&Expr> = match &f.args {
                 FunctionArguments::None => Vec::new(),
                 FunctionArguments::Subquery(_) => {
                     return unsupported("subquery as function argument")
                 }
                 FunctionArguments::List(l) => {
+                    if !l.clauses.is_empty() {
+                        return unsupported(format!("argument clause inside {fname}()"));
+                    }
                     if l.duplicate_treatment == Some(DuplicateTreatment::Distinct)
                         && func != AggFn::Count
                     {
@@ -924,14 +977,27 @@ impl SqlDb {
             return unsupported("table constraints in CREATE TABLE (PRIMARY KEY/FOREIGN KEY/CHECK are not enforced by the L3 store)");
         }
         let name = object_name_string(&ct.name)?;
+        if name.is_empty() {
+            return Err(SqlError::Schema("empty table name".into()));
+        }
         if self.table(&name).is_some() {
             if ct.if_not_exists {
                 return Ok(ExecResult::Ok);
             }
             return Err(SqlError::Schema(format!("table {name} already exists")));
         }
+        let mut seen = HashSet::with_capacity(ct.columns.len());
         let mut cols = Vec::new();
         for c in &ct.columns {
+            if c.name.value.is_empty() {
+                return Err(SqlError::Schema("empty column name".into()));
+            }
+            if !seen.insert(c.name.value.to_ascii_lowercase()) {
+                return Err(SqlError::Schema(format!(
+                    "duplicate column {}",
+                    c.name.value
+                )));
+            }
             if !c.options.is_empty() {
                 return unsupported(format!(
                     "column constraint on {} (constraints are not enforced by the L3 store)",
@@ -1207,6 +1273,11 @@ fn table_factor_name(tf: &TableFactor) -> Result<(String, Option<String>)> {
             if args.is_some() {
                 return unsupported("table function in FROM");
             }
+            if let Some(a) = alias {
+                if !a.columns.is_empty() {
+                    return unsupported("table alias column list in FROM");
+                }
+            }
             Ok((
                 object_name_string(name)?,
                 alias.as_ref().map(|a| a.name.value.clone()),
@@ -1221,7 +1292,7 @@ fn table_factor_name(tf: &TableFactor) -> Result<(String, Option<String>)> {
 // SELECT execution
 // ---------------------------------------------------------------------------
 
-/// Canonical group/distinct key for a value (-0.0 == 0.0, as SQLite).
+/// Canonical group/distinct key for a value (`-0.0 == 0.0`, all `NaN`s collapsed).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Key {
     Num(u64),
@@ -1230,11 +1301,7 @@ enum Key {
 
 fn key_of(v: &Value) -> Key {
     match v {
-        Value::Num(n) => Key::Num(if *n == 0.0 {
-            0.0f64.to_bits()
-        } else {
-            n.to_bits()
-        }),
+        Value::Num(n) => Key::Num(canonical_f64_bits(*n)),
         Value::Text(s) => Key::Text(s.clone()),
         Value::Null => Key::Num(0), // never a stored key; placeholder
     }
@@ -1255,6 +1322,12 @@ impl SqlDb {
         if q.fetch.is_some() || !q.locks.is_empty() {
             return unsupported("FETCH / FOR UPDATE locking clause");
         }
+        if q.for_clause.is_some() || q.settings.is_some() || q.format_clause.is_some() {
+            return unsupported("query suffix clause (FOR / SETTINGS / FORMAT)");
+        }
+        if !q.pipe_operators.is_empty() {
+            return unsupported("pipe operators");
+        }
         let sel: &Select = match &*q.body {
             SetExpr::Select(s) => s,
             SetExpr::Values(_) => return unsupported("bare VALUES as a query"),
@@ -1266,8 +1339,20 @@ impl SqlDb {
         if !sel.named_window.is_empty() {
             return unsupported("WINDOW clause (window functions are deferred post-L3)");
         }
-        if sel.top.is_some() || sel.into.is_some() || sel.prewhere.is_some() {
-            return unsupported("TOP / SELECT INTO / PREWHERE");
+        if sel.top.is_some()
+            || sel.top_before_distinct
+            || sel.into.is_some()
+            || sel.prewhere.is_some()
+            || sel.exclude.is_some()
+            || !sel.lateral_views.is_empty()
+            || !sel.cluster_by.is_empty()
+            || !sel.distribute_by.is_empty()
+            || !sel.sort_by.is_empty()
+            || sel.qualify.is_some()
+            || sel.value_table_mode.is_some()
+            || !sel.connect_by.is_empty()
+        {
+            return unsupported("unsupported SELECT clause extension");
         }
         let distinct = match &sel.distinct {
             // `ALL` is the SQL default (keep duplicates), same as omitted.
@@ -1294,6 +1379,9 @@ impl SqlDb {
             );
         }
         if let Some(j) = twj.joins.first() {
+            if j.global {
+                return unsupported("GLOBAL JOIN");
+            }
             let (jname, jalias) = table_factor_name(&j.relation)?;
             let jt = self
                 .table(&jname)
@@ -1728,6 +1816,21 @@ impl SqlDb {
             .collect();
         // Sort by the full term list: alias/ordinal terms read the
         // projected row, column terms read the source joined row.
+        let star_width: usize = scope.tables.iter().map(|(_, t)| t.cols.len()).sum();
+        let alias_pos: HashMap<&str, usize> = {
+            let mut m = HashMap::new();
+            let mut col_off = 0usize;
+            for p in proj {
+                if let Some(alias) = p.alias.as_deref() {
+                    m.entry(alias).or_insert(col_off);
+                }
+                col_off += match p.proj {
+                    Proj::Star => star_width,
+                    _ => 1,
+                };
+            }
+            m
+        };
         rows.sort_by(|(lr_a, out_a), (lr_b, out_b)| {
             for term in order {
                 let (va, vb) = if let Some(ord) = term.ordinal {
@@ -1736,11 +1839,13 @@ impl SqlDb {
                         out_b.get(ord).cloned().unwrap_or(Value::Null),
                     )
                 } else if let Some(alias) = &term.alias {
-                    let pos = proj
-                        .iter()
-                        .position(|p| p.alias.as_deref() == Some(alias.as_str()))
-                        .unwrap();
-                    (out_a[pos].clone(), out_b[pos].clone())
+                    let Some(&pos) = alias_pos.get(alias.as_str()) else {
+                        continue;
+                    };
+                    (
+                        out_a.get(pos).cloned().unwrap_or(Value::Null),
+                        out_b.get(pos).cloned().unwrap_or(Value::Null),
+                    )
                 } else if let Some(c) = term.col {
                     (scope.value_at(c, *lr_a), scope.value_at(c, *lr_b))
                 } else {
@@ -2004,7 +2109,12 @@ fn parse_limit(q: &Query) -> Result<(Option<usize>, usize)> {
             };
             let off = match offset {
                 None => 0,
-                Some(o) => limit_literal(&o.value)?,
+                Some(o) => {
+                    if o.rows != OffsetRows::None {
+                        return unsupported("OFFSET ... ROW/ROWS");
+                    }
+                    limit_literal(&o.value)?
+                }
             };
             Ok((lim, off))
         }
@@ -2016,7 +2126,9 @@ fn parse_limit(q: &Query) -> Result<(Option<usize>, usize)> {
 
 fn limit_literal(e: &Expr) -> Result<usize> {
     match literal(e)? {
-        Lit::Num(n) if n >= 0.0 && n == n.trunc() => Ok(n as usize),
+        Lit::Num(n) if n.is_finite() && n >= 0.0 && n == n.trunc() && n <= MAX_EXACT_INT_F64 => {
+            Ok(n as usize)
+        }
         _ => Err(SqlError::Schema(
             "LIMIT/OFFSET must be a non-negative integer literal".into(),
         )),
