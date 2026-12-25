@@ -242,9 +242,12 @@ impl Engine {
         q: &Query,
         mc: bool,
     ) -> (Option<Arc<VerifiedHandle>>, Option<Arc<VerifiedHandle>>) {
+        let Ok(n32) = u32::try_from(n) else {
+            return (None, None);
+        };
         let key = PlanKey {
             frame_hash: frame_hash(q),
-            n: n as u32,
+            n: n32,
             mc,
             schema_epoch: self.schema_epoch,
             dataset_version: self.dataset_version,
@@ -270,9 +273,12 @@ impl Engine {
         q: &Query,
         mc: bool,
     ) -> (Option<RulProgram>, Option<RulProgram>) {
+        let Ok(n32) = u32::try_from(n) else {
+            return (None, None);
+        };
         let key = PlanKey {
             frame_hash: frame_hash(q),
-            n: n as u32,
+            n: n32,
             mc,
             schema_epoch: self.schema_epoch,
             dataset_version: self.dataset_version,
@@ -316,6 +322,22 @@ impl Engine {
     pub fn filter_reduce(&self, q: &Query) -> Option<f64> {
         let agg = match q {
             Query::FilterReduce { agg, .. } => *agg,
+            Query::MultiFilterAgg { preds, agg } if preds.is_empty() => {
+                // Empty conjunction is TRUE (matches `filter_agg_glue`): aggregate all rows.
+                return match *agg {
+                    Agg::Count => Some(self.ds.n as f64),
+                    _ if self.ds.n == 0 => None,
+                    Agg::Sum => {
+                        let sum_q = Query::SumAll { value_col: 2 };
+                        let (p, _) = self.prepare_verified(&sum_q, false);
+                        let inp = self.inputs(&sum_q, None);
+                        p.map(|h| run_verified_scalar(&h, &inp))
+                    }
+                    Agg::Min => self.minmax_all(2, false),
+                    Agg::Max => self.minmax_all(2, true),
+                    Agg::Avg => self.avg_all(2),
+                };
+            }
             Query::MultiFilterAgg { agg, .. } => *agg,
             _ => panic!("filter_reduce only for reduce shapes, got {q:?}"),
         };
@@ -600,9 +622,12 @@ impl TextEngine {
         &self,
         q: &Query,
     ) -> (Option<Arc<VerifiedHandle>>, Option<Arc<VerifiedHandle>>) {
+        let Ok(n32) = u32::try_from(self.tds.base.n) else {
+            return (None, None);
+        };
         let key = PlanKey {
             frame_hash: frame_hash(q),
-            n: self.tds.base.n as u32,
+            n: n32,
             mc: false,
             schema_epoch: 0,
             dataset_version: 0,
@@ -720,7 +745,8 @@ impl TextEngine {
     /// amount). `None` iff the value is not in the dictionary.
     pub fn text_point(&self, text_col: usize, value: &str) -> Option<(usize, f64)> {
         let rows = self.text_rows(text_col, value);
-        rows.first().map(|&row| (row, self.tds.base.amount[row]))
+        rows.first()
+            .and_then(|&row| self.tds.base.amount.get(row).copied().map(|amt| (row, amt)))
     }
 
     /// All rows carrying `value` on `text_col`, ascending, from the
