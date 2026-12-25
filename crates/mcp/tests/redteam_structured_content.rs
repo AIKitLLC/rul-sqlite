@@ -2,9 +2,6 @@
 //!
 //! MCP clients may read either one. An op whose payload is only in the text
 //! looks empty to a client that reads `structuredContent`.
-//!
-//! `#[ignore]`d probes fail today (run with `-- --include-ignored`). A fix drops
-//! the marker, never the assertion.
 
 use rulite_mcp::catalog::DirectToolsMode;
 use rulite_mcp::json::{self, Value};
@@ -89,7 +86,6 @@ fn assert_same_matches(text: &Value, sc: &Value) {
 }
 
 #[test]
-#[ignore = "known gap #454: graph_explore matches missing from structuredContent"]
 fn explore_structured_content_carries_the_matches() {
     let (srv, h) = server("full");
     let (text, sc) = execute(&srv, "graph_explore", explore_args(&h, "sample", 8192.0));
@@ -97,7 +93,6 @@ fn explore_structured_content_carries_the_matches() {
 }
 
 #[test]
-#[ignore = "known gap #454: graph_explore matches missing from structuredContent"]
 fn explore_direct_tool_carries_the_matches() {
     let (srv, h) = server("direct");
     let (text, sc) = split(&call_tool(
@@ -109,21 +104,28 @@ fn explore_direct_tool_carries_the_matches() {
 }
 
 #[test]
-#[ignore = "known gap #454: graph_explore matches missing from structuredContent"]
 fn explore_truncated_by_budget_carries_the_same_matches() {
     let (srv, h) = server("budget");
     let (text, sc) = execute(&srv, "graph_explore", explore_args(&h, "sample", 512.0));
+    assert_eq!(text.get("budget_truncated"), Some(&Value::Bool(true)));
     assert_same_matches(&text, &sc);
 }
 
 #[test]
-#[ignore = "known gap #454: graph_explore matches missing from structuredContent"]
 fn explore_hostile_queries_carry_the_same_matches() {
     let (srv, h) = server("hostile");
     for q in ["\"}],\"matches\":[]", "\\u0000", "💥 sample", "zzz_none"] {
         let (text, sc) = execute(&srv, "graph_explore", explore_args(&h, q, 8192.0));
         assert_same_matches(&text, &sc);
     }
+}
+
+#[test]
+fn explore_without_a_match_carries_an_empty_list() {
+    let (srv, h) = server("empty");
+    let (text, sc) = execute(&srv, "graph_explore", explore_args(&h, "zzz_none", 8192.0));
+    assert_eq!(text.get("matches"), Some(&Value::Arr(vec![])));
+    assert_same_matches(&text, &sc);
 }
 
 #[test]
@@ -148,8 +150,8 @@ fn control_explore_counters_agree_with_the_text() {
     }
 }
 
-/// The other ops that return verbatim text do put it in `structuredContent`,
-/// as a JSON string. Pins that `graph_explore` is the odd one out.
+/// The other ops that return verbatim text put it in `structuredContent` as a
+/// string.
 #[test]
 fn control_verbatim_report_ops_embed_their_payload() {
     let (srv, h) = server("verbatim");
@@ -160,10 +162,25 @@ fn control_verbatim_report_ops_embed_their_payload() {
             ("head", Value::Str(h.clone())),
         ])
     };
+    let action = |name: &str, extra: Vec<(&str, Value)>| {
+        let mut args = vec![handle(), ("action", Value::Str(name.into()))];
+        args.extend(extra);
+        json::obj(args)
+    };
+    let query = || vec![("query_text", Value::Str("sample".into()))];
     for (op, args, key) in [
         ("arcade_report", json::obj(vec![handle()]), "report_json"),
         ("arcade_delta", pair(), "delta_json"),
         ("arcade_analyze", json::obj(vec![handle()]), "analysis_json"),
+        ("arcade_guard", action("init_spec", vec![]), "result_json"),
+        ("arcade_guard", action("check", vec![]), "result_json"),
+        (
+            "arcade_context",
+            action("context_for_task", query()),
+            "result",
+        ),
+        ("arcade_context", action("api_surface", vec![]), "result"),
+        ("arcade_changelog", pair(), "changelog_json"),
     ] {
         let (text, sc) = execute(&srv, op, args);
         let embedded = sc.get(key).and_then(Value::as_str).unwrap_or("");
@@ -173,4 +190,17 @@ fn control_verbatim_report_ops_embed_their_payload() {
             "{op}.{key}"
         );
     }
+    // `export` is a diagram, not JSON: compare the raw strings.
+    let result = call_tool(
+        &srv,
+        "rulite.execute",
+        json::obj(vec![
+            ("op", Value::Str("arcade_context".into())),
+            ("arguments", action("export", vec![])),
+        ]),
+    );
+    let text = result.get("content").and_then(Value::as_arr).unwrap()[0].get("text");
+    assert!(text.and_then(Value::as_str).is_some_and(|t| !t.is_empty()));
+    let sc = result.get("structuredContent").unwrap();
+    assert_eq!(sc.get("result"), text, "arcade_context export");
 }

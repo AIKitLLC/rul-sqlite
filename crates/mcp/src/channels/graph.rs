@@ -817,6 +817,8 @@ impl McpServer {
     /// multi-signal symbol/path/semantic search + direct callers/callees +
     /// optional multi-hop blast preview + SCC cycle flag, strictly capped by
     /// `budget_bytes` with order-invariant deterministic JSON output.
+    /// The structured `matches` are read back from that canonical text, so the
+    /// two representations cannot differ; the budget caps each one (#454).
     #[allow(clippy::too_many_arguments)]
     pub fn graph_explore(
         &self,
@@ -841,6 +843,10 @@ impl McpServer {
                 kind_filter: kinds,
             };
             let res = rulite_codegraph::explore::explore_graph(&e.graph, &opts, scc);
+            let matches = json::parse(&res.json)?
+                .get("matches")
+                .cloned()
+                .ok_or("graph_explore: canonical JSON has no matches")?;
             let structured = json::obj(vec![
                 ("handle", Value::Str(handle.to_string())),
                 ("graph_epoch", json::num(epoch as f64)),
@@ -851,6 +857,7 @@ impl McpServer {
                 ("budget_bytes", json::num(res.budget_bytes as f64)),
                 ("wire_bytes", json::num(res.wire_bytes as f64)),
                 ("budget_truncated", Value::Bool(res.budget_truncated)),
+                ("matches", matches),
             ]);
             Ok((res.json, structured))
         })

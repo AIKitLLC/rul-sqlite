@@ -208,6 +208,10 @@ keep the graph in memory between ingestion and lookup. Use the same
 | rulite.execute | execute | doc_ingest, doc_search |
 | rulite.execute | execute | Dynamic pack operations with their discovered names and arguments |
 
+`graph_explore` returns the same `matches` in the text block and in
+`structuredContent`. `budget_bytes` caps the JSON answer in each representation,
+so a full response can be about twice the budget plus the envelope.
+
 ```sh
 rulite-mcp search '{"query":"context"}' execute '{"op":"context","arguments":{"budget":32}}'
 rulite-mcp context --budget 128 --source query.rul
