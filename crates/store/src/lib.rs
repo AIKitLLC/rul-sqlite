@@ -110,13 +110,15 @@ pub mod f_small;
 pub mod mmap;
 
 pub use bundle::{
-    build_bundle_bytes, digest_to_hex, pack_store_dir_to_bundle, sha256_bytes, BundleEntry,
-    BundleEntryKind, BundleError, BundleView, BUNDLE_MAGIC, BUNDLE_TRAILER_LEN,
+    build_bundle_bytes, build_bundle_bytes_zstd, digest_to_hex, pack_store_dir_to_bundle,
+    pack_store_dir_to_bundle_zstd, sha256_bytes, BundleEntry, BundleEntryKind, BundleError,
+    BundleView, BUNDLE_MAGIC, BUNDLE_TRAILER_LEN, MAX_DECOMPRESSED_ENTRY_BYTES,
 };
 pub use bundle_range::{
-    build_bundle_with_prune_meta, decode_prune_index, encode_prune_index, BundleBloom,
-    BundleRangeSource, PrefixBounds, RangeBundleClient, RangeReadMetrics, SliceBundleRangeSource,
-    SubGroupPruneEntry, PRUNE_INDEX_ENTRY, PRUNE_INDEX_MAGIC,
+    build_bundle_with_prune_meta, build_bundle_with_prune_meta_zstd, decode_prune_index,
+    encode_prune_index, BundleBloom, BundleRangeSource, PrefixBounds, RangeBundleClient,
+    RangeReadMetrics, SliceBundleRangeSource, SubGroupPruneEntry, PRUNE_INDEX_ENTRY,
+    PRUNE_INDEX_MAGIC,
 };
 pub use ccol_tiles::{CcolTileEntry, CcolTileIndex};
 use f_small::{eval_generated_range, parse_gen_tokens, render_gen_line, validate_generated_expr};

@@ -15,8 +15,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::bundle::{
-    build_bundle_bytes, decode_index, sha256_bytes, BundleEntry, BundleEntryKind, BundleError,
-    BUNDLE_MAGIC, BUNDLE_TRAILER_LEN,
+    build_bundle_bytes, build_bundle_bytes_zstd, decode_entry_payload, decode_index, sha256_bytes,
+    BundleEntry, BundleEntryKind, BundleError, BUNDLE_MAGIC, BUNDLE_TRAILER_LEN,
+    MAX_DECOMPRESSED_ENTRY_BYTES,
 };
 
 /// Canonical entry name for SHA-256-verified sub-row-group pruning metadata inside `RULB1`.
@@ -378,6 +379,23 @@ fn read_len_prefixed_str(
     Ok(s)
 }
 
+/// Builds a `RULB1` single-file bundle containing `entries` (with size-gated zstd
+/// compression on data/dictionary/vector entries) plus the uncompressed,
+/// SHA-256-verified sub-row-group pruning index ([`PRUNE_INDEX_ENTRY`]).
+pub fn build_bundle_with_prune_meta_zstd(
+    mut entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
+    prune_entries: &[SubGroupPruneEntry],
+) -> Result<Vec<u8>, BundleError> {
+    if !prune_entries.is_empty() {
+        entries.push((
+            PRUNE_INDEX_ENTRY.to_string(),
+            BundleEntryKind::Other,
+            encode_prune_index(prune_entries),
+        ));
+    }
+    build_bundle_bytes_zstd(entries)
+}
+
 /// Builds a `RULB1` single-file bundle containing `entries` plus the SHA-256-verified
 /// sub-row-group pruning index ([`PRUNE_INDEX_ENTRY`]).
 pub fn build_bundle_with_prune_meta(
@@ -543,6 +561,28 @@ impl<S: BundleRangeSource> RangeBundleClient<S> {
             });
         }
         Ok(buf)
+    }
+
+    /// Fetches, SHA-256-verifies **before** decompressing, and decodes ONLY the
+    /// requested entry's byte range (1 Range request), capped at
+    /// [`MAX_DECOMPRESSED_ENTRY_BYTES`].
+    pub fn read_verified_decoded_entry(&self, name: &str) -> Result<Vec<u8>, BundleError> {
+        self.read_verified_decoded_entry_with_limit(name, MAX_DECOMPRESSED_ENTRY_BYTES)
+    }
+
+    /// Fetches, SHA-256-verifies **before** decompressing, and decodes ONLY the
+    /// requested entry's byte range with an explicit uncompressed byte limit.
+    pub fn read_verified_decoded_entry_with_limit(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, BundleError> {
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| BundleError::EntryNotFound(name.to_string()))?;
+        let raw = self.read_verified_entry(name)?;
+        decode_entry_payload(entry, &raw, max_bytes)
     }
 
     /// Fetches and SHA-256-verifies [`PRUNE_INDEX_ENTRY`] (1 Range request) and caches it.

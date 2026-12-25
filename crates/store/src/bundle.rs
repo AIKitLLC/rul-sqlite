@@ -1,7 +1,8 @@
 //! Proof-carrying single-file partition bundle with trailing footer index and
 //! tamper-evident FIPS 180-4 SHA-256 verification (issue #364).
 //!
-//! Zero external crates, zero `unsafe`, WASM-safe:
+//! Zero new crates, zero `unsafe`, WASM-safe (optional native zstd entry
+//! compression reuses `rulite_columns::codec`):
 //! - Packs `MANIFEST`, `.ccol` / `.col`, `.dict`, and `.vec` (or arbitrary named
 //!   partition entries) sequentially into one immutable file.
 //! - Appends a canonical footer index recording every entry's logical name,
@@ -22,6 +23,8 @@ use std::path::Path;
 pub const BUNDLE_MAGIC: &[u8; 8] = b"RULB1\0\0\0";
 /// Trailer size: `magic (8 B) + index_len (8 B) + index_sha256 (32 B)`.
 pub const BUNDLE_TRAILER_LEN: usize = 8 + 8 + 32;
+/// Default upper bound for one decompressed zstd bundle entry (256 MiB, zip-bomb guard).
+pub const MAX_DECOMPRESSED_ENTRY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Entry category stored in the bundle footer index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,6 +34,9 @@ pub enum BundleEntryKind {
     ColumnData = 2,
     Dictionary = 3,
     VectorData = 4,
+    DictionaryZstd = 5,
+    ColumnDataZstd = 6,
+    VectorDataZstd = 7,
     Other = 255,
 }
 
@@ -41,10 +47,41 @@ impl BundleEntryKind {
             2 => Ok(Self::ColumnData),
             3 => Ok(Self::Dictionary),
             4 => Ok(Self::VectorData),
+            5 => Ok(Self::DictionaryZstd),
+            6 => Ok(Self::ColumnDataZstd),
+            7 => Ok(Self::VectorDataZstd),
             255 => Ok(Self::Other),
             other => Err(BundleError::CorruptIndex(format!(
                 "unknown entry kind {other}"
             ))),
+        }
+    }
+
+    /// Returns `true` when the stored entry payload is `raw_len (u64 LE) || zstd_frame`.
+    pub fn is_zstd(self) -> bool {
+        matches!(
+            self,
+            Self::DictionaryZstd | Self::ColumnDataZstd | Self::VectorDataZstd
+        )
+    }
+
+    /// Returns the base uncompressed entry kind corresponding to `self`.
+    pub fn uncompressed_kind(self) -> Self {
+        match self {
+            Self::DictionaryZstd => Self::Dictionary,
+            Self::ColumnDataZstd => Self::ColumnData,
+            Self::VectorDataZstd => Self::VectorData,
+            other => other,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn to_zstd(self) -> Option<Self> {
+        match self {
+            Self::Dictionary => Some(Self::DictionaryZstd),
+            Self::ColumnData => Some(Self::ColumnDataZstd),
+            Self::VectorData => Some(Self::VectorDataZstd),
+            _ => None,
         }
     }
 
@@ -82,8 +119,24 @@ pub enum BundleError {
     CorruptIndex(String),
     IndexDigestMismatch,
     EntryNotFound(String),
-    EntryDigestMismatch { name: String },
-    OutOfBounds { name: String },
+    EntryDigestMismatch {
+        name: String,
+    },
+    OutOfBounds {
+        name: String,
+    },
+    UnsupportedCompression {
+        name: String,
+    },
+    DecompressedSizeLimit {
+        name: String,
+        raw_len: u64,
+        limit: usize,
+    },
+    DecompressFailed {
+        name: String,
+        reason: String,
+    },
     Io(String),
 }
 
@@ -104,6 +157,25 @@ impl fmt::Display for BundleError {
             }
             Self::OutOfBounds { name } => {
                 write!(f, "bundle entry {name:?} range exceeds payload region")
+            }
+            Self::UnsupportedCompression { name } => {
+                write!(
+                    f,
+                    "bundle entry {name:?} uses zstd compression unsupported on this target"
+                )
+            }
+            Self::DecompressedSizeLimit {
+                name,
+                raw_len,
+                limit,
+            } => {
+                write!(
+                    f,
+                    "bundle entry {name:?} declares {raw_len} uncompressed bytes exceeding limit {limit}"
+                )
+            }
+            Self::DecompressFailed { name, reason } => {
+                write!(f, "bundle entry {name:?} decompression failed: {reason}")
             }
             Self::Io(m) => write!(f, "bundle io error: {m}"),
         }
@@ -264,11 +336,127 @@ pub fn build_bundle_bytes(
     Ok(bundle)
 }
 
+/// Size-gated zstd compression for `Dictionary`, `ColumnData`, and `VectorData`
+/// entries. Keeps raw bytes whenever `8 + compressed.len() >= data.len()`.
+pub(crate) fn maybe_compress_entry(
+    kind: BundleEntryKind,
+    data: Vec<u8>,
+) -> (BundleEntryKind, Vec<u8>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(zkind) = kind.to_zstd() {
+            let compressed = rulite_columns::codec::zstd_compress_bytes(&data);
+            if 8usize.saturating_add(compressed.len()) < data.len() {
+                let mut framed = Vec::with_capacity(8 + compressed.len());
+                framed.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                framed.extend_from_slice(&compressed);
+                return (zkind, framed);
+            }
+        }
+    }
+    (kind, data)
+}
+
+/// Decodes a bundle entry payload that has **already passed SHA-256 verification**
+/// against `entry.sha256`. Rejects oversized uncompressed declarations (`max_bytes`)
+/// and length mismatches fail-closed.
+pub(crate) fn decode_entry_payload(
+    entry: &BundleEntry,
+    verified_raw: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, BundleError> {
+    if !entry.kind.is_zstd() {
+        return Ok(verified_raw.to_vec());
+    }
+    if verified_raw.len() < 8 {
+        return Err(BundleError::DecompressFailed {
+            name: entry.name.clone(),
+            reason: "truncated zstd length header".into(),
+        });
+    }
+    let raw_len = u64::from_le_bytes(verified_raw[..8].try_into().map_err(|_| {
+        BundleError::DecompressFailed {
+            name: entry.name.clone(),
+            reason: "invalid zstd length header".into(),
+        }
+    })?);
+    if raw_len > max_bytes as u64 {
+        return Err(BundleError::DecompressedSizeLimit {
+            name: entry.name.clone(),
+            raw_len,
+            limit: max_bytes,
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = raw_len;
+        Err(BundleError::UnsupportedCompression {
+            name: entry.name.clone(),
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let expected =
+            usize::try_from(raw_len).map_err(|_| BundleError::DecompressedSizeLimit {
+                name: entry.name.clone(),
+                raw_len,
+                limit: max_bytes,
+            })?;
+        let mut out = vec![0u8; expected];
+        match rulite_columns::codec::zstd_decompress_into(&verified_raw[8..], &mut out) {
+            Some(n) if n == expected => Ok(out),
+            Some(n) => Err(BundleError::DecompressFailed {
+                name: entry.name.clone(),
+                reason: format!("expected {expected} bytes, got {n}"),
+            }),
+            None => Err(BundleError::DecompressFailed {
+                name: entry.name.clone(),
+                reason: "invalid or corrupted zstd frame".into(),
+            }),
+        }
+    }
+}
+
+/// Encodes entries deterministically into a `RULB1` bundle, applying size-gated
+/// zstd compression to `Dictionary`, `ColumnData`, and `VectorData` entries.
+/// Each entry's SHA-256 digest covers the **stored** (possibly compressed) bytes,
+/// so tamper verification runs before decompression.
+pub fn build_bundle_bytes_zstd(
+    entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
+) -> Result<Vec<u8>, BundleError> {
+    let compressed = entries
+        .into_iter()
+        .map(|(name, kind, data)| {
+            let (out_kind, out_data) = maybe_compress_entry(kind, data);
+            (name, out_kind, out_data)
+        })
+        .collect();
+    build_bundle_bytes(compressed)
+}
+
+/// Packs `MANIFEST`, `.ccol`, `.col`, `.dict`, and `.vec` files from `store_dir`
+/// into a single deterministic bundle file at `out_path` with size-gated zstd
+/// compression on data/dictionary/vector entries.
+pub fn pack_store_dir_to_bundle_zstd(
+    store_dir: &Path,
+    out_path: &Path,
+) -> Result<Vec<BundleEntry>, BundleError> {
+    pack_store_dir_inner(store_dir, out_path, true)
+}
+
 /// Packs `MANIFEST`, `.ccol`, `.col`, `.dict`, and `.vec` files from `store_dir`
 /// into a single deterministic bundle file at `out_path`.
 pub fn pack_store_dir_to_bundle(
     store_dir: &Path,
     out_path: &Path,
+) -> Result<Vec<BundleEntry>, BundleError> {
+    pack_store_dir_inner(store_dir, out_path, false)
+}
+
+fn pack_store_dir_inner(
+    store_dir: &Path,
+    out_path: &Path,
+    use_zstd: bool,
 ) -> Result<Vec<BundleEntry>, BundleError> {
     let mut entries = Vec::new();
     let dir_entries = fs::read_dir(store_dir).map_err(|e| BundleError::Io(e.to_string()))?;
@@ -285,7 +473,11 @@ pub fn pack_store_dir_to_bundle(
         let data = fs::read(entry.path()).map_err(|e| BundleError::Io(e.to_string()))?;
         entries.push((name, kind, data));
     }
-    let bytes = build_bundle_bytes(entries)?;
+    let bytes = if use_zstd {
+        build_bundle_bytes_zstd(entries)?
+    } else {
+        build_bundle_bytes(entries)?
+    };
     fs::write(out_path, &bytes).map_err(|e| BundleError::Io(e.to_string()))?;
     let reader = BundleView::open(&bytes)?;
     Ok(reader.entries().cloned().collect())
@@ -476,6 +668,27 @@ impl<'a> BundleView<'a> {
         Ok(slice)
     }
 
+    /// Reads, SHA-256 verifies **before** decompressing, and decodes the requested entry
+    /// using [`MAX_DECOMPRESSED_ENTRY_BYTES`] as the zip-bomb cap.
+    pub fn read_verified_decoded_entry(&self, name: &str) -> Result<Vec<u8>, BundleError> {
+        self.read_verified_decoded_entry_with_limit(name, MAX_DECOMPRESSED_ENTRY_BYTES)
+    }
+
+    /// Reads, SHA-256 verifies **before** decompressing, and decodes the requested entry
+    /// with an explicit uncompressed byte limit.
+    pub fn read_verified_decoded_entry_with_limit(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, BundleError> {
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| BundleError::EntryNotFound(name.to_string()))?;
+        let verified_raw = self.read_verified_entry(name)?;
+        decode_entry_payload(entry, verified_raw, max_bytes)
+    }
+
     /// Verifies every entry in the bundle against its footer SHA-256 digest.
     pub fn verify_all(&self) -> Result<(), BundleError> {
         for name in self.entries.keys() {
@@ -625,5 +838,134 @@ mod tests {
             BundleView::open(&tamper_magic).unwrap_err(),
             BundleError::BadMagic
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn zstd_bundle_roundtrip_tamper_and_size_limit_guards() {
+        let repeated_dict = b"0xdeadbeef0123456789abcdef0123456789abcdef\n".repeat(200);
+        // Pseudo-random incompressible bytes (SplitMix64): must stay uncompressed.
+        let mut x = 0x1234_5678_9abc_def0u64;
+        let mut random_bytes = vec![0u8; 4096];
+        for chunk in random_bytes.chunks_mut(8) {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes());
+        }
+
+        let bundle = build_bundle_bytes_zstd(vec![
+            (
+                "2026-10/t1_c1.dict".into(),
+                BundleEntryKind::Dictionary,
+                repeated_dict.clone(),
+            ),
+            (
+                "2026-10/tx_hash.fsb32".into(),
+                BundleEntryKind::ColumnData,
+                random_bytes.clone(),
+            ),
+            (
+                "MANIFEST".into(),
+                BundleEntryKind::Manifest,
+                b"epoch 7\n".to_vec(),
+            ),
+        ])
+        .unwrap();
+
+        let view = BundleView::open(&bundle).unwrap();
+        let dict_entry = view.entry("2026-10/t1_c1.dict").unwrap();
+        assert_eq!(dict_entry.kind, BundleEntryKind::DictionaryZstd);
+        assert_eq!(
+            dict_entry.kind.uncompressed_kind(),
+            BundleEntryKind::Dictionary
+        );
+        assert!(dict_entry.len < repeated_dict.len() as u64);
+        assert_eq!(
+            view.read_verified_decoded_entry("2026-10/t1_c1.dict")
+                .unwrap(),
+            repeated_dict
+        );
+
+        let rand_entry = view.entry("2026-10/tx_hash.fsb32").unwrap();
+        assert_eq!(rand_entry.kind, BundleEntryKind::ColumnData);
+        assert_eq!(
+            view.read_verified_decoded_entry("2026-10/tx_hash.fsb32")
+                .unwrap(),
+            random_bytes
+        );
+        assert_eq!(
+            view.read_verified_decoded_entry("MANIFEST").unwrap(),
+            b"epoch 7\n"
+        );
+
+        // 1-bit flip inside compressed bytes MUST fail SHA-256 before zstd decode.
+        let mut tampered = bundle.clone();
+        tampered[dict_entry.offset as usize + 8] ^= 0x04;
+        assert_eq!(
+            BundleView::open(&tampered)
+                .unwrap()
+                .read_verified_decoded_entry("2026-10/t1_c1.dict"),
+            Err(BundleError::EntryDigestMismatch {
+                name: "2026-10/t1_c1.dict".into()
+            })
+        );
+
+        // Enforced uncompressed byte limit (zip-bomb guard).
+        assert!(matches!(
+            view.read_verified_decoded_entry_with_limit("2026-10/t1_c1.dict", 128),
+            Err(BundleError::DecompressedSizeLimit { .. })
+        ));
+
+        // Valid SHA-256 over corrupted zstd frame fails with DecompressFailed.
+        let mut bad_frame = vec![0u8; 8 + 16];
+        bad_frame[..8].copy_from_slice(&(64u64).to_le_bytes());
+        bad_frame[8..].fill(0xff);
+        let corrupt = build_bundle_bytes(vec![(
+            "bad.dict".into(),
+            BundleEntryKind::DictionaryZstd,
+            bad_frame,
+        )])
+        .unwrap();
+        assert!(matches!(
+            BundleView::open(&corrupt)
+                .unwrap()
+                .read_verified_decoded_entry("bad.dict"),
+            Err(BundleError::DecompressFailed { .. })
+        ));
+
+        // Valid SHA-256 over truncated zstd header fails with DecompressFailed.
+        let short = build_bundle_bytes(vec![(
+            "short.dict".into(),
+            BundleEntryKind::DictionaryZstd,
+            vec![1, 2, 3],
+        )])
+        .unwrap();
+        assert!(matches!(
+            BundleView::open(&short)
+                .unwrap()
+                .read_verified_decoded_entry("short.dict"),
+            Err(BundleError::DecompressFailed { .. })
+        ));
+
+        // Valid SHA-256 over zstd frame whose raw_len header lies (mismatch) fails cleanly.
+        let z = rulite_columns::codec::zstd_compress_bytes(b"hello world hello world");
+        let mut wrong_len = Vec::with_capacity(8 + z.len());
+        wrong_len.extend_from_slice(&(999u64).to_le_bytes());
+        wrong_len.extend_from_slice(&z);
+        let mismatch = build_bundle_bytes(vec![(
+            "mismatch.dict".into(),
+            BundleEntryKind::DictionaryZstd,
+            wrong_len,
+        )])
+        .unwrap();
+        assert!(matches!(
+            BundleView::open(&mismatch)
+                .unwrap()
+                .read_verified_decoded_entry("mismatch.dict"),
+            Err(BundleError::DecompressFailed { .. })
+        ));
     }
 }
