@@ -400,49 +400,44 @@ fn special_floats_nan_inf_subnormals_extremes_parity() {
 
 #[test]
 fn single_depth_collision_at_1_entry_budget_documented_and_clean() {
-    // Known limitation in `spill.rs` (lines ~718 and ~1118): when two distinct
-    // keys collide into the same bucket at depth 0 AND depth 1 under a 1-entry
-    // budget (`max_partitions = 2`), `non_empty.len() <= 1` fails immediately
-    // with `MemoryBudgetExceeded` at depth 1 instead of re-salting to depth 2+.
-    // Record this behavior explicitly and verify zero leaked temp dirs.
+    // Regression guard for the PR #432 fix: when two distinct keys collide into
+    // the same bucket at depth 0 AND depth 1 under a 1-entry budget
+    // (`max_partitions = 2`), both HashAgg and Grace Hash Join now re-salt to
+    // depth 2+ and succeed with bit-exact parity and zero leaked temp dirs.
     let parent = TempSpillDir::create(None).unwrap();
     let a = 1.0f64.to_bits();
     let b = find_hash_chain_key(a, 0..=1, None, 2);
+    let keys = [f64::from_bits(a), f64::from_bits(b)];
+    let vals = [1.0, 2.0];
 
-    let agg_res = spill_group_by_sum_count(
-        &[f64::from_bits(a), f64::from_bits(b)],
-        &[1.0, 2.0],
+    let got_agg = spill_group_by_sum_count(
+        &keys,
+        &vals,
         SpillConfig {
             memory_limit_bytes: 48,
             max_partitions: 2,
             spill_dir: Some(parent.path().to_path_buf()),
         },
-    );
-    assert!(
-        matches!(
-            agg_res,
-            Err(SpillError::MemoryBudgetExceeded { depth: 1, .. })
-        ),
-        "expected MemoryBudgetExceeded at depth 1 on 2-key collision, got {agg_res:?}"
+    )
+    .expect("depth-1 hash collision must re-salt and succeed");
+    assert_agg_bits_eq(
+        &got_agg,
+        &oracle_group_by_f64(&keys, &vals),
+        "agg 1-entry depth-1 collision resalts",
     );
     assert_dir_empty(parent.path(), "agg 1-entry depth-1 collision");
 
-    let join_res = spill_hash_join_pairs(
-        &[f64::from_bits(a), f64::from_bits(b)],
-        &[f64::from_bits(a), f64::from_bits(b)],
+    let got_join = spill_hash_join_pairs(
+        &keys,
+        &keys,
         SpillConfig {
             memory_limit_bytes: 64,
             max_partitions: 2,
             spill_dir: Some(parent.path().to_path_buf()),
         },
-    );
-    assert!(
-        matches!(
-            join_res,
-            Err(SpillError::MemoryBudgetExceeded { depth: 1, .. })
-        ),
-        "expected MemoryBudgetExceeded at depth 1 on 2-key join collision, got {join_res:?}"
-    );
+    )
+    .expect("depth-1 join hash collision must re-salt and succeed");
+    assert_eq!(got_join, oracle_join(&keys, &keys));
     assert_dir_empty(parent.path(), "join 1-entry depth-1 collision");
 }
 
