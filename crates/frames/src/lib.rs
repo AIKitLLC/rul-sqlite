@@ -10,7 +10,10 @@
 //! byte  2      filter/key/group column index
 //! byte  3      predicate code (Pred::code)
 //! bytes 4..12  threshold / bound / group key / target id, f64 LE
-//! bytes 12..16 aux f32 LE — for aggregate shapes: 1.0 = COUNT, 0.0 = SUM
+//! bytes 12..16 aux f32 LE — legacy boolean shapes (`FilterAgg`, `RangeAgg`,
+//!              `GroupAgg`, `MinMaxAll`): 1.0 = COUNT/MAX, 0.0 = SUM/MIN
+//!              (bit-exact); `Agg`-bearing shapes (`FilterReduce`,
+//!              `MultiFilterAgg`, `TextEqAgg`, `TextInAgg`): `Agg::code()`
 //! ```
 //!
 //! Range queries are a PAIR of frames: a `Gt` frame carrying `lo` and a
@@ -152,12 +155,18 @@ impl Agg {
     }
 
     pub fn from_code(code: f32) -> Option<Agg> {
-        match code {
-            0.0 => Some(Agg::Count),
-            1.0 => Some(Agg::Sum),
-            2.0 => Some(Agg::Min),
-            3.0 => Some(Agg::Max),
-            4.0 => Some(Agg::Avg),
+        const COUNT_POS: u32 = 0.0f32.to_bits();
+        const COUNT_NEG: u32 = (-0.0f32).to_bits();
+        const SUM: u32 = 1.0f32.to_bits();
+        const MIN: u32 = 2.0f32.to_bits();
+        const MAX: u32 = 3.0f32.to_bits();
+        const AVG: u32 = 4.0f32.to_bits();
+        match code.to_bits() {
+            COUNT_POS | COUNT_NEG => Some(Agg::Count),
+            SUM => Some(Agg::Sum),
+            MIN => Some(Agg::Min),
+            MAX => Some(Agg::Max),
+            AVG => Some(Agg::Avg),
             _ => None,
         }
     }
@@ -295,16 +304,14 @@ impl Frame {
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Frame> {
-        if b.len() != 16 {
-            return None;
-        }
+        let b: &[u8; 16] = b.try_into().ok()?;
         Some(Frame {
             kind: b[0],
             value_col: b[1],
             filter_col: b[2],
             pred: b[3],
-            threshold: f64::from_le_bytes(b[4..12].try_into().ok()?),
-            aux: f32::from_le_bytes(b[12..16].try_into().ok()?),
+            threshold: f64::from_le_bytes([b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]]),
+            aux: f32::from_le_bytes([b[12], b[13], b[14], b[15]]),
         })
     }
 }
@@ -313,6 +320,30 @@ impl Frame {
 /// `GroupMulti` frames. Valid `Pred::code()` values are `0..=4`, and
 /// `0xFE` stays distinct from common `0xFF` invalid-pred probes.
 const EMPTY_SENTINEL_PRED: u8 = 0xFE;
+const AMOUNT_COL: u8 = COL_AMOUNT as u8;
+const ID_COL: u8 = COL_ID as u8;
+const CATEGORY_COL: u8 = COL_CATEGORY as u8;
+const ZERO_F64_BITS: u64 = 0.0f64.to_bits();
+const ZERO_F32_BITS: u32 = 0.0f32.to_bits();
+
+#[inline]
+fn is_valid_text_code(c: f64) -> bool {
+    // IEEE-754 finite non-negative check preserving `-0.0` bit-exact:
+    // +0.0..=f64::MAX are < 0x7FF0_0000_0000_0000; -0.0 is 0x8000_0000_0000_0000.
+    const POS_INF_BITS: u64 = f64::INFINITY.to_bits();
+    const NEG_ZERO_BITS: u64 = (-0.0f64).to_bits();
+    let bits = c.to_bits();
+    bits < POS_INF_BITS || bits == NEG_ZERO_BITS
+}
+
+#[inline]
+fn col_byte<const CHECKED: bool>(col: usize) -> Option<u8> {
+    if CHECKED {
+        u8::try_from(col).ok()
+    } else {
+        Some(col as u8)
+    }
+}
 
 fn count_aux(count: bool) -> f32 {
     if count {
@@ -335,225 +366,250 @@ fn parse_bool_aux(aux: f32) -> Option<bool> {
 impl Query {
     /// Serialise into frames: one frame for most shapes, a (lo, hi)
     /// pair for `RangeAgg`.
+    ///
+    /// Wire column fields are `u8`, so column indices must be in `0..=255`;
+    /// indices above `u8::MAX` truncate on cast. Use [`Query::try_encode`]
+    /// when column indices come from untrusted or wide schemas.
     pub fn encode(&self) -> Vec<Frame> {
+        self.encode_impl::<false>().unwrap_or_default()
+    }
+
+    /// Checked counterpart to [`Query::encode`]: returns `None` instead of
+    /// truncating if any column index exceeds `u8::MAX`, or if reserving the
+    /// output frame buffer fails.
+    pub fn try_encode(&self) -> Option<Vec<Frame>> {
+        self.encode_impl::<true>()
+    }
+
+    fn encode_impl<const CHECKED: bool>(&self) -> Option<Vec<Frame>> {
+        let pred_eq = Pred::Eq.code();
         match self {
-            Query::SumAll { value_col } => vec![Frame {
+            Query::SumAll { value_col } => Some(vec![Frame {
                 kind: KIND_SUM,
-                value_col: *value_col as u8,
+                value_col: col_byte::<CHECKED>(*value_col)?,
                 filter_col: 0,
-                pred: Pred::Eq.code(),
+                pred: pred_eq,
                 threshold: 0.0,
                 aux: 0.0,
-            }],
+            }]),
             Query::FilterAgg {
                 filter_col,
                 pred,
                 thr,
                 count,
-            } => vec![Frame {
+            } => Some(vec![Frame {
                 kind: KIND_FILTER,
-                value_col: COL_AMOUNT as u8,
-                filter_col: *filter_col as u8,
+                value_col: AMOUNT_COL,
+                filter_col: col_byte::<CHECKED>(*filter_col)?,
                 pred: pred.code(),
                 threshold: *thr,
                 aux: count_aux(*count),
-            }],
-            Query::RangeAgg { lo, hi, count } => vec![
+            }]),
+            Query::RangeAgg { lo, hi, count } => Some(vec![
                 Frame {
                     kind: KIND_RANGE,
-                    value_col: COL_AMOUNT as u8,
-                    filter_col: COL_ID as u8,
+                    value_col: AMOUNT_COL,
+                    filter_col: ID_COL,
                     pred: Pred::Gt.code(),
                     threshold: *lo,
                     aux: count_aux(*count),
                 },
                 Frame {
                     kind: KIND_RANGE,
-                    value_col: COL_AMOUNT as u8,
-                    filter_col: COL_ID as u8,
+                    value_col: AMOUNT_COL,
+                    filter_col: ID_COL,
                     pred: Pred::Lt.code(),
                     threshold: *hi,
                     aux: count_aux(*count),
                 },
-            ],
-            Query::GroupAgg { group, count } => vec![Frame {
+            ]),
+            Query::GroupAgg { group, count } => Some(vec![Frame {
                 kind: KIND_GROUP,
-                value_col: COL_AMOUNT as u8,
-                filter_col: COL_CATEGORY as u8,
-                pred: Pred::Eq.code(),
+                value_col: AMOUNT_COL,
+                filter_col: CATEGORY_COL,
+                pred: pred_eq,
                 threshold: *group,
                 aux: count_aux(*count),
-            }],
-            Query::PointLookup { target_id } => vec![Frame {
+            }]),
+            Query::PointLookup { target_id } => Some(vec![Frame {
                 kind: KIND_POINT,
-                value_col: COL_AMOUNT as u8,
-                filter_col: COL_ID as u8,
-                pred: Pred::Eq.code(),
+                value_col: AMOUNT_COL,
+                filter_col: ID_COL,
+                pred: pred_eq,
                 threshold: *target_id,
                 aux: 0.0,
-            }],
-            Query::MinMaxAll { value_col, max } => vec![Frame {
+            }]),
+            Query::MinMaxAll { value_col, max } => Some(vec![Frame {
                 kind: KIND_MINMAX,
-                value_col: *value_col as u8,
+                value_col: col_byte::<CHECKED>(*value_col)?,
                 filter_col: 0,
-                pred: Pred::Eq.code(),
+                pred: pred_eq,
                 threshold: 0.0,
                 aux: if *max { 1.0 } else { 0.0 },
-            }],
-            Query::AvgAll { value_col } => vec![Frame {
+            }]),
+            Query::AvgAll { value_col } => Some(vec![Frame {
                 kind: KIND_AVG,
-                value_col: *value_col as u8,
+                value_col: col_byte::<CHECKED>(*value_col)?,
                 filter_col: 0,
-                pred: Pred::Eq.code(),
+                pred: pred_eq,
                 threshold: 0.0,
                 aux: 0.0,
-            }],
+            }]),
             Query::FilterReduce {
                 filter_col,
                 pred,
                 thr,
                 agg,
-            } => vec![Frame {
+            } => Some(vec![Frame {
                 kind: KIND_FILTER_REDUCE,
-                value_col: COL_AMOUNT as u8,
-                filter_col: *filter_col as u8,
+                value_col: AMOUNT_COL,
+                filter_col: col_byte::<CHECKED>(*filter_col)?,
                 pred: pred.code(),
                 threshold: *thr,
                 aux: agg.code(),
-            }],
+            }]),
             Query::MultiFilterAgg { preds, agg } => {
                 if preds.is_empty() {
                     // Empty AND predicate lists still need a decodable
                     // frame sequence carrying `agg`.
-                    return vec![Frame {
+                    return Some(vec![Frame {
                         kind: KIND_MULTI_FILTER,
-                        value_col: COL_AMOUNT as u8,
+                        value_col: AMOUNT_COL,
                         filter_col: 0,
                         pred: EMPTY_SENTINEL_PRED,
                         threshold: 0.0,
                         aux: agg.code(),
-                    }];
+                    }]);
                 }
-                preds
-                    .iter()
-                    .map(|&(col, pred, thr)| Frame {
+                let mut out = Vec::new();
+                out.try_reserve_exact(preds.len()).ok()?;
+                let aux = agg.code();
+                for &(col, pred, thr) in preds {
+                    out.push(Frame {
                         kind: KIND_MULTI_FILTER,
-                        value_col: COL_AMOUNT as u8,
-                        filter_col: col as u8,
+                        value_col: AMOUNT_COL,
+                        filter_col: col_byte::<CHECKED>(col)?,
                         pred: pred.code(),
                         threshold: thr,
-                        aux: agg.code(),
-                    })
-                    .collect()
+                        aux,
+                    });
+                }
+                Some(out)
             }
-            Query::CountDistinct { col } => vec![Frame {
+            Query::CountDistinct { col } => Some(vec![Frame {
                 kind: KIND_COUNT_DISTINCT,
-                value_col: *col as u8,
+                value_col: col_byte::<CHECKED>(*col)?,
                 filter_col: 0,
-                pred: Pred::Eq.code(),
+                pred: pred_eq,
                 threshold: 0.0,
                 aux: 0.0,
-            }],
+            }]),
             Query::GroupMulti { group_cols } => {
                 if group_cols.is_empty() {
                     // Sentinel lives in `pred` so all 0..=255 column bytes
                     // remain encodable without collision.
-                    return vec![Frame {
+                    return Some(vec![Frame {
                         kind: KIND_GROUP_MULTI,
-                        value_col: COL_AMOUNT as u8,
+                        value_col: AMOUNT_COL,
                         filter_col: 0,
                         pred: EMPTY_SENTINEL_PRED,
                         threshold: 0.0,
                         aux: 0.0,
-                    }];
+                    }]);
                 }
-                group_cols
-                    .iter()
-                    .map(|&col| Frame {
+                let mut out = Vec::new();
+                out.try_reserve_exact(group_cols.len()).ok()?;
+                for &col in group_cols {
+                    out.push(Frame {
                         kind: KIND_GROUP_MULTI,
-                        value_col: COL_AMOUNT as u8,
-                        filter_col: col as u8,
-                        pred: Pred::Eq.code(),
+                        value_col: AMOUNT_COL,
+                        filter_col: col_byte::<CHECKED>(col)?,
+                        pred: pred_eq,
                         threshold: 0.0,
                         aux: 0.0,
-                    })
-                    .collect()
+                    });
+                }
+                Some(out)
             }
             Query::TextEqAgg {
                 text_col,
                 code,
                 agg,
-            } => vec![Frame {
+            } => Some(vec![Frame {
                 kind: KIND_TEXT_EQ,
-                value_col: COL_AMOUNT as u8,
-                filter_col: *text_col as u8,
-                pred: Pred::Eq.code(),
+                value_col: AMOUNT_COL,
+                filter_col: col_byte::<CHECKED>(*text_col)?,
+                pred: pred_eq,
                 threshold: *code,
                 aux: agg.code(),
-            }],
+            }]),
             Query::TextInAgg {
                 text_col,
                 codes,
                 agg,
             } => {
+                let text_col = col_byte::<CHECKED>(*text_col)?;
+                let aux = agg.code();
                 if codes.is_empty() {
                     // An IN list that resolved to zero codes can match
                     // no row; it still needs a decodable frame
                     // sequence, so it carries one frame with the
                     // never-matching code -1 (codes are >= 0).
-                    return vec![Frame {
+                    return Some(vec![Frame {
                         kind: KIND_TEXT_IN,
-                        value_col: COL_AMOUNT as u8,
-                        filter_col: *text_col as u8,
-                        pred: Pred::Eq.code(),
+                        value_col: AMOUNT_COL,
+                        filter_col: text_col,
+                        pred: pred_eq,
                         threshold: -1.0,
-                        aux: agg.code(),
-                    }];
+                        aux,
+                    }]);
                 }
-                codes
-                    .iter()
-                    .map(|&code| Frame {
+                let mut out = Vec::new();
+                out.try_reserve_exact(codes.len()).ok()?;
+                for &code in codes {
+                    out.push(Frame {
                         kind: KIND_TEXT_IN,
-                        value_col: COL_AMOUNT as u8,
-                        filter_col: *text_col as u8,
-                        pred: Pred::Eq.code(),
+                        value_col: AMOUNT_COL,
+                        filter_col: text_col,
+                        pred: pred_eq,
                         threshold: code,
-                        aux: agg.code(),
-                    })
-                    .collect()
+                        aux,
+                    });
+                }
+                Some(out)
             }
-            Query::TextGroupBy { text_col } => vec![Frame {
+            Query::TextGroupBy { text_col } => Some(vec![Frame {
                 kind: KIND_TEXT_GROUP,
-                value_col: COL_AMOUNT as u8,
-                filter_col: *text_col as u8,
-                pred: Pred::Eq.code(),
+                value_col: AMOUNT_COL,
+                filter_col: col_byte::<CHECKED>(*text_col)?,
+                pred: pred_eq,
                 threshold: 0.0,
                 aux: 0.0,
-            }],
-            Query::TextPoint { text_col, code } => vec![Frame {
+            }]),
+            Query::TextPoint { text_col, code } => Some(vec![Frame {
                 kind: KIND_TEXT_POINT,
-                value_col: COL_AMOUNT as u8,
-                filter_col: *text_col as u8,
-                pred: Pred::Eq.code(),
+                value_col: AMOUNT_COL,
+                filter_col: col_byte::<CHECKED>(*text_col)?,
+                pred: pred_eq,
                 threshold: *code,
                 aux: 0.0,
-            }],
-            Query::ApproxCountDistinct { col } => vec![Frame {
+            }]),
+            Query::ApproxCountDistinct { col } => Some(vec![Frame {
                 kind: KIND_APPROX_COUNT_DISTINCT,
-                value_col: *col as u8,
+                value_col: col_byte::<CHECKED>(*col)?,
                 filter_col: 0,
-                pred: Pred::Eq.code(),
+                pred: pred_eq,
                 threshold: 0.0,
                 aux: 0.0,
-            }],
-            Query::ApproxQuantile { col, q } => vec![Frame {
+            }]),
+            Query::ApproxQuantile { col, q } => Some(vec![Frame {
                 kind: KIND_APPROX_QUANTILE,
-                value_col: *col as u8,
+                value_col: col_byte::<CHECKED>(*col)?,
                 filter_col: 0,
-                pred: Pred::Eq.code(),
+                pred: pred_eq,
                 threshold: *q,
                 aux: 0.0,
-            }],
+            }]),
         }
     }
 
@@ -561,24 +617,32 @@ impl Query {
     /// unknown frame sequences — never a silently wrong query.
     pub fn decode(frames: &[Frame]) -> Option<Query> {
         let f = frames.first()?;
+        let pred_eq = Pred::Eq.code();
         match f.kind {
             KIND_SUM if frames.len() == 1 => Some(Query::SumAll {
                 value_col: f.value_col as usize,
             }),
-            KIND_FILTER if frames.len() == 1 => Some(Query::FilterAgg {
-                filter_col: f.filter_col as usize,
-                pred: Pred::from_code(f.pred)?,
-                thr: f.threshold,
-                count: parse_bool_aux(f.aux)?,
-            }),
+            KIND_FILTER if frames.len() == 1 => {
+                if f.value_col != AMOUNT_COL {
+                    return None;
+                }
+                Some(Query::FilterAgg {
+                    filter_col: f.filter_col as usize,
+                    pred: Pred::from_code(f.pred)?,
+                    thr: f.threshold,
+                    count: parse_bool_aux(f.aux)?,
+                })
+            }
             KIND_RANGE if frames.len() == 2 => {
                 let (lo_f, hi_f) = (frames[0], frames[1]);
                 if lo_f.pred != Pred::Gt.code()
                     || hi_f.pred != Pred::Lt.code()
                     || hi_f.kind != KIND_RANGE
                     || lo_f.aux.to_bits() != hi_f.aux.to_bits()
-                    || lo_f.value_col != hi_f.value_col
-                    || lo_f.filter_col != hi_f.filter_col
+                    || lo_f.value_col != AMOUNT_COL
+                    || hi_f.value_col != AMOUNT_COL
+                    || lo_f.filter_col != ID_COL
+                    || hi_f.filter_col != ID_COL
                 {
                     return None;
                 }
@@ -588,13 +652,23 @@ impl Query {
                     count: parse_bool_aux(lo_f.aux)?,
                 })
             }
-            KIND_GROUP if frames.len() == 1 => Some(Query::GroupAgg {
-                group: f.threshold,
-                count: parse_bool_aux(f.aux)?,
-            }),
-            KIND_POINT if frames.len() == 1 => Some(Query::PointLookup {
-                target_id: f.threshold,
-            }),
+            KIND_GROUP if frames.len() == 1 => {
+                if f.value_col != AMOUNT_COL || f.filter_col != CATEGORY_COL || f.pred != pred_eq {
+                    return None;
+                }
+                Some(Query::GroupAgg {
+                    group: f.threshold,
+                    count: parse_bool_aux(f.aux)?,
+                })
+            }
+            KIND_POINT if frames.len() == 1 => {
+                if f.value_col != AMOUNT_COL || f.filter_col != ID_COL || f.pred != pred_eq {
+                    return None;
+                }
+                Some(Query::PointLookup {
+                    target_id: f.threshold,
+                })
+            }
             KIND_MINMAX if frames.len() == 1 => Some(Query::MinMaxAll {
                 value_col: f.value_col as usize,
                 max: parse_bool_aux(f.aux)?,
@@ -602,31 +676,43 @@ impl Query {
             KIND_AVG if frames.len() == 1 => Some(Query::AvgAll {
                 value_col: f.value_col as usize,
             }),
-            KIND_FILTER_REDUCE if frames.len() == 1 => Some(Query::FilterReduce {
-                filter_col: f.filter_col as usize,
-                pred: Pred::from_code(f.pred)?,
-                thr: f.threshold,
-                agg: Agg::from_code(f.aux)?,
-            }),
+            KIND_FILTER_REDUCE if frames.len() == 1 => {
+                if f.value_col != AMOUNT_COL {
+                    return None;
+                }
+                Some(Query::FilterReduce {
+                    filter_col: f.filter_col as usize,
+                    pred: Pred::from_code(f.pred)?,
+                    thr: f.threshold,
+                    agg: Agg::from_code(f.aux)?,
+                })
+            }
             KIND_MULTI_FILTER => {
-                if frames.is_empty() || frames.iter().any(|x| x.kind != KIND_MULTI_FILTER) {
+                if f.value_col != AMOUNT_COL {
                     return None;
                 }
                 let agg = Agg::from_code(f.aux)?;
-                if frames.iter().any(|x| x.aux.to_bits() != f.aux.to_bits()) {
-                    return None; // agg code must agree on every frame
-                }
+                let aux_bits = f.aux.to_bits();
                 if frames.len() == 1 && f.pred == EMPTY_SENTINEL_PRED {
-                    if f.value_col != COL_AMOUNT as u8
-                        || f.filter_col != 0
-                        || f.threshold.to_bits() != 0.0f64.to_bits()
+                    if f.filter_col != 0 || f.threshold.to_bits() != ZERO_F64_BITS {
+                        return None;
+                    }
+                    return Some(Query::MultiFilterAgg {
+                        preds: Vec::new(),
+                        agg,
+                    });
+                }
+                let first_pred = Pred::from_code(f.pred)?;
+                let mut preds = Vec::new();
+                preds.try_reserve_exact(frames.len()).ok()?;
+                preds.push((f.filter_col as usize, first_pred, f.threshold));
+                for x in &frames[1..] {
+                    if x.kind != KIND_MULTI_FILTER
+                        || x.value_col != AMOUNT_COL
+                        || x.aux.to_bits() != aux_bits
                     {
                         return None;
                     }
-                    return Some(Query::MultiFilterAgg { preds: vec![], agg });
-                }
-                let mut preds = Vec::with_capacity(frames.len());
-                for x in frames {
                     preds.push((x.filter_col as usize, Pred::from_code(x.pred)?, x.threshold));
                 }
                 Some(Query::MultiFilterAgg { preds, agg })
@@ -635,74 +721,111 @@ impl Query {
                 col: f.value_col as usize,
             }),
             KIND_GROUP_MULTI => {
-                if frames.is_empty() || frames.iter().any(|x| x.kind != KIND_GROUP_MULTI) {
+                if f.value_col != AMOUNT_COL
+                    || f.threshold.to_bits() != ZERO_F64_BITS
+                    || f.aux.to_bits() != ZERO_F32_BITS
+                {
                     return None;
                 }
                 if frames.len() == 1 && f.pred == EMPTY_SENTINEL_PRED {
-                    if f.value_col != COL_AMOUNT as u8
-                        || f.filter_col != 0
-                        || f.threshold.to_bits() != 0.0f64.to_bits()
-                        || f.aux.to_bits() != 0.0f32.to_bits()
+                    if f.filter_col != 0 {
+                        return None;
+                    }
+                    return Some(Query::GroupMulti {
+                        group_cols: Vec::new(),
+                    });
+                }
+                if f.pred != pred_eq {
+                    return None;
+                }
+                for x in &frames[1..] {
+                    if x.kind != KIND_GROUP_MULTI
+                        || x.value_col != AMOUNT_COL
+                        || x.pred != pred_eq
+                        || x.threshold.to_bits() != ZERO_F64_BITS
+                        || x.aux.to_bits() != ZERO_F32_BITS
                     {
                         return None;
                     }
-                    return Some(Query::GroupMulti { group_cols: vec![] });
                 }
-                if frames.iter().any(|x| x.pred == EMPTY_SENTINEL_PRED) {
+                let mut group_cols = Vec::new();
+                group_cols.try_reserve_exact(frames.len()).ok()?;
+                group_cols.extend(frames.iter().map(|x| x.filter_col as usize));
+                Some(Query::GroupMulti { group_cols })
+            }
+            KIND_TEXT_EQ if frames.len() == 1 => {
+                if f.value_col != AMOUNT_COL
+                    || f.pred != pred_eq
+                    || !is_valid_text_code(f.threshold)
+                {
                     return None;
                 }
-                Some(Query::GroupMulti {
-                    group_cols: frames.iter().map(|x| x.filter_col as usize).collect(),
+                Some(Query::TextEqAgg {
+                    text_col: f.filter_col as usize,
+                    code: f.threshold,
+                    agg: Agg::from_code(f.aux)?,
                 })
             }
-            KIND_TEXT_EQ if frames.len() == 1 => Some(Query::TextEqAgg {
-                text_col: f.filter_col as usize,
-                code: f.threshold,
-                agg: Agg::from_code(f.aux)?,
-            }),
             KIND_TEXT_IN => {
-                if frames.is_empty() || frames.iter().any(|x| x.kind != KIND_TEXT_IN) {
+                if f.value_col != AMOUNT_COL || f.pred != pred_eq {
                     return None;
                 }
                 let agg = Agg::from_code(f.aux)?;
-                if frames
-                    .iter()
-                    .any(|x| x.aux.to_bits() != f.aux.to_bits() || x.filter_col != f.filter_col)
-                {
-                    return None; // agg and column must agree on every frame
+                let aux_bits = f.aux.to_bits();
+                let text_col_u8 = f.filter_col;
+                let first_code = f.threshold;
+                // Single canonical `-1.0` empty-IN sentinel returns with zero allocation.
+                if frames.len() == 1 && first_code == -1.0 {
+                    return Some(Query::TextInAgg {
+                        text_col: text_col_u8 as usize,
+                        codes: Vec::new(),
+                        agg,
+                    });
                 }
-                // Only finite non-negative codes are valid, except the single
-                // canonical `-1.0` empty-IN sentinel emitted by `encode`.
-                let mut codes = Vec::with_capacity(frames.len());
-                for x in frames {
-                    let c = x.threshold;
-                    if !c.is_finite() {
-                        return None;
+                if !is_valid_text_code(first_code) {
+                    return None;
+                }
+                let mut codes = Vec::new();
+                codes.try_reserve_exact(frames.len()).ok()?;
+                codes.push(first_code);
+                for x in &frames[1..] {
+                    if x.kind != KIND_TEXT_IN
+                        || x.value_col != AMOUNT_COL
+                        || x.pred != pred_eq
+                        || x.aux.to_bits() != aux_bits
+                        || x.filter_col != text_col_u8
+                        || !is_valid_text_code(x.threshold)
+                    {
+                        return None; // agg, column, and fixed fields must agree on every frame
                     }
-                    if c == -1.0 {
-                        if frames.len() == 1 {
-                            continue;
-                        }
-                        return None;
-                    }
-                    if c < 0.0 {
-                        return None;
-                    }
-                    codes.push(c);
+                    codes.push(x.threshold);
                 }
                 Some(Query::TextInAgg {
-                    text_col: f.filter_col as usize,
+                    text_col: text_col_u8 as usize,
                     codes,
                     agg,
                 })
             }
-            KIND_TEXT_GROUP if frames.len() == 1 => Some(Query::TextGroupBy {
-                text_col: f.filter_col as usize,
-            }),
-            KIND_TEXT_POINT if frames.len() == 1 => Some(Query::TextPoint {
-                text_col: f.filter_col as usize,
-                code: f.threshold,
-            }),
+            KIND_TEXT_GROUP if frames.len() == 1 => {
+                if f.value_col != AMOUNT_COL || f.pred != pred_eq {
+                    return None;
+                }
+                Some(Query::TextGroupBy {
+                    text_col: f.filter_col as usize,
+                })
+            }
+            KIND_TEXT_POINT if frames.len() == 1 => {
+                if f.value_col != AMOUNT_COL
+                    || f.pred != pred_eq
+                    || !is_valid_text_code(f.threshold)
+                {
+                    return None;
+                }
+                Some(Query::TextPoint {
+                    text_col: f.filter_col as usize,
+                    code: f.threshold,
+                })
+            }
             KIND_APPROX_COUNT_DISTINCT if frames.len() == 1 => Some(Query::ApproxCountDistinct {
                 col: f.value_col as usize,
             }),
@@ -718,6 +841,70 @@ impl Query {
             }
             _ => None,
         }
+    }
+}
+
+/// Deduplicate columns in first-appearance order using a stack 256-bit
+/// bitset for wire-representable columns (`< 256`), appending `COL_AMOUNT`
+/// if not already present.
+fn dedup_cols_with_amount<I>(iter: I, hint: usize) -> Vec<usize>
+where
+    I: Iterator<Item = usize>,
+{
+    let mut seen = [0u64; 4];
+    let mut cols = Vec::with_capacity(hint.saturating_add(1).min(257));
+    for c in iter {
+        if c < 256 {
+            let word = &mut seen[c >> 6];
+            let bit = 1u64 << (c & 63);
+            if (*word & bit) == 0 {
+                *word |= bit;
+                cols.push(c);
+            }
+        } else if !cols.contains(&c) {
+            cols.push(c);
+        }
+    }
+    if (seen[COL_AMOUNT >> 6] & (1u64 << (COL_AMOUNT & 63))) == 0 {
+        cols.push(COL_AMOUNT);
+    }
+    cols
+}
+
+/// Zero-allocation arena position lookup matching `dedup_cols_with_amount`
+/// for all wire-representable columns (`< 256`).
+fn arena_pos_dedup<I>(iter: I, dataset_col: usize) -> Option<usize>
+where
+    I: Iterator<Item = usize> + Clone,
+{
+    let mut seen = [0u64; 4];
+    let mut pos = 0usize;
+    let mut has_large = false;
+    for c in iter.clone() {
+        if c == dataset_col {
+            return Some(pos);
+        }
+        if c < 256 {
+            let word = &mut seen[c >> 6];
+            let bit = 1u64 << (c & 63);
+            if (*word & bit) == 0 {
+                *word |= bit;
+                pos += 1;
+            }
+        } else {
+            has_large = true;
+            break;
+        }
+    }
+    if has_large {
+        return dedup_cols_with_amount(iter, 0)
+            .into_iter()
+            .position(|c| c == dataset_col);
+    }
+    if dataset_col == COL_AMOUNT {
+        Some(pos)
+    } else {
+        None
     }
 }
 
@@ -752,24 +939,11 @@ pub fn layout(q: &Query) -> Vec<usize> {
         Query::MultiFilterAgg { preds, .. } => {
             // distinct predicate columns in first-appearance order,
             // then the value column if not already present
-            let mut cols: Vec<usize> = Vec::new();
-            for &(c, _, _) in preds {
-                if !cols.contains(&c) {
-                    cols.push(c);
-                }
-            }
-            if !cols.contains(&COL_AMOUNT) {
-                cols.push(COL_AMOUNT);
-            }
-            cols
+            dedup_cols_with_amount(preds.iter().map(|&(c, _, _)| c), preds.len())
         }
         Query::CountDistinct { col } => vec![*col],
         Query::GroupMulti { group_cols } => {
-            let mut cols = group_cols.clone();
-            if !cols.contains(&COL_AMOUNT) {
-                cols.push(COL_AMOUNT);
-            }
-            cols
+            dedup_cols_with_amount(group_cols.iter().copied(), group_cols.len())
         }
         Query::TextEqAgg { text_col, .. }
         | Query::TextInAgg { text_col, .. }
@@ -789,10 +963,53 @@ pub fn layout(q: &Query) -> Vec<usize> {
 
 /// Arena position of a dataset column within the query's layout.
 pub fn arena_of(q: &Query, dataset_col: usize) -> u32 {
-    layout(q)
-        .iter()
-        .position(|&c| c == dataset_col)
-        .expect("col in layout") as u32
+    let pos = match q {
+        Query::SumAll { value_col }
+        | Query::MinMaxAll { value_col, .. }
+        | Query::AvgAll { value_col }
+        | Query::CountDistinct { col: value_col }
+        | Query::ApproxCountDistinct { col: value_col }
+        | Query::ApproxQuantile { col: value_col, .. } => (dataset_col == *value_col).then_some(0),
+        Query::FilterAgg { filter_col: c, .. }
+        | Query::FilterReduce { filter_col: c, .. }
+        | Query::TextEqAgg { text_col: c, .. }
+        | Query::TextInAgg { text_col: c, .. }
+        | Query::TextGroupBy { text_col: c }
+        | Query::TextPoint { text_col: c, .. } => {
+            if dataset_col == *c {
+                Some(0)
+            } else if dataset_col == COL_AMOUNT {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        Query::RangeAgg { .. } | Query::PointLookup { .. } => {
+            if dataset_col == COL_ID {
+                Some(0)
+            } else if dataset_col == COL_AMOUNT {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        Query::GroupAgg { .. } => {
+            if dataset_col == COL_CATEGORY {
+                Some(0)
+            } else if dataset_col == COL_AMOUNT {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        Query::MultiFilterAgg { preds, .. } => {
+            arena_pos_dedup(preds.iter().map(|&(c, _, _)| c), dataset_col)
+        }
+        Query::GroupMulti { group_cols } => {
+            arena_pos_dedup(group_cols.iter().copied(), dataset_col)
+        }
+    };
+    pos.expect("col in layout") as u32
 }
 
 #[cfg(test)]
