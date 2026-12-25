@@ -346,7 +346,7 @@ pub fn catalog() -> Vec<OpDef> {
         OpDef {
             name: "graph_explore",
             channel: "graph",
-            description: "Graph channel: unified compact single-call exploration (exact/prefix/path/substring + semantic fallback, direct callers & callees with edge kinds, optional 2-3 hop blast preview, complexity, and SCC risk) strictly bounded by budget_bytes.",
+            description: "Graph channel: unified compact single-call exploration (exact/prefix/path/substring + semantic fallback, direct callers & callees with edge kinds, optional 2-3 hop blast preview, complexity, and SCC risk) strictly bounded by budget_bytes. budget_bytes caps the text block; structuredContent.matches mirrors exactly the same budget-truncated match list (issue #454).",
             properties: vec![
                 ("handle", str_prop("graph handle from graph_ingest or graph_load")),
                 ("query", str_prop("symbol name, file path suffix, or natural-language query")),
