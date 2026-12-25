@@ -18,12 +18,21 @@ use crate::{CallTarget, NodeKey, RawNode, ResolvedCall};
 pub(crate) enum Binding {
     /// A function node of this file with that name, and the node's scope.
     Function(String),
-    /// `step = self.step`: the named method of the caller's own type.
-    OwnMethod(String),
-    /// Another name for a function looked up by name, e.g. a destructured member.
-    Named(String, CallTarget),
+    /// `step = self.step`: the method `name` of `scope`, the type around the binding.
+    OwnMethod { scope: String, name: String },
+    /// A member of some other object, e.g. `const { save } = api`.
+    Member {
+        /// The object's name, or the file's if it was loaded in place; may be empty.
+        object: String,
+        name: String,
+        /// Whether the object comes from a file of this repo, so that `name` may be
+        /// looked up even if the member was bound under another name.
+        in_repo: bool,
+    },
     /// A value the frontend cannot follow: no edge, rather than one to a namesake.
     Opaque,
+    /// A member of a runtime global (`Object.defineProperty`): never a node.
+    Global,
     /// Python `global` / `nonlocal`: assignments here do not bind the name here.
     Outer,
 }
@@ -33,7 +42,7 @@ impl Binding {
     fn rank(&self) -> u8 {
         match self {
             Binding::Opaque => 0,
-            Binding::OwnMethod(_) | Binding::Named(..) => 1,
+            Binding::OwnMethod { .. } | Binding::Member { .. } | Binding::Global => 1,
             Binding::Function(_) => 2,
             Binding::Outer => 3,
         }
@@ -41,7 +50,8 @@ impl Binding {
 }
 
 enum Event {
-    Enter(usize),
+    /// `true` for an item, which sees the functions around it but not the values.
+    Enter(usize, bool),
     Leave,
 }
 
@@ -57,7 +67,12 @@ pub(crate) struct Lexical {
 impl Lexical {
     /// `calls` is the number of pending calls recorded so far.
     pub(crate) fn enter(&mut self, calls: usize, is_fn: bool) {
-        self.events.push((calls, Event::Enter(self.names.len())));
+        self.enter_scope(calls, is_fn, false);
+    }
+
+    fn enter_scope(&mut self, calls: usize, is_fn: bool, is_item: bool) {
+        let event = Event::Enter(self.names.len(), is_item);
+        self.events.push((calls, event));
         self.open.push((self.names.len(), is_fn));
         self.names.push(HashMap::new());
     }
@@ -124,22 +139,29 @@ impl Lexical {
         raw: &BTreeMap<NodeKey, RawNode>,
         part: impl Fn(&mut T) -> (&NodeKey, &mut ResolvedCall),
     ) {
-        let mut live: HashMap<&str, Vec<&Binding>> = HashMap::new();
-        let mut open: Vec<usize> = Vec::new();
+        // Each live binding with the number of items open around it.
+        let mut live: HashMap<&str, Vec<(usize, &Binding)>> = HashMap::new();
+        let mut open: Vec<(usize, bool)> = Vec::new();
+        let mut items = 0;
         let mut events = self.events.iter().peekable();
         for (at, mut entry) in (first..).zip(calls.split_off(first)) {
             while let Some((_, event)) = events.next_if(|(upto, _)| *upto <= at) {
                 match event {
-                    Event::Enter(id) => {
+                    Event::Enter(id, is_item) => {
+                        items += usize::from(*is_item);
                         for (name, binding) in &self.names[*id] {
                             if !matches!(binding, Binding::Outer) {
-                                live.entry(name).or_default().push(binding);
+                                live.entry(name).or_default().push((items, binding));
                             }
                         }
-                        open.push(*id);
+                        open.push((*id, *is_item));
                     }
                     Event::Leave => {
-                        for (name, binding) in open.pop().iter().flat_map(|id| &self.names[*id]) {
+                        let Some((id, is_item)) = open.pop() else {
+                            continue;
+                        };
+                        items -= usize::from(is_item);
+                        for (name, binding) in &self.names[id] {
                             if !matches!(binding, Binding::Outer) {
                                 live.get_mut(name.as_str()).and_then(Vec::pop);
                             }
@@ -149,8 +171,11 @@ impl Lexical {
             }
             let (caller, call) = part(&mut entry);
             if call.target == CallTarget::Bare {
-                let bound = live.get(call.name.as_str()).and_then(|b| b.last());
-                if !settle(caller, call, bound.copied(), raw) {
+                let around = live.get(call.name.as_str()).into_iter().flatten().rev();
+                let bound = around
+                    .copied()
+                    .find(|(at, b)| *at == items || matches!(b, Binding::Function(_)));
+                if !settle(caller, call, bound.map(|(_, b)| b), raw) {
                     continue;
                 }
             }
@@ -172,24 +197,37 @@ fn settle(
             call.qualifier = Some(scope.clone());
             call.target = CallTarget::Local;
         }
-        Some(Binding::OwnMethod(method)) => {
-            call.name.clone_from(method);
+        Some(Binding::OwnMethod { scope, name }) => {
+            call.name.clone_from(name);
+            call.qualifier = Some(scope.clone());
             call.same_scope_only = true;
             call.target = CallTarget::Any;
-            // Without the type (a TS arrow const has no scope) there is no own method.
-            return !caller.3.is_empty();
+            // Outside a type there is no own method.
+            return !scope.is_empty();
         }
-        Some(Binding::Named(name, target)) => {
-            call.name.clone_from(name);
-            call.target = *target;
-            // A member of some other object is never the caller's own method.
-            let own = (caller.0.clone(), caller.1, name.clone(), caller.3.clone());
-            if !caller.3.is_empty() && raw.contains_key(&own) {
-                call.target = CallTarget::FreeFunction;
-                return *target != CallTarget::Method;
+        Some(Binding::Member {
+            object,
+            name,
+            in_repo,
+        }) => {
+            let member = (caller.0.clone(), caller.1, name.clone(), object.clone());
+            if !object.is_empty() && raw.contains_key(&member) {
+                call.name.clone_from(name);
+                call.qualifier = Some(object.clone());
+                call.target = CallTarget::Local;
+            } else {
+                if !in_repo && *name != call.name {
+                    return false;
+                }
+                call.target = CallTarget::Member;
+                call.qualifier = Some(object.clone()).filter(|o| !o.is_empty());
+                if *in_repo {
+                    call.name.clone_from(name);
+                    call.target = CallTarget::Exported;
+                }
             }
         }
-        Some(Binding::Opaque) => return false,
+        Some(Binding::Opaque | Binding::Global) => return false,
     }
     true
 }
@@ -201,7 +239,8 @@ fn settle(
 #[derive(Default)]
 pub(crate) struct BraceScopes {
     pub(crate) lexical: Lexical,
-    /// Brace depth below which each open scope ends.
+    /// Twice the brace depth below which each open scope ends, plus one for a statement's,
+    /// which also ends at the next `case` of a `switch` around it.
     ends: Vec<i64>,
     /// Statements whose end was not reached yet, innermost last.
     pending: Vec<Statement>,
@@ -216,8 +255,8 @@ struct Statement {
 impl BraceScopes {
     /// Open the scope of a function whose body ends below `end`.
     pub(crate) fn enter_fn(&mut self, calls: usize, end: i64, params: &[String]) {
-        self.lexical.enter(calls, true);
-        self.ends.push(end);
+        self.lexical.enter_scope(calls, true, true);
+        self.ends.push(2 * end);
         for name in params {
             self.lexical.bind(name, Binding::Opaque);
         }
@@ -252,7 +291,9 @@ impl BraceScopes {
                 _ => {}
             }
         }
-        while self.ends.last().is_some_and(|end| low < *end) {
+        let is_case = line.starts_with("case ") || line.starts_with("default:");
+        let floor = 2 * low + i64::from(!is_case);
+        while self.ends.last().is_some_and(|end| floor < *end) {
             self.leave_fn(calls);
         }
         while self.pending.last().is_some_and(|s| low < s.depth) {
@@ -272,13 +313,17 @@ impl BraceScopes {
             statement.parens += parens;
             if ends_stmt && now <= statement.depth && statement.parens <= 0 {
                 let names = self.pending.pop().map(|s| s.names).unwrap_or_default();
-                self.open_block(calls, now, names);
+                self.open_scope(calls, 2 * now + 1, names);
             }
         }
     }
 
     /// Bind `names` until the brace depth falls below `end`.
     pub(crate) fn open_block(&mut self, calls: usize, end: i64, names: Vec<(String, Binding)>) {
+        self.open_scope(calls, 2 * end, names);
+    }
+
+    fn open_scope(&mut self, calls: usize, end: i64, names: Vec<(String, Binding)>) {
         if self.ends.is_empty() || names.is_empty() {
             return;
         }

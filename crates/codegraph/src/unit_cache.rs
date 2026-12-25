@@ -212,7 +212,7 @@ impl<'a> Dec<'a> {
             1 => CallTarget::FreeFunction,
             2 => CallTarget::Ancestor,
             3 => CallTarget::Local,
-            4 => CallTarget::Method,
+            4 => CallTarget::Member,
             5 => CallTarget::Exported,
             _ => return None,
         };

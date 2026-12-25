@@ -11,6 +11,7 @@
 //! Feeds [`crate::assemble_graph`], producing the identical schema and determinism
 //! guarantees as the Rust, TypeScript, and JVM frontends.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -165,6 +166,30 @@ fn strip_py_comment(line: &str) -> &str {
     line
 }
 
+/// `line` with the contents of its strings blanked.
+fn blank_py_strings(line: &str) -> Cow<'_, str> {
+    if !line.contains(['"', '\'']) {
+        return Cow::Borrowed(line);
+    }
+    let mut quote = None;
+    let mut escaped = false;
+    let blank = |c: char| match quote {
+        Some(q) if c != q || escaped => {
+            escaped = c == '\\' && !escaped;
+            ' '
+        }
+        Some(_) => {
+            quote = None;
+            c
+        }
+        None => {
+            quote = Some(c).filter(|c| matches!(c, '"' | '\''));
+            c
+        }
+    };
+    Cow::Owned(line.chars().map(blank).collect())
+}
+
 fn leading_indent(line: &str) -> usize {
     let mut n = 0usize;
     for b in line.bytes() {
@@ -312,8 +337,8 @@ fn py_target_names(target: &str) -> Option<Vec<&str>> {
 
 /// Record what one line of a function body binds: `=` (with spaces around it, as keyword
 /// arguments have none), `for`, `as`, `global` and `nonlocal`. Python scopes a name to
-/// the whole function.
-fn bind_py_line(lexical: &mut Lexical, line: &str, imported: &BTreeSet<String>) {
+/// the whole function. `scope` is the type around the function.
+fn bind_py_line(lexical: &mut Lexical, line: &str, scope: &str, imported: &BTreeSet<String>) {
     for kw in ["global ", "nonlocal "] {
         if let Some(names) = line.strip_prefix(kw) {
             for name in names.split(',') {
@@ -323,8 +348,7 @@ fn bind_py_line(lexical: &mut Lexical, line: &str, imported: &BTreeSet<String>) 
         }
     }
     let mut targets: Vec<&str> = Vec::new();
-    // `step = x,` on its own line is an argument of the call around it.
-    let mut value = if line.ends_with(',') { "" } else { line };
+    let mut value = line;
     while let Some((left, rest)) = value.split_once(" = ") {
         let Some(names) = py_target_names(left) else {
             break;
@@ -332,11 +356,18 @@ fn bind_py_line(lexical: &mut Lexical, line: &str, imported: &BTreeSet<String>) 
         targets.extend(names);
         value = rest.trim();
     }
-    let member = value.split_once('.').filter(|(_, m)| is_ident(m));
+    let member = value.rsplit_once('.').filter(|(_, m)| is_ident(m));
     for name in targets {
         match member {
             Some(("self" | "cls", method)) => {
-                lexical.bind(name, Binding::OwnMethod(method.to_string()));
+                let (scope, method) = (scope.to_string(), method.to_string());
+                lexical.bind(
+                    name,
+                    Binding::OwnMethod {
+                        scope,
+                        name: method,
+                    },
+                );
             }
             // `cast = typing.cast` is still that function.
             Some((module, f)) if f == name && imported.contains(module) => {}
@@ -352,27 +383,36 @@ fn bind_py_line(lexical: &mut Lexical, line: &str, imported: &BTreeSet<String>) 
         .filter(|_| has_as)
         .map(leading_ident);
     let loop_vars = line
-        .split("for ")
-        .skip(1)
-        .filter_map(|part| part.split_once(" in "))
-        .filter_map(|(target, _)| py_target_names(target))
-        .flatten();
+        .strip_prefix("async ")
+        .unwrap_or(line)
+        .strip_prefix("for ")
+        .into_iter()
+        .flat_map(py_loop_names);
     for name in as_names.chain(loop_vars).filter(|n| is_ident(n)) {
         lexical.bind(name, Binding::Opaque);
     }
 }
 
-/// The local names an `import` line introduces.
-fn py_import_locals(line: &str) -> Vec<String> {
+/// The names between a `for ` and its ` in `.
+fn py_loop_names(after_for: &str) -> Vec<&str> {
+    after_for
+        .split_once(" in ")
+        .and_then(|(target, _)| py_target_names(target))
+        .unwrap_or_default()
+}
+
+/// Record the local names an `import` line introduces. A name a function imports stays
+/// that import, whatever a fallback (`except ImportError: step = None`) assigns to it.
+fn import_py_names(lexical: &mut Lexical, imported: &mut BTreeSet<String>, line: &str) {
     let names = line
         .split_once("import ")
         .map_or("", |(_, names)| names)
         .trim_matches(['(', ')', ' ']);
-    names
-        .split(',')
-        .filter_map(|item| item.split_whitespace().last())
-        .map(|local| leading_ident(local).to_string())
-        .collect()
+    for item in names.split(',') {
+        let path = item.split_whitespace().last().unwrap_or("");
+        lexical.bind(leading_ident(path), Binding::Outer);
+        imported.insert(path.to_string());
+    }
 }
 
 fn parse_py_imports(trimmed: &str, out: &mut Vec<String>) {
@@ -566,6 +606,8 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
         let mut import_paren_depth: i32 = 0;
         let mut lexical = Lexical::default();
         let mut imported: BTreeSet<String> = BTreeSet::new();
+        // Brackets open at the start of the line: what is in them binds nothing.
+        let mut open_brackets = 0i32;
         let first_call = pending_calls.len();
 
         for (line_idx, raw_line) in src.lines().enumerate() {
@@ -603,7 +645,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                 if import_paren_depth <= 0 {
                     let mut syms = Vec::new();
                     parse_py_imports(&import_buf, &mut syms);
-                    imported.extend(py_import_locals(&import_buf));
+                    import_py_names(&mut lexical, &mut imported, &import_buf);
                     for sym in syms {
                         pending_imports.push((file_key.clone(), sym));
                     }
@@ -616,9 +658,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
             // Skip continuation lines of a multi-line `def foo(\n a,\n b,\n):` signature
             // without popping `foo` off `scope_stack` when `):` is at column 0.
             if in_def_sig {
-                if !trimmed.starts_with(')') {
-                    bind_py_params(&mut lexical, trimmed);
-                }
+                bind_py_params(&mut lexical, param_list(&format!("({trimmed}")));
                 if trimmed.ends_with(':') {
                     in_def_sig = false;
                 }
@@ -654,7 +694,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                 } else {
                     let mut syms = Vec::new();
                     parse_py_imports(trimmed, &mut syms);
-                    imported.extend(py_import_locals(trimmed));
+                    import_py_names(&mut lexical, &mut imported, trimmed);
                     for sym in syms {
                         pending_imports.push((file_key.clone(), sym));
                     }
@@ -663,6 +703,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
             }
 
             if let Some((cls_name, bases)) = parse_py_class(trimmed) {
+                open_brackets = 0;
                 let key: NodeKey = (rel.clone(), NodeKind::Type, cls_name.clone(), String::new());
                 raw.entry(key.clone()).or_insert_with(|| RawNode {
                     tokens: tokenize(&cls_name),
@@ -677,6 +718,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
             }
 
             if let Some(fn_name) = parse_py_def(trimmed) {
+                open_brackets = 0;
                 let scope = scope_stack
                     .iter()
                     .rev()
@@ -725,11 +767,18 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                 tracker.scan_line(trimmed, indent, line_no);
             }
 
-            if scope_stack
-                .last()
-                .is_some_and(|(k, _)| k.1 == NodeKind::Function)
-            {
-                bind_py_line(&mut lexical, trimmed, &imported);
+            let code = blank_py_strings(trimmed);
+            if let Some((top, _)) = scope_stack.last() {
+                if top.1 == NodeKind::Function && open_brackets == 0 {
+                    bind_py_line(&mut lexical, &code, &top.3, &imported);
+                }
+            }
+            for b in code.bytes() {
+                match b {
+                    b'(' | b'[' | b'{' => open_brackets += 1,
+                    b')' | b']' | b'}' => open_brackets = (open_brackets - 1).max(0),
+                    _ => {}
+                }
             }
             let current_fn = scope_stack
                 .iter()
@@ -737,8 +786,22 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                 .find(|(k, _)| k.1 == NodeKind::Function)
                 .map(|(k, _)| k.clone());
             if let Some(caller) = current_fn {
+                // The variables of a comprehension live on its line only.
+                let mut inner = code
+                    .split(" for ")
+                    .skip(1)
+                    .flat_map(py_loop_names)
+                    .peekable();
+                let has_inner = inner.peek().is_some();
+                if has_inner {
+                    lexical.enter(pending_calls.len(), false);
+                    inner.for_each(|name| lexical.bind(name, Binding::Opaque));
+                }
                 for callee in py_calls(trimmed) {
                     pending_calls.push((caller.clone(), callee));
+                }
+                if has_inner {
+                    lexical.leave(pending_calls.len());
                 }
                 if let Some(node) = raw.get_mut(&caller) {
                     node.tokens.extend(tokenize(trimmed));

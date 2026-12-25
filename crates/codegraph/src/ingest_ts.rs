@@ -16,20 +16,21 @@
 //! frontend uses, and hands off to [`crate::assemble_graph`].
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, AssignmentTargetProperty,
-    BindingPattern, CallExpression, CatchClause, CatchParameter, Class, ConditionalExpression,
-    Declaration, DoWhileStatement, ExportAllDeclaration, ExportDefaultDeclaration,
-    ExportDefaultDeclarationKind, ExportFromDeclaration, ExportNamedDeclaration, Expression,
-    ForInStatement, ForOfStatement, ForStatement, FormalParameterKind, FormalParameters, Function,
-    FunctionBody, IfStatement, ImportDeclaration, ImportDeclarationSpecifier, JSXElementName,
-    JSXOpeningElement, LogicalExpression, MethodDefinition, NewExpression, ObjectPropertyKind,
-    PropertyDefinition, Statement, SwitchStatement, TSEnumDeclaration, TSInterfaceDeclaration,
-    TSTypeAliasDeclaration, TSTypeName, VariableDeclaration, VariableDeclarator, WhileStatement,
+    BindingPattern, CallExpression, CatchClause, CatchParameter, ChainElement, Class,
+    ConditionalExpression, Declaration, DoWhileStatement, ExportAllDeclaration,
+    ExportDefaultDeclaration, ExportDefaultDeclarationKind, ExportFromDeclaration,
+    ExportNamedDeclaration, Expression, ForInStatement, ForOfStatement, ForStatement,
+    FormalParameterKind, FormalParameters, Function, FunctionBody, IfStatement, ImportDeclaration,
+    ImportDeclarationSpecifier, JSXElementName, JSXOpeningElement, LogicalExpression,
+    MethodDefinition, NewExpression, ObjectPropertyKind, PropertyDefinition, Statement,
+    SwitchStatement, TSEnumDeclaration, TSInterfaceDeclaration, TSTypeAliasDeclaration, TSTypeName,
+    VariableDeclaration, VariableDeclarator, WhileStatement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -185,45 +186,74 @@ fn resolved_call_from_object(obj: &Expression<'_>, method: String) -> ResolvedCa
     }
 }
 
-/// `require(..)` or `await import(..)`: its members are the exports of a file.
-fn is_module_load(expr: &Expression<'_>) -> bool {
-    match unwrap_expr(expr) {
-        Expression::AwaitExpression(a) => is_module_load(&a.argument),
-        Expression::ImportExpression(_) => true,
-        Expression::CallExpression(c) => {
-            matches!(unwrap_expr(&c.callee), Expression::Identifier(id) if id.name == "require")
+/// Objects of the runtime: their members are never declared in the repo.
+const JS_GLOBALS: &[&str] = &[
+    "Array",
+    "Atomics",
+    "BigInt",
+    "Boolean",
+    "Buffer",
+    "Date",
+    "Error",
+    "Function",
+    "Intl",
+    "JSON",
+    "Map",
+    "Math",
+    "Number",
+    "Object",
+    "Promise",
+    "Proxy",
+    "Reflect",
+    "RegExp",
+    "Set",
+    "String",
+    "Symbol",
+    "WeakMap",
+    "WeakSet",
+    "console",
+    "crypto",
+    "document",
+    "global",
+    "globalThis",
+    "localStorage",
+    "navigator",
+    "performance",
+    "process",
+    "sessionStorage",
+    "window",
+];
+
+/// The file named by `require('..')` or `await import('..')`.
+fn loaded_module<'e>(expr: &'e Expression<'_>) -> Option<&'e str> {
+    let source = match unwrap_expr(expr) {
+        Expression::AwaitExpression(a) => return loaded_module(&a.argument),
+        Expression::ImportExpression(i) => &i.source,
+        Expression::CallExpression(c) if callee_name(&c.callee).as_deref() == Some("require") => {
+            c.arguments.first()?.as_expression()?
         }
-        _ => false,
+        _ => return None,
+    };
+    match source {
+        Expression::StringLiteral(s) => s.value.as_str(),
+        _ => None,
     }
 }
 
-/// What `name` stands for when it is the member `name` of `object`.
-fn member_binding(object: &Expression<'_>, name: &str) -> Binding {
-    if matches!(unwrap_expr(object), Expression::ThisExpression(_)) {
-        Binding::OwnMethod(name.to_string())
-    } else if is_module_load(object) {
-        Binding::Named(name.to_string(), CallTarget::Exported)
-    } else {
-        Binding::Named(name.to_string(), CallTarget::Method)
-    }
+/// `api` in `./lib/api.js`.
+fn file_stem(path: &str) -> &str {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    TS_EXTS
+        .iter()
+        .find_map(|ext| file.strip_suffix(ext)?.strip_suffix('.'))
+        .unwrap_or(file)
 }
 
-/// What a variable initialised with `init` stands for when it is called.
-fn value_binding(init: &Expression<'_>) -> Binding {
-    match unwrap_expr(init) {
-        Expression::StaticMemberExpression(m) => member_binding(&m.object, &m.property.name),
-        Expression::PrivateFieldExpression(m) => member_binding(&m.object, &m.field.name),
-        // `this.step.bind(this)`
-        Expression::CallExpression(c) => match unwrap_expr(&c.callee) {
-            Expression::StaticMemberExpression(m) if m.property.name == "bind" => {
-                match unwrap_expr(&m.object) {
-                    Expression::CallExpression(_) => Binding::Opaque,
-                    bound => value_binding(bound),
-                }
-            }
-            _ => Binding::Opaque,
-        },
-        _ => Binding::Opaque,
+/// `api` in `api.v1.user`.
+fn root_object<'a>(expr: &'a Expression<'a>) -> &'a Expression<'a> {
+    match unwrap_expr(expr) {
+        Expression::StaticMemberExpression(m) => root_object(&m.object),
+        root => root,
     }
 }
 
@@ -384,6 +414,8 @@ struct TsFileVisitor<'s, 'g> {
     pending_news: &'g mut Vec<(NodeKey, String)>,
     /// What bare names stand for, scope by scope.
     lexical: Lexical,
+    /// Names that stand for a file of this repo: `import * as api from './api'`.
+    repo_modules: HashSet<String>,
 }
 
 impl<'s, 'g> TsFileVisitor<'s, 'g> {
@@ -422,10 +454,75 @@ impl<'s, 'g> TsFileVisitor<'s, 'g> {
         }
     }
 
+    /// What the member `name` of `object` stands for; `None` if it is a package's export,
+    /// which is looked up like any imported name.
+    fn member_binding(&self, object: &Expression<'_>, name: &str) -> Option<Binding> {
+        let root = root_object(object);
+        let mut in_repo = false;
+        let mut object_name = "";
+        if let Expression::Identifier(id) = root {
+            if JS_GLOBALS.contains(&id.name.as_str()) {
+                return Some(Binding::Global);
+            }
+            in_repo = self.repo_modules.contains(id.name.as_str());
+            if std::ptr::eq(root, unwrap_expr(object)) {
+                object_name = id.name.as_str();
+            }
+        } else if let Some(module) = loaded_module(root) {
+            if !module.starts_with('.') {
+                return None;
+            }
+            in_repo = true;
+            object_name = file_stem(module);
+        } else if matches!(unwrap_expr(object), Expression::ThisExpression(_)) {
+            let own = self.fn_stack.last().map(|k| &k.3).filter(|s| !s.is_empty());
+            if let Some(scope) = own.or(self.scope_stack.last()) {
+                let (scope, name) = (scope.clone(), name.to_string());
+                return Some(Binding::OwnMethod { scope, name });
+            }
+        }
+        Some(Binding::Member {
+            object: object_name.to_string(),
+            name: name.to_string(),
+            in_repo,
+        })
+    }
+
+    /// What a variable initialised with `init` stands for when it is called.
+    fn value_binding(&self, init: &Expression<'_>) -> Option<Binding> {
+        match unwrap_expr(init) {
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                Some(Binding::Function(String::new()))
+            }
+            Expression::StaticMemberExpression(m) => {
+                self.member_binding(&m.object, &m.property.name)
+            }
+            Expression::PrivateFieldExpression(m) => self.member_binding(&m.object, &m.field.name),
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => {
+                    self.member_binding(&m.object, &m.property.name)
+                }
+                _ => Some(Binding::Opaque),
+            },
+            // `this.step.bind(this)`
+            Expression::CallExpression(c) => match unwrap_expr(&c.callee) {
+                Expression::StaticMemberExpression(m) if m.property.name == "bind" => {
+                    match unwrap_expr(&m.object) {
+                        Expression::StaticMemberExpression(_) => self.value_binding(&m.object),
+                        _ => Some(Binding::Opaque),
+                    }
+                }
+                _ => Some(Binding::Opaque),
+            },
+            _ => Some(Binding::Opaque),
+        }
+    }
+
     /// Bind a declared name. What a module-level name holds is not tracked, except for
-    /// members of objects, which no lookup of a free function would find.
+    /// members of objects.
     fn bind(&mut self, name: &str, binding: Binding, is_var: bool) {
-        if self.lexical.depth() == 1 && !matches!(binding, Binding::Named(..)) {
+        let is_value = matches!(binding, Binding::Opaque | Binding::Function(_));
+        if self.lexical.depth() == 1 && is_value {
             return;
         }
         if is_var && self.lexical.in_fn() {
@@ -444,13 +541,12 @@ impl<'s, 'g> TsFileVisitor<'s, 'g> {
     fn bind_declarator(&mut self, it: &VariableDeclarator<'_>, is_var: bool) {
         match (&it.id, &it.init) {
             (BindingPattern::BindingIdentifier(id), Some(init)) => {
-                let binding = match unwrap_expr(init) {
-                    Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
-                        Binding::Function(String::new())
-                    }
-                    _ => value_binding(init),
-                };
-                self.bind(&id.name, binding, is_var);
+                if loaded_module(init).is_some_and(|m| m.starts_with('.')) {
+                    self.repo_modules.insert(id.name.to_string());
+                }
+                if let Some(binding) = self.value_binding(init) {
+                    self.bind(&id.name, binding, is_var);
+                }
             }
             (BindingPattern::ObjectPattern(p), Some(init)) => {
                 for prop in &p.properties {
@@ -461,7 +557,9 @@ impl<'s, 'g> TsFileVisitor<'s, 'g> {
                     let key = prop.key.static_name();
                     match (target, key.as_ref().and_then(|k| k.as_str())) {
                         (BindingPattern::BindingIdentifier(id), Some(key)) => {
-                            self.bind(&id.name, member_binding(init, key), is_var);
+                            if let Some(binding) = self.member_binding(init, key) {
+                                self.bind(&id.name, binding, is_var);
+                            }
                         }
                         _ => self.bind_opaque(target, is_var),
                     }
@@ -588,7 +686,9 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
             for prop in &target.properties {
                 if let AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) = prop {
                     let name = &p.binding.name;
-                    self.lexical.assign(name, member_binding(&it.right, name));
+                    if let Some(binding) = self.member_binding(&it.right, name) {
+                        self.lexical.assign(name, binding);
+                    }
                 }
             }
         }
@@ -718,6 +818,9 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                 };
                 if !name.is_empty() {
                     self.pending_imports.push((self.file_key.clone(), name));
+                }
+                if it.source.value.starts_with('.') {
+                    self.repo_modules.insert(spec.local().name.to_string());
                 }
             }
         }
@@ -1728,6 +1831,7 @@ fn parse_ts_slice(slice: &[(String, &str)], allocator: &mut Allocator, out: &mut
             pending_extends: &mut out.pending_extends,
             pending_news: &mut out.pending_news,
             lexical: Lexical::default(),
+            repo_modules: HashSet::new(),
         };
         visitor.visit_program(&parsed.program);
         let lexical = visitor.lexical;

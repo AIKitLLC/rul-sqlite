@@ -920,6 +920,268 @@ fn cached_ts_ingest_resolves_local_names_like_uncached() {
     );
 }
 
+// ---- What a member may be ----
+
+/// A member of an object is a free function as often as a method.
+#[cfg(feature = "ts-ast")]
+#[test]
+fn ts_member_of_an_object_may_be_a_free_function() {
+    let api =
+        "export function store(x) { return x; }\nmodule.exports = { store, iso: { store } };\n";
+    let hook =
+        "export function useApi() {\n  function store(x) { return x; }\n  return { store };\n}\n";
+    let factory =
+        "function store(x) { return x; }\nexport async function getApi() { return { store }; }\n";
+    // A method of that name elsewhere is no match for a free function.
+    let method = ("src/db.js", "export class Db { store() {} }\n");
+    for (lib, run) in [
+        (
+            hook,
+            "import { useApi } from './api';\nexport function run() { const { store } = useApi(); store(1); }\n",
+        ),
+        (
+            factory,
+            "import { getApi } from './api';\nexport async function run() { const { store } = await getApi(); store(1); }\n",
+        ),
+        (
+            api,
+            "import * as api from './api';\nexport function run() { const { store } = api; store(1); }\n",
+        ),
+        (
+            api,
+            "import * as api from './api';\nconst store = api.store;\nexport function run() { store(1); }\n",
+        ),
+        (
+            api,
+            "const api = require('./api');\nconst { store } = api;\nfunction run() { store(1); }\n",
+        ),
+        (
+            api,
+            "const { store } = require('./api').iso;\nfunction run() { store(1); }\n",
+        ),
+        // Under another name: the object is a file of this repo.
+        (
+            api,
+            "const { store: put } = require('./api');\nfunction run() { put(1); }\n",
+        ),
+    ] {
+        let g = ingest_ts_files(&files(&[
+            ("src/api.js", lib),
+            method,
+            ("src/run.js", run),
+        ]));
+        let mut want = vec!["src/run.js#run -> src/api.js#store"];
+        if run.contains("useApi()") {
+            want.push("src/run.js#run -> src/api.js#useApi");
+        }
+        if run.contains("getApi()") {
+            want.push("src/run.js#run -> src/api.js#getApi");
+        }
+        assert_calls(&g, &want);
+    }
+    // In the same file, also from a method of that name.
+    assert_ts(
+        "function save(x) { return x; }\nconst api = { save };\nexport function run() { const { save } = api; save(1); }\n",
+        &["src/a.tsx#run -> src/a.tsx#save"],
+    );
+    assert_ts(
+        "import * as api from '../lib/other';\nexport class A {\n  save() { const { save } = api; save(1); }\n}\n",
+        &["src/a.tsx#A.save -> lib/other.ts#save"],
+    );
+}
+
+#[cfg(feature = "ts-ast")]
+#[test]
+fn ts_member_that_is_not_known_adds_no_edge() {
+    let class = "export class Q { defineProperty() {} save() {} }\n";
+    for body in [
+        // Members of a runtime global.
+        "const def = Object.defineProperty;\nexport function run() { def({}, 'a', {}); }\n",
+        "const { defineProperty } = Object;\nexport function run() { defineProperty({}, 'a', {}); }\n",
+        // Renamed, and nothing is known about the object.
+        "const { save: persist } = vendor;\nexport function run() { persist(1); }\n",
+    ] {
+        let g = ingest_ts_files(&files(&[("src/q.ts", class), ("src/a.ts", body)]));
+        assert_calls(&g, &[]);
+    }
+    // Two equally near candidates.
+    let g = ingest_ts_files(&files(&[
+        ("src/a.ts", "export class A { load() {} }\n"),
+        ("src/b.ts", "export class B { load() {} }\n"),
+        (
+            "src/run.ts",
+            "export function run(db) { const { load } = db; load(1); }\n",
+        ),
+    ]));
+    assert_calls(&g, &[]);
+}
+
+/// The object, or the file it is loaded from, decides between functions of one name.
+#[cfg(feature = "ts-ast")]
+#[test]
+fn ts_member_is_looked_up_in_its_object_first() {
+    let store = "export function store(x) { return x; }\n";
+    let run = "const { store: put } = require('./api');\nconst { other } = require('./more');\nfunction run() { put(1); }\n";
+    let g = ingest_ts_files(&files(&[
+        ("src/api.js", store),
+        (
+            "src/more.js",
+            &format!("{store}export function other() {{}}\n"),
+        ),
+        ("src/run.js", run),
+    ]));
+    assert_calls(&g, &["src/run.js#run -> src/api.js#store"]);
+
+    let g = ingest_ts_files(&files(&[
+        (
+            "src/tpl.js",
+            "export class Tpl { static pad(x) { return x; } }\n",
+        ),
+        ("src/pad.js", "export function pad(x) { return x; }\n"),
+        (
+            "src/run.js",
+            "const Tpl = require('./tpl');\nconst { pad } = Tpl;\nfunction run() { pad(1); }\n",
+        ),
+    ]));
+    assert_calls(&g, &["src/run.js#run -> src/tpl.js#Tpl.pad"]);
+}
+
+#[cfg(feature = "ts-ast")]
+#[test]
+fn ts_alias_of_an_own_method_reaches_an_arrow_const() {
+    for body in [
+        "const step = this.step; const go = () => { step(); }; go();",
+        "const go = () => { const { step } = this; step(); }; go();",
+    ] {
+        assert_ts(
+            &format!("export class A {{\n  run() {{ {body} }}\n  step() {{}}\n}}\n"),
+            &[
+                "src/a.tsx#A.run -> src/a.tsx#go",
+                "src/a.tsx#go -> src/a.tsx#A.step",
+            ],
+        );
+    }
+}
+
+/// An item cannot capture: it sees the functions around it, not the values.
+#[test]
+fn rust_item_does_not_see_the_values_around_it() {
+    let step = "use other::step;\n";
+    let edge = |from: &str| format!("crates/a/src/lib.rs#{from} -> crates/other/src/lib.rs#step");
+    for outer in [
+        "pub fn outer(step: u8) {",
+        "pub fn outer() {\n    let step = 3;",
+    ] {
+        assert_rs(
+            &format!("{step}{outer}\n    fn inner() {{\n        step(1);\n    }}\n}}\n"),
+            &[&edge("inner")],
+        );
+        assert_rs(
+            &format!(
+                "{step}{outer}\n    struct S;\n    impl S {{\n        fn go(&self) {{\n            step(1);\n        }}\n    }}\n}}\n"
+            ),
+            &[&edge("go")],
+        );
+    }
+    // Control: a function beside it is visible.
+    assert_rs(
+        "pub fn outer() {\n    fn step() {\n    }\n    fn inner() {\n        step();\n    }\n}\n",
+        &["crates/a/src/lib.rs#inner -> crates/a/src/lib.rs#step"],
+    );
+}
+
+#[test]
+fn rust_struct_pattern_binds_the_new_name_only() {
+    assert_rs(
+        "use other::step;\npub fn run(c: Cfg) {\n    let Cfg { step: p, .. } = c;\n    step(p);\n}\n",
+        &["crates/a/src/lib.rs#run -> crates/other/src/lib.rs#step"],
+    );
+    assert_rs(
+        "pub fn run(c: Cfg) {\n    let Cfg { x: step, .. } = c;\n    step(1);\n}\n",
+        &[],
+    );
+}
+
+#[test]
+fn python_text_that_only_looks_like_a_binding() {
+    let import = "from lib.other import step\n";
+    let edge = &["app/a.py#run -> lib/other.py#step"][..];
+    for body in [
+        "def run(xs):\n    print(\"looking for step in file\")\n    step(1)\n",
+        "def run(xs):\n    ys = [step * 2 for step in xs]\n    return step(ys)\n",
+        "def run(x, memo,\n        state=None, *, step=step):\n    return step(x)\n",
+        "def run(xs):\n    conf(\n        a = 1,\n        step = 2\n    )\n    return step(xs)\n",
+    ] {
+        assert_py(&format!("{import}{body}"), edge);
+    }
+    for body in [
+        "def run(xs):\n    try:\n        from lib.other import step\n    except ImportError:\n        step = None\n    return step(xs)\n",
+        "import lib.other\ndef run(xs):\n    step = lib.other.step\n    return step(xs)\n",
+    ] {
+        assert_py(body, edge);
+    }
+    // A member of something that is not an imported module.
+    for body in [
+        "import os\ndef run(xs):\n    step = os.path.step\n    return step(xs)\n",
+        "import re\ndef run(xs):\n    step = re.compile(xs).step\n    return step(xs)\n",
+        "class B:\n    def step(self):\n        pass\ndef run(self):\n    step = self.step\n    return step(1)\n",
+    ] {
+        assert_py(body, &[]);
+    }
+}
+
+#[test]
+fn go_case_binding_ends_with_its_case() {
+    assert_go(
+        "package calc\n\nfunc Run(c chan int) {\n\tselect {\n\tcase step := <-c:\n\t\tstep(1)\n\tdefault:\n\t\tstep(2)\n\t}\n}\n\nfunc step(x int) int {\n\treturn x\n}\n",
+        &["calc/a.go#Run -> calc/a.go#step"],
+    );
+    assert_go(
+        "package calc\n\nfunc Run(c chan int) {\n\tselect {\n\tcase step := <-c:\n\t\tstep(1)\n\tdefault:\n\t}\n}\n\nfunc step(x int) int {\n\treturn x\n}\n",
+        &[],
+    );
+}
+
+#[test]
+fn cached_rust_ingest_keeps_items_apart_like_uncached() {
+    assert_cached_calls(
+        "rs-item-cache",
+        "rust",
+        &[
+            ("lib.rs", RS_DECOY.1),
+            (
+                "engine.rs",
+                "pub fn outer(step: u8) {\n    fn inner() {\n        step(1);\n    }\n}\n",
+            ),
+        ],
+        &["engine.rs#inner -> lib.rs#step"],
+    );
+}
+
+#[cfg(feature = "ts-ast")]
+#[test]
+fn cached_ts_ingest_resolves_members_like_uncached() {
+    assert_cached_calls(
+        "ts-member-cache",
+        "ts",
+        &[
+            ("api.ts", "export function store(x) { return x; }\nexport function load() {}\n"),
+            ("db.ts", "export class Db { load() {} keep() {} defineProperty() {} }\n"),
+            (
+                "a.ts",
+                "import { store } from './api';\nconst { store: put } = require('./api');\nconst { defineProperty } = Object;\nexport class A {\n  run() {\n    const step = this.step;\n    const go = () => { step(); };\n    go();\n    put(1);\n    defineProperty({}, 'a', {});\n  }\n  step() {}\n}\nexport function one(db) { const { load, keep } = db; load(); keep(); }\n",
+            ),
+        ],
+        &[
+            "a.ts#A.run -> a.ts#go",
+            "a.ts#A.run -> api.ts#store",
+            "a.ts#go -> a.ts#A.step",
+            "a.ts#one -> api.ts#load",
+            "a.ts#one -> db.ts#Db.keep",
+        ],
+    );
+}
+
 // ---- Cost ----
 
 /// Nested functions that share a name share a node; looking one up used to walk all of

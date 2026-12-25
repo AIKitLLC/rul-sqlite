@@ -1749,7 +1749,9 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                 .rev()
                 .find(|(k, _, _)| k.1 == NodeKind::Function)
                 .map(|(k, _, _)| k.clone());
+            let mut bindings = (Vec::new(), false);
             if let Some(caller) = current_fn {
+                bindings = rust_bindings(trimmed, &caller.3);
                 // Do not treat the function's own declaration line as a self-call.
                 if declared.as_ref() != Some(&caller) {
                     for (recv, call) in extract_rust_calls(trimmed) {
@@ -1765,7 +1767,7 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                 }
             }
 
-            let (bound, for_block) = rust_bindings(trimmed);
+            let (bound, for_block) = bindings;
             let end = depth + opens - closes;
             let calls = pending_calls.len();
             let (statement, block) = if for_block {
@@ -2327,10 +2329,14 @@ fn is_mod_declaration_line(trimmed: &str) -> bool {
     strip_vis_prefix(trimmed).starts_with("mod ")
 }
 
-/// The lowercase names a pattern binds. Field names of a struct pattern are included.
+/// The lowercase names a pattern binds.
 fn rust_pattern_names(pattern: &str) -> Vec<String> {
+    // `Cfg { parse: p }` binds `p` only.
+    let binds = |part: &&str| !part.ends_with(':');
     pattern
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .split_inclusive(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(binds)
+        .map(leading_ident)
         .filter(|w| w.starts_with(|c: char| c.is_ascii_lowercase() || c == '_'))
         .filter(|w| !matches!(*w, "_" | "mut" | "ref" | "box" | "self"))
         .map(str::to_string)
@@ -2350,7 +2356,7 @@ fn rust_params(sig: &str) -> Vec<String> {
 
 /// The names a line binds, and whether for the block it opens (`for`, `if let`,
 /// `while let`) or for the statements after it (`let`).
-fn rust_bindings(line: &str) -> (Vec<(String, Binding)>, bool) {
+fn rust_bindings(line: &str, scope: &str) -> (Vec<(String, Binding)>, bool) {
     let opaque = |names: Vec<String>| names.into_iter().map(|n| (n, Binding::Opaque)).collect();
     if let Some(rest) = line.strip_prefix("let ") {
         let Some((left, value)) = rest.split_once('=') else {
@@ -2362,10 +2368,11 @@ fn rust_bindings(line: &str) -> (Vec<(String, Binding)>, bool) {
         let value = value.trim().trim_end_matches(';').trim_end();
         if let ([name], Some((path, last))) = (names.as_slice(), value.rsplit_once("::")) {
             if is_ident(last) && path == "Self" {
-                return (
-                    vec![(name.clone(), Binding::OwnMethod(last.to_string()))],
-                    false,
-                );
+                let own = |name: &str| Binding::OwnMethod {
+                    scope: scope.to_string(),
+                    name: name.to_string(),
+                };
+                return (vec![(name.clone(), own(last))], false);
             }
             // `let total = kernels::total;` is still that function.
             if last == name && path.split("::").all(is_ident) {

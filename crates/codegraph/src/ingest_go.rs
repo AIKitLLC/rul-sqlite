@@ -301,8 +301,12 @@ type GoBindings = Vec<(String, Binding)>;
 fn go_bindings(
     line: &str,
     recv_var: &str,
+    scope: &str,
     imported_pkgs: &BTreeSet<String>,
 ) -> (GoBindings, GoBindings) {
+    if !line.contains(":=") && !line.starts_with("var ") && !line.contains("func(") {
+        return (Vec::new(), Vec::new());
+    }
     let head = line.strip_prefix("} else ").unwrap_or(line);
     let header = ["if ", "for ", "switch ", "select "]
         .iter()
@@ -321,7 +325,10 @@ fn go_bindings(
     if names.iter().all(|n| is_ident(n)) {
         let member = value.trim().split_once('.').filter(|(_, m)| is_ident(m));
         let binding = match member {
-            Some((obj, m)) if obj == recv_var => Some(Binding::OwnMethod(m.to_string())),
+            Some((obj, m)) if obj == recv_var => Some(Binding::OwnMethod {
+                scope: scope.to_string(),
+                name: m.to_string(),
+            }),
             // `Total := calc.Total` is still that function.
             Some((obj, m)) if m == names[0] && imported_pkgs.contains(obj) => None,
             _ => Some(Binding::Opaque),
@@ -613,8 +620,10 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                 .rev()
                 .find(|(k, _)| k.1 == NodeKind::Function)
                 .map(|(k, _)| k.clone());
+            let mut bound = (Vec::new(), Vec::new());
             if let Some(caller) = current_fn {
                 let rv = fn_recv_vars.get(&caller).map_or("", String::as_str);
+                bound = go_bindings(trimmed, rv, &caller.3, &imported_pkgs);
                 for callee in go_calls(trimmed, rv, &imported_pkgs) {
                     pending_calls.push((caller.clone(), callee));
                 }
@@ -627,11 +636,7 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                 }
             }
 
-            let recv_var = stack
-                .last()
-                .and_then(|(k, _)| fn_recv_vars.get(k))
-                .map_or("", String::as_str);
-            let (statement, block) = go_bindings(trimmed, recv_var, &imported_pkgs);
+            let (statement, block) = bound;
             let calls = pending_calls.len();
             let ends_stmt = !trimmed.ends_with([',', '.', '=', '+', '&', '|']);
             scopes.end_line(calls, trimmed, i64::from(depth), statement, ends_stmt);

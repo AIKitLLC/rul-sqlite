@@ -656,9 +656,11 @@ pub(crate) enum CallTarget {
     Ancestor,
     /// Exactly the function of that name in the caller's file whose scope is `qualifier`.
     Local,
-    /// A member of some object: only a function that has a scope.
-    Method,
-    /// An export of a file: a free function, or else a member of the exported object.
+    /// A member of some object, taken out of it: a method, or a free function the object
+    /// carries; never a method of the caller's own type. `qualifier` names the object,
+    /// or the file it is.
+    Member,
+    /// The same for a file of this repo, whose exports are free functions first.
     Exported,
     /// Bare `name()` as a frontend records it. [`lexical::Lexical::resolve`] turns it into
     /// one of the above, so the resolver and the unit cache never see it.
@@ -1146,14 +1148,13 @@ pub(crate) fn assemble_graph_from_parts(
     // Pre-index candidates ONCE (zero per-call heap allocations):
     // - `by_name`: all node ids with that symbol name
     // - `fns_by_name`: function node ids with that symbol name
-    // - `free_fns_by_name` / `methods_by_name`: the subsets without and with a scope
+    // - `free_fns_by_name`: the subset without a scope, i.e. not methods
     // - `type_or_mod_files`: paths that declare a Type or Module with a given name
     // - `node_modules`: cached `module_of_path` per node id
     // - `node_is_leaf`: cached `is_rust_leaf_target` per node id
     let mut by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len());
     let mut fns_by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len() / 2);
     let mut free_fns_by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len() / 2);
-    let mut methods_by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len() / 2);
     let mut type_or_trait_files: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut mod_files: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut node_modules: Vec<String> = Vec::with_capacity(keys.len());
@@ -1165,12 +1166,9 @@ pub(crate) fn assemble_graph_from_parts(
         match key.1 {
             NodeKind::Function => {
                 fns_by_name.entry(key.2.as_str()).or_default().push(id);
-                let by_scope = if key.3.is_empty() {
-                    &mut free_fns_by_name
-                } else {
-                    &mut methods_by_name
-                };
-                by_scope.entry(key.2.as_str()).or_default().push(id);
+                if key.3.is_empty() {
+                    free_fns_by_name.entry(key.2.as_str()).or_default().push(id);
+                }
             }
             NodeKind::Type | NodeKind::Trait => {
                 type_or_trait_files
@@ -1360,13 +1358,19 @@ pub(crate) fn assemble_graph_from_parts(
         let Some(&src) = id_of.get(caller) else {
             continue;
         };
-        let candidates = match call.target {
-            CallTarget::Any | CallTarget::Ancestor | CallTarget::Local => &fns_by_name,
-            CallTarget::Exported if !free_fns_by_name.contains_key(call.name.as_str()) => {
-                &methods_by_name
+        // An alias of an own method names the type around the alias, which the function
+        // that calls it need not have (an arrow const in a method).
+        let around;
+        let (caller, qualifier) = match &call.qualifier {
+            Some(scope) if call.same_scope_only => {
+                around = (caller.0.clone(), caller.1, caller.2.clone(), scope.clone());
+                (&around, None)
             }
-            CallTarget::FreeFunction | CallTarget::Exported | CallTarget::Bare => &free_fns_by_name,
-            CallTarget::Method => &methods_by_name,
+            qualifier => (caller, qualifier.as_deref()),
+        };
+        let candidates = match call.target {
+            CallTarget::FreeFunction | CallTarget::Bare => &free_fns_by_name,
+            _ => &fns_by_name,
         };
         let Some(fns) = candidates.get(call.name.as_str()) else {
             continue;
@@ -1386,6 +1390,50 @@ pub(crate) fn assemble_graph_from_parts(
             let scope = call.qualifier.clone().unwrap_or_default();
             let key = (caller.0.clone(), caller.1, call.name.clone(), scope);
             id_of.get(&key).copied()
+        } else if matches!(call.target, CallTarget::Member | CallTarget::Exported) {
+            // The nearest candidate; two equally near ones are ambiguous.
+            let caller_base = base_scope(&caller.3);
+            let is_file = |path: &str, stem: &str| {
+                let file = path.rsplit('/').next().unwrap_or(path);
+                file.strip_prefix(stem)
+                    .is_some_and(|ext| ext.starts_with('.'))
+            };
+            let distance = |c: u32| {
+                let k = &keys[c as usize];
+                let is_here = k.0 == caller.0;
+                let is_near = is_here || imp_files.is_some_and(|f| f.contains(k.0.as_str()));
+                let is_free = k.3.is_empty();
+                match (is_free, is_here, is_near) {
+                    _ if qualifier.is_some_and(|q| q == k.3 || is_free && is_file(&k.0, q)) => 0,
+                    (true, true, _) => 1,
+                    (true, _, true) => 2,
+                    (_, _, true) => 3,
+                    _ => {
+                        let is_export = is_free && call.target == CallTarget::Exported;
+                        let is_foreign = node_modules[c as usize] != src_mod;
+                        4 + 2 * u8::from(!is_export) + u8::from(is_foreign)
+                    }
+                }
+            };
+            // An export of another file is not declared in this one.
+            let is_own = |c: u32| {
+                let k = &keys[c as usize];
+                let is_own_type = !caller_base.is_empty() && base_scope(&k.3) == caller_base;
+                k.0 == caller.0 && (is_own_type || call.target == CallTarget::Exported)
+            };
+            let mut others: Vec<(u8, u32)> = fns
+                .iter()
+                .filter(|&&c| is_legal(c) && !is_own(c))
+                .map(|&c| (distance(c), c))
+                .collect();
+            others.sort_unstable();
+            let is_generic = GENERIC_CROSS_MODULE_CALLS.contains(&call.name.as_str());
+            match others.as_slice() {
+                [(near, _), (next, _), ..] if near == next => None,
+                [(5 | 7, _), ..] if is_generic => None,
+                [(_, c), ..] => Some(*c),
+                [] => None,
+            }
         } else if call.target == CallTarget::Ancestor {
             find_inherited_same_scope(fns, src, caller, call.target)
         } else if call.same_file_only {
@@ -1398,7 +1446,7 @@ pub(crate) fn assemble_graph_from_parts(
                 })
                 .or_else(|| find_inherited_same_scope(fns, src, caller, call.target))
                 .or_else(|| (call.name == caller.2).then_some(src))
-        } else if let Some(qual) = call.qualifier.as_deref() {
+        } else if let Some(qual) = qualifier {
             // Qualified call (`Prefix::func()` / `Type.method()`): prefer exact type scope
             // match before module/file-stem fallback so `TypeB::m()` never resolves to
             // `TypeA::m()` declared in the same file (#314 Phase 4).
