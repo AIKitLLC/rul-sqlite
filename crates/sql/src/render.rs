@@ -20,10 +20,7 @@ use sqlparser::ast::*;
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
 
-use crate::{unsupported, ColTy, Result, SqlError, SqlValue, Table, Value};
-
-/// Maximum integer magnitude exactly representable in IEEE-754 `f64` (`2^53`).
-const MAX_EXACT_INT_F64: f64 = 9_007_199_254_740_992.0;
+use crate::{unsupported, ColTy, Result, SqlError, SqlValue, Table, Value, MAX_EXACT_INT_F64};
 
 /// Target SQL dialect for parameterized rendering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
