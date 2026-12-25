@@ -24,6 +24,10 @@ pub mod ohlcv;
 /// Zero-allocation sliding-window in-memory SoA ring frames for live market data
 /// (issue #357 Slice 2).
 pub mod ring;
+/// External disk-spilling HashAgg and Grace Hash Join kernels with explicit
+/// `memory_limit_bytes` enforcement (issue #420).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod spill;
 
 pub use approx::{
     approx_count_distinct, approx_quantile, HyperLogLog, QuantileSketch, HLL_PRECISION,
@@ -35,6 +39,11 @@ pub use asof::{
 };
 pub use ohlcv::{aggregate_ohlcv_bars_into, rolling_vwap_fixed_window, OhlcvBar, OhlcvError};
 pub use ring::{RingError, RingNeighbor, RingTick, TickRingFrame, VectorRingFrame};
+#[cfg(not(target_arch = "wasm32"))]
+pub use spill::{
+    spill_group_by_i64_sum_count, spill_group_by_sum_count, spill_hash_join_pairs, SpillConfig,
+    SpillError, TempSpillDir,
+};
 
 /// The group-by category column as u8 codes, built once by the caller
 /// (outside timing). Group keys must be integer-valued in 0..16.
@@ -79,7 +88,7 @@ pub fn group_by_i32_parallel(
 /// share a key (SQLite treats them as the same value for DISTINCT /
 /// GROUP BY); every other value keys by its exact bits, so distinct
 /// counting is exact, never approximate.
-fn canon_bits(v: f64) -> u64 {
+pub(crate) fn canon_bits(v: f64) -> u64 {
     if v == 0.0 {
         0.0f64.to_bits()
     } else {
@@ -333,9 +342,9 @@ impl JoinPairs {
 /// whose low bits are a terrible hash for a power-of-two table —
 /// the finaliser's avalanche is what makes the probing uniform.
 /// (Same mixing constant family as rul cas.rs's multiplicative hash.)
-struct CanonBuildHasher;
+pub(crate) struct CanonBuildHasher;
 
-struct CanonHasher(u64);
+pub(crate) struct CanonHasher(u64);
 
 impl std::hash::Hasher for CanonHasher {
     fn finish(&self) -> u64 {
