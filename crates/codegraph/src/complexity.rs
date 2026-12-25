@@ -985,6 +985,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ts-ast")]
     #[test]
     fn ts_ast_complexity_loops_switch_boolean_ternary_and_literals() {
         let src = r#"

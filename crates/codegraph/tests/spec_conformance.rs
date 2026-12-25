@@ -18,6 +18,7 @@ use rulite_codegraph::ingest_jvm::ingest_jvm_files;
 use rulite_codegraph::ingest_php::ingest_php_files;
 use rulite_codegraph::ingest_py::ingest_py_files;
 use rulite_codegraph::ingest_scip::ingest_scip_bytes;
+#[cfg(feature = "ts-ast")]
 use rulite_codegraph::ingest_ts::ingest_ts_files;
 use rulite_codegraph::recover::{recover, RecoveryAlgorithm};
 use rulite_codegraph::{ingest_rust_files, CodeGraph, EdgeKind, NodeKind};
@@ -192,6 +193,7 @@ fn spec_recover_arc_respects_target_k_on_identical_or_empty_embeddings() {
 #[test]
 fn spec_polyglot_file_node_line_convention_consistent() {
     let rs = ingest_rust_files(&[("a.rs".into(), "pub fn f() {}\n".into())]);
+    #[cfg(feature = "ts-ast")]
     let ts = ingest_ts_files(&[("a.ts".into(), "export function f() {}\n".into())]);
     let go = ingest_go_files(&[("a.go".into(), "package a\nfunc F() {}\n".into())]);
     let py = ingest_py_files(&[("a.py".into(), "def f():\n    pass\n".into())]);
@@ -210,7 +212,8 @@ fn spec_polyglot_file_node_line_convention_consistent() {
         g.line_of(id)
     };
     let rs_line = file_line(&rs);
-    for (lang, g) in [
+    let checks: Vec<(&str, &CodeGraph)> = vec![
+        #[cfg(feature = "ts-ast")]
         ("ts", &ts),
         ("go", &go),
         ("py", &py),
@@ -218,7 +221,8 @@ fn spec_polyglot_file_node_line_convention_consistent() {
         ("php", &php),
         ("jvm", &jvm),
         ("alien", &alien),
-    ] {
+    ];
+    for (lang, g) in checks {
         assert_eq!(
             file_line(g),
             rs_line,
@@ -311,6 +315,7 @@ fn spec_rust_self_recursive_function_is_self_loop() {
 // TypeScript / JS / TSX Specs
 // ===========================================================================
 
+#[cfg(feature = "ts-ast")]
 #[test]
 fn spec_ts_export_default_arrow_and_class_and_export_all() {
     let g = ingest_ts_files(&[
@@ -343,6 +348,7 @@ fn spec_ts_export_default_arrow_and_class_and_export_all() {
     );
 }
 
+#[cfg(feature = "ts-ast")]
 #[test]
 fn spec_ts_skip_declaration_files_in_memory_ingest() {
     let g = ingest_ts_files(&[
@@ -376,6 +382,7 @@ fn spec_ts_skip_declaration_files_in_memory_ingest() {
     );
 }
 
+#[cfg(feature = "ts-ast")]
 #[test]
 fn spec_ts_jsx_member_component_reference_captured() {
     let g = ingest_ts_files(&[(
@@ -646,14 +653,17 @@ fn spec_scip_external_symbol_relationship_creates_target_node_and_edge() {
 
 #[test]
 fn spec_auto_dir_detects_uppercase_and_extended_ts_cpp_extensions() {
-    let dir = unique_tmp("auto_ext");
-    write_file(&dir, "src/a.mts", "export function mtsOnly() {}\n");
-    let gm = ingest_auto_dir(&dir).unwrap();
-    assert!(
-        has_node(&gm, NodeKind::Function, "mtsOnly"),
-        "ingest_auto_dir must detect .mts files even without .ts siblings"
-    );
-    let _ = fs::remove_dir_all(&dir);
+    #[cfg(feature = "ts-ast")]
+    {
+        let dir = unique_tmp("auto_ext");
+        write_file(&dir, "src/a.mts", "export function mtsOnly() {}\n");
+        let gm = ingest_auto_dir(&dir).unwrap();
+        assert!(
+            has_node(&gm, NodeKind::Function, "mtsOnly"),
+            "ingest_auto_dir must detect .mts files even without .ts siblings"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     let dir2 = unique_tmp("auto_upper");
     write_file(&dir2, "src/b.CPP", "void upperCpp() {\n}\n");
@@ -686,7 +696,7 @@ fn spec_auto_dir_skips_declaration_files_dts_dmts_dcts() {
     write_file(&dir, "src/real.ts", "export function realTs() {}\n");
     let gd = ingest_auto_dir(&dir).unwrap();
     let ns_d = names_set(&gd);
-    assert!(ns_d.contains("realTs"));
+    assert_eq!(ns_d.contains("realTs"), cfg!(feature = "ts-ast"));
     assert!(!ns_d.contains("dtsFn"));
     assert!(!ns_d.contains("dmtsFn"));
     assert!(!ns_d.contains("dctsFn"));
@@ -703,7 +713,7 @@ fn spec_auto_dir_skips_declaration_files_dts_dmts_dcts() {
         ("src/real.ts".into(), "export function realTs() {}\n".into()),
     ]);
     let ns_m = names_set(&gm);
-    assert!(ns_m.contains("realTs"));
+    assert_eq!(ns_m.contains("realTs"), cfg!(feature = "ts-ast"));
     assert!(!ns_m.contains("dmtsFn"));
     assert!(!ns_m.contains("dctsFn"));
     let _ = fs::remove_dir_all(&dir);

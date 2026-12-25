@@ -80,6 +80,7 @@ pub mod ingest_php;
 pub mod ingest_py;
 mod ingest_rust;
 pub mod ingest_scip;
+#[cfg(feature = "ts-ast")]
 pub mod ingest_ts;
 pub mod ingest_wasm;
 pub mod metrics;
@@ -1912,19 +1913,22 @@ pub fn real_caller(
         assert_eq!(rs_g.line_of(find(&rs_g, NodeKind::Type, "Person")), 4);
         assert_eq!(rs_g.line_of(find(&rs_g, NodeKind::Function, "say_hi")), 6);
 
-        fs::write(
-            dir.join("sample.ts"),
-            "// ts\nexport interface User {}\n\nexport const createUser = () => {};\nfunction helper() {}\n",
-        )
-        .unwrap();
-        let ts_g = crate::ingest_ts::ingest_ts_dir(&dir).unwrap();
-        assert_eq!(ts_g.line_of(find(&ts_g, NodeKind::File, "sample.ts")), 0);
-        assert_eq!(ts_g.line_of(find(&ts_g, NodeKind::Type, "User")), 2);
-        assert_eq!(
-            ts_g.line_of(find(&ts_g, NodeKind::Function, "createUser")),
-            4
-        );
-        assert_eq!(ts_g.line_of(find(&ts_g, NodeKind::Function, "helper")), 5);
+        #[cfg(feature = "ts-ast")]
+        {
+            fs::write(
+                dir.join("sample.ts"),
+                "// ts\nexport interface User {}\n\nexport const createUser = () => {};\nfunction helper() {}\n",
+            )
+            .unwrap();
+            let ts_g = crate::ingest_ts::ingest_ts_dir(&dir).unwrap();
+            assert_eq!(ts_g.line_of(find(&ts_g, NodeKind::File, "sample.ts")), 0);
+            assert_eq!(ts_g.line_of(find(&ts_g, NodeKind::Type, "User")), 2);
+            assert_eq!(
+                ts_g.line_of(find(&ts_g, NodeKind::Function, "createUser")),
+                4
+            );
+            assert_eq!(ts_g.line_of(find(&ts_g, NodeKind::Function, "helper")), 5);
+        }
 
         fs::write(
             dir.join("Sample.kt"),
@@ -2014,84 +2018,88 @@ pub fn real_caller(
         assert!(!is_non_rust_test_script("cloud/site/arcade-view.mjs"));
         assert!(!is_non_rust_test_script("crates/foo/tests/integration.rs"));
 
-        let files = vec![
-            (
-                "site/view.mjs".to_string(),
-                "export function map(x) { return x; }\nexport function has(x) { return Boolean(x); }\nexport function join(a) { return a; }\nexport function refreshView() { return 1; }\n".to_string(),
-            ),
-            (
-                "database/pack.mjs".to_string(),
-                "export function build(hash) { return hash.refreshView(); }\n".to_string(),
-            ),
-            (
-                "site/consumer.mjs".to_string(),
-                "export function render(items, set, parts) { return items.map(x => x).join('') + set.has('a'); }\n".to_string(),
-            ),
-            (
-                "check_launch.cjs".to_string(),
-                "function test(name, fn) { return fn(name); }\n".to_string(),
-            ),
-            (
-                "agents.mjs".to_string(),
-                "export function run(re, s) { return re.test(s); }\n".to_string(),
-            ),
-            (
-                "site/explicit.mjs".to_string(),
-                "import { map } from './view.mjs';\nexport function runExplicit(x) { return map(x); }\n".to_string(),
-            ),
-        ];
-        let g = ingest_auto::ingest_auto_files(&files);
-        let calls: Vec<(&str, &str, &str, &str)> = g
-            .edges
-            .iter()
-            .filter(|e| g.edge_kind_name(e.kind) == "calls")
-            .map(|e| {
-                let s = &g.nodes[e.src as usize];
-                let d = &g.nodes[e.dst as usize];
+        #[cfg(feature = "ts-ast")]
+        {
+            let files = vec![
                 (
-                    g.path_dict.value(s.path).unwrap_or(""),
-                    g.name_dict.value(s.name).unwrap_or(""),
-                    g.path_dict.value(d.path).unwrap_or(""),
-                    g.name_dict.value(d.name).unwrap_or(""),
-                )
-            })
-            .collect();
-        // False built-in receiver calls MUST NOT resolve into unrelated helpers or test scripts
-        assert!(
-            !calls
+                    "site/view.mjs".to_string(),
+                    "export function map(x) { return x; }\nexport function has(x) { return Boolean(x); }\nexport function join(a) { return a; }\nexport function refreshView() { return 1; }\n".to_string(),
+                ),
+                (
+                    "database/pack.mjs".to_string(),
+                    "export function build(hash) { return hash.refreshView(); }\n".to_string(),
+                ),
+                (
+                    "site/consumer.mjs".to_string(),
+                    "export function render(items, set, parts) { return items.map(x => x).join('') + set.has('a'); }\n".to_string(),
+                ),
+                (
+                    "check_launch.cjs".to_string(),
+                    "function test(name, fn) { return fn(name); }\n".to_string(),
+                ),
+                (
+                    "agents.mjs".to_string(),
+                    "export function run(re, s) { return re.test(s); }\n".to_string(),
+                ),
+                (
+                    "site/explicit.mjs".to_string(),
+                    "import { map } from './view.mjs';\nexport function runExplicit(x) { return map(x); }\n".to_string(),
+                ),
+            ];
+            let g = ingest_auto::ingest_auto_files(&files);
+            let calls: Vec<(&str, &str, &str, &str)> = g
+                .edges
                 .iter()
-                .any(|&(sp, _, dp, dn)| sp == "site/consumer.mjs"
-                    && dp == "site/view.mjs"
-                    && matches!(dn, "map" | "has" | "join")),
-            "unexpected built-in receiver edge: {calls:?}"
-        );
-        assert!(
-            !calls
-                .iter()
-                .any(|&(sp, _, dp, _)| sp == "agents.mjs" && dp == "check_launch.cjs"),
-            "production code must not call into check_*.cjs test script: {calls:?}"
-        );
-        // Unimported receiver call with domain-like name MUST NOT jump across modules (Step 4 invariant)
-        assert!(
-            !calls
-                .iter()
-                .any(|&(sp, _, dp, dn)| sp == "database/pack.mjs"
-                    && dp == "site/view.mjs"
-                    && dn == "refreshView"),
-            "unimported obj.refreshView() must not resolve across modules via Step 4: {calls:?}"
-        );
-        // Explicit imported call MUST still resolve
-        assert!(
-            calls
-                .iter()
-                .any(|&(sp, sn, dp, dn)| sp == "site/explicit.mjs"
-                    && sn == "runExplicit"
-                    && dp == "site/view.mjs"
-                    && dn == "map"),
-            "explicitly imported call must still resolve: {calls:?}"
-        );
+                .filter(|e| g.edge_kind_name(e.kind) == "calls")
+                .map(|e| {
+                    let s = &g.nodes[e.src as usize];
+                    let d = &g.nodes[e.dst as usize];
+                    (
+                        g.path_dict.value(s.path).unwrap_or(""),
+                        g.name_dict.value(s.name).unwrap_or(""),
+                        g.path_dict.value(d.path).unwrap_or(""),
+                        g.name_dict.value(d.name).unwrap_or(""),
+                    )
+                })
+                .collect();
+            // False built-in receiver calls MUST NOT resolve into unrelated helpers or test scripts
+            assert!(
+                !calls
+                    .iter()
+                    .any(|&(sp, _, dp, dn)| sp == "site/consumer.mjs"
+                        && dp == "site/view.mjs"
+                        && matches!(dn, "map" | "has" | "join")),
+                "unexpected built-in receiver edge: {calls:?}"
+            );
+            assert!(
+                !calls
+                    .iter()
+                    .any(|&(sp, _, dp, _)| sp == "agents.mjs" && dp == "check_launch.cjs"),
+                "production code must not call into check_*.cjs test script: {calls:?}"
+            );
+            // Unimported receiver call with domain-like name MUST NOT jump across modules (Step 4 invariant)
+            assert!(
+                !calls
+                    .iter()
+                    .any(|&(sp, _, dp, dn)| sp == "database/pack.mjs"
+                        && dp == "site/view.mjs"
+                        && dn == "refreshView"),
+                "unimported obj.refreshView() must not resolve across modules via Step 4: {calls:?}"
+            );
+            // Explicit imported call MUST still resolve
+            assert!(
+                calls
+                    .iter()
+                    .any(|&(sp, sn, dp, dn)| sp == "site/explicit.mjs"
+                        && sn == "runExplicit"
+                        && dp == "site/view.mjs"
+                        && dn == "map"),
+                "explicitly imported call must still resolve: {calls:?}"
+            );
+        }
     }
 
+    #[cfg(feature = "ts-ast")]
     #[test]
     fn generic_receiver_and_test_script_adversarial_matrix() {
         // 1. Path classification edge cases (Windows separators, near-misses, Rust files, extensions).

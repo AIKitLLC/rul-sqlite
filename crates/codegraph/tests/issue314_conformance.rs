@@ -13,6 +13,7 @@ use rulite_codegraph::ingest_jvm::ingest_jvm_files;
 use rulite_codegraph::ingest_php::ingest_php_files;
 use rulite_codegraph::ingest_py::ingest_py_files;
 use rulite_codegraph::ingest_scip::ingest_scip_bytes;
+#[cfg(feature = "ts-ast")]
 use rulite_codegraph::ingest_ts::ingest_ts_files;
 use rulite_codegraph::{ingest_rust_files, CodeGraph, EdgeKind, NodeKind};
 
@@ -427,6 +428,7 @@ pub fn trigger() { Delta::sample(&Delta); }
     assert_eq!(targets, vec!["mod_b::svc::Delta::sample"]);
 }
 
+#[cfg(feature = "ts-ast")]
 #[test]
 fn issue314_matrix_typescript() {
     let g = ingest_ts_files(&[

@@ -11,6 +11,17 @@ keywords = ["rulite", "codegraph", "arcade", "static-analysis", "bm25"]
 categories = ["development-tools", "database-implementations", "algorithms"]
 rust-version.workspace = true
 
+[features]
+default = ["ts-ast"]
+ts-ast = [
+    "dep:oxc_allocator",
+    "dep:oxc_ast",
+    "dep:oxc_ast_visit",
+    "dep:oxc_parser",
+    "dep:oxc_span",
+    "dep:oxc_syntax",
+]
+
 [dependencies]
 rulite-columns = { workspace = true }
 rulite-index = { workspace = true }
@@ -20,11 +31,15 @@ rulite-store = { workspace = true }
 # gate + verify + Tier-2 execute). No direct rul dependency
 # here, by the workspace's own layering rule.
 rulite-rul = { workspace = true }
-# Pure-Rust, WASM-safe TypeScript/JS/TSX AST parser (Tier 1 structural AST;
+# Optional pure-Rust, WASM-safe TypeScript/JS/TSX AST parser (Tier 1 structural AST;
 # zero C FFI, compiles cleanly to wasm32-unknown-unknown, MSRV 1.98.0).
-oxc_allocator = "0.164"
-oxc_ast = "0.164"
-oxc_ast_visit = "0.164"
-oxc_parser = { version = "0.164", default-features = false }
-oxc_span = "0.164"
-oxc_syntax = "0.164"
+oxc_allocator = { version = "0.164", optional = true }
+oxc_ast = { version = "0.164", optional = true }
+oxc_ast_visit = { version = "0.164", optional = true }
+oxc_parser = { version = "0.164", default-features = false, optional = true }
+oxc_span = { version = "0.164", optional = true }
+oxc_syntax = { version = "0.164", optional = true }
+
+[[example]]
+name = "syntax_baseline"
+required-features = ["ts-ast"]

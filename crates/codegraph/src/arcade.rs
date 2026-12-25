@@ -1383,15 +1383,18 @@ pub fn caller_b() { hot_nested(20); }
         assert_eq!(rs_fmt, vec!["alpha::svc::A::T::fmt"]);
 
         // TypeScript classes in one file.
-        let g_ts = crate::ingest_ts::ingest_ts_files(&[(
-            "src/svc.ts".into(),
-            "class Alpha { run() { return 1; } }\nclass Beta { run() { return 2; } }\n".into(),
-        )]);
-        let ts_runs: Vec<String> = (0..g_ts.node_count() as u32)
-            .filter(|&id| g_ts.name_of(id) == "run")
-            .map(|id| g_ts.fqn_of(id))
-            .collect();
-        assert_eq!(ts_runs, vec!["src::svc::Alpha::run", "src::svc::Beta::run"]);
+        #[cfg(feature = "ts-ast")]
+        {
+            let g_ts = crate::ingest_ts::ingest_ts_files(&[(
+                "src/svc.ts".into(),
+                "class Alpha { run() { return 1; } }\nclass Beta { run() { return 2; } }\n".into(),
+            )]);
+            let ts_runs: Vec<String> = (0..g_ts.node_count() as u32)
+                .filter(|&id| g_ts.name_of(id) == "run")
+                .map(|id| g_ts.fqn_of(id))
+                .collect();
+            assert_eq!(ts_runs, vec!["src::svc::Alpha::run", "src::svc::Beta::run"]);
+        }
 
         // Python classes in one file.
         let g_py = crate::ingest_py::ingest_py_files(&[(
