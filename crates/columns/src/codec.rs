@@ -858,6 +858,20 @@ pub fn lz4_decompress_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
     lz4_flex::block::decompress_into(src, dst).ok()
 }
 
+/// Compress arbitrary bytes as a checksummed zstd frame using the crate's
+/// thread-local compressor (native only; `zstd` is excluded on `wasm32`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn zstd_compress_bytes(src: &[u8]) -> Vec<u8> {
+    zstd_codec::encode(src)
+}
+
+/// Decompress a zstd frame directly into a caller-provided buffer whose length
+/// matches the expected uncompressed size. Returns the number of bytes written.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn zstd_decompress_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+    zstd_codec::decode_into(src, dst)
+}
+
 // ---------------------------------------------------------------------------
 // Delta / DoubleDelta (zigzag varint)
 // ---------------------------------------------------------------------------

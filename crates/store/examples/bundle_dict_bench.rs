@@ -15,9 +15,9 @@ use std::time::Instant;
 use rulite_columns::codec::compress_tile;
 use rulite_columns::{FixedSizeBinaryColumn, FixedWidth, U256Column, U256};
 use rulite_store::{
-    build_bundle_with_prune_meta, pack_store_dir_to_bundle, BundleEntryKind, BundleError,
-    BundleRangeSource, ColKind, ColumnBatch, ColumnDef, RangeBundleClient, Store,
-    SubGroupPruneEntry, PRUNE_INDEX_ENTRY,
+    build_bundle_with_prune_meta, build_bundle_with_prune_meta_zstd, pack_store_dir_to_bundle,
+    pack_store_dir_to_bundle_zstd, BundleEntryKind, BundleError, BundleRangeSource, ColKind,
+    ColumnBatch, ColumnDef, RangeBundleClient, Store, SubGroupPruneEntry, PRUNE_INDEX_ENTRY,
 };
 
 struct SplitMix64(u64);
@@ -246,6 +246,9 @@ fn main() {
     let mut dict_bundle_total = 0usize;
     let mut dict_only_bytes = 0usize;
     let mut ccol_only_bytes = 0usize;
+    let mut dict_zstd_bundle_total = 0usize;
+    let mut dict_zstd_only_bytes = 0usize;
+    let mut ccol_zstd_only_bytes = 0usize;
 
     for (idx, p) in parts.iter().enumerate() {
         let pdir = base_dir.join(p.name);
@@ -309,6 +312,19 @@ fn main() {
             }
         }
         dict_bundle_total += b.len();
+
+        let zbundle_path = base_dir.join(format!("{}.zstd.rulb", p.name));
+        pack_store_dir_to_bundle_zstd(&pdir, &zbundle_path).unwrap();
+        let zb = std::fs::read(&zbundle_path).unwrap();
+        let zview = rulite_store::BundleView::open(&zb).unwrap();
+        for e in zview.entries() {
+            match e.kind.uncompressed_kind() {
+                BundleEntryKind::Dictionary => dict_zstd_only_bytes += e.len as usize,
+                BundleEntryKind::ColumnData => ccol_zstd_only_bytes += e.len as usize,
+                _ => {}
+            }
+        }
+        dict_zstd_bundle_total += zb.len();
     }
     let _ = std::fs::remove_dir_all(&base_dir);
 
@@ -391,13 +407,30 @@ fn main() {
         entries.push((tx_entry_name, BundleEntryKind::ColumnData, tx_bytes));
     }
 
-    let refined_bundle = build_bundle_with_prune_meta(entries, &prune_entries).unwrap();
+    let refined_bundle = build_bundle_with_prune_meta(entries.clone(), &prune_entries).unwrap();
     let refined_total = refined_bundle.len();
     let prune_meta_len = rulite_store::BundleView::open(&refined_bundle)
         .unwrap()
         .entry(PRUNE_INDEX_ENTRY)
         .unwrap()
         .len;
+
+    let refined_zstd_bundle = build_bundle_with_prune_meta_zstd(entries, &prune_entries).unwrap();
+    let refined_zstd_total = refined_zstd_bundle.len();
+    let refined_zstd_view = rulite_store::BundleView::open(&refined_zstd_bundle).unwrap();
+    let mut zstd_entries_compressed = 0usize;
+    let mut zstd_entries_kept_raw = 0usize;
+    let mut tx_entry_kind = BundleEntryKind::Other;
+    for e in refined_zstd_view.entries() {
+        if e.name == "2026-11/tx_hash.fsb32" {
+            tx_entry_kind = e.kind;
+        }
+        if e.kind.is_zstd() {
+            zstd_entries_compressed += 1;
+        } else if e.kind != BundleEntryKind::Other {
+            zstd_entries_kept_raw += 1;
+        }
+    }
 
     // -----------------------------------------------------------------------
     // 3. HTTP/1.1 206 Range benchmark on refined single-file RULB1 bundle
@@ -456,15 +489,67 @@ fn main() {
     handle.join().unwrap();
 
     let dict_share_pct = (dict_only_bytes as f64 / dict_bundle_total as f64) * 100.0;
+    let dict_zstd_share_pct = (dict_zstd_only_bytes as f64 / dict_zstd_bundle_total as f64) * 100.0;
+    let dict_zstd_reduction_pct =
+        (1.0 - (dict_zstd_bundle_total as f64 / dict_bundle_total as f64)) * 100.0;
     let size_reduction_pct = (1.0 - (refined_total as f64 / dict_bundle_total as f64)) * 100.0;
+    let refined_zstd_vs_refined_pct =
+        (1.0 - (refined_zstd_total as f64 / refined_total as f64)) * 100.0;
+    let refined_zstd_vs_dict_pct =
+        (1.0 - (refined_zstd_total as f64 / dict_bundle_total as f64)) * 100.0;
     println!("dataset: {total_rows} rows (3 partitions: 2026-10=1400, 2026-11=1492, 2026-12=1400)");
     println!(
         "baseline_dict_bundle: total={} B dict={} B ({:.1}% of bundle) ccol={} B",
         dict_bundle_total, dict_only_bytes, dict_share_pct, ccol_only_bytes
     );
     println!(
+        "baseline_dict_bundle_zstd: total={} B dict={} B ({:.1}% of bundle) ccol={} B reduction_vs_raw_dict={:.1}%",
+        dict_zstd_bundle_total, dict_zstd_only_bytes, dict_zstd_share_pct, ccol_zstd_only_bytes, dict_zstd_reduction_pct
+    );
+    println!(
         "refined_fsb_u256_bundle: total={} B dict=0 B (0.0%) fsb_u256={} B ccol={} B prune_meta={} B size_reduction={:.1}%",
         refined_total, refined_bin_bytes, refined_ccol_bytes, prune_meta_len, size_reduction_pct
+    );
+    println!(
+        "refined_fsb_u256_bundle_zstd: total={} B compressed_entries={} kept_raw={} tx_hash_kind={:?} vs_refined={:.1}% vs_raw_dict={:.1}%",
+        refined_zstd_total, zstd_entries_compressed, zstd_entries_kept_raw, tx_entry_kind, refined_zstd_vs_refined_pct, refined_zstd_vs_dict_pct
+    );
+
+    // Quick verify HTTP/1.1 206 decode path on refined_zstd_bundle as well.
+    let (zaddr, zreqs, zbytes, zstop, zhandle) = spawn_http_server(refined_zstd_bundle.clone());
+    let mut zhit_ms = Vec::with_capacity(iters);
+    let mut zhit_reqs = 0u64;
+    let mut zhit_bytes = 0u64;
+    for _ in 0..iters {
+        let r0 = zreqs.load(Ordering::Relaxed);
+        let b0 = zbytes.load(Ordering::Relaxed);
+        let t0 = Instant::now();
+        let mut client = RangeBundleClient::open(LocalHttpBundleReader {
+            addr: zaddr,
+            len: refined_zstd_total as u64,
+        })
+        .unwrap();
+        let surviving = client
+            .prune_entries_for_key("tx_hash", &target_hash)
+            .unwrap();
+        let raw_tx = client.read_verified_decoded_entry(&surviving[0]).unwrap();
+        let decoded_tx = FixedSizeBinaryColumn::from_storage_bytes(&raw_tx).unwrap();
+        assert_eq!(decoded_tx.get(777), Some(target_hash.as_slice()));
+        zhit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        zhit_reqs = zreqs.load(Ordering::Relaxed) - r0;
+        zhit_bytes = zbytes.load(Ordering::Relaxed) - b0;
+    }
+    zstop.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(zaddr);
+    zhandle.join().unwrap();
+    println!(
+        "http206_hit_zstd (2026-11 tx_hash lookup + SHA-256 + decode): cold={:.2}ms warm={:.2}ms reqs={} bytes={}/{} ({:.1}% saved)",
+        zhit_ms[0],
+        median(zhit_ms[1..].to_vec()),
+        zhit_reqs,
+        zhit_bytes,
+        refined_zstd_total,
+        (1.0 - zhit_bytes as f64 / refined_zstd_total as f64) * 100.0,
     );
     println!(
         "http206_hit (2026-11 tx_hash lookup + SHA-256 verify): cold={:.2}ms warm={:.2}ms reqs={} bytes={}/{} ({:.1}% saved)",
