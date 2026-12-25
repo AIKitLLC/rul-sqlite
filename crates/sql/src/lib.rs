@@ -71,6 +71,9 @@ use sqlparser::ast::*;
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
 
+pub mod render;
+pub use render::{render_select_query, render_table_ddl, RenderDialect, RenderedSql};
+
 // ---------------------------------------------------------------------------
 // Values, errors, schema
 // ---------------------------------------------------------------------------
