@@ -27,6 +27,9 @@
 //! - Java/Kotlin: `import X.` / `import static X.`.
 //! - C/C++: `#include <X…>` / `#include "X…"`.
 //! - PHP: `use X\`.
+//! - Alien `.aln`: unquoted `(import X[.…])` forms (including multiline,
+//!   inline comments, and nested `(module … (import X))`), skipping comments,
+//!   strings, vectors `#(…)`, and quoted forms.
 //!
 //! Complexity: O(total bytes of graph files) for the scan, plus
 //! O(V + E) for the reverse BFS.
@@ -202,28 +205,246 @@ fn php_hit(line: &str, name: &str) -> bool {
     matches!(t.strip_prefix("use "), Some(r) if r.trim_start().trim_start_matches('\\').starts_with(&format!("{name}\\")))
 }
 
-fn alien_hit(line: &str, name: &str) -> bool {
-    let t = line.trim_start();
-    if t.starts_with(';') {
-        return false;
+fn utf8_char_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first & 0xE0 == 0xC0 {
+        2
+    } else if first & 0xF0 == 0xE0 {
+        3
+    } else {
+        4
     }
-    let Some(rest) = t.strip_prefix("(import ") else {
-        return false;
-    };
-    let mod_tok = rest
-        .trim_start()
-        .split(|c: char| c.is_whitespace() || c == ')')
-        .next()
-        .unwrap_or("");
-    let mod_lower = mod_tok.to_ascii_lowercase();
+}
+
+fn line_slice_trimmed(src: &str, line_start: usize) -> String {
+    let bytes = src.as_bytes();
+    let mut end = line_start;
+    while end < bytes.len() && bytes[end] != b'\n' {
+        end += 1;
+    }
+    src[line_start..end]
+        .trim_end_matches('\r')
+        .trim()
+        .to_string()
+}
+
+/// Iterative, UTF-8-safe Alien `.aln` `(import <mod> ...)` scanner handling
+/// multiline forms, inline `;` comments, and nested `(module ... (import ...))`
+/// while ignoring comments, string literals, `#(...)` vectors, and quoted forms.
+fn alien_import_hits(text: &str, name: &str) -> Vec<(u32, String)> {
+    let bytes = text.as_bytes();
     let name_lower = name.to_ascii_lowercase();
-    mod_lower == name_lower || mod_lower.starts_with(&format!("{name_lower}."))
+    let name_prefix = format!("{name_lower}.");
+
+    let mut out = Vec::new();
+    let mut last_hit_line: Option<u32> = None;
+    let mut pos: usize = 0;
+    let mut line: u32 = 1;
+    let mut line_start: usize = 0;
+    let mut depth: usize = 0;
+    let mut skip_depth: Option<usize> = None;
+    let mut quote_pending = false;
+    let mut expect_head = false;
+    let mut expect_import_mod = false;
+    let mut import_depth: usize = 0;
+
+    while pos < bytes.len() {
+        let ch = bytes[pos];
+        match ch {
+            b' ' | b'\t' | b'\r' | 0x0c => {
+                pos += 1;
+            }
+            b'\n' => {
+                pos += 1;
+                line = line.saturating_add(1);
+                line_start = pos;
+            }
+            b';' => {
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+            }
+            b'"' => {
+                quote_pending = false;
+                expect_head = false;
+                expect_import_mod = false;
+                pos += 1;
+                while pos < bytes.len() {
+                    let sc = bytes[pos];
+                    pos += 1;
+                    match sc {
+                        b'"' => break,
+                        b'\\' => {
+                            if pos < bytes.len() {
+                                let esc = bytes[pos];
+                                if esc == b'\n' {
+                                    pos += 1;
+                                    line = line.saturating_add(1);
+                                    line_start = pos;
+                                } else if esc < 0x80 {
+                                    pos += 1;
+                                } else {
+                                    pos = (pos + utf8_char_len(esc)).min(bytes.len());
+                                }
+                            }
+                        }
+                        b'\n' => {
+                            line = line.saturating_add(1);
+                            line_start = pos;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            b'|' => {
+                quote_pending = false;
+                expect_head = false;
+                expect_import_mod = false;
+                pos += 1;
+                while pos < bytes.len() {
+                    let sc = bytes[pos];
+                    match sc {
+                        b'|' => {
+                            pos += 1;
+                            break;
+                        }
+                        b'\\' => {
+                            pos += 1;
+                            if pos < bytes.len() {
+                                let esc = bytes[pos];
+                                if esc == b'\n' {
+                                    pos += 1;
+                                    line = line.saturating_add(1);
+                                    line_start = pos;
+                                } else if esc < 0x80 {
+                                    pos += 1;
+                                } else {
+                                    pos = (pos + utf8_char_len(esc)).min(bytes.len());
+                                }
+                            }
+                        }
+                        b'\n' => {
+                            pos += 1;
+                            line = line.saturating_add(1);
+                            line_start = pos;
+                        }
+                        _ => {
+                            pos = (pos + utf8_char_len(sc)).min(bytes.len());
+                        }
+                    }
+                }
+            }
+            b'#' if pos + 1 < bytes.len() && bytes[pos + 1] == b'(' => {
+                quote_pending = false;
+                expect_head = false;
+                expect_import_mod = false;
+                if skip_depth.is_none() {
+                    skip_depth = Some(depth);
+                }
+                depth = depth.saturating_add(1);
+                pos += 2;
+            }
+            b'\'' | b'`' => {
+                quote_pending = true;
+                expect_head = false;
+                expect_import_mod = false;
+                pos += 1;
+            }
+            b',' => {
+                quote_pending = false;
+                expect_head = false;
+                expect_import_mod = false;
+                pos += 1;
+                if pos < bytes.len() && bytes[pos] == b'@' {
+                    pos += 1;
+                }
+            }
+            b'(' => {
+                let was_quoted = quote_pending;
+                quote_pending = false;
+                expect_import_mod = false;
+                if skip_depth.is_none() && was_quoted {
+                    skip_depth = Some(depth);
+                }
+                expect_head = skip_depth.is_none();
+                depth = depth.saturating_add(1);
+                pos += 1;
+            }
+            b')' => {
+                quote_pending = false;
+                expect_head = false;
+                depth = depth.saturating_sub(1);
+                if expect_import_mod && depth < import_depth {
+                    expect_import_mod = false;
+                }
+                if skip_depth == Some(depth) {
+                    skip_depth = None;
+                }
+                pos += 1;
+            }
+            _ => {
+                let start = pos;
+                let tok_line = line;
+                let tok_line_start = line_start;
+                while pos < bytes.len()
+                    && !matches!(
+                        bytes[pos],
+                        b' ' | b'\t'
+                            | b'\n'
+                            | b'\r'
+                            | 0x0c
+                            | b'('
+                            | b')'
+                            | b';'
+                            | b'"'
+                            | b'\''
+                            | b'`'
+                            | b','
+                            | b'|'
+                    )
+                {
+                    pos += 1;
+                }
+                let tok = &text[start..pos];
+                let was_quoted = quote_pending;
+                quote_pending = false;
+                if skip_depth.is_none() && !was_quoted {
+                    if expect_head {
+                        expect_head = false;
+                        if tok.eq_ignore_ascii_case("import") {
+                            expect_import_mod = true;
+                            import_depth = depth;
+                        }
+                    } else if expect_import_mod && depth == import_depth {
+                        expect_import_mod = false;
+                        if !tok.starts_with(':') {
+                            let mod_lower = tok.to_ascii_lowercase();
+                            if (mod_lower == name_lower || mod_lower.starts_with(&name_prefix))
+                                && last_hit_line != Some(tok_line)
+                            {
+                                last_hit_line = Some(tok_line);
+                                out.push((tok_line, line_slice_trimmed(text, tok_line_start)));
+                            }
+                        }
+                    }
+                } else {
+                    expect_head = false;
+                    expect_import_mod = false;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Direct reference lines of package `name` in one file (1-based lines).
 /// Pure: no IO, so every language rule is unit-testable.
 pub fn find_refs(path: &str, text: &str, name: &str) -> Vec<(u32, String)> {
     let ext = ext_of(path);
+    if ext.eq_ignore_ascii_case("aln") {
+        return alien_import_hits(text, name);
+    }
     let mut out = Vec::new();
     let mut go_block = false;
     // Rust: match on the frontend's sanitized source (comments, string and
@@ -250,7 +471,6 @@ pub fn find_refs(path: &str, text: &str, name: &str) -> Vec<(u32, String)> {
             "java" | "kt" | "kts" | "scala" => jvm_hit(line, name),
             "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => c_hit(line, name),
             "php" => php_hit(line, name),
-            "aln" => alien_hit(line, name),
             _ => false,
         };
         if hit {
@@ -439,5 +659,63 @@ mod tests {
         assert!(!valid_dep_name(""));
         assert!(!valid_dep_name("a b"));
         assert!(!valid_dep_name("a'b"));
+    }
+
+    #[test]
+    fn alien_rules_multiline_comments_nested_quotes_and_strings() {
+        let src = concat!(
+            ";; (import core)\n",
+            "(module app\n",
+            "  (import core :as c)\n",
+            "  (import\n",
+            "    ; (import core)\n",
+            "    core.sub\n",
+            "    :as cs)\n",
+            "  (import corex)\n",
+            "  (import core-util)\n",
+            "  (import core) (import core.extra)\n",
+            "  (def s () \"(import core)\")\n",
+            "  (def esc () \"a\\\" (import core)\")\n",
+            "  (def after-esc () \"a\\\\\" (IMPORT Core :as C2))\n",
+            "  (def quoted () '(import core))\n",
+            "  (def qquoted () `(import core))\n",
+            "  (def vec () #(import core))\n",
+            "  (def bar () |(import core)|)\n",
+            "  (def nested () (let ((x 'a)) (import core)))\n",
+            "  (def bad-eof () \"unclosed\\🚀\n",
+            "  (import core)\n",
+        );
+        let hits: Vec<u32> = find_refs("app/main.ALN", src, "core")
+            .into_iter()
+            .map(|h| h.0)
+            .collect();
+        // Lines:
+        //  3: (import core :as c)
+        //  6: core.sub
+        // 10: (import core) (import core.extra) -> counted once
+        // 13: (def after-esc () "a\\" (IMPORT Core :as C2))
+        // 18: (def nested () (let ((x 'a)) (import core)))
+        // 20 is inside the unclosed string starting on line 19 -> ignored!
+        assert_eq!(hits, vec![3, 6, 10, 13, 18]);
+
+        // Inline comment right after `import` and nested same-line `(module ... (import ...))`.
+        let inline = "(module m (import;cmt (import fake)\ncore :as c))\n";
+        let hits2 = find_refs("m.aln", inline, "core");
+        assert_eq!(hits2.len(), 1);
+        assert_eq!(hits2[0].0, 2);
+        assert_eq!(hits2[0].1, "core :as c))");
+
+        // Unclosed paren / trailing backslash / NUL / emoji must never panic.
+        for edge in [
+            "(import core\\",
+            "(import\0core",
+            "(import core",
+            "' (import core)",
+            "|import| core",
+        ] {
+            let _ = find_refs("e.aln", edge, "core");
+        }
+        assert!(find_refs("e.aln", "' (import core)", "core").is_empty());
+        assert!(find_refs("e.aln", "|import| core", "core").is_empty());
     }
 }
