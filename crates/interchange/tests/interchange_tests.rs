@@ -11,15 +11,18 @@
 //!     pyarrow on this machine) aggregate exact vs rusqlite, plus a
 //!     Parquet export -> import round-trip.
 
+#[cfg(feature = "arrow-parquet")]
 use std::io::Cursor;
 use std::path::PathBuf;
 
+#[cfg(feature = "arrow-parquet")]
 use rulite_columns::gen_text_dataset;
-use rulite_interchange::{
-    export_arrow_ipc, export_parquet, import_arrow_ipc, import_parquet, ingest_csv_str,
-    ingest_jsonl_str,
-};
-use rulite_store::{ColKind, Column, ColumnBatch, ColumnDef, Store};
+#[cfg(feature = "arrow-parquet")]
+use rulite_interchange::{export_arrow_ipc, export_parquet, import_arrow_ipc, import_parquet};
+use rulite_interchange::{ingest_csv_str, ingest_jsonl_str};
+use rulite_store::{ColKind, Column, Store};
+#[cfg(feature = "arrow-parquet")]
+use rulite_store::{ColumnBatch, ColumnDef};
 
 fn tmpdir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("rulite-ix-{tag}-{}", std::process::id()));
@@ -28,6 +31,7 @@ fn tmpdir(tag: &str) -> PathBuf {
     d
 }
 
+#[cfg(feature = "arrow-parquet")]
 fn events_defs() -> Vec<ColumnDef> {
     vec![
         ColumnDef {
@@ -53,6 +57,7 @@ fn events_defs() -> Vec<ColumnDef> {
     ]
 }
 
+#[cfg(feature = "arrow-parquet")]
 fn fill_events(store: &Store, n: usize) {
     let ds = gen_text_dataset(n);
     store
@@ -83,6 +88,7 @@ fn agg(t: &rulite_store::TableData, col: usize) -> (i64, f64, f64, f64) {
 }
 
 // (a) -----------------------------------------------------------------
+#[cfg(feature = "arrow-parquet")]
 #[test]
 fn arrow_ipc_round_trip_1m_exact() {
     let n = 1_000_000;
@@ -250,6 +256,7 @@ fn jsonl_missing_field_is_error_with_row() {
 }
 
 // (c) -----------------------------------------------------------------
+#[cfg(feature = "arrow-parquet")]
 #[test]
 fn parquet_fixture_aggregate_exact_and_export_round_trip() {
     // Fixture: build a table in a source store, write it with the
@@ -301,6 +308,7 @@ fn parquet_fixture_aggregate_exact_and_export_round_trip() {
     let _ = std::fs::remove_dir_all(&dir1);
 }
 
+#[cfg(feature = "arrow-parquet")]
 #[test]
 fn file_parquet_crosses_batch_boundary_and_rejects_corruption() {
     use rulite_interchange::import_parquet_file;
@@ -336,6 +344,7 @@ fn file_parquet_crosses_batch_boundary_and_rejects_corruption() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(feature = "arrow-parquet")]
 #[test]
 fn parquet_nulls_require_explicit_normalization() {
     use arrow_array::{Int64Array, RecordBatch, StringArray};

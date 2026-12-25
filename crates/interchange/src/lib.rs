@@ -21,7 +21,8 @@
 //!   error** (chosen over a silent default; row/line number in the
 //!   error), as are extra fields, mixed types in a column, booleans
 //!   and nulls.
-//! - **Arrow IPC** — **file format** (not stream format) for both
+//! - **Arrow IPC** (feature `arrow-parquet`, enabled by default) —
+//!   **file format** (not stream format) for both
 //!   export and import, via `arrow-ipc` 57. f64 columns export as
 //!   Float64; TEXT columns export as Dictionary(UInt32, Utf8) built
 //!   from the store dictionary + codes, so a round-trip is bit-exact
@@ -29,7 +30,8 @@
 //!   first-appearance ordered on both sides) for TEXT. Import also
 //!   accepts plain Utf8/LargeUtf8 and integer columns (converted to
 //!   f64; exact for |v| < 2^53, the project's exactness premise).
-//! - **Parquet** — import AND export via the `parquet` crate's Arrow
+//! - **Parquet** (feature `arrow-parquet`, enabled by default) —
+//!   import AND export via the `parquet` crate's Arrow
 //!   bridge (57). Import converts each RecordBatch column to f64 or
 //!   dictionary TEXT; export writes the same RecordBatch shape as
 //!   Arrow IPC export (TEXT as plain Utf8 in Parquet — Parquet has
@@ -48,18 +50,27 @@
 //! rul-lang gaps: none — this crate is IO glue over the store API;
 //! no rul programs are built or executed here.
 
+#[cfg(feature = "arrow-parquet")]
 use std::io::{Read, Seek, Write};
+#[cfg(feature = "arrow-parquet")]
 use std::sync::Arc;
 
+#[cfg(feature = "arrow-parquet")]
 use arrow_array::{Array, ArrayRef, DictionaryArray, Float64Array, RecordBatch, StringArray};
+#[cfg(feature = "arrow-parquet")]
 use arrow_schema::{DataType, Field, Schema};
-use rulite_store::{ColKind, Column, ColumnBatch, ColumnDef, Store, TableData};
+use rulite_store::{ColKind, ColumnBatch, ColumnDef, Store};
+#[cfg(feature = "arrow-parquet")]
+use rulite_store::{Column, TableData};
 
+#[cfg(feature = "arrow-parquet")]
 pub mod ask;
+#[cfg(feature = "arrow-parquet")]
 pub mod range_reader;
 #[cfg(all(feature = "import-sqlite", not(target_arch = "wasm32")))]
 pub mod sqlite_import;
 pub mod tsv;
+#[cfg(feature = "arrow-parquet")]
 pub use range_reader::{
     import_parquet_range, import_parquet_range_async, read_parquet_metadata_async,
     read_parquet_range, read_parquet_range_async, AsyncRangeReader, BytesRangeReader,
@@ -84,7 +95,9 @@ pub use tsv::{ingest_tsv_file, ingest_tsv_str};
 pub enum IxError {
     Store(rulite_store::StoreError),
     Format(String),
+    #[cfg(feature = "arrow-parquet")]
     Arrow(arrow_schema::ArrowError),
+    #[cfg(feature = "arrow-parquet")]
     Parquet(parquet::errors::ParquetError),
 }
 impl std::fmt::Display for IxError {
@@ -92,7 +105,9 @@ impl std::fmt::Display for IxError {
         match self {
             IxError::Store(e) => write!(f, "{e}"),
             IxError::Format(m) => write!(f, "{m}"),
+            #[cfg(feature = "arrow-parquet")]
             IxError::Arrow(e) => write!(f, "arrow: {e}"),
+            #[cfg(feature = "arrow-parquet")]
             IxError::Parquet(e) => write!(f, "parquet: {e}"),
         }
     }
@@ -103,11 +118,18 @@ impl From<rulite_store::StoreError> for IxError {
         IxError::Store(e)
     }
 }
+impl From<std::io::Error> for IxError {
+    fn from(e: std::io::Error) -> Self {
+        IxError::Format(format!("io: {e}"))
+    }
+}
+#[cfg(feature = "arrow-parquet")]
 impl From<arrow_schema::ArrowError> for IxError {
     fn from(e: arrow_schema::ArrowError) -> Self {
         IxError::Arrow(e)
     }
 }
+#[cfg(feature = "arrow-parquet")]
 impl From<parquet::errors::ParquetError> for IxError {
     fn from(e: parquet::errors::ParquetError) -> Self {
         IxError::Parquet(e)
@@ -748,6 +770,7 @@ pub fn ingest_jsonl_file(
 
 /// `dict_text`: TEXT as Dictionary(UInt32, Utf8) (Arrow IPC shape).
 /// Parquet export passes false (plain Utf8; Parquet encodes it).
+#[cfg(feature = "arrow-parquet")]
 pub fn table_to_batch(t: &TableData, dict_text: bool) -> Result<RecordBatch> {
     let mut fields = Vec::new();
     let mut arrays: Vec<ArrayRef> = Vec::new();
@@ -787,6 +810,7 @@ pub fn table_to_batch(t: &TableData, dict_text: bool) -> Result<RecordBatch> {
 }
 
 /// Decode the common Arrow IPC and Parquet input before publication.
+#[cfg(feature = "arrow-parquet")]
 fn decode_batches(batches: &[RecordBatch]) -> Result<InTable> {
     if batches.is_empty() {
         return Err(fmt_err("no record batches"));
@@ -924,6 +948,7 @@ fn decode_batches(batches: &[RecordBatch]) -> Result<InTable> {
 // ---------------------------------------------------------------------------
 
 /// Export a store table to Arrow IPC **file format**.
+#[cfg(feature = "arrow-parquet")]
 pub fn export_arrow_ipc<W: Write>(t: &TableData, w: W) -> Result<()> {
     let batch = table_to_batch(t, true)?;
     let mut writer = arrow_ipc::writer::FileWriter::try_new(w, &batch.schema())?;
@@ -933,6 +958,7 @@ pub fn export_arrow_ipc<W: Write>(t: &TableData, w: W) -> Result<()> {
 }
 
 /// Import an Arrow IPC **file-format** payload into a new store table.
+#[cfg(feature = "arrow-parquet")]
 pub fn import_arrow_ipc<R: Read + Seek>(store: &Store, id: u64, name: &str, r: R) -> Result<u64> {
     let reader = arrow_ipc::reader::FileReader::try_new(r, None)?;
     let mut batches = Vec::new();
@@ -947,6 +973,7 @@ pub fn import_arrow_ipc<R: Read + Seek>(store: &Store, id: u64, name: &str, r: R
 // ---------------------------------------------------------------------------
 
 /// Export a store table to Parquet (Arrow bridge writer).
+#[cfg(feature = "arrow-parquet")]
 pub fn export_parquet<W: Write + Send>(t: &TableData, w: W) -> Result<()> {
     let batch = table_to_batch(t, false)?;
     let props = parquet::file::properties::WriterProperties::builder().build();
@@ -960,6 +987,7 @@ pub fn export_parquet<W: Write + Send>(t: &TableData, w: W) -> Result<()> {
 /// Import a Parquet file into a new store table. Takes any `Read`:
 /// the payload is buffered in memory because parquet 57's
 /// `ChunkReader` is implemented only for `File` and `Bytes`.
+#[cfg(feature = "arrow-parquet")]
 pub fn import_parquet<R: Read>(store: &Store, id: u64, name: &str, mut r: R) -> Result<u64> {
     let mut buf = Vec::new();
     r.read_to_end(&mut buf)
@@ -971,11 +999,13 @@ pub fn import_parquet<R: Read>(store: &Store, id: u64, name: &str, mut r: R) -> 
 /// Import an immutable local Parquet file without first copying the encoded
 /// file into a Vec. Decoded batches are materialized and the populated
 /// table becomes visible in one commit, with no intermediate empty epoch.
+#[cfg(feature = "arrow-parquet")]
 pub fn import_parquet_file(store: &Store, id: u64, name: &str, file: std::fs::File) -> Result<u64> {
     let table = decode_parquet(file, Some(65536))?;
     publish(store, id, name, table, true)
 }
 
+#[cfg(feature = "arrow-parquet")]
 fn decode_parquet<T: parquet::file::reader::ChunkReader + 'static>(
     input: T,
     batch_size: Option<usize>,
