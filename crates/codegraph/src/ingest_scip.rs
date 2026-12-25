@@ -508,9 +508,9 @@ fn intern_node(
     node_data: &mut Vec<RawNode>,
     key_to_id: &mut HashMap<NodeKey, u32>,
     key: NodeKey,
-) -> u32 {
+) -> (u32, bool) {
     if let Some(&id) = key_to_id.get(&key) {
-        return id;
+        return (id, false);
     }
     let id = u32::try_from(node_keys.len()).expect("codegraph node count fits in u32");
     key_to_id.insert(key.clone(), id);
@@ -520,7 +520,7 @@ fn intern_node(
         line: 0,
         complexity: FnComplexity::default(),
     });
-    id
+    (id, true)
 }
 
 fn build_graph_from_indices<'a>(
@@ -556,8 +556,10 @@ fn build_graph_from_indices<'a>(
         let file_id = if !rel.is_empty() {
             let rel_owned = rel.as_ref().to_string();
             let file_key = (rel_owned.clone(), NodeKind::File, rel_owned, String::new());
-            let fid = intern_node(&mut node_keys, &mut node_data, &mut key_to_id, file_key);
-            node_data[fid as usize].tokens.extend(tokenize(&rel));
+            let (fid, is_new) = intern_node(&mut node_keys, &mut node_data, &mut key_to_id, file_key);
+            if is_new {
+                node_data[fid as usize].tokens.extend(tokenize(&rel));
+            }
             Some(fid)
         } else {
             None
@@ -599,7 +601,7 @@ fn build_graph_from_indices<'a>(
             let line_1 = start_0.saturating_add(1);
             let enc_end = occ.enclosing_range.end_line_0();
 
-            let id = intern_node(&mut node_keys, &mut node_data, &mut key_to_id, key);
+            let (id, _) = intern_node(&mut node_keys, &mut node_data, &mut key_to_id, key);
             let entry = &mut node_data[id as usize];
             if entry.line == 0 {
                 entry.line = line_1;
@@ -641,7 +643,6 @@ fn build_graph_from_indices<'a>(
         .collect();
     rel_syms.sort_unstable_by_key(|&(sym, _)| sym);
 
-    let mut external_ids: Vec<(&'a str, u32)> = Vec::new();
     for (sym, info) in rel_syms {
         let Some(&src_id) = symbol_to_id.get(sym) else {
             continue;
@@ -659,13 +660,15 @@ fn build_graph_from_indices<'a>(
                 let name_owned = name.into_owned();
                 let path = format!("external/{name_owned}");
                 let k: NodeKey = (path, kind, name_owned, scope);
-                let id = intern_node(&mut node_keys, &mut node_data, &mut key_to_id, k);
-                let entry = &mut node_data[id as usize];
-                entry.tokens.extend(tokenize(&node_keys[id as usize].2));
-                for d in &ext_info.documentation {
-                    entry.tokens.extend(tokenize(d));
+                let (id, is_new) = intern_node(&mut node_keys, &mut node_data, &mut key_to_id, k);
+                if is_new {
+                    let entry = &mut node_data[id as usize];
+                    entry.tokens.extend(tokenize(&node_keys[id as usize].2));
+                    for d in &ext_info.documentation {
+                        entry.tokens.extend(tokenize(d));
+                    }
                 }
-                external_ids.push((rel.symbol, id));
+                symbol_to_id.entry(rel.symbol).or_insert(id);
                 id
             } else {
                 continue;
@@ -679,9 +682,6 @@ fn build_graph_from_indices<'a>(
                 raw_edges.push((src_id, EdgeKind::Uses, dst_id));
             }
         }
-    }
-    for (sym, id) in external_ids {
-        symbol_to_id.entry(sym).or_insert(id);
     }
 
     // 2b. Occurrences (Imports + enclosing-definition Calls / Uses via monotone sweep-line).
@@ -1326,7 +1326,7 @@ mod tests {
             let mut syms = Vec::with_capacity(DEFS_PER_DOC);
             let packed = d % 10 != 0;
 
-            for i in 0..DEFS_PER_DOC {
+            for (i, fn_sym) in fn_syms[d].iter().enumerate().take(DEFS_PER_DOC) {
                 let start_line = (i * 10) as i32;
                 let end_line = start_line + 8;
                 let range_3 = [start_line, 0, 5];
@@ -1342,18 +1342,12 @@ mod tests {
                 } else {
                     vec![start_line, 0, end_line, 1]
                 };
-                occs.push(enc_occ(
-                    range,
-                    &fn_syms[d][i],
-                    ROLE_DEFINITION,
-                    &enc,
-                    packed,
-                ));
+                occs.push(enc_occ(range, fn_sym, ROLE_DEFINITION, &enc, packed));
                 total_occs += 1;
 
                 if i == 0 {
                     syms.push(enc_sym(
-                        &fn_syms[d][i],
+                        fn_sym,
                         21,
                         &format!("Iface{d}"),
                         &["interface contract"],
@@ -1370,7 +1364,7 @@ mod tests {
                         ));
                     }
                     syms.push(enc_sym(
-                        &fn_syms[d][i],
+                        fn_sym,
                         7,
                         &format!("Type{d}_{i}"),
                         &["domain type"],
@@ -1378,7 +1372,7 @@ mod tests {
                     ));
                 } else {
                     syms.push(enc_sym(
-                        &fn_syms[d][i],
+                        fn_sym,
                         26,
                         &format!("fn_{i}"),
                         &["method implementation"],
