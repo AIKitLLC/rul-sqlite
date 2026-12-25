@@ -375,7 +375,7 @@ pub fn build_bundle_bytes(
     mut entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
 ) -> Result<Vec<u8>, BundleError> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut payload_bytes = Vec::new();
+    let mut total_payload = 0usize;
     let mut index_entries = Vec::with_capacity(entries.len());
 
     let mut prev_name: Option<&str> = None;
@@ -384,10 +384,12 @@ pub fn build_bundle_bytes(
             return Err(BundleError::DuplicateEntry(name.clone()));
         }
         prev_name = Some(name.as_str());
-        let offset = payload_bytes.len() as u64;
+        let offset = total_payload as u64;
         let len = data.len() as u64;
+        total_payload = total_payload
+            .checked_add(data.len())
+            .ok_or_else(|| BundleError::CorruptIndex("bundle payload size overflow".into()))?;
         let sha256 = sha256_bytes(data);
-        payload_bytes.extend_from_slice(data);
         index_entries.push(BundleEntry {
             name: name.clone(),
             kind: *kind,
@@ -399,10 +401,16 @@ pub fn build_bundle_bytes(
 
     let index_bytes = encode_index(&index_entries)?;
     let index_sha256 = sha256_bytes(&index_bytes);
+    let total_len = total_payload
+        .checked_add(index_bytes.len())
+        .and_then(|n| n.checked_add(BUNDLE_TRAILER_LEN))
+        .ok_or_else(|| BundleError::CorruptIndex("bundle total size overflow".into()))?;
 
-    let mut bundle =
-        Vec::with_capacity(payload_bytes.len() + index_bytes.len() + BUNDLE_TRAILER_LEN);
-    bundle.extend_from_slice(&payload_bytes);
+    // Single output allocation: avoid buffering all payloads twice in RAM.
+    let mut bundle = Vec::with_capacity(total_len);
+    for (_, _, data) in &entries {
+        bundle.extend_from_slice(data);
+    }
     bundle.extend_from_slice(&index_bytes);
     bundle.extend_from_slice(&index_sha256);
     bundle.extend_from_slice(&(index_bytes.len() as u64).to_le_bytes());
@@ -558,8 +566,17 @@ fn pack_store_dir_inner(
 }
 
 fn encode_index(entries: &[BundleEntry]) -> Result<Vec<u8>, BundleError> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    let count = u32::try_from(entries.len())
+        .map_err(|_| BundleError::CorruptIndex("entry count exceeds u32".into()))?;
+    let cap = entries
+        .iter()
+        .try_fold(4usize, |acc, e| {
+            acc.checked_add(4 + 1 + 8 + 8 + 32)
+                .and_then(|n| n.checked_add(e.name.len()))
+        })
+        .ok_or_else(|| BundleError::CorruptIndex("bundle index size overflow".into()))?;
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(&count.to_le_bytes());
     for e in entries {
         let name_len = u32::try_from(e.name.len())
             .map_err(|_| BundleError::CorruptIndex("entry name too long".into()))?;
@@ -676,14 +693,15 @@ impl<'a> BundleView<'a> {
         if &trailer[40..48] != BUNDLE_MAGIC {
             return Err(BundleError::BadMagic);
         }
-        let index_len = u64::from_le_bytes(
+        let index_len_u64 = u64::from_le_bytes(
             trailer[32..40]
                 .try_into()
                 .map_err(|_| BundleError::CorruptIndex("bad index length".into()))?,
-        ) as usize;
-        if index_len > trailer_start {
+        );
+        if index_len_u64 > trailer_start as u64 {
             return Err(BundleError::Truncated);
         }
+        let index_len = usize::try_from(index_len_u64).map_err(|_| BundleError::Truncated)?;
         let index_start = trailer_start - index_len;
         let mut index_sha256 = [0u8; 32];
         index_sha256.copy_from_slice(&trailer[..32]);
@@ -721,13 +739,17 @@ impl<'a> BundleView<'a> {
             .entries
             .get(name)
             .ok_or_else(|| BundleError::EntryNotFound(name.to_string()))?;
-        let start = entry.offset as usize;
-        let end =
-            start
-                .checked_add(entry.len as usize)
-                .ok_or_else(|| BundleError::OutOfBounds {
-                    name: entry.name.clone(),
-                })?;
+        let start = usize::try_from(entry.offset).map_err(|_| BundleError::OutOfBounds {
+            name: entry.name.clone(),
+        })?;
+        let len = usize::try_from(entry.len).map_err(|_| BundleError::OutOfBounds {
+            name: entry.name.clone(),
+        })?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| BundleError::OutOfBounds {
+                name: entry.name.clone(),
+            })?;
         let slice = self
             .payload
             .get(start..end)

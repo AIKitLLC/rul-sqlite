@@ -388,7 +388,13 @@ impl SubGroupPruneEntry {
 
 /// Encodes pruning records into canonical binary bytes (`RULP1\0\0\0` magic).
 pub fn encode_prune_index(entries: &[SubGroupPruneEntry]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let cap = entries.iter().fold(12usize, |acc, e| {
+        acc.saturating_add(4 + 4 + 8 + 8 + 1 + 8 + 8 + 1 + 4)
+            .saturating_add(e.entry_name.len())
+            .saturating_add(e.column_name.len())
+            .saturating_add(e.bloom.byte_len())
+    });
+    let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(PRUNE_INDEX_MAGIC);
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for e in entries {
@@ -553,7 +559,13 @@ pub enum PruneIndex {
 
 /// Encodes V2 pruning records into canonical binary bytes (`RULP2\0\0\0` magic).
 pub fn encode_prune_index_v2(entries: &[SubGroupPruneEntryV2]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let cap = entries.iter().fold(12usize, |acc, e| {
+        acc.saturating_add(4 + 4 + 8 + 8 + 1 + 8 + 8 + 4)
+            .saturating_add(e.entry_name.len())
+            .saturating_add(e.column_name.len())
+            .saturating_add(e.bloom.byte_len())
+    });
+    let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(PRUNE_INDEX_V2_MAGIC);
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for e in entries {
