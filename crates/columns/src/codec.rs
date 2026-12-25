@@ -716,7 +716,7 @@ fn try_decode_tile_inner(
         CodecId::Gorilla => decode_gorilla(data, len, out)?,
         CodecId::Lz4 => {
             let raw = lz4_flex::block::decompress(data, len.checked_mul(8)?).ok()?;
-            try_decode_tile(CodecId::Raw, &raw, len, out)?;
+            decode_raw_le_bytes(&raw, len, out)?;
         }
         #[cfg(not(target_arch = "wasm32"))]
         CodecId::Zstd => decode_zstd(data, len, out)?,
