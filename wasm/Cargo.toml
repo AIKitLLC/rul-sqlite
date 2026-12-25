@@ -1,6 +1,6 @@
 [package]
 name = "rul-sqlite-wasm"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "rul-sqlite engine as WebAssembly: wasm-bindgen frame API for Cloudflare Workers and web runtimes. In-memory, single-threaded."
 license = "MIT OR Apache-2.0"

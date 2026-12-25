@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rulite-vec"
-version = "0.4.0"
+version = "0.5.0"
 description = "Embeddable vector search on rul-sqlite: Bq1/Sq4/Sq8/Hnsw, zero-copy mmap, CAP_NONE metadata filters, and exact f64 rerank."
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }

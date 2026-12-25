@@ -7,7 +7,7 @@ members = ["crates/*"]
 exclude = ["wasm", "wasm-spike", "upstream-rul", "bindings/python"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AIKitLLC/rul-sqlite"
@@ -17,15 +17,15 @@ rust-version = "1.97.0"
 [workspace.dependencies]
 rul = { git = "https://github.com/rul-lang/rul", rev = "e63c76b5af0c539a3f598c9ca81a812d28ad1fe4" }
 rusqlite = { version = "0.44", features = ["bundled"] }
-rulite-columns = { version = "0.4.0", path = "crates/columns" }
-rulite-frames = { version = "0.4.0", path = "crates/frames" }
-rulite-kernels = { version = "0.4.0", path = "crates/kernels" }
-rulite-index = { version = "0.4.0", path = "crates/index" }
-rulite-rul = { version = "0.4.0", path = "crates/rul-adapter" }
-rulite-sql = { version = "0.4.0", path = "crates/sql" }
-rulite-store = { version = "0.4.0", path = "crates/store" }
-rulite-codegraph = { version = "0.4.0", path = "crates/codegraph" }
-rulite-engine = { version = "0.4.0", path = "crates/engine" }
+rulite-columns = { version = "0.5.0", path = "crates/columns" }
+rulite-frames = { version = "0.5.0", path = "crates/frames" }
+rulite-kernels = { version = "0.5.0", path = "crates/kernels" }
+rulite-index = { version = "0.5.0", path = "crates/index" }
+rulite-rul = { version = "0.5.0", path = "crates/rul-adapter" }
+rulite-sql = { version = "0.5.0", path = "crates/sql" }
+rulite-store = { version = "0.5.0", path = "crates/store" }
+rulite-codegraph = { version = "0.5.0", path = "crates/codegraph" }
+rulite-engine = { version = "0.5.0", path = "crates/engine" }
 
 [profile.release]
 opt-level = 3

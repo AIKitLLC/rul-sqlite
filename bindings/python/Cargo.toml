@@ -1,6 +1,6 @@
 [package]
 name = "rulite-python"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Python bindings (PyO3 + maturin) for rulite-vec: zero-copy mmap vector search with Bq1/Sq4/Sq8/Hnsw and exact f64 rerank."
 license = "MIT OR Apache-2.0"

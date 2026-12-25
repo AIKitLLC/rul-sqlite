@@ -1,6 +1,6 @@
 {
   "name": "@aikitllc/rul-sqlite-wasm",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "rul-sqlite WebAssembly engine: columnar frames (.) and quantized Sq8/Bq1 filtered vector search with exact f64 rerank (./vec). Single-threaded, no COOP/COEP required.",
   "license": "MIT OR Apache-2.0",
   "author": "AI Kit LLC <https://github.com/AIKitLLC>",
