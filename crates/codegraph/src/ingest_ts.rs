@@ -154,7 +154,11 @@ fn resolved_call_from_object(obj: &Expression<'_>, method: String) -> ResolvedCa
             same_file_only: false,
             same_scope_only: true,
             is_other_receiver: false,
-            target: CallTarget::Any,
+            target: if matches!(unwrap_expr(obj), Expression::Super(_)) {
+                CallTarget::Ancestor
+            } else {
+                CallTarget::Any
+            },
         },
         Expression::Identifier(id) if id.name.chars().next().is_some_and(char::is_uppercase) => {
             ResolvedCall {

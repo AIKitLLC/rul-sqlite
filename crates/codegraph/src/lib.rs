@@ -650,6 +650,9 @@ pub(crate) enum CallTarget {
     /// Bare `name()` in a language without an implicit receiver (Rust, Python, Go,
     /// TS/JS, PHP): only an unscoped function, never a method (#452).
     FreeFunction,
+    /// `super.name()` / `super().name()` / `parent::name()`: only a method of an
+    /// ancestor, never of the caller's own type (#453).
+    Ancestor,
 }
 
 /// Named functions declared inside another function's body. Under a method they carry
@@ -1234,18 +1237,27 @@ pub(crate) fn assemble_graph_from_parts(
     // so `self.base_method()` / `this.baseMethod()` resolves strictly along explicit
     // `EdgeKind::Inherits` edges without crossing into unrelated sibling types (#314 Phase 4).
     let mut inherits_parents: HashMap<(&str, &str), Vec<(&str, &str)>> = HashMap::new();
+    // The parents above that are a trait or an interface.
+    let mut trait_parents: HashSet<(&str, &str)> = HashSet::new();
     for (src_key, kind, dst_key) in &extra_edges {
         if *kind == EdgeKind::Inherits
             && matches!(src_key.1, NodeKind::Type | NodeKind::Trait)
             && matches!(dst_key.1, NodeKind::Type | NodeKind::Trait)
         {
+            let parent = (dst_key.0.as_str(), dst_key.2.as_str());
             inherits_parents
                 .entry((src_key.0.as_str(), src_key.2.as_str()))
                 .or_default()
-                .push((dst_key.0.as_str(), dst_key.2.as_str()));
+                .push(parent);
+            if dst_key.1 == NodeKind::Trait {
+                trait_parents.insert(parent);
+            }
         }
     }
-    let find_inherited_same_scope = |fns: &[u32], src: u32, caller: &NodeKey| -> Option<u32> {
+    let find_inherited_same_scope = |fns: &[u32], src: u32, caller: &NodeKey, to: CallTarget| {
+        // Java `super` skips the type's own interfaces and PHP `parent` its own traits;
+        // Kotlin `super` does reach a default method of a direct interface.
+        let class_only = to == CallTarget::Ancestor && !caller.0.ends_with(".kt");
         let start_base = base_scope(&caller.3);
         if start_base.is_empty() || inherits_parents.is_empty() {
             return None;
@@ -1255,6 +1267,9 @@ pub(crate) fn assemble_graph_from_parts(
         visited.insert((caller.0.as_str(), start_base));
         if let Some(parents) = inherits_parents.get(&(caller.0.as_str(), start_base)) {
             for &p in parents {
+                if class_only && trait_parents.contains(&p) {
+                    continue;
+                }
                 if visited.insert(p) {
                     queue.push_back(p);
                 }
@@ -1388,7 +1403,7 @@ pub(crate) fn assemble_graph_from_parts(
             continue;
         };
         let candidates = match call.target {
-            CallTarget::Any => &fns_by_name,
+            CallTarget::Any | CallTarget::Ancestor => &fns_by_name,
             CallTarget::FreeFunction => &free_fns_by_name,
         };
         let Some(fns) = candidates.get(call.name.as_str()) else {
@@ -1405,7 +1420,9 @@ pub(crate) fn assemble_graph_from_parts(
                 && is_module_allowed(src_mod, &node_modules[c as usize])
         };
 
-        let dst_opt: Option<u32> = if call.same_file_only {
+        let dst_opt: Option<u32> = if call.target == CallTarget::Ancestor {
+            find_inherited_same_scope(fns, src, caller, call.target)
+        } else if call.same_file_only {
             fns.iter()
                 .copied()
                 .find(|&c| {
@@ -1413,7 +1430,7 @@ pub(crate) fn assemble_graph_from_parts(
                         && keys[c as usize].0 == src_path
                         && base_scope(&keys[c as usize].3) == base_scope(&caller.3)
                 })
-                .or_else(|| find_inherited_same_scope(fns, src, caller))
+                .or_else(|| find_inherited_same_scope(fns, src, caller, call.target))
                 .or_else(|| (call.name == caller.2).then_some(src))
         } else if let Some(qual) = call.qualifier.as_deref() {
             // Qualified call (`Prefix::func()` / `Type.method()`): prefer exact type scope
@@ -1532,7 +1549,7 @@ pub(crate) fn assemble_graph_from_parts(
                             && keys[c as usize].0 == src_path
                             && base_scope(&keys[c as usize].3) == base_scope(&caller.3)
                     })
-                    .or_else(|| find_inherited_same_scope(fns, src, caller))
+                    .or_else(|| find_inherited_same_scope(fns, src, caller, call.target))
             } else if call.is_other_receiver {
                 None
             } else {
@@ -1551,7 +1568,7 @@ pub(crate) fn assemble_graph_from_parts(
                             })
                         })?
                     })
-                    .or_else(|| find_inherited_same_scope(fns, src, caller))
+                    .or_else(|| find_inherited_same_scope(fns, src, caller, call.target))
                     .or_else(|| {
                         fns.iter().copied().find(|&c| {
                             c != src

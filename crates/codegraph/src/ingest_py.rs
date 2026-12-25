@@ -176,6 +176,19 @@ fn leading_indent(line: &str) -> usize {
     n
 }
 
+/// True when `head` ends with a `super()` or `super(Type, self)` call.
+fn ends_with_super(head: &str) -> bool {
+    let Some((before, args)) = head
+        .trim_end()
+        .strip_suffix(')')
+        .and_then(|h| h.rsplit_once("super("))
+    else {
+        return false;
+    };
+    !args.contains(['(', ')'])
+        && !before.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+}
+
 fn py_calls(line: &str) -> Vec<ResolvedCall> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
@@ -211,8 +224,7 @@ fn py_calls(line: &str) -> Vec<ResolvedCall> {
                         before_recv -= 1;
                     }
                     let chained = before_recv > 0 && bytes[before_recv - 1] == b'.';
-                    let is_super_call =
-                        recv.is_empty() && line[..r_end].trim_end().ends_with("super()");
+                    let is_super_call = recv.is_empty() && ends_with_super(&line[..r_end]);
                     if is_super_call || (!chained && matches!(recv, "self" | "cls")) {
                         ResolvedCall {
                             name: word.to_string(),
@@ -220,7 +232,11 @@ fn py_calls(line: &str) -> Vec<ResolvedCall> {
                             same_file_only: false,
                             same_scope_only: true,
                             is_other_receiver: false,
-                            target: CallTarget::Any,
+                            target: if is_super_call {
+                                CallTarget::Ancestor
+                            } else {
+                                CallTarget::Any
+                            },
                         }
                     } else if !chained && recv.chars().next().is_some_and(char::is_uppercase) {
                         ResolvedCall {

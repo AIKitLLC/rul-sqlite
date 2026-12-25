@@ -107,7 +107,7 @@ impl Enc {
         let flags = u8::from(c.same_file_only)
             | (u8::from(c.same_scope_only) << 1)
             | (u8::from(c.is_other_receiver) << 2)
-            | (u8::from(c.target == CallTarget::FreeFunction) << 3);
+            | ((c.target as u8) << 3);
         self.u8(flags);
     }
 }
@@ -207,20 +207,19 @@ impl<'a> Dec<'a> {
         let name = self.str()?;
         let qualifier = self.opt_str()?;
         let flags = self.u8()?;
-        if flags & !0b1111 != 0 {
-            return None;
-        }
+        let target = match flags >> 3 {
+            0 => CallTarget::Any,
+            1 => CallTarget::FreeFunction,
+            2 => CallTarget::Ancestor,
+            _ => return None,
+        };
         Some(ResolvedCall {
             name,
             qualifier,
             same_file_only: (flags & 1) != 0,
             same_scope_only: (flags & 2) != 0,
             is_other_receiver: (flags & 4) != 0,
-            target: if (flags & 8) != 0 {
-                CallTarget::FreeFunction
-            } else {
-                CallTarget::Any
-            },
+            target,
         })
     }
 }

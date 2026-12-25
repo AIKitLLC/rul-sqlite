@@ -440,7 +440,11 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
                             same_file_only: false,
                             same_scope_only: true,
                             is_other_receiver: false,
-                            target: CallTarget::Any,
+                            target: if qual == "parent" {
+                                CallTarget::Ancestor
+                            } else {
+                                CallTarget::Any
+                            },
                         }
                     } else if is_valid_ident(qual) {
                         ResolvedCall {

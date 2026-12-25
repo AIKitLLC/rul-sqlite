@@ -269,14 +269,25 @@ fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<Resolved
                         before_recv -= 1;
                     }
                     let chained = before_recv > 0 && bytes[before_recv - 1] == b'.';
-                    if !chained && matches!(recv, "this" | "super") {
+                    // `super.m()`, or Kotlin's `super<Base>.m()`.
+                    let is_super = (!chained && recv == "super")
+                        || (recv.is_empty()
+                            && line[..r_end]
+                                .strip_suffix('>')
+                                .and_then(|h| h.rsplit_once("super<"))
+                                .is_some_and(|(_, base)| !base.contains('>')));
+                    if is_super || (!chained && recv == "this") {
                         ResolvedCall {
                             name: word.to_string(),
                             qualifier: None,
                             same_file_only: false,
                             same_scope_only: true,
                             is_other_receiver: false,
-                            target: CallTarget::Any,
+                            target: if is_super {
+                                CallTarget::Ancestor
+                            } else {
+                                CallTarget::Any
+                            },
                         }
                     } else if !chained {
                         let qualifier = field_types.get(recv).cloned().or_else(|| {
