@@ -617,7 +617,13 @@ pub(super) fn open_mmap_snapshot(dir: &Path) -> Result<MmapSnapshot> {
             )));
         }
         let mut columns = Vec::with_capacity(tm.cols.len());
-        for cm in &tm.cols {
+        for (ci, cm) in tm.cols.iter().enumerate() {
+            if cm.kind != tm.defs[ci].kind {
+                return Err(StoreError::Corrupt(format!(
+                    "table {} col {ci}: kind mismatch",
+                    tm.id
+                )));
+            }
             if cm.rows != tm.rows {
                 return Err(StoreError::Corrupt(format!(
                     "table {} row count mismatch",

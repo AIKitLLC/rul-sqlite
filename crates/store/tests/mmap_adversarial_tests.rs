@@ -170,7 +170,6 @@ fn rejects_every_truncation_and_extension_of_col_vec_dict_and_manifest() {
 }
 
 #[test]
-#[ignore = "known gap: parse_manifest accepts MANIFEST truncated cleanly after `epoch` (silently returning 0 tables) or after `table` (silently returning a 0-column table with rows=4) because MANIFEST has no table-count/footer/checksum sentinel"]
 fn rejects_manifest_truncated_at_line_boundary_after_epoch() {
     let dir = TmpDir::new("trunc-manifest-eol");
     create_sample_store(&dir.0, false);

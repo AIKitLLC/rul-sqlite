@@ -65,10 +65,8 @@ fn find_manifest_file_with_ext(dir: &Path, ext: &str) -> PathBuf {
                     return dir.join(d);
                 }
             }
-            ["aggstate", _, _, f, _] => {
-                if f.ends_with(&format!(".{ext}")) {
-                    return dir.join(f);
-                }
+            ["aggstate", _, _, f, _] if f.ends_with(&format!(".{ext}")) => {
+                return dir.join(f);
             }
             _ => {}
         }

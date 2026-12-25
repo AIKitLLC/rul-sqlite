@@ -374,11 +374,13 @@ impl AggState {
                     hw.write_all(&(groups.len() as u64).to_le_bytes())?;
                     let mut keys: Vec<u64> = groups.keys().copied().collect();
                     keys.sort_unstable();
+                    let mut row = [0u8; 24];
                     for k in keys {
                         let (c, s) = groups[&k];
-                        hw.write_all(&k.to_le_bytes())?;
-                        hw.write_all(&c.to_le_bytes())?;
-                        hw.write_all(&s.to_bits().to_le_bytes())?;
+                        row[0..8].copy_from_slice(&k.to_le_bytes());
+                        row[8..16].copy_from_slice(&c.to_le_bytes());
+                        row[16..24].copy_from_slice(&s.to_bits().to_le_bytes());
+                        hw.write_all(&row)?;
                     }
                 }
                 AggState::ApproxDistinct(hll) => {
@@ -677,6 +679,10 @@ impl From<std::io::Error> for StoreError {
     }
 }
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+fn is_safe_store_filename(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+}
 
 fn valid_name(s: &str) -> bool {
     !s.is_empty()
@@ -1079,7 +1085,12 @@ fn read_cvec(
     let raw_len = count
         .checked_mul(4)
         .ok_or_else(|| StoreError::Corrupt("cvec byte length overflow".into()))?;
-    let mut comp = vec![0u8; comp_len as usize];
+    let comp_len_usize = usize::try_from(comp_len)
+        .map_err(|_| StoreError::Corrupt("cvec compressed length overflow".into()))?;
+    let mut comp = Vec::<u8>::new();
+    comp.try_reserve_exact(comp_len_usize)
+        .map_err(std::io::Error::other)?;
+    comp.resize(comp_len_usize, 0);
     file.read_exact(&mut comp)?;
     // Decompress directly into the final f32 buffer to avoid allocating a
     // second multi-MB byte buffer and copying every f32 element-by-element.
@@ -2632,6 +2643,30 @@ fn check_fks(post: &BTreeMap<u64, Arc<TableData>>) -> Result<()> {
                     t.id, fk.ref_table
                 ))
             })?;
+            let src_def = t.defs.get(fk.column).ok_or_else(|| {
+                StoreError::Schema(format!(
+                    "FK column {} out of range on table {}",
+                    fk.column, t.id
+                ))
+            })?;
+            if matches!(src_def.kind, ColKind::Vector(_)) {
+                return Err(StoreError::Schema(format!(
+                    "FK column {} on table {} cannot be a vector column",
+                    fk.column, t.id
+                )));
+            }
+            let ref_def = ref_t.defs.get(fk.ref_column).ok_or_else(|| {
+                StoreError::Schema(format!(
+                    "FK ref_column {} out of range on table {}",
+                    fk.ref_column, fk.ref_table
+                ))
+            })?;
+            if matches!(ref_def.kind, ColKind::Vector(_)) {
+                return Err(StoreError::Schema(format!(
+                    "FK ref_column {} on table {} cannot be a vector column",
+                    fk.ref_column, fk.ref_table
+                )));
+            }
             let ref_vals: HashSet<u64> = ref_t.columns[fk.ref_column]
                 .as_f64()
                 .iter()
@@ -2775,7 +2810,10 @@ fn build_append(
     }
     // F-small (#13): materialise registered generated columns for the appended
     // tail ONLY at write time (never at read time), before F3 agg maintenance.
-    let new_total = cur.rows() + nrows.unwrap_or(0);
+    let new_total = cur
+        .rows()
+        .checked_add(nrows.unwrap_or(0))
+        .ok_or_else(|| StoreError::Schema("row count overflow".into()))?;
     for g in gen_cols {
         if g.col_index != columns.len() {
             return Err(StoreError::Schema(format!(
@@ -3087,6 +3125,7 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
     };
     let mut epoch = None;
     let mut snapshot_ttl_ms = None;
+    let mut saw_end = false;
     let mut tables: BTreeMap<u64, TableMeta> = BTreeMap::new();
     for line in lines {
         let p: Vec<&str> = line.split_whitespace().collect();
@@ -3107,6 +3146,9 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
                 let id: u64 = id
                     .parse()
                     .map_err(|_| StoreError::Corrupt("bad table id".into()))?;
+                if tables.contains_key(&id) {
+                    return Err(StoreError::Corrupt("duplicate table id".into()));
+                }
                 tables.insert(
                     id,
                     TableMeta {
@@ -3312,13 +3354,98 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
                     .aggs
                     .get_mut(ai)
                     .ok_or_else(|| StoreError::Corrupt("aggstate before agg".into()))?;
+                if !a.file.is_empty() {
+                    return Err(StoreError::Corrupt("duplicate aggstate entry".into()));
+                }
                 a.file = file.to_string();
                 a.checksum = sum
                     .parse()
                     .map_err(|_| StoreError::Corrupt("bad aggstate checksum".into()))?;
             }
-            ["end"] => break,
+            ["end"] => {
+                saw_end = true;
+                break;
+            }
             _ => return Err(StoreError::Corrupt(format!("bad manifest line: {line}"))),
+        }
+    }
+    if !saw_end {
+        return Err(StoreError::Corrupt("missing manifest end".into()));
+    }
+    for t in tables.values() {
+        if t.defs.len() != t.cols.len() {
+            return Err(StoreError::Corrupt(format!(
+                "table {} column count mismatch",
+                t.id
+            )));
+        }
+        for (ci, cm) in t.cols.iter().enumerate() {
+            if cm.kind != t.defs[ci].kind {
+                return Err(StoreError::Corrupt(format!(
+                    "table {} col {ci}: kind mismatch",
+                    t.id
+                )));
+            }
+            if cm.rows != t.rows {
+                return Err(StoreError::Corrupt(format!(
+                    "table {} col {ci}: row count mismatch",
+                    t.id
+                )));
+            }
+            if matches!(cm.kind, ColKind::Vector(0)) {
+                return Err(StoreError::Corrupt("vector dim must be >= 1".into()));
+            }
+            if !is_safe_store_filename(&cm.file) {
+                return Err(StoreError::Corrupt("unsafe column file path".into()));
+            }
+            if let Some(df) = &cm.dict_file {
+                if !is_safe_store_filename(df) {
+                    return Err(StoreError::Corrupt("unsafe dict file path".into()));
+                }
+            }
+        }
+        let mut seen_gen = HashSet::new();
+        for g in &t.generated {
+            let Some(def) = t.defs.get(g.col_index) else {
+                return Err(StoreError::Corrupt("gen column index out of range".into()));
+            };
+            if def.name != g.name || def.kind != ColKind::F64 {
+                return Err(StoreError::Corrupt(
+                    "gen column must target an f64 column with matching name".into(),
+                ));
+            }
+            if !seen_gen.insert(g.col_index) {
+                return Err(StoreError::Corrupt("duplicate gen column index".into()));
+            }
+        }
+        for a in &t.aggs {
+            if !is_safe_store_filename(&a.file) {
+                return Err(StoreError::Corrupt(
+                    "missing or unsafe aggstate file path".into(),
+                ));
+            }
+            let check_f64 = |ci: usize| match t.defs.get(ci) {
+                Some(d) if d.kind == ColKind::F64 => Ok(()),
+                _ => Err(StoreError::Corrupt("agg value column invalid".into())),
+            };
+            let check_non_vec = |ci: usize| match t.defs.get(ci) {
+                Some(d) if !matches!(d.kind, ColKind::Vector(_)) => Ok(()),
+                _ => Err(StoreError::Corrupt("agg column invalid".into())),
+            };
+            match a.spec {
+                AggSpec::CountSum { value_col } => check_f64(value_col)?,
+                AggSpec::GroupBy { key_col, value_col } => {
+                    check_non_vec(key_col)?;
+                    check_f64(value_col)?;
+                }
+                AggSpec::ApproxDistinct { col } => check_non_vec(col)?,
+            }
+        }
+        for fk in &t.fks {
+            match t.defs.get(fk.column) {
+                Some(d) if d.kind == ColKind::F64 => {}
+                _ => return Err(StoreError::Corrupt("invalid fk column".into())),
+            }
         }
     }
     Ok(Manifest {
