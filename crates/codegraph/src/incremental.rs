@@ -119,6 +119,7 @@ fn canonical_lang(lang: &str) -> &'static str {
         "c" => "c",
         "cpp" | "c++" | "cxx" => "cpp",
         "php" => "php",
+        "alien" | "aln" => "alien",
         "scip" => "scip",
         "auto" => "auto",
         _ => "unknown",
@@ -245,6 +246,7 @@ fn matches_lang_ext(lang: &str, p: &Path) -> bool {
             "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "cu" | "cuh"
         ),
         "php" => lower == "php",
+        "alien" => lower == "aln",
         "scip" => lower == "scip",
         "auto" => {
             !is_ts_declaration_path(p)
@@ -275,6 +277,7 @@ fn matches_lang_ext(lang: &str, p: &Path) -> bool {
                         | "cu"
                         | "cuh"
                         | "php"
+                        | "aln"
                 )
         }
         _ => false,
@@ -735,7 +738,7 @@ pub fn ingest_dir_cached(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "unknown lang {lang:?} (expected rust|ts|jvm|kotlin|java|python|py|go|c|cpp|c++|cxx|php|scip|auto)"
+                "unknown lang {lang:?} (expected rust|ts|jvm|kotlin|java|python|py|go|c|cpp|c++|cxx|php|alien|aln|scip|auto)"
             ),
         ));
     }

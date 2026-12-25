@@ -23,7 +23,7 @@ one MCP tool shape across AI Kit):
   missing / mistyped arguments are explicit errors).
 
 Built-in operations cover the core frame engine (`describe`,
-`run_frame`, `run_rul`) and the SQL / vector / graph (`rust` / `ts` / `jvm` / `python` / `go` / `c` / `cpp` / `php` / `scip` / `auto`) / doc
+`run_frame`, `run_rul`) and the SQL / vector / graph (`rust` / `ts` / `jvm` / `python` / `go` / `c` / `cpp` / `php` / `alien` / `scip` / `auto`) / doc
 (`doc_ingest`, `doc_search`, `bp_search`, `bp_upsert`, `bp_template`) channels over in-process snapshots and ingested handles. Issue #141 adds the **external
 snapshot loader**: verified rulite-store snapshots the server did
 not create — the Offline WASM data packs — served read-only

@@ -35,6 +35,7 @@ struct LangFlags {
     cpp: bool,
     php: bool,
     wasm: bool,
+    alien: bool,
 }
 
 fn is_ts_declaration_path(path: &str) -> bool {
@@ -60,6 +61,7 @@ fn detect_languages(root: &Path) -> std::io::Result<LangFlags> {
             | "cuh" => flags.cpp = true,
             "php" => flags.php = true,
             "wit" | "wat" => flags.wasm = true,
+            "aln" => flags.alien = true,
             _ => {}
         }
     }
@@ -425,6 +427,9 @@ pub fn ingest_auto_dir(root: &Path) -> std::io::Result<CodeGraph> {
     if flags.wasm {
         graphs.push(crate::ingest_wasm::ingest_wasm_dir(root)?);
     }
+    if flags.alien {
+        graphs.push(crate::ingest_alien::ingest_alien_dir(root)?);
+    }
     let base = if graphs.is_empty() {
         crate::assemble_graph(BTreeMap::new(), Vec::new(), Vec::new(), Vec::new())
     } else {
@@ -454,6 +459,7 @@ pub fn ingest_auto_files(files: &[(String, String)]) -> CodeGraph {
     let mut cpp_files = Vec::new();
     let mut php_files = Vec::new();
     let mut wasm_files = Vec::new();
+    let mut alien_files = Vec::new();
 
     for (raw_path, content) in files {
         let norm = raw_path.replace('\\', "/");
@@ -478,6 +484,7 @@ pub fn ingest_auto_files(files: &[(String, String)]) -> CodeGraph {
             ) => cpp_files.push((norm, content.clone())),
             Some("php") => php_files.push((norm, content.clone())),
             Some("wit" | "wat") => wasm_files.push((norm, content.clone())),
+            Some("aln") => alien_files.push((norm, content.clone())),
             _ => {}
         }
     }
@@ -506,6 +513,9 @@ pub fn ingest_auto_files(files: &[(String, String)]) -> CodeGraph {
     }
     if !wasm_files.is_empty() {
         graphs.push(crate::ingest_wasm::ingest_wasm_files(&wasm_files));
+    }
+    if !alien_files.is_empty() {
+        graphs.push(crate::ingest_alien::ingest_alien_files(&alien_files));
     }
     if graphs.is_empty() {
         return crate::assemble_graph(BTreeMap::new(), Vec::new(), Vec::new(), Vec::new());

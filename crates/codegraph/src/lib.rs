@@ -71,6 +71,7 @@ pub mod error_hygiene;
 pub mod explore;
 pub mod federate;
 pub mod incremental;
+pub mod ingest_alien;
 pub mod ingest_auto;
 pub mod ingest_c_cpp;
 pub mod ingest_go;
@@ -941,7 +942,7 @@ fn is_non_rust_test_script(path: &str) -> bool {
         return true;
     }
     let is_script_ext = [
-        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".go", ".php",
+        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".go", ".php", ".aln",
     ]
     .iter()
     .any(|ext| file.ends_with(ext));

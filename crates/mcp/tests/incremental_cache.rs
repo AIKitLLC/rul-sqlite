@@ -121,3 +121,93 @@ fn mcp_graph_ingest_cached_hit_matches_cold_report_bit_for_bit() {
 
     let _ = std::fs::remove_dir_all(&cache);
 }
+
+#[test]
+fn mcp_graph_ingest_alien_and_auto_and_cached() {
+    let repo = tmp_dir("alien_repo");
+    let cache = tmp_dir("alien_cache");
+    std::fs::create_dir_all(repo.join("lib")).unwrap();
+    std::fs::write(
+        repo.join("lib/math.aln"),
+        "(module math\n  (export add1)\n  (def add1 ((x i64)) -> i64 (+ x 1)))\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("main.aln"),
+        "(import math :as m)\n(def main () -> i64 (m/add1 41))\n",
+    )
+    .unwrap();
+
+    let srv = McpServer::new(0);
+    let alien = call_op(
+        &srv,
+        1,
+        "graph_ingest",
+        json::obj(vec![
+            ("path", Value::Str(repo.to_string_lossy().into_owned())),
+            ("lang", Value::Str("alien".into())),
+        ]),
+    );
+    let aln = call_op(
+        &srv,
+        2,
+        "graph_ingest",
+        json::obj(vec![
+            ("path", Value::Str(repo.to_string_lossy().into_owned())),
+            ("lang", Value::Str("aln".into())),
+        ]),
+    );
+    let auto = call_op(
+        &srv,
+        3,
+        "graph_ingest",
+        json::obj(vec![
+            ("path", Value::Str(repo.to_string_lossy().into_owned())),
+            ("lang", Value::Str("auto".into())),
+        ]),
+    );
+    assert_eq!(alien.get("nodes"), aln.get("nodes"));
+    assert_eq!(alien.get("edges"), aln.get("edges"));
+    assert_eq!(alien.get("nodes"), auto.get("nodes"));
+    assert_eq!(alien.get("edges"), auto.get("edges"));
+    assert!(alien.get("nodes").and_then(Value::as_f64).unwrap_or(0.0) >= 5.0);
+
+    // Cached miss -> hit parity for lang="alien"
+    let miss = call_op(
+        &srv,
+        4,
+        "graph_ingest",
+        json::obj(vec![
+            ("path", Value::Str(repo.to_string_lossy().into_owned())),
+            ("lang", Value::Str("alien".into())),
+            ("cache", Value::Bool(true)),
+            (
+                "cache_dir",
+                Value::Str(cache.to_string_lossy().into_owned()),
+            ),
+        ]),
+    );
+    assert_eq!(miss.get("cache_hit"), Some(&Value::Bool(false)));
+    assert_eq!(miss.get("nodes"), alien.get("nodes"));
+    assert_eq!(miss.get("edges"), alien.get("edges"));
+
+    let hit = call_op(
+        &srv,
+        5,
+        "graph_ingest",
+        json::obj(vec![
+            ("path", Value::Str(repo.to_string_lossy().into_owned())),
+            ("lang", Value::Str("alien".into())),
+            (
+                "cache_dir",
+                Value::Str(cache.to_string_lossy().into_owned()),
+            ),
+        ]),
+    );
+    assert_eq!(hit.get("cache_hit"), Some(&Value::Bool(true)));
+    assert_eq!(hit.get("nodes"), alien.get("nodes"));
+    assert_eq!(hit.get("edges"), alien.get("edges"));
+
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&cache);
+}

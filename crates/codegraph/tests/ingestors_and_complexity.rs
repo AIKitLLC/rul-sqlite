@@ -1035,7 +1035,7 @@ fn rust_use_statements_sharing_a_line_are_parsed_separately() {
 #[test]
 fn directory_symlinks_are_not_followed_by_any_frontend() {
     type Ingest = fn(&Path) -> std::io::Result<CodeGraph>;
-    let frontends: [(&str, Ingest, &str, &str); 9] = [
+    let frontends: [(&str, Ingest, &str, &str); 10] = [
         ("rust", ingest_dir, "f.rs", "pub fn f() {\n}\n"),
         ("ts", ingest_ts_dir, "f.ts", "export function f() {\n}\n"),
         ("jvm", ingest_jvm_dir, "f.kt", "fun f() {\n}\n"),
@@ -1044,6 +1044,12 @@ fn directory_symlinks_are_not_followed_by_any_frontend() {
         ("c", ingest_c_dir, "f.c", "int f(void) {\n}\n"),
         ("cpp", ingest_cpp_dir, "f.cpp", "int f() {\n}\n"),
         ("php", ingest_php_dir, "f.php", "<?php\nfunction f() {\n}\n"),
+        (
+            "alien",
+            rulite_codegraph::ingest_alien::ingest_alien_dir,
+            "f.aln",
+            "(def f () -> i64 1)\n",
+        ),
         ("auto", ingest_auto_dir, "f.rs", "pub fn f() {\n}\n"),
     ];
     for (lang, ingest, file, body) in frontends {
