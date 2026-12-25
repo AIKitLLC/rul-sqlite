@@ -1361,6 +1361,9 @@ impl Collection {
             let o_hi = old_d.columns[0].as_f64();
             let o_lo = old_d.columns[1].as_f64();
             let o_vec = old_d.columns[2].as_vector().expect("delta vec column");
+            let o_meta: Vec<&[f64]> = (0..num_meta)
+                .map(|j| old_d.columns[3 + j].as_f64())
+                .collect();
             for i in 0..old_d.rows() {
                 let id = join_id(o_hi[i], o_lo[i]);
                 if deleted_ids.contains(&id) || written_set.contains(&id) {
@@ -1370,7 +1373,7 @@ impl Collection {
                 d_lo.push(o_lo[i]);
                 d_flat.extend_from_slice(o_vec.row(i));
                 for (j, mc) in d_meta.iter_mut().enumerate() {
-                    mc.push(old_d.columns[3 + j].as_f64()[i]);
+                    mc.push(o_meta[j][i]);
                 }
                 for (j, dc) in d_dict.iter_mut().enumerate() {
                     let rulite_store::Column::Text(tc) = &old_d.columns[3 + num_meta + j] else {
@@ -1491,6 +1494,9 @@ impl Collection {
         let b_hi = cur_base.columns[0].as_f64();
         let b_lo = cur_base.columns[1].as_f64();
         let b_vec = cur_base.columns[2].as_vector().expect("base vec column");
+        let b_meta: Vec<&[f64]> = (0..num_meta)
+            .map(|j| cur_base.columns[3 + j].as_f64())
+            .collect();
         for i in 0..cur_base.rows() {
             let id = join_id(b_hi[i], b_lo[i]);
             if inner.committed_tomb_ids.contains(&id) {
@@ -1500,7 +1506,7 @@ impl Collection {
             lo.push(b_lo[i]);
             flat.extend_from_slice(b_vec.row(i));
             for (j, mc) in meta.iter_mut().enumerate() {
-                mc.push(cur_base.columns[3 + j].as_f64()[i]);
+                mc.push(b_meta[j][i]);
             }
             for (j, dc) in dict.iter_mut().enumerate() {
                 let rulite_store::Column::Text(tc) = &cur_base.columns[3 + num_meta + j] else {
@@ -1515,13 +1521,14 @@ impl Collection {
             let d_hi = d.columns[0].as_f64();
             let d_lo = d.columns[1].as_f64();
             let d_vec = d.columns[2].as_vector().expect("delta vec column");
+            let d_meta: Vec<&[f64]> = (0..num_meta).map(|j| d.columns[3 + j].as_f64()).collect();
             for i in 0..d.rows() {
                 let id = join_id(d_hi[i], d_lo[i]);
                 hi.push(d_hi[i]);
                 lo.push(d_lo[i]);
                 flat.extend_from_slice(d_vec.row(i));
                 for (j, mc) in meta.iter_mut().enumerate() {
-                    mc.push(d.columns[3 + j].as_f64()[i]);
+                    mc.push(d_meta[j][i]);
                 }
                 for (j, dc) in dict.iter_mut().enumerate() {
                     let rulite_store::Column::Text(tc) = &d.columns[3 + num_meta + j] else {
@@ -2542,6 +2549,20 @@ impl Collection {
         }
 
         // Unfiltered segment search.
+        if k == 0 {
+            if query.len() != self.dim {
+                return Err(VecError::Vector(VectorError::DimMismatch {
+                    expected: self.dim,
+                    got: query.len(),
+                }));
+            }
+            for (i, &v) in query.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(VecError::Vector(VectorError::NonFinite { index: i }));
+                }
+            }
+            return Ok(Vec::new());
+        }
         let tomb_n = tomb_set.len();
         if tomb_n == 0 {
             let neighbours = nearest_k(
@@ -5051,6 +5072,20 @@ impl MmapCollection {
                 .collect());
         }
 
+        if k == 0 {
+            if query.len() != self.dim {
+                return Err(VecError::Vector(VectorError::DimMismatch {
+                    expected: self.dim,
+                    got: query.len(),
+                }));
+            }
+            for (i, &v) in query.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(VecError::Vector(VectorError::NonFinite { index: i }));
+                }
+            }
+            return Ok(Vec::new());
+        }
         let tomb_n = tomb_set.len();
         if tomb_n == 0 {
             let req = NearestK {
@@ -5338,5 +5373,40 @@ impl MmapCollection {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_segment_k_zero_with_tombstones_returns_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "rulite-vec-k0-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = VecStore::open(&dir).unwrap();
+        let col = store
+            .create_collection("k0", 2, Metric::L2Squared, &[])
+            .unwrap();
+        for i in 0..10u64 {
+            col.insert(i + 1, &[i as f32, 0.0], &[]).unwrap();
+        }
+        col.flush().unwrap();
+        let reader = store.store.reader();
+        let td = reader.table(col.table).unwrap();
+        let tombs: HashSet<u64> = [1].into_iter().collect();
+        let hits = col
+            .search_segment(&td, &[0.0, 0.0], 0, None, &tombs, 0)
+            .unwrap();
+        assert!(
+            hits.is_empty(),
+            "k=0 with tombstones must return 0 hits, got {}",
+            hits.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

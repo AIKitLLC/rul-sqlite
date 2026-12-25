@@ -27,8 +27,6 @@
 //! - Conjunctions (`AND`) pass all predicates in one slice; every predicate
 //!   is evaluated and intersected BEFORE vector distance scoring.
 
-use std::collections::HashSet;
-
 use rulite_columns::{Dictionary, TextColumn};
 
 /// Logical metadata column kind for dictionary-encoded vector metadata.
@@ -258,6 +256,15 @@ fn is_tombstoned(tomb_bits: Option<&[u64]>, row: usize) -> bool {
     }
 }
 
+#[inline]
+pub(crate) fn f64_to_dict_code(c: f64) -> Option<u32> {
+    if c.is_finite() && c >= 0.0 && c <= u32::MAX as f64 && c.fract() == 0.0 {
+        Some(c as u32)
+    } else {
+        None
+    }
+}
+
 /// Packed `u32` dictionary-code view over one `ColKind::Text` metadata column
 /// (`4 B/row`, backed by `rulite_columns::Dictionary`).
 pub struct DictCodeIndex {
@@ -267,12 +274,12 @@ pub struct DictCodeIndex {
 
 impl DictCodeIndex {
     /// Build a compact `u32` code cache from a `rulite-columns` dictionary and
-    /// its persisted `f64` code slice.
+    /// its persisted `f64` code slice. Corrupt/non-integer/out-of-range codes
+    /// map to the `u32::MAX` sentinel so they never alias entry `0` or panic.
     pub fn from_parts(dict: &Dictionary, codes: &[f64]) -> Self {
         let mut codes_u32 = Vec::with_capacity(codes.len());
         for &c in codes {
-            debug_assert!(c >= 0.0 && c <= u32::MAX as f64 && c == c.trunc());
-            codes_u32.push(c as u32);
+            codes_u32.push(f64_to_dict_code(c).unwrap_or(u32::MAX));
         }
         Self {
             dict: dict.clone(),
@@ -330,6 +337,9 @@ impl DictCodeIndex {
     /// (zero allocations when `out` is pre-sized).
     pub fn eval_eq_into(&self, code: u32, tomb_bits: Option<&[u64]>, out: &mut Vec<u32>) {
         out.clear();
+        if code as usize >= self.dict.len() {
+            return;
+        }
         match tomb_bits {
             None => {
                 for (r, &c) in self.codes_u32.iter().enumerate() {
@@ -350,6 +360,10 @@ impl DictCodeIndex {
 
     /// Filter an already-sorted candidate slice in place to rows matching `code`.
     pub fn eval_eq_retain(&self, code: u32, cand: &mut Vec<u32>) {
+        if code as usize >= self.dict.len() {
+            cand.clear();
+            return;
+        }
         let codes = &self.codes_u32;
         cand.retain(|&r| codes[r as usize] == code);
     }
@@ -362,7 +376,8 @@ impl DictCodeIndex {
         out: &mut Vec<u32>,
     ) {
         out.clear();
-        if target_codes.is_empty() {
+        let max_code = self.dict.len();
+        if target_codes.is_empty() || max_code == 0 {
             return;
         }
         if target_codes.len() == 1 {
@@ -371,13 +386,34 @@ impl DictCodeIndex {
         }
         if target_codes.len() <= 8 {
             for (r, &c) in self.codes_u32.iter().enumerate() {
-                if !is_tombstoned(tomb_bits, r) && target_codes.contains(&c) {
+                if (c as usize) < max_code
+                    && !is_tombstoned(tomb_bits, r)
+                    && target_codes.contains(&c)
+                {
                     out.push(r as u32);
                 }
             }
             return;
         }
-        let max_code = self.dict.len();
+        if max_code <= 1024 {
+            let mut bits = [0u64; 16];
+            for &tc in target_codes {
+                let idx = tc as usize;
+                if idx < max_code {
+                    bits[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+            for (r, &c) in self.codes_u32.iter().enumerate() {
+                let ci = c as usize;
+                if ci < max_code
+                    && !is_tombstoned(tomb_bits, r)
+                    && (bits[ci >> 6] & (1u64 << (ci & 63))) != 0
+                {
+                    out.push(r as u32);
+                }
+            }
+            return;
+        }
         let mut bits = vec![0u64; max_code.div_ceil(64)];
         for &tc in target_codes {
             let idx = tc as usize;
@@ -387,8 +423,8 @@ impl DictCodeIndex {
         }
         for (r, &c) in self.codes_u32.iter().enumerate() {
             let ci = c as usize;
-            if !is_tombstoned(tomb_bits, r)
-                && ci < max_code
+            if ci < max_code
+                && !is_tombstoned(tomb_bits, r)
                 && (bits[ci >> 6] & (1u64 << (ci & 63))) != 0
             {
                 out.push(r as u32);
@@ -398,7 +434,8 @@ impl DictCodeIndex {
 
     /// Filter sorted candidate rows in place to those whose code is in `target_codes`.
     pub fn eval_in_retain(&self, target_codes: &[u32], cand: &mut Vec<u32>) {
-        if target_codes.is_empty() {
+        let max_code = self.dict.len();
+        if target_codes.is_empty() || max_code == 0 {
             cand.clear();
             return;
         }
@@ -408,11 +445,37 @@ impl DictCodeIndex {
         }
         let codes = &self.codes_u32;
         if target_codes.len() <= 8 {
-            cand.retain(|&r| target_codes.contains(&codes[r as usize]));
+            cand.retain(|&r| {
+                let c = codes[r as usize];
+                (c as usize) < max_code && target_codes.contains(&c)
+            });
             return;
         }
-        let set: HashSet<u32> = target_codes.iter().copied().collect();
-        cand.retain(|&r| set.contains(&codes[r as usize]));
+        if max_code <= 1024 {
+            let mut bits = [0u64; 16];
+            for &tc in target_codes {
+                let idx = tc as usize;
+                if idx < max_code {
+                    bits[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+            cand.retain(|&r| {
+                let ci = codes[r as usize] as usize;
+                ci < max_code && (bits[ci >> 6] & (1u64 << (ci & 63))) != 0
+            });
+            return;
+        }
+        let mut bits = vec![0u64; max_code.div_ceil(64)];
+        for &tc in target_codes {
+            let idx = tc as usize;
+            if idx < max_code {
+                bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+        cand.retain(|&r| {
+            let ci = codes[r as usize] as usize;
+            ci < max_code && (bits[ci >> 6] & (1u64 << (ci & 63))) != 0
+        });
     }
 }
 
@@ -535,6 +598,10 @@ impl TagPostingIndex {
             }
             return;
         }
+        if tags.len() == 1 {
+            self.eval_has_tag_into(&tags[0], tomb_bits, out);
+            return;
+        }
         let mut lists: Vec<&[u32]> = Vec::with_capacity(tags.len());
         for t in tags {
             let Some(code) = self.dict.code(t) else {
@@ -571,6 +638,10 @@ impl TagPostingIndex {
     ) {
         out.clear();
         if tags.is_empty() {
+            return;
+        }
+        if tags.len() == 1 {
+            self.eval_has_tag_into(&tags[0], tomb_bits, out);
             return;
         }
         let mut found = false;
@@ -615,6 +686,10 @@ impl TagPostingIndex {
         if tags.is_empty() || cand.is_empty() {
             return;
         }
+        if tags.len() == 1 {
+            self.retain_has_tag(&tags[0], cand);
+            return;
+        }
         let mut lists: Vec<&[u32]> = Vec::with_capacity(tags.len());
         for t in tags {
             let Some(code) = self.dict.code(t) else {
@@ -656,6 +731,11 @@ impl TagPostingIndex {
         }
         if lists.len() == 1 {
             intersect_sorted_in_place(cand, lists[0]);
+            return;
+        }
+        if lists.len() == 2 {
+            merge_union_into(lists[0], lists[1], None, scratch);
+            intersect_sorted_in_place(cand, scratch);
             return;
         }
         scratch.clear();
@@ -708,7 +788,7 @@ pub fn intersect_sorted_in_place(cand: &mut Vec<u32>, posting: &[u32]) {
             if posting[lo] < target {
                 let mut step = 1usize;
                 let mut base = lo + 1;
-                while base + step < posting.len() && posting[base + step] < target {
+                while step < posting.len().saturating_sub(base) && posting[base + step] < target {
                     base += step;
                     step <<= 1;
                 }

@@ -44,7 +44,7 @@
 //! against **one pinned store epoch**, guaranteeing tombstoned/deleted ids never
 //! leak from the text index.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use rulite_index::{tokenize, FtsIndex, MatchMode, TextMatch};
 
@@ -209,14 +209,29 @@ impl HybridTextIndex {
     /// Duplicate query terms are deduplicated (matching `rulite-codegraph::bm25`).
     /// Returned pairs are `(external_id, score)` sorted by `(desc score, asc id)`.
     pub fn score_bm25(&self, query: &str, allowed_ids: Option<&HashSet<u64>>) -> Vec<(u64, f64)> {
+        if allowed_ids.is_some_and(HashSet::is_empty) {
+            return Vec::new();
+        }
+        self.score_bm25_with(query, |ext_id| {
+            allowed_ids.is_none_or(|allowed| allowed.contains(&ext_id))
+        })
+    }
+
+    pub(crate) fn score_bm25_with(
+        &self,
+        query: &str,
+        mut allow: impl FnMut(u64) -> bool,
+    ) -> Vec<(u64, f64)> {
         let n_docs = self.doc_ids.len();
         if n_docs == 0 || self.total_tokens == 0 {
             return Vec::new();
         }
-        let unique_terms: BTreeSet<String> = tokenize(query).into_iter().collect();
+        let mut unique_terms = tokenize(query);
         if unique_terms.is_empty() {
             return Vec::new();
         }
+        unique_terms.sort_unstable();
+        unique_terms.dedup();
         let avgdl = self.total_tokens as f64 / n_docs as f64;
         let mut scores: HashMap<u32, f64> = HashMap::new();
         for term in unique_terms {
@@ -228,10 +243,8 @@ impl HybridTextIndex {
             let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
             for &(doc_idx, tf_u32) in list {
                 let ext_id = self.doc_ids[doc_idx as usize];
-                if let Some(allowed) = allowed_ids {
-                    if !allowed.contains(&ext_id) {
-                        continue;
-                    }
+                if !allow(ext_id) {
+                    continue;
                 }
                 let tf = tf_u32 as f64;
                 let dl = self.doc_lens[doc_idx as usize] as f64;
@@ -258,6 +271,20 @@ impl HybridTextIndex {
         mode: MatchMode,
         allowed_ids: Option<&HashSet<u64>>,
     ) -> Vec<u64> {
+        if allowed_ids.is_some_and(HashSet::is_empty) {
+            return Vec::new();
+        }
+        self.fts_match_with(query, mode, |id| {
+            allowed_ids.is_none_or(|a| a.contains(&id))
+        })
+    }
+
+    pub(crate) fn fts_match_with(
+        &self,
+        query: &str,
+        mode: MatchMode,
+        mut allow: impl FnMut(u64) -> bool,
+    ) -> Vec<u64> {
         let rows = self.fts.search(&TextMatch {
             text_col: 0,
             terms: query.to_string(),
@@ -265,7 +292,7 @@ impl HybridTextIndex {
         });
         rows.into_iter()
             .map(|r| self.doc_ids[r as usize])
-            .filter(|id| allowed_ids.is_none_or(|a| a.contains(id)))
+            .filter(|&id| allow(id))
             .collect()
     }
 }
