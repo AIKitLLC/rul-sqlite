@@ -283,6 +283,14 @@ jobs:
           python3 wasm/check_edge_leakage.py \
             --wasm wasm/pkg-web/rul_sqlite_wasm_bg.wasm \
             --wasm docs/wasm/rul_sqlite_wasm_bg.wasm
+      - name: Build, size-check, and smoke-test rul-sqlite-wasm-lite (#419)
+        run: |
+          cargo fmt --manifest-path wasm/lite/Cargo.toml --check
+          cargo clippy --locked --manifest-path wasm/lite/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path wasm/lite/Cargo.toml
+          bash wasm/lite/build.sh
+          python3 wasm/check_lite_size.py wasm/lite/rul_sqlite_lite.wasm
+          node wasm/lite/smoke.mjs
 
   benchmark:
     name: Reproduce Q1–Q5 (native and WASM)
