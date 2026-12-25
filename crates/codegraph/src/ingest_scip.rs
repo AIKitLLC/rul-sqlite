@@ -556,7 +556,8 @@ fn build_graph_from_indices<'a>(
         let file_id = if !rel.is_empty() {
             let rel_owned = rel.as_ref().to_string();
             let file_key = (rel_owned.clone(), NodeKind::File, rel_owned, String::new());
-            let (fid, is_new) = intern_node(&mut node_keys, &mut node_data, &mut key_to_id, file_key);
+            let (fid, is_new) =
+                intern_node(&mut node_keys, &mut node_data, &mut key_to_id, file_key);
             if is_new {
                 node_data[fid as usize].tokens.extend(tokenize(&rel));
             }
