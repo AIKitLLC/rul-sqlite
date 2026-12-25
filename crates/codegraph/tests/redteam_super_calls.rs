@@ -230,3 +230,20 @@ fn cached_ts_ingest_resolves_super_like_uncached() {
         ],
     );
 }
+
+/// Looking for `super` before a call used to scan the line back to its start, for
+/// minutes at this size. The limit only has to tell seconds from minutes.
+#[test]
+fn super_lookup_on_one_very_long_line_stays_cheap() {
+    let n = 300_000;
+    let start = std::time::Instant::now();
+    let py = format!("def run():\n    return [{}1]\n", "mk().go(), ".repeat(n));
+    assert_calls(&ingest_py_files(&files(&[("a.py", &py)])), &[]);
+    let kt = format!(
+        "class A : B() {{\n    fun run() {{\n        val x = listOf({}1)\n    }}\n}}\n",
+        "f<T>.go(), ".repeat(n)
+    );
+    assert_calls(&ingest_jvm_files(&files(&[("A.kt", &kt)])), &[]);
+    let took = start.elapsed();
+    assert!(took.as_secs() < 60, "took {took:?}");
+}

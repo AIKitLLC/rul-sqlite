@@ -227,6 +227,17 @@ fn extract_jvm_field_type(trimmed: &str, is_kotlin: bool) -> Option<(String, Str
     }
 }
 
+/// True when `head` ends with Kotlin's `super<Base>`.
+fn ends_with_qualified_super(head: &str) -> bool {
+    // `Base` is one name: do not scan a long line back.
+    let tail = &head.as_bytes()[head.len().saturating_sub(256)..];
+    tail.strip_suffix(b">").is_some_and(|base| {
+        base.iter()
+            .rposition(|b| matches!(b, b'<' | b'>'))
+            .is_some_and(|open| base[..=open].ends_with(b"super<"))
+    })
+}
+
 /// Identifiers used as calls on a line: `name(` or `recv.name(`,
 /// excluding Kotlin/Java keywords and unqualified stdlib helpers.
 fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<ResolvedCall> {
@@ -271,11 +282,7 @@ fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<Resolved
                     let chained = before_recv > 0 && bytes[before_recv - 1] == b'.';
                     // `super.m()`, or Kotlin's `super<Base>.m()`.
                     let is_super = (!chained && recv == "super")
-                        || (recv.is_empty()
-                            && line[..r_end]
-                                .strip_suffix('>')
-                                .and_then(|h| h.rsplit_once("super<"))
-                                .is_some_and(|(_, base)| !base.contains('>')));
+                        || (recv.is_empty() && ends_with_qualified_super(&line[..r_end]));
                     if is_super || (!chained && recv == "this") {
                         ResolvedCall {
                             name: word.to_string(),

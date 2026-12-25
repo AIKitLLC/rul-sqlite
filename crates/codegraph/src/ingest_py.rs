@@ -178,15 +178,20 @@ fn leading_indent(line: &str) -> usize {
 
 /// True when `head` ends with a `super()` or `super(Type, self)` call.
 fn ends_with_super(head: &str) -> bool {
-    let Some((before, args)) = head
-        .trim_end()
-        .strip_suffix(')')
-        .and_then(|h| h.rsplit_once("super("))
-    else {
+    // The arguments hold no brackets, so the call is short: do not scan a long line back.
+    let tail = head.as_bytes()[head.len().saturating_sub(256)..].trim_ascii_end();
+    let Some(args) = tail.strip_suffix(b")") else {
         return false;
     };
-    !args.contains(['(', ')'])
-        && !before.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+    let Some(open) = args.iter().rposition(|b| matches!(b, b'(' | b')')) else {
+        return false;
+    };
+    let before = args[..open].strip_suffix(b"super");
+    args[open] == b'('
+        && before.is_some_and(|b| {
+            b.last()
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | 0x80..)))
+        })
 }
 
 fn py_calls(line: &str) -> Vec<ResolvedCall> {
