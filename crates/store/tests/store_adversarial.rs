@@ -525,9 +525,14 @@ fn crafted_manifest_corruption_and_fk_bounds_fail_closed() {
     let vec_val_agg = orig_manifest.replace("agg 1 0 cs cs 0", "agg 1 0 cs cs 2");
     assert_both_err(&vec_val_agg, "vector agg value_col");
 
-    // FK pointing to OOB ref_column or vector ref_column via manifest (previously panicked).
+    // FK pointing to OOB ref_column, missing ref_table, or vector ref_column via manifest.
     let oob_fk = orig_manifest.replace("end\n", "fk 1 0 1 99\nend\n");
-    fs::write(&mpath, oob_fk).unwrap();
+    assert_both_err(&oob_fk, "oob fk ref_column");
+    let missing_ref_table_fk = orig_manifest.replace("end\n", "fk 1 0 99 0\nend\n");
+    assert_both_err(&missing_ref_table_fk, "missing fk ref_table");
+    let vec_ref_col_fk = orig_manifest.replace("end\n", "fk 1 0 1 2\nend\n");
+    assert_both_err(&vec_ref_col_fk, "vector fk ref_column");
+    fs::write(&mpath, &orig_manifest).unwrap();
     // Validate via create_table too (FK check runs at commit without panicking).
     let td_fk = TempDir::new("fk-bounds");
     let s = Store::open(td_fk.path()).unwrap();

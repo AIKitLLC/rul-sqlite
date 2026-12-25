@@ -3446,6 +3446,13 @@ fn parse_manifest(text: &str) -> Result<Manifest> {
                 Some(d) if d.kind == ColKind::F64 => {}
                 _ => return Err(StoreError::Corrupt("invalid fk column".into())),
             }
+            let Some(ref_t) = tables.get(&fk.ref_table) else {
+                return Err(StoreError::Corrupt("invalid fk ref_table".into()));
+            };
+            match ref_t.defs.get(fk.ref_column) {
+                Some(d) if d.kind == ColKind::F64 => {}
+                _ => return Err(StoreError::Corrupt("invalid fk ref_column".into())),
+            }
         }
     }
     Ok(Manifest {
