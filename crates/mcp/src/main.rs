@@ -40,6 +40,68 @@ fn topics() -> impl Iterator<Item = (&'static str, &'static str)> {
         .map(|section| section.split_once('\n').expect("skill heading"))
 }
 
+/// Maximum JSON-RPC request line size read from stdin before rejecting and
+/// draining to the next newline (prevents unbounded line allocation DoS).
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Reads one newline-delimited UTF-8 line bounded to `max_bytes`.
+/// Returns `Ok(None)` at EOF, `Ok(Some(Ok(line)))` for a valid bounded line,
+/// `Ok(Some(Err(msg)))` after draining an oversized line, and `Err(InvalidData)`
+/// after draining an invalid UTF-8 line.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> std::io::Result<Option<Result<String, String>>> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if buf.is_empty() && !oversized {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            if !oversized {
+                if buf.len().saturating_add(nl) > max_bytes {
+                    oversized = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&avail[..nl]);
+                }
+            }
+            reader.consume(nl + 1);
+            break;
+        }
+        let chunk_len = avail.len();
+        if !oversized {
+            if buf.len().saturating_add(chunk_len) > max_bytes {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(avail);
+            }
+        }
+        reader.consume(chunk_len);
+    }
+    if oversized {
+        return Ok(Some(Err(format!(
+            "request line exceeds cap of {max_bytes} bytes"
+        ))));
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(Some(Ok(s))),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid utf-8",
+        )),
+    }
+}
+
 fn main() {
     let argv: Vec<_> = std::env::args().skip(1).collect();
     match argv.first().map(String::as_str) {
@@ -227,10 +289,29 @@ fn main() {
         return;
     }
     let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
     let mut out = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
+            Ok(None) => break,
+            Ok(Some(Ok(l))) => l,
+            Ok(Some(Err(msg))) => {
+                let err_resp = rulite_mcp::json::stringify(&rulite_mcp::json::obj(vec![
+                    ("jsonrpc", Value::Str("2.0".into())),
+                    ("id", Value::Null),
+                    (
+                        "error",
+                        rulite_mcp::json::obj(vec![
+                            ("code", rulite_mcp::json::num(-32700.0)),
+                            ("message", Value::Str(format!("parse error: {msg}"))),
+                        ]),
+                    ),
+                ]));
+                if writeln!(out, "{err_resp}").is_err() || out.flush().is_err() {
+                    break;
+                }
+                continue;
+            }
             // The bad line is already consumed. It cannot be JSON, so let
             // `handle` answer with its parse error and keep serving.
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => "\u{FFFD}".to_string(),
@@ -240,8 +321,9 @@ fn main() {
             continue;
         }
         if let Some(resp) = server.handle(&line) {
-            let _ = writeln!(out, "{resp}");
-            let _ = out.flush();
+            if writeln!(out, "{resp}").is_err() || out.flush().is_err() {
+                break;
+            }
         }
     }
 }

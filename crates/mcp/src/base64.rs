@@ -6,7 +6,8 @@
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    let cap = data.len().div_ceil(3).checked_mul(4).unwrap_or(data.len());
+    let mut out = String::with_capacity(cap);
     for chunk in data.chunks(3) {
         let b = [
             chunk[0],
@@ -46,7 +47,12 @@ pub fn decode(s: &str) -> Result<Vec<u8>, String> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return Err(format!("invalid base64 length {}", bytes.len()));
     }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let cap = (bytes.len() / 4)
+        .checked_mul(3)
+        .ok_or_else(|| "base64 output length overflow".to_string())?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(cap)
+        .map_err(|_| "base64 output allocation failed".to_string())?;
     for (i, chunk) in bytes.chunks(4).enumerate() {
         let last = i == bytes.len() / 4 - 1;
         let pad = chunk.iter().filter(|&&c| c == b'=').count();
@@ -61,6 +67,10 @@ pub fn decode(s: &str) -> Result<Vec<u8>, String> {
                 val(c).ok_or_else(|| format!("invalid base64 byte {c:#x}"))?
             };
             n |= v << (18 - 6 * j);
+        }
+        // RFC 4648 §3.5: non-canonical trailing pad bits must be zero.
+        if (pad == 1 && (n & 0xFF) != 0) || (pad == 2 && (n & 0xFFFF) != 0) {
+            return Err("non-zero base64 padding bits".to_string());
         }
         out.push((n >> 16) as u8);
         if pad < 2 {

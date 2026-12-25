@@ -104,7 +104,14 @@ impl McpServer {
         let mut stored = Vec::with_capacity(arr.len());
         let mut fts_texts = Vec::with_capacity(arr.len());
         let mut bm25 = Bm25Index::new()?;
-        let mut flat_vecs = Vec::with_capacity(arr.len() * EMBED_DIM);
+        let flat_cap = arr
+            .len()
+            .checked_mul(EMBED_DIM)
+            .ok_or_else(|| "docs embedding capacity overflow".to_string())?;
+        let mut flat_vecs = Vec::new();
+        flat_vecs
+            .try_reserve_exact(flat_cap)
+            .map_err(|_| "docs embedding allocation failed".to_string())?;
         let mut kind_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut seen_ids: HashSet<String> = HashSet::with_capacity(arr.len());
 
