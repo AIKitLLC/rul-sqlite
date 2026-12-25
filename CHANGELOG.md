@@ -3,9 +3,10 @@
 All notable changes to `rul-sqlite` (`rulite`) are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-25
 
 ### Added
+- **Alien (`.aln`) Language Codegraph Ingest Frontend (#429):** Added pure-Rust, zero-unsafe, WASM-safe iterative S-expression frontend (`crates/codegraph/src/ingest_alien.rs`, `MAX_SEXP_DEPTH = 256`) supporting `module`, `import` (`:as` / `:only`), `export`, `def`/`def-`/`defun`/`defun-local`/`defmacro`/`extern-c`/`export-c`, `struct`/`defstruct`/`data`/`type`/`newtype`, `trait`/`impl` (`:super` & `Target::Trait` scopes), AST-level `FnComplexity`, pipeline `->>`/`->`, and strict visibility resolution; wired across `lang: "alien"` / `"aln"` / `"auto"`, `atlas_export`, disk-cached incremental ingest, `dep_impact`, and `rulite-mcp`.
 - **OIDC Trusted Publishing CI Workflows (#409):** Added `.github/workflows/publish-crates.yml`, `.github/workflows/publish-npm.yml`, and `publish-pypi` job in `.github/workflows/python-wheels.yml` (8/14 crates live on `crates.io` and `@aikitllc/rul-sqlite-wasm@0.4.0` live on `npm`).
 - **Direct Columnar SQL Bridge, Bounded AST Cache & SQLite Boundary Guard (#415):** Added `SqlDb::load_table_f64` (100k-row `channel_bench` bridge build `159 ms → 1 ms`), 64-entry LRU `Statement::Query` AST cache (≤ 4 KiB), and CI `cargo tree` guard barring `rusqlite`/`libsqlite3-sys` from core/wasm `normal,build` graphs (with native positive control).
 - **Size-Gated Zstd `RULB1` Bundle Entries (#416):** Added `DictionaryZstd`/`ColumnDataZstd`/`VectorDataZstd`, verify-before-decode SHA-256, `256 MiB` zip-bomb cap, and `wasm32`-safe error handling (`bundle_dict_bench`: raw `.dict` `-49.8%`, `FSB+U256` `-53.4%` vs raw `.dict`).
