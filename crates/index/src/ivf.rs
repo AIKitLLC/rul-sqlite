@@ -194,11 +194,12 @@ impl IvfIndex {
         let mut rng = SplitMix64(params.seed);
 
         // Deterministic stride sample for training.
-        let sample_rows: Vec<u32> = if n <= params.train_sample {
+        let train_sample = params.train_sample.max(1);
+        let sample_rows: Vec<u32> = if n <= train_sample {
             (0..n as u32).collect()
         } else {
-            let stride = n as f64 / params.train_sample as f64;
-            (0..params.train_sample)
+            let stride = n as f64 / train_sample as f64;
+            (0..train_sample)
                 .map(|i| (i as f64 * stride) as u32)
                 .collect()
         };

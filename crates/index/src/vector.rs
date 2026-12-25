@@ -400,7 +400,8 @@ fn topk_by_row(
         return Vec::new();
     }
     let mut scratch = vec![0.0f32; dim];
-    let mut heap: BinaryHeap<Cand> = BinaryHeap::with_capacity(k);
+    let mut heap: BinaryHeap<Cand> =
+        BinaryHeap::with_capacity(k.min(rows.size_hint().1.unwrap_or(1024)));
     for r in rows {
         read_row(r as usize, &mut scratch);
         let d = if metric == Metric::L2Squared && heap.len() == k {
@@ -602,7 +603,8 @@ fn topk_le_bytes(
         return Vec::new();
     }
     let row_stride = dim * 4;
-    let mut heap: BinaryHeap<Cand> = BinaryHeap::with_capacity(k);
+    let mut heap: BinaryHeap<Cand> =
+        BinaryHeap::with_capacity(k.min(rows.size_hint().1.unwrap_or(1024)));
     for r in rows {
         let off = (r as usize) * row_stride;
         let rb = &raw_bytes[off..off + row_stride];

@@ -2484,13 +2484,30 @@ pub(crate) fn scan_bq1_candidates_slice(
     let is_cos = metric == Metric::Cosine && has_zero_norm;
     let zero_qdist = (30 * dim as u64).saturating_add(1);
 
-    if let Some(rows) = rows_opt {
+    if let Some(rows_raw) = rows_opt {
+        if rows_raw.is_empty() {
+            return Vec::new();
+        }
+        let owned_filtered: Option<Vec<u32>> =
+            if matches!(filter, RowFilter::All) && rows_raw.windows(2).all(|w| w[0] < w[1]) {
+                None
+            } else {
+                let mut v: Vec<u32> = rows_raw
+                    .iter()
+                    .copied()
+                    .filter(|&r| filter.allows(r))
+                    .collect();
+                v.sort_unstable();
+                v.dedup();
+                Some(v)
+            };
+        let rows = owned_filtered.as_deref().unwrap_or(rows_raw);
+        if rows.is_empty() {
+            return Vec::new();
+        }
         let mut heap: BinaryHeap<QCand> = BinaryHeap::with_capacity(r_k + 1);
         let mut cutoff = u64::MAX;
         for &r in rows {
-            if !filter.allows(r) {
-                continue;
-            }
             let d = bq1_row_dist(
                 codes,
                 zero_norm_bits,
