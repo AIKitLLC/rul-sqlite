@@ -110,15 +110,18 @@ pub mod f_small;
 pub mod mmap;
 
 pub use bundle::{
-    build_bundle_bytes, build_bundle_bytes_zstd, digest_to_hex, pack_store_dir_to_bundle,
-    pack_store_dir_to_bundle_zstd, sha256_bytes, BundleEntry, BundleEntryKind, BundleError,
-    BundleView, BUNDLE_MAGIC, BUNDLE_TRAILER_LEN, MAX_DECOMPRESSED_ENTRY_BYTES,
+    build_bundle_bytes, build_bundle_bytes_zstd, crc32c_bytes, crc32c_update, digest_to_hex,
+    pack_store_dir_to_bundle, pack_store_dir_to_bundle_zstd, sha256_bytes, BundleEntry,
+    BundleEntryKind, BundleError, BundleView, BUNDLE_MAGIC, BUNDLE_TRAILER_LEN,
+    MAX_DECOMPRESSED_ENTRY_BYTES,
 };
 pub use bundle_range::{
-    build_bundle_with_prune_meta, build_bundle_with_prune_meta_zstd, decode_prune_index,
-    encode_prune_index, BundleBloom, BundleRangeSource, PrefixBounds, RangeBundleClient,
-    RangeReadMetrics, SliceBundleRangeSource, SubGroupPruneEntry, PRUNE_INDEX_ENTRY,
-    PRUNE_INDEX_MAGIC,
+    build_bundle_with_prune_meta, build_bundle_with_prune_meta_v2,
+    build_bundle_with_prune_meta_v2_zstd, build_bundle_with_prune_meta_zstd, decode_prune_index,
+    decode_prune_index_any, decode_prune_index_v2, encode_prune_index, encode_prune_index_v2,
+    BundleBloom, BundleRangeSource, PrefixBounds, PruneIndex, RangeBundleClient, RangeReadMetrics,
+    SliceBundleRangeSource, SplitBlockBloom, SubGroupPruneEntry, SubGroupPruneEntryV2,
+    PRUNE_INDEX_ENTRY, PRUNE_INDEX_MAGIC, PRUNE_INDEX_V2_MAGIC, SBBF_BLOCK_BYTES, SBBF_SALT,
 };
 pub use ccol_tiles::{CcolTileEntry, CcolTileIndex};
 use f_small::{eval_generated_range, parse_gen_tokens, render_gen_line, validate_generated_expr};

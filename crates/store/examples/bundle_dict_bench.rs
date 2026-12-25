@@ -6,6 +6,7 @@
 //! 2. Selective HTTP/1.1 `206 Partial Content` Range reads with sub-row-group Bloom +
 //!    prefix pruning and per-entry SHA-256 verification.
 
+use std::hint::black_box;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,9 +16,10 @@ use std::time::Instant;
 use rulite_columns::codec::compress_tile;
 use rulite_columns::{FixedSizeBinaryColumn, FixedWidth, U256Column, U256};
 use rulite_store::{
-    build_bundle_with_prune_meta, build_bundle_with_prune_meta_zstd, pack_store_dir_to_bundle,
-    pack_store_dir_to_bundle_zstd, BundleEntryKind, BundleError, BundleRangeSource, ColKind,
-    ColumnBatch, ColumnDef, RangeBundleClient, Store, SubGroupPruneEntry, PRUNE_INDEX_ENTRY,
+    build_bundle_with_prune_meta, build_bundle_with_prune_meta_zstd, crc32c_bytes,
+    pack_store_dir_to_bundle, pack_store_dir_to_bundle_zstd, sha256_bytes, BundleBloom,
+    BundleEntryKind, BundleError, BundleRangeSource, ColKind, ColumnBatch, ColumnDef,
+    RangeBundleClient, SplitBlockBloom, Store, SubGroupPruneEntry, PRUNE_INDEX_ENTRY,
 };
 
 struct SplitMix64(u64);
@@ -569,4 +571,225 @@ fn main() {
         refined_total,
         (1.0 - miss_bytes as f64 / refined_total as f64) * 100.0,
     );
+
+    bench_bloom_comparison();
+    bench_checksum_comparison();
+}
+
+fn bench_bloom_comparison() {
+    println!("\n--- SplitBlockBloom (RULP2) vs legacy BundleBloom (RULP1) ---");
+    let probe_count = 100_000usize;
+    let rounds = 7usize;
+
+    for &n in &[10_000usize, 100_000usize] {
+        let mut rng = SplitMix64(0xB100_4180 ^ n as u64);
+        let mut present = Vec::with_capacity(n);
+        let mut present_hashes = Vec::with_capacity(n);
+        for i in 0..n as u32 {
+            let mut k = [0u8; 32];
+            k[..4].copy_from_slice(&i.to_le_bytes());
+            k[4..12].copy_from_slice(&rng.next_u64().to_le_bytes());
+            k[12..20].copy_from_slice(&rng.next_u64().to_le_bytes());
+            k[20..28].copy_from_slice(&rng.next_u64().to_le_bytes());
+            k[28..32].copy_from_slice(&0xA5A5_1234u32.to_le_bytes());
+            present_hashes.push(SplitBlockBloom::hash_bytes(&k));
+            present.push(k);
+        }
+        let mut absent = Vec::with_capacity(probe_count);
+        let mut absent_hashes = Vec::with_capacity(probe_count);
+        for i in 0..probe_count as u32 {
+            let mut k = [0u8; 32];
+            k[..4].copy_from_slice(&(10_000_000 + i).to_le_bytes());
+            k[4..12].copy_from_slice(&rng.next_u64().to_le_bytes());
+            k[12..20].copy_from_slice(&rng.next_u64().to_le_bytes());
+            k[20..28].copy_from_slice(&rng.next_u64().to_le_bytes());
+            k[28..32].copy_from_slice(&0x5A5A_9876u32.to_le_bytes());
+            absent_hashes.push(SplitBlockBloom::hash_bytes(&k));
+            absent.push(k);
+        }
+
+        // Build legacy BundleBloom
+        let t0 = Instant::now();
+        let mut legacy = BundleBloom::for_items(n);
+        for k in &present {
+            legacy.insert(k);
+        }
+        let legacy_ins_ns = t0.elapsed().as_nanos() as f64 / n as f64;
+
+        // Build SplitBlockBloom
+        let t1 = Instant::now();
+        let mut sbbf = SplitBlockBloom::for_items(n);
+        for k in &present {
+            sbbf.insert_bytes(k);
+        }
+        let sbbf_ins_ns = t1.elapsed().as_nanos() as f64 / n as f64;
+
+        // Verify 0 false negatives & compute empirical FPR on disjoint absent set.
+        let mut leg_fps = 0usize;
+        let mut sbbf_fps = 0usize;
+        for k in &present {
+            assert!(legacy.may_contain(k), "legacy false negative");
+            assert!(sbbf.may_contain_bytes(k), "sbbf false negative");
+        }
+        for k in &absent {
+            if legacy.may_contain(k) {
+                leg_fps += 1;
+            }
+            if sbbf.may_contain_bytes(k) {
+                sbbf_fps += 1;
+            }
+        }
+
+        // Warmup
+        let mut sink = 0usize;
+        for k in &absent {
+            sink += usize::from(black_box(legacy.may_contain(k)));
+            sink += usize::from(black_box(sbbf.may_contain_bytes(k)));
+        }
+        black_box(sink);
+
+        let mut leg_neg_ns = Vec::with_capacity(rounds);
+        let mut leg_pos_ns = Vec::with_capacity(rounds);
+        let mut sbbf_neg_ns = Vec::with_capacity(rounds);
+        let mut sbbf_pos_ns = Vec::with_capacity(rounds);
+        let mut sbbf_h_neg_ns = Vec::with_capacity(rounds);
+        let mut sbbf_h_pos_ns = Vec::with_capacity(rounds);
+
+        for _ in 0..rounds {
+            let t = Instant::now();
+            let mut hits = 0usize;
+            for k in &absent {
+                hits += usize::from(legacy.may_contain(black_box(k)));
+            }
+            black_box(hits);
+            leg_neg_ns.push(t.elapsed().as_nanos() as f64 / absent.len() as f64);
+
+            let t = Instant::now();
+            let mut hits = 0usize;
+            for k in &present {
+                hits += usize::from(legacy.may_contain(black_box(k)));
+            }
+            black_box(hits);
+            leg_pos_ns.push(t.elapsed().as_nanos() as f64 / present.len() as f64);
+
+            let t = Instant::now();
+            let mut hits = 0usize;
+            for k in &absent {
+                hits += usize::from(sbbf.may_contain_bytes(black_box(k)));
+            }
+            black_box(hits);
+            sbbf_neg_ns.push(t.elapsed().as_nanos() as f64 / absent.len() as f64);
+
+            let t = Instant::now();
+            let mut hits = 0usize;
+            for k in &present {
+                hits += usize::from(sbbf.may_contain_bytes(black_box(k)));
+            }
+            black_box(hits);
+            sbbf_pos_ns.push(t.elapsed().as_nanos() as f64 / present.len() as f64);
+
+            let t = Instant::now();
+            let mut hits = 0usize;
+            for &h in &absent_hashes {
+                hits += usize::from(sbbf.may_contain_hash(black_box(h)));
+            }
+            black_box(hits);
+            sbbf_h_neg_ns.push(t.elapsed().as_nanos() as f64 / absent_hashes.len() as f64);
+
+            let t = Instant::now();
+            let mut hits = 0usize;
+            for &h in &present_hashes {
+                hits += usize::from(sbbf.may_contain_hash(black_box(h)));
+            }
+            black_box(hits);
+            sbbf_h_pos_ns.push(t.elapsed().as_nanos() as f64 / present_hashes.len() as f64);
+        }
+
+        let leg_bpi = (legacy.byte_len() * 8) as f64 / n as f64;
+        let sbbf_bpi = (sbbf.byte_len() * 8) as f64 / n as f64;
+        let leg_fpr = (leg_fps as f64 / absent.len() as f64) * 100.0;
+        let sbbf_fpr = (sbbf_fps as f64 / absent.len() as f64) * 100.0;
+
+        println!(
+            "bloom_n={n} legacy_BundleBloom: bytes={} ({:.2} b/item, k={}) fpr={:.3}% ({}/{}) insert={:.1}ns/op probe_neg={:.1}ns/op probe_pos={:.1}ns/op",
+            legacy.byte_len(),
+            leg_bpi,
+            legacy.k(),
+            leg_fpr,
+            leg_fps,
+            absent.len(),
+            legacy_ins_ns,
+            median(leg_neg_ns),
+            median(leg_pos_ns),
+        );
+        println!(
+            "bloom_n={n} sbbf_SplitBlockBloom: bytes={} ({:.2} b/item, blocks={}) fpr={:.3}% ({}/{}) insert={:.1}ns/op probe_neg={:.1}ns/op probe_pos={:.1}ns/op probe_hash_neg={:.1}ns/op probe_hash_pos={:.1}ns/op",
+            sbbf.byte_len(),
+            sbbf_bpi,
+            sbbf.block_count(),
+            sbbf_fpr,
+            sbbf_fps,
+            absent.len(),
+            sbbf_ins_ns,
+            median(sbbf_neg_ns),
+            median(sbbf_pos_ns),
+            median(sbbf_h_neg_ns),
+            median(sbbf_h_pos_ns),
+        );
+    }
+}
+
+fn bench_checksum_comparison() {
+    println!("\n--- crc32c_bytes (local fast path) vs sha256_bytes (remote RULB1) ---");
+    let sizes: &[(usize, usize)] = &[
+        (256, 20_000),
+        (8 * 1024, 4_000),
+        (64 * 1024, 512),
+        (1024 * 1024, 32),
+    ];
+    let rounds = 7usize;
+    let mut rng = SplitMix64(0xC3C3_2C00_0418);
+
+    for &(size, iters) in sizes {
+        let mut buf = vec![0u8; size];
+        for chunk in buf.chunks_mut(8) {
+            let w = rng.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&w[..chunk.len()]);
+        }
+
+        // Warmup
+        black_box(crc32c_bytes(black_box(&buf)));
+        black_box(sha256_bytes(black_box(&buf)));
+
+        let mut crc_ns = Vec::with_capacity(rounds);
+        let mut sha_ns = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            let mut acc = 0u32;
+            for _ in 0..iters {
+                acc ^= crc32c_bytes(black_box(&buf));
+            }
+            black_box(acc);
+            crc_ns.push(t0.elapsed().as_nanos() as f64 / iters as f64);
+
+            let t1 = Instant::now();
+            let mut last = [0u8; 32];
+            for _ in 0..iters {
+                let d = sha256_bytes(black_box(&buf));
+                last[0] ^= d[0];
+            }
+            black_box(last);
+            sha_ns.push(t1.elapsed().as_nanos() as f64 / iters as f64);
+        }
+
+        let c_ns = median(crc_ns);
+        let s_ns = median(sha_ns);
+        let c_mbs = (size as f64 / (1024.0 * 1024.0)) / (c_ns / 1e9);
+        let s_mbs = (size as f64 / (1024.0 * 1024.0)) / (s_ns / 1e9);
+        let speedup = s_ns / c_ns;
+
+        println!(
+            "checksum size={size} B iters={iters}: crc32c={c_ns:.1}ns/op ({c_mbs:.1} MiB/s) sha256={s_ns:.1}ns/op ({s_mbs:.1} MiB/s) speedup={speedup:.2}x"
+        );
+    }
 }

@@ -22,8 +22,27 @@ use crate::bundle::{
 
 /// Canonical entry name for SHA-256-verified sub-row-group pruning metadata inside `RULB1`.
 pub const PRUNE_INDEX_ENTRY: &str = "__prune_meta.bin";
-/// 8-byte magic header for the binary pruning metadata payload.
+/// 8-byte magic header for the legacy v1 binary pruning metadata payload (`BundleBloom`).
 pub const PRUNE_INDEX_MAGIC: &[u8; 8] = b"RULP1\0\0\0";
+/// 8-byte magic header for the additive v2 binary pruning metadata payload (`SplitBlockBloom`).
+pub const PRUNE_INDEX_V2_MAGIC: &[u8; 8] = b"RULP2\0\0\0";
+/// Bytes per Parquet-compatible Split-Block Bloom Filter block (256 bits = 8 × `u32`).
+pub const SBBF_BLOCK_BYTES: usize = 32;
+/// Standard Apache Parquet Split-Block Bloom Filter `SALT` constants.
+pub const SBBF_SALT: [u32; 8] = [
+    0x47b6_137b,
+    0x4497_4d91,
+    0x8824_ad5b,
+    0xa2b7_289d,
+    0x7054_95c7,
+    0x2df1_424b,
+    0x9efc_4947,
+    0x5c6b_fb31,
+];
+
+/// Hard upper bound on blocks in a single `SplitBlockBloom` (1M blocks = 32 MiB)
+/// to reject malformed `block_count` declarations fail-closed on 32-bit/64-bit targets.
+const MAX_SBBF_BLOCKS: usize = 1 << 20;
 
 /// Default Bloom probe count (`k = 7`).
 const DEFAULT_BLOOM_K: u8 = 7;
@@ -115,6 +134,132 @@ fn bloom_hashes(key: &[u8]) -> (u64, u64) {
     let h1 = splitmix64(fnv1a_64(key));
     let h2 = splitmix64(h1 ^ (key.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95)) | 1;
     (h1, h2)
+}
+
+// ---------------------------------------------------------------------------
+// Parquet-compatible 256-bit Split-Block Bloom Filter (0 deps, 0 unsafe, WASM-safe)
+// ---------------------------------------------------------------------------
+
+/// Parquet-compatible 256-bit (8 × `u32` LE) Split-Block Bloom Filter.
+///
+/// Each key touches exactly one 32-byte block (fitting inside a single 64-byte
+/// CPU cache line) and sets/checks 1 bit per 32-bit lane using [`SBBF_SALT`],
+/// matching the Apache Parquet Split-Block Bloom Filter specification.
+/// Callers with precomputed XXH64 hashes may use [`Self::insert_hash`] and
+/// [`Self::may_contain_hash`] directly for wire compatibility with Parquet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitBlockBloom {
+    bytes: Vec<u8>,
+}
+
+impl SplitBlockBloom {
+    /// Deterministic sizing targeting ~10 bits/item with a power-of-2 block count `>= 1`.
+    pub fn for_items(expected_items: usize) -> Self {
+        let target_bits = expected_items.saturating_mul(10);
+        let min_blocks = target_bits.div_ceil(256).max(1);
+        let blocks = min_blocks
+            .checked_next_power_of_two()
+            .unwrap_or(MAX_SBBF_BLOCKS)
+            .min(MAX_SBBF_BLOCKS);
+        Self {
+            bytes: vec![0u8; blocks * SBBF_BLOCK_BYTES],
+        }
+    }
+
+    /// Wraps raw little-endian 256-bit block bytes, enforcing non-empty,
+    /// 32-byte-multiple, power-of-2 block count `<= MAX_SBBF_BLOCKS`.
+    pub fn from_raw(bytes: Vec<u8>) -> Result<Self, BundleError> {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(SBBF_BLOCK_BYTES) {
+            return Err(BundleError::CorruptIndex(
+                "invalid SBBF byte length (must be non-empty multiple of 32)".into(),
+            ));
+        }
+        let blocks = bytes.len() / SBBF_BLOCK_BYTES;
+        if !blocks.is_power_of_two() || blocks > MAX_SBBF_BLOCKS {
+            return Err(BundleError::CorruptIndex(format!(
+                "invalid SBBF block count {blocks} (must be power of 2 in 1..={MAX_SBBF_BLOCKS})"
+            )));
+        }
+        Ok(Self { bytes })
+    }
+
+    /// Number of 256-bit (32-byte) blocks in this filter.
+    #[inline]
+    pub fn block_count(&self) -> usize {
+        self.bytes.len() / SBBF_BLOCK_BYTES
+    }
+
+    /// Total serialized byte length (`block_count() * 32`).
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Raw little-endian 256-bit block bytes (Parquet wire layout).
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    #[inline]
+    fn block_offset(&self, hash: u64) -> usize {
+        // Parquet SBBF block selection: ((uint64_t)(uint32_t)(hash >> 32) * num_blocks) >> 32
+        let num_blocks = self.block_count() as u64;
+        let idx = ((hash >> 32).wrapping_mul(num_blocks) >> 32) as usize;
+        idx * SBBF_BLOCK_BYTES
+    }
+
+    /// Inserts a precomputed 64-bit hash into the single selected 256-bit block.
+    #[inline]
+    pub fn insert_hash(&mut self, hash: u64) {
+        let base = self.block_offset(hash);
+        let key = hash as u32;
+        if let Some(block) = self.bytes.get_mut(base..base + SBBF_BLOCK_BYTES) {
+            let (words, _) = block.as_chunks_mut::<4>();
+            for (word_bytes, &salt) in words.iter_mut().zip(SBBF_SALT.iter()) {
+                let bit = key.wrapping_mul(salt) >> 27;
+                let word = u32::from_le_bytes(*word_bytes) | (1u32 << bit);
+                *word_bytes = word.to_le_bytes();
+            }
+        }
+    }
+
+    /// Returns `false` iff `hash` is provably absent from this filter (zero false negatives).
+    #[inline]
+    pub fn may_contain_hash(&self, hash: u64) -> bool {
+        let base = self.block_offset(hash);
+        let key = hash as u32;
+        let Some(block) = self.bytes.get(base..base + SBBF_BLOCK_BYTES) else {
+            return false;
+        };
+        let (words, _) = block.as_chunks::<4>();
+        for (word_bytes, &salt) in words.iter().zip(SBBF_SALT.iter()) {
+            let bit = key.wrapping_mul(salt) >> 27;
+            if (u32::from_le_bytes(*word_bytes) & (1u32 << bit)) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Computes the deterministic pure-Rust 64-bit hash used by [`Self::insert_bytes`]
+    /// and [`Self::may_contain_bytes`] (FNV-1a 64 mixed with SplitMix64 for full avalanche).
+    #[inline]
+    pub fn hash_bytes(key: &[u8]) -> u64 {
+        splitmix64(fnv1a_64(key))
+    }
+
+    /// Inserts `key` in `O(1)` time (single 256-bit block update).
+    #[inline]
+    pub fn insert_bytes(&mut self, key: &[u8]) {
+        self.insert_hash(Self::hash_bytes(key));
+    }
+
+    /// Returns `false` iff `key` is provably absent from this filter (zero false negatives).
+    #[inline]
+    pub fn may_contain_bytes(&self, key: &[u8]) -> bool {
+        self.may_contain_hash(Self::hash_bytes(key))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -348,6 +493,190 @@ pub fn decode_prune_index(bytes: &[u8]) -> Result<Vec<SubGroupPruneEntry>, Bundl
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Sub-row-group pruning record V2 (RULP2\0\0\0, SplitBlockBloom)
+// ---------------------------------------------------------------------------
+
+/// V2 sub-row-group / per-entry pruning record backed by [`SplitBlockBloom`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubGroupPruneEntryV2 {
+    pub entry_name: String,
+    pub column_name: String,
+    pub row_start: u64,
+    pub row_count: u64,
+    pub prefix_bounds: PrefixBounds,
+    pub bloom: SplitBlockBloom,
+}
+
+impl SubGroupPruneEntryV2 {
+    /// Builds a V2 pruning record in a single `O(N)` pass over `keys`.
+    pub fn build<'a>(
+        entry_name: impl Into<String>,
+        column_name: impl Into<String>,
+        row_start: u64,
+        keys: impl IntoIterator<Item = &'a [u8]>,
+        expected_items: usize,
+    ) -> Self {
+        let mut prefix_bounds = PrefixBounds::new();
+        let mut bloom = SplitBlockBloom::for_items(expected_items);
+        let mut count = 0u64;
+        for key in keys {
+            prefix_bounds.observe(key);
+            bloom.insert_bytes(key);
+            count += 1;
+        }
+        Self {
+            entry_name: entry_name.into(),
+            column_name: column_name.into(),
+            row_start,
+            row_count: count,
+            prefix_bounds,
+            bloom,
+        }
+    }
+
+    pub fn may_contain_key(&self, key: &[u8]) -> bool {
+        self.prefix_bounds.may_contain_key(key) && self.bloom.may_contain_bytes(key)
+    }
+
+    pub fn may_contain_prefix(&self, prefix: &[u8]) -> bool {
+        self.prefix_bounds.may_contain_prefix(prefix)
+    }
+}
+
+/// Decoded pruning index supporting both legacy `RULP1\0\0\0` and additive `RULP2\0\0\0`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PruneIndex {
+    V1(Vec<SubGroupPruneEntry>),
+    V2(Vec<SubGroupPruneEntryV2>),
+}
+
+/// Encodes V2 pruning records into canonical binary bytes (`RULP2\0\0\0` magic).
+pub fn encode_prune_index_v2(entries: &[SubGroupPruneEntryV2]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(PRUNE_INDEX_V2_MAGIC);
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for e in entries {
+        let en = e.entry_name.as_bytes();
+        let cn = e.column_name.as_bytes();
+        out.extend_from_slice(&(en.len() as u32).to_le_bytes());
+        out.extend_from_slice(en);
+        out.extend_from_slice(&(cn.len() as u32).to_le_bytes());
+        out.extend_from_slice(cn);
+        out.extend_from_slice(&e.row_start.to_le_bytes());
+        out.extend_from_slice(&e.row_count.to_le_bytes());
+        out.push(u8::from(e.prefix_bounds.empty));
+        out.extend_from_slice(&e.prefix_bounds.min_prefix);
+        out.extend_from_slice(&e.prefix_bounds.max_prefix);
+        out.extend_from_slice(&(e.bloom.block_count() as u32).to_le_bytes());
+        out.extend_from_slice(e.bloom.as_bytes());
+    }
+    out
+}
+
+/// Decodes V2 pruning records from canonical binary bytes (`RULP2\0\0\0`), fail-closed.
+pub fn decode_prune_index_v2(bytes: &[u8]) -> Result<Vec<SubGroupPruneEntryV2>, BundleError> {
+    if bytes.len() < 12 || &bytes[..8] != PRUNE_INDEX_V2_MAGIC {
+        return Err(BundleError::CorruptIndex("bad prune index v2 magic".into()));
+    }
+    let count = u32::from_le_bytes(
+        bytes[8..12]
+            .try_into()
+            .map_err(|_| BundleError::CorruptIndex("bad prune v2 count".into()))?,
+    ) as usize;
+    let mut pos = 12usize;
+    let mut out = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        let entry_name = read_len_prefixed_str(bytes, &mut pos, "entry_name")?;
+        let column_name = read_len_prefixed_str(bytes, &mut pos, "column_name")?;
+        if bytes.len().saturating_sub(pos) < 8 + 8 + 1 + 8 + 8 + 4 {
+            return Err(BundleError::CorruptIndex(
+                "truncated prune v2 record".into(),
+            ));
+        }
+        let row_start = u64::from_le_bytes(
+            bytes[pos..pos + 8]
+                .try_into()
+                .map_err(|_| BundleError::CorruptIndex("bad row_start".into()))?,
+        );
+        pos += 8;
+        let row_count = u64::from_le_bytes(
+            bytes[pos..pos + 8]
+                .try_into()
+                .map_err(|_| BundleError::CorruptIndex("bad row_count".into()))?,
+        );
+        pos += 8;
+        let empty = match bytes[pos] {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(BundleError::CorruptIndex(format!(
+                    "invalid prefix empty flag {other}"
+                )));
+            }
+        };
+        pos += 1;
+        let mut min_prefix = [0u8; 8];
+        min_prefix.copy_from_slice(&bytes[pos..pos + 8]);
+        pos += 8;
+        let mut max_prefix = [0u8; 8];
+        max_prefix.copy_from_slice(&bytes[pos..pos + 8]);
+        pos += 8;
+        let block_count = u32::from_le_bytes(
+            bytes[pos..pos + 4]
+                .try_into()
+                .map_err(|_| BundleError::CorruptIndex("bad sbbf block_count".into()))?,
+        ) as usize;
+        pos += 4;
+        if block_count == 0 || !block_count.is_power_of_two() || block_count > MAX_SBBF_BLOCKS {
+            return Err(BundleError::CorruptIndex(format!(
+                "invalid SBBF block count {block_count}"
+            )));
+        }
+        let bloom_len = block_count
+            .checked_mul(SBBF_BLOCK_BYTES)
+            .ok_or_else(|| BundleError::CorruptIndex("sbbf length overflow".into()))?;
+        let bloom_end = pos
+            .checked_add(bloom_len)
+            .ok_or_else(|| BundleError::CorruptIndex("sbbf end overflow".into()))?;
+        if bloom_end > bytes.len() {
+            return Err(BundleError::CorruptIndex("truncated sbbf bytes".into()));
+        }
+        let bloom = SplitBlockBloom::from_raw(bytes[pos..bloom_end].to_vec())?;
+        pos = bloom_end;
+        out.push(SubGroupPruneEntryV2 {
+            entry_name,
+            column_name,
+            row_start,
+            row_count,
+            prefix_bounds: PrefixBounds {
+                min_prefix,
+                max_prefix,
+                empty,
+            },
+            bloom,
+        });
+    }
+    if pos != bytes.len() {
+        return Err(BundleError::CorruptIndex(
+            "trailing unparsed prune index v2 bytes".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Decodes either a `RULP1\0\0\0` or `RULP2\0\0\0` pruning index, rejecting unknown magics.
+pub fn decode_prune_index_any(bytes: &[u8]) -> Result<PruneIndex, BundleError> {
+    if bytes.len() < 8 {
+        return Err(BundleError::CorruptIndex("truncated prune index".into()));
+    }
+    match &bytes[..8] {
+        m if m == PRUNE_INDEX_MAGIC => decode_prune_index(bytes).map(PruneIndex::V1),
+        m if m == PRUNE_INDEX_V2_MAGIC => decode_prune_index_v2(bytes).map(PruneIndex::V2),
+        _ => Err(BundleError::CorruptIndex("bad prune index magic".into())),
+    }
+}
+
 fn read_len_prefixed_str(
     bytes: &[u8],
     pos: &mut usize,
@@ -407,6 +736,39 @@ pub fn build_bundle_with_prune_meta(
             PRUNE_INDEX_ENTRY.to_string(),
             BundleEntryKind::Other,
             encode_prune_index(prune_entries),
+        ));
+    }
+    build_bundle_bytes(entries)
+}
+
+/// Builds a `RULB1` single-file bundle containing `entries` (with size-gated zstd
+/// compression on data/dictionary/vector entries) plus the uncompressed,
+/// SHA-256-verified `RULP2` ([`SplitBlockBloom`]) pruning index.
+pub fn build_bundle_with_prune_meta_v2_zstd(
+    mut entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
+    prune_entries: &[SubGroupPruneEntryV2],
+) -> Result<Vec<u8>, BundleError> {
+    if !prune_entries.is_empty() {
+        entries.push((
+            PRUNE_INDEX_ENTRY.to_string(),
+            BundleEntryKind::Other,
+            encode_prune_index_v2(prune_entries),
+        ));
+    }
+    build_bundle_bytes_zstd(entries)
+}
+
+/// Builds a `RULB1` single-file bundle containing `entries` plus the SHA-256-verified
+/// `RULP2` ([`SplitBlockBloom`]) pruning index.
+pub fn build_bundle_with_prune_meta_v2(
+    mut entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
+    prune_entries: &[SubGroupPruneEntryV2],
+) -> Result<Vec<u8>, BundleError> {
+    if !prune_entries.is_empty() {
+        entries.push((
+            PRUNE_INDEX_ENTRY.to_string(),
+            BundleEntryKind::Other,
+            encode_prune_index_v2(prune_entries),
         ));
     }
     build_bundle_bytes(entries)
@@ -476,7 +838,7 @@ pub struct RangeBundleClient<S: BundleRangeSource> {
     source: S,
     entries: BTreeMap<String, BundleEntry>,
     index_sha256: [u8; 32],
-    prune_entries: Option<Vec<SubGroupPruneEntry>>,
+    prune_index: Option<PruneIndex>,
 }
 
 impl<S: BundleRangeSource> RangeBundleClient<S> {
@@ -522,7 +884,7 @@ impl<S: BundleRangeSource> RangeBundleClient<S> {
             source,
             entries,
             index_sha256,
-            prune_entries: None,
+            prune_index: None,
         })
     }
 
@@ -585,28 +947,64 @@ impl<S: BundleRangeSource> RangeBundleClient<S> {
         decode_entry_payload(entry, &raw, max_bytes)
     }
 
-    /// Fetches and SHA-256-verifies [`PRUNE_INDEX_ENTRY`] (1 Range request) and caches it.
-    pub fn load_prune_index(&mut self) -> Result<&[SubGroupPruneEntry], BundleError> {
-        if self.prune_entries.is_none() {
+    /// Fetches and SHA-256-verifies [`PRUNE_INDEX_ENTRY`] (1 Range request),
+    /// accepting either `RULP1\0\0\0` or `RULP2\0\0\0`, and caches it.
+    pub fn load_prune_index_any(&mut self) -> Result<&PruneIndex, BundleError> {
+        if self.prune_index.is_none() {
             let raw = self.read_verified_entry(PRUNE_INDEX_ENTRY)?;
-            let parsed = decode_prune_index(&raw)?;
-            self.prune_entries = Some(parsed);
+            let parsed = decode_prune_index_any(&raw)?;
+            self.prune_index = Some(parsed);
         }
-        Ok(self.prune_entries.as_deref().unwrap_or(&[]))
+        self.prune_index
+            .as_ref()
+            .ok_or_else(|| BundleError::EntryNotFound(PRUNE_INDEX_ENTRY.into()))
+    }
+
+    /// Fetches and SHA-256-verifies a `RULP1` [`PRUNE_INDEX_ENTRY`] (1 Range request) and caches it.
+    pub fn load_prune_index(&mut self) -> Result<&[SubGroupPruneEntry], BundleError> {
+        match self.load_prune_index_any()? {
+            PruneIndex::V1(entries) => Ok(entries.as_slice()),
+            PruneIndex::V2(_) => Err(BundleError::CorruptIndex(
+                "bad prune index magic: expected RULP1, found RULP2".into(),
+            )),
+        }
+    }
+
+    /// Fetches and SHA-256-verifies a `RULP2` (`SplitBlockBloom`) [`PRUNE_INDEX_ENTRY`]
+    /// (1 Range request) and caches it.
+    pub fn load_prune_index_v2(&mut self) -> Result<&[SubGroupPruneEntryV2], BundleError> {
+        match self.load_prune_index_any()? {
+            PruneIndex::V2(entries) => Ok(entries.as_slice()),
+            PruneIndex::V1(_) => Err(BundleError::CorruptIndex(
+                "bad prune index v2 magic: expected RULP2, found RULP1".into(),
+            )),
+        }
     }
 
     /// Returns surviving sub-row-group entries matching `column_name` and exact `key`
     /// using prefix bounds + Bloom filter (zero payload Range reads).
+    /// Supports both `RULP1` and `RULP2` pruning indexes.
     pub fn prune_entries_for_key(
         &mut self,
         column_name: &str,
         key: &[u8],
     ) -> Result<Vec<String>, BundleError> {
-        let records = self.load_prune_index()?;
+        let index = self.load_prune_index_any()?;
         let mut out = Vec::new();
-        for rec in records {
-            if rec.column_name == column_name && rec.may_contain_key(key) {
-                out.push(rec.entry_name.clone());
+        match index {
+            PruneIndex::V1(records) => {
+                for rec in records {
+                    if rec.column_name == column_name && rec.may_contain_key(key) {
+                        out.push(rec.entry_name.clone());
+                    }
+                }
+            }
+            PruneIndex::V2(records) => {
+                for rec in records {
+                    if rec.column_name == column_name && rec.may_contain_key(key) {
+                        out.push(rec.entry_name.clone());
+                    }
+                }
             }
         }
         Ok(out)
@@ -614,16 +1012,28 @@ impl<S: BundleRangeSource> RangeBundleClient<S> {
 
     /// Returns surviving sub-row-group entries matching `column_name` and `prefix`
     /// using 8-byte prefix bounds (zero payload Range reads).
+    /// Supports both `RULP1` and `RULP2` pruning indexes.
     pub fn prune_entries_for_prefix(
         &mut self,
         column_name: &str,
         prefix: &[u8],
     ) -> Result<Vec<String>, BundleError> {
-        let records = self.load_prune_index()?;
+        let index = self.load_prune_index_any()?;
         let mut out = Vec::new();
-        for rec in records {
-            if rec.column_name == column_name && rec.may_contain_prefix(prefix) {
-                out.push(rec.entry_name.clone());
+        match index {
+            PruneIndex::V1(records) => {
+                for rec in records {
+                    if rec.column_name == column_name && rec.may_contain_prefix(prefix) {
+                        out.push(rec.entry_name.clone());
+                    }
+                }
+            }
+            PruneIndex::V2(records) => {
+                for rec in records {
+                    if rec.column_name == column_name && rec.may_contain_prefix(prefix) {
+                        out.push(rec.entry_name.clone());
+                    }
+                }
             }
         }
         Ok(out)
@@ -1174,5 +1584,252 @@ mod tests {
             bare_client.load_prune_index(),
             Err(BundleError::EntryNotFound(PRUNE_INDEX_ENTRY.into()))
         );
+    }
+
+    #[test]
+    fn sbbf_sizing_parquet_salt_zero_fn_and_bounded_fpr() {
+        // Deterministic sizing: power-of-2 blocks >= 1, ~10+ bits/item.
+        assert_eq!(SplitBlockBloom::for_items(0).block_count(), 1);
+        assert_eq!(SplitBlockBloom::for_items(1).block_count(), 1);
+        assert_eq!(SplitBlockBloom::for_items(25).block_count(), 1);
+        assert_eq!(SplitBlockBloom::for_items(100).block_count(), 4);
+        assert_eq!(SplitBlockBloom::for_items(10_000).block_count(), 512);
+        assert_eq!(SplitBlockBloom::for_items(100_000).block_count(), 4_096);
+        for n in [0usize, 1, 10, 100, 1_000, 10_000, 100_000] {
+            let f = SplitBlockBloom::for_items(n);
+            assert!(f.block_count() >= 1 && f.block_count().is_power_of_two());
+            assert_eq!(f.byte_len(), f.block_count() * SBBF_BLOCK_BYTES);
+            assert_eq!(f.as_bytes().len(), f.byte_len());
+        }
+
+        // Exact Parquet SBBF SALT constants.
+        assert_eq!(
+            SBBF_SALT,
+            [
+                0x47b6_137b,
+                0x4497_4d91,
+                0x8824_ad5b,
+                0xa2b7_289d,
+                0x7054_95c7,
+                0x2df1_424b,
+                0x9efc_4947,
+                0x5c6b_fb31,
+            ]
+        );
+
+        // from_raw rejects invalid sizes fail-closed.
+        assert!(SplitBlockBloom::from_raw(vec![]).is_err());
+        assert!(SplitBlockBloom::from_raw(vec![0u8; 31]).is_err());
+        assert!(SplitBlockBloom::from_raw(vec![0u8; 33]).is_err());
+        assert!(SplitBlockBloom::from_raw(vec![0u8; 3 * SBBF_BLOCK_BYTES]).is_err());
+
+        // Single-hash wire layout matches Parquet spec: 1 bit set per 32-bit lane in 1 block.
+        let mut single = SplitBlockBloom::for_items(100);
+        let h = 0x0123_4567_89ab_cdefu64;
+        single.insert_hash(h);
+        let block_idx = ((h >> 32).wrapping_mul(single.block_count() as u64) >> 32) as usize;
+        let raw = single.as_bytes();
+        for b in 0..single.block_count() {
+            let slice = &raw[b * 32..(b + 1) * 32];
+            if b == block_idx {
+                for (i, &salt) in SBBF_SALT.iter().enumerate() {
+                    let word = u32::from_le_bytes(slice[i * 4..i * 4 + 4].try_into().unwrap());
+                    let expected = 1u32 << ((h as u32).wrapping_mul(salt) >> 27);
+                    assert_eq!(word, expected);
+                }
+            } else {
+                assert!(slice.iter().all(|&x| x == 0));
+            }
+        }
+        assert!(single.may_contain_hash(h));
+        let roundtrip = SplitBlockBloom::from_raw(raw.to_vec()).unwrap();
+        assert_eq!(roundtrip, single);
+        assert!(roundtrip.may_contain_hash(h));
+
+        // 10k+ keys: zero false negatives & bounded FPR (<2% at ~13.1 bits/item).
+        let mut state = 0xC0FF_EE42_0418_0001u64;
+        let mut next = || {
+            state = splitmix64(state);
+            state
+        };
+        let n = 10_000usize;
+        let mut present = Vec::with_capacity(n);
+        for i in 0..n as u32 {
+            let mut k = [0u8; 16];
+            k[..4].copy_from_slice(&i.to_le_bytes());
+            k[4..12].copy_from_slice(&next().to_le_bytes());
+            k[12..16].copy_from_slice(&0x1357_2468u32.to_le_bytes());
+            present.push(k);
+        }
+        let mut sbbf = SplitBlockBloom::for_items(present.len());
+        for k in &present {
+            sbbf.insert_bytes(k);
+        }
+        for k in &present {
+            assert!(sbbf.may_contain_bytes(k), "SBBF false negative!");
+        }
+        let mut fps = 0usize;
+        for i in 0..n as u32 {
+            let mut k = [0u8; 16];
+            k[..4].copy_from_slice(&(200_000 + i).to_le_bytes());
+            k[4..12].copy_from_slice(&next().to_le_bytes());
+            k[12..16].copy_from_slice(&0x2468_1357u32.to_le_bytes());
+            if sbbf.may_contain_bytes(&k) {
+                fps += 1;
+            }
+        }
+        assert!(
+            fps < 200,
+            "SBBF FPR unexpectedly high: {fps}/{n} ({:.2}%)",
+            fps as f64 * 100.0 / n as f64
+        );
+    }
+
+    #[test]
+    fn rulp1_and_rulp2_coexist_roundtrip_and_reject_corruption() {
+        let keys_a = [b"2026-10-aa".as_slice(), b"2026-10-bb".as_slice()];
+        let keys_b = [b"2026-11-cc".as_slice(), b"2026-11-dd".as_slice()];
+
+        let v1_entries = vec![
+            SubGroupPruneEntry::build("2026-10/tx.fsb32", "tx_hash", 0, keys_a, 64),
+            SubGroupPruneEntry::build("2026-11/tx.fsb32", "tx_hash", 2, keys_b, 64),
+        ];
+        let v2_entries = vec![
+            SubGroupPruneEntryV2::build("2026-10/tx.fsb32", "tx_hash", 0, keys_a, 64),
+            SubGroupPruneEntryV2::build("2026-11/tx.fsb32", "tx_hash", 2, keys_b, 64),
+        ];
+
+        // RULP1 stays byte-identical to its canonical magic + decoder.
+        let v1_bytes = encode_prune_index(&v1_entries);
+        assert_eq!(&v1_bytes[..8], b"RULP1\0\0\0");
+        assert_eq!(decode_prune_index(&v1_bytes).unwrap(), v1_entries);
+        assert_eq!(
+            decode_prune_index_any(&v1_bytes).unwrap(),
+            PruneIndex::V1(v1_entries.clone())
+        );
+        assert!(decode_prune_index_v2(&v1_bytes).is_err());
+
+        // RULP2 roundtrips cleanly and is rejected by strict RULP1 decoder.
+        let v2_bytes = encode_prune_index_v2(&v2_entries);
+        assert_eq!(&v2_bytes[..8], b"RULP2\0\0\0");
+        assert_eq!(decode_prune_index_v2(&v2_bytes).unwrap(), v2_entries);
+        assert_eq!(
+            decode_prune_index_any(&v2_bytes).unwrap(),
+            PruneIndex::V2(v2_entries.clone())
+        );
+        assert!(decode_prune_index(&v2_bytes).is_err());
+
+        // Truncation at EVERY byte offset fails closed without panicking.
+        for cut in 0..v2_bytes.len() {
+            assert!(
+                matches!(
+                    decode_prune_index_v2(&v2_bytes[..cut]),
+                    Err(BundleError::CorruptIndex(_))
+                ),
+                "expected CorruptIndex at v2 truncation {cut}/{}",
+                v2_bytes.len()
+            );
+        }
+
+        // Trailing byte rejected.
+        let mut with_tail = v2_bytes.clone();
+        with_tail.push(0);
+        assert!(decode_prune_index_v2(&with_tail).is_err());
+
+        // Bad magic, invalid empty flag, block_count = 0, non-power-of-2, overflow.
+        let mut bad_magic = v2_bytes.clone();
+        bad_magic[4] = b'3';
+        assert!(decode_prune_index_v2(&bad_magic).is_err());
+        assert!(decode_prune_index_any(&bad_magic).is_err());
+
+        let mut bad_record = Vec::new();
+        bad_record.extend_from_slice(PRUNE_INDEX_V2_MAGIC);
+        bad_record.extend_from_slice(&1u32.to_le_bytes());
+        bad_record.extend_from_slice(&1u32.to_le_bytes());
+        bad_record.extend_from_slice(b"a");
+        bad_record.extend_from_slice(&1u32.to_le_bytes());
+        bad_record.extend_from_slice(b"c");
+        bad_record.extend_from_slice(&0u64.to_le_bytes());
+        bad_record.extend_from_slice(&0u64.to_le_bytes());
+        let empty_pos = bad_record.len();
+        bad_record.push(2u8); // invalid empty flag
+        bad_record.extend_from_slice(&[0u8; 16]);
+        let bc_pos = bad_record.len();
+        bad_record.extend_from_slice(&1u32.to_le_bytes());
+        bad_record.extend_from_slice(&[0u8; SBBF_BLOCK_BYTES]);
+        assert!(decode_prune_index_v2(&bad_record).is_err());
+
+        bad_record[empty_pos] = 0;
+        bad_record[bc_pos..bc_pos + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_prune_index_v2(&bad_record).is_err());
+
+        bad_record[bc_pos..bc_pos + 4].copy_from_slice(&3u32.to_le_bytes());
+        assert!(decode_prune_index_v2(&bad_record).is_err());
+
+        bad_record[bc_pos..bc_pos + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_prune_index_v2(&bad_record).is_err());
+
+        // RangeBundleClient seamlessly serves RULP1 and RULP2 bundles and rejects cross-version calls + tamper.
+        let payload_a = vec![0x11u8; 2048];
+        let payload_b = vec![0x22u8; 2048];
+        let bundle_v2 = build_bundle_with_prune_meta_v2(
+            vec![
+                (
+                    "2026-10/tx.fsb32".into(),
+                    BundleEntryKind::ColumnData,
+                    payload_a.clone(),
+                ),
+                (
+                    "2026-11/tx.fsb32".into(),
+                    BundleEntryKind::ColumnData,
+                    payload_b.clone(),
+                ),
+            ],
+            &v2_entries,
+        )
+        .unwrap();
+
+        let mut c2 = RangeBundleClient::open(SliceBundleRangeSource::new(&bundle_v2)).unwrap();
+        assert_eq!(c2.load_prune_index_v2().unwrap(), v2_entries.as_slice());
+        assert!(c2.load_prune_index().is_err());
+        assert_eq!(
+            c2.prune_entries_for_key("tx_hash", b"2026-11-cc").unwrap(),
+            vec!["2026-11/tx.fsb32".to_string()]
+        );
+        assert_eq!(
+            c2.prune_entries_for_prefix("tx_hash", b"2026-10").unwrap(),
+            vec!["2026-10/tx.fsb32".to_string()]
+        );
+        assert_eq!(
+            c2.read_verified_entry("2026-11/tx.fsb32").unwrap(),
+            payload_b
+        );
+
+        // 1-bit tamper in RULP2 __prune_meta.bin MUST fail SHA-256 verification before decode.
+        let off = c2.entry(PRUNE_INDEX_ENTRY).unwrap().offset as usize;
+        let mut tampered_v2 = bundle_v2;
+        tampered_v2[off + 9] ^= 0x01;
+        let mut c2_bad =
+            RangeBundleClient::open(SliceBundleRangeSource::new(&tampered_v2)).unwrap();
+        assert_eq!(
+            c2_bad.load_prune_index_v2(),
+            Err(BundleError::EntryDigestMismatch {
+                name: PRUNE_INDEX_ENTRY.into()
+            })
+        );
+
+        // RULP1 bundle still works on RangeBundleClient and rejects load_prune_index_v2.
+        let bundle_v1 = build_bundle_with_prune_meta(
+            vec![(
+                "2026-10/tx.fsb32".into(),
+                BundleEntryKind::ColumnData,
+                payload_a,
+            )],
+            &v1_entries[..1],
+        )
+        .unwrap();
+        let mut c1 = RangeBundleClient::open(SliceBundleRangeSource::new(&bundle_v1)).unwrap();
+        assert_eq!(c1.load_prune_index().unwrap(), &v1_entries[..1]);
+        assert!(c1.load_prune_index_v2().is_err());
     }
 }

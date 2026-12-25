@@ -292,6 +292,80 @@ pub fn digest_to_hex(digest: &[u8; 32]) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Pure-Rust Castagnoli CRC32C (polynomial 0x82F6_3B78, 0 external crates, 0 unsafe)
+// ---------------------------------------------------------------------------
+
+/// Reflected Castagnoli polynomial used by RFC 3720 / iSCSI / Parquet / LevelDB.
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+
+/// Compile-time slice-by-8 lookup tables (8 KiB `.rodata`, zero runtime init).
+const CRC32C_TABLES: [[u32; 256]; 8] = {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ CRC32C_POLY
+            } else {
+                crc >> 1
+            };
+            j += 1;
+        }
+        t[0][i] = crc;
+        i += 1;
+    }
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = t[k - 1][i];
+            t[k][i] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    t
+};
+
+/// Incrementally updates a Castagnoli CRC32C checksum (polynomial `0x82F6_3B78`).
+///
+/// Pass `0` as the initial `crc`. Intended for fast **local** tile/entry integrity
+/// checks only; remote `RULB1` verification keeps FIPS 180-4 [`sha256_bytes`] mandatory.
+#[inline]
+pub fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
+    crc = !crc;
+    let (chunks, tail) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32C_TABLES[7][(lo & 0xff) as usize]
+            ^ CRC32C_TABLES[6][((lo >> 8) & 0xff) as usize]
+            ^ CRC32C_TABLES[5][((lo >> 16) & 0xff) as usize]
+            ^ CRC32C_TABLES[4][((lo >> 24) & 0xff) as usize]
+            ^ CRC32C_TABLES[3][(hi & 0xff) as usize]
+            ^ CRC32C_TABLES[2][((hi >> 8) & 0xff) as usize]
+            ^ CRC32C_TABLES[1][((hi >> 16) & 0xff) as usize]
+            ^ CRC32C_TABLES[0][((hi >> 24) & 0xff) as usize];
+    }
+    for &b in tail {
+        crc = (crc >> 8) ^ CRC32C_TABLES[0][((crc ^ u32::from(b)) & 0xff) as usize];
+    }
+    !crc
+}
+
+/// Computes the Castagnoli CRC32C checksum (polynomial `0x82F6_3B78`) of `data`.
+///
+/// Pure Rust, zero external crates, zero `unsafe`, WASM-safe.
+/// Intended for fast **local** tile/entry integrity checks only; remote `RULB1`
+/// verification keeps FIPS 180-4 [`sha256_bytes`] mandatory.
+#[inline]
+pub fn crc32c_bytes(data: &[u8]) -> u32 {
+    crc32c_update(0, data)
+}
+
+// ---------------------------------------------------------------------------
 // Bundle builder (canonical sorted entry order -> deterministic output bytes)
 // ---------------------------------------------------------------------------
 
@@ -717,6 +791,72 @@ mod tests {
             digest_to_hex(&sha256_bytes(long_msg)),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    fn crc32c_bitwise_ref(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ CRC32C_POLY
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn crc32c_matches_rfc3720_vectors_incremental_and_unaligned() {
+        assert_eq!(crc32c_bytes(b""), 0x0000_0000);
+        assert_eq!(crc32c_bytes(b"123456789"), 0xe306_9283);
+
+        // RFC 3720 Appendix B.4 test vectors.
+        assert_eq!(crc32c_bytes(&[0x00u8; 32]), 0x8a91_36aa);
+        assert_eq!(crc32c_bytes(&[0xffu8; 32]), 0x62a8_ab43);
+        let asc: Vec<u8> = (0u8..32).collect();
+        assert_eq!(crc32c_bytes(&asc), 0x46dd_794e);
+        let desc: Vec<u8> = (0u8..32).rev().collect();
+        assert_eq!(crc32c_bytes(&desc), 0x113f_db5c);
+        let iscsi: [u8; 48] = [
+            0x01, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x14,
+            0x00, 0x00, 0x00, 0x18, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(crc32c_bytes(&iscsi), 0xd996_3a56);
+
+        // Aligned & unaligned offsets across lengths 0..130 match bit-by-bit reference.
+        let data: Vec<u8> = (0u8..160)
+            .map(|i| i.wrapping_mul(37).wrapping_add(13))
+            .collect();
+        for offset in 0..8 {
+            for len in 0..130 {
+                let slice = &data[offset..offset + len];
+                assert_eq!(
+                    crc32c_bytes(slice),
+                    crc32c_bitwise_ref(slice),
+                    "mismatch at offset={offset} len={len}"
+                );
+            }
+        }
+
+        // Incremental crc32c_update matches one-shot across every split point.
+        let full = crc32c_bytes(&data[..129]);
+        for split in 0..=129 {
+            let inc = crc32c_update(crc32c_update(0, &data[..split]), &data[split..129]);
+            assert_eq!(inc, full, "incremental mismatch at split={split}");
+        }
+        // Multi-chunk streaming (1, 3, 7, 8, 9, 17-byte chunks).
+        for step in [1usize, 3, 7, 8, 9, 17] {
+            let mut crc = 0u32;
+            for chunk in data[..129].chunks(step) {
+                crc = crc32c_update(crc, chunk);
+            }
+            assert_eq!(crc, full, "chunked mismatch at step={step}");
+        }
     }
 
     #[test]
