@@ -12,7 +12,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -384,6 +384,16 @@ pub async fn read_parquet_metadata_async<R: AsyncRangeReader + ?Sized>(
     reader: &R,
     footer_prefetch: usize,
 ) -> Result<(ParquetMetaData, u64, u64)> {
+    let (metadata, _header_verified, requests, bytes_read) =
+        read_parquet_metadata_inner(reader, footer_prefetch, false).await?;
+    Ok((metadata, requests, bytes_read))
+}
+
+async fn read_parquet_metadata_inner<R: AsyncRangeReader + ?Sized>(
+    reader: &R,
+    footer_prefetch: usize,
+    defer_header_check: bool,
+) -> Result<(ParquetMetaData, bool, u64, u64)> {
     let file_len = reader.byte_len();
     if file_len < 12 {
         return Err(fmt_err(format!(
@@ -409,10 +419,15 @@ pub async fn read_parquet_metadata_async<R: AsyncRangeReader + ?Sized>(
         )));
     }
     // Verify leading 4-byte PAR1 magic (already inside `tail` when `tail_off == 0`).
-    if tail_off == 0 {
+    // Callers of `read_parquet_range_async` may defer this check so `(0, 4)`
+    // coalesces into the first data Range fetch, saving 1 RTT.
+    let header_verified = if tail_off == 0 {
         if &tail[..4] != b"PAR1" {
             return Err(fmt_err("invalid parquet header magic (expected PAR1)"));
         }
+        true
+    } else if defer_header_check {
+        false
     } else {
         let head = reader.read_range(0, 4).await?;
         requests += 1;
@@ -420,7 +435,8 @@ pub async fn read_parquet_metadata_async<R: AsyncRangeReader + ?Sized>(
         if head.len() != 4 || &head[..] != b"PAR1" {
             return Err(fmt_err("invalid parquet header magic (expected PAR1)"));
         }
-    }
+        true
+    };
 
     let meta_bytes = if footer_total <= tail_len as u64 {
         let meta_start = tail_len - footer_total as usize;
@@ -441,7 +457,7 @@ pub async fn read_parquet_metadata_async<R: AsyncRangeReader + ?Sized>(
     };
 
     let metadata = ParquetMetaDataReader::decode_metadata(&meta_bytes)?;
-    Ok((metadata, requests, bytes_read))
+    Ok((metadata, header_verified, requests, bytes_read))
 }
 
 /// Soundly convert `i64` to an `f64` lower bound (`out <= v`).
@@ -528,8 +544,8 @@ pub async fn read_parquet_range_async<R: AsyncRangeReader + ?Sized>(
 ) -> Result<ParquetRangeResult> {
     let t0 = Instant::now();
     let file_bytes = reader.byte_len();
-    let (metadata, mut range_requests, mut bytes_read) =
-        read_parquet_metadata_async(reader, opts.footer_prefetch).await?;
+    let (metadata, header_verified, mut range_requests, mut bytes_read) =
+        read_parquet_metadata_inner(reader, opts.footer_prefetch, true).await?;
 
     let parquet_schema = metadata.file_metadata().schema_descr();
     let total_columns = parquet_schema.num_columns();
@@ -595,6 +611,14 @@ pub async fn read_parquet_range_async<R: AsyncRangeReader + ?Sized>(
 
     // Fast path: all row groups pruned -> zero column data Range requests!
     if kept_rgs.is_empty() {
+        if !header_verified {
+            let head = reader.read_range(0, 4).await?;
+            range_requests += 1;
+            bytes_read += head.len() as u64;
+            if head.len() != 4 || &head[..] != b"PAR1" {
+                return Err(fmt_err("invalid parquet header magic (expected PAR1)"));
+            }
+        }
         let arrow_schema = parquet::arrow::parquet_to_arrow_schema(
             parquet_schema,
             metadata.file_metadata().key_value_metadata(),
@@ -639,7 +663,13 @@ pub async fn read_parquet_range_async<R: AsyncRangeReader + ?Sized>(
     }
 
     // Collect exact byte ranges for ONLY (kept row groups × projected columns), then coalesce.
-    let mut raw_ranges: Vec<(u64, u64)> = Vec::with_capacity(kept_rgs.len() * proj_indices.len());
+    // When leading PAR1 was not inside the tail prefetch, include `(0, 4)` so it merges
+    // into the first data fetch whenever within `opts.coalesce_gap` (saving 1 RTT).
+    let mut raw_ranges: Vec<(u64, u64)> =
+        Vec::with_capacity(kept_rgs.len() * proj_indices.len() + usize::from(!header_verified));
+    if !header_verified {
+        raw_ranges.push((0, 4));
+    }
     for &rg_idx in &kept_rgs {
         let rg = metadata.row_group(rg_idx);
         for &ci in &proj_indices {
@@ -649,6 +679,13 @@ pub async fn read_parquet_range_async<R: AsyncRangeReader + ?Sized>(
     }
     let coalesced = coalesce_ranges(raw_ranges, opts.coalesce_gap);
     let fetched = reader.read_ranges(&coalesced).await?;
+    if fetched.len() != coalesced.len() {
+        return Err(fmt_err(format!(
+            "parquet read_ranges count mismatch (expected {}, got {})",
+            coalesced.len(),
+            fetched.len()
+        )));
+    }
     range_requests += coalesced.len() as u64;
     for b in &fetched {
         bytes_read += b.len() as u64;
@@ -659,6 +696,14 @@ pub async fn read_parquet_range_async<R: AsyncRangeReader + ?Sized>(
         .map(|(off, _)| off)
         .zip(fetched)
         .collect();
+    if !header_verified {
+        let valid_header = chunks
+            .first()
+            .is_some_and(|(off, bytes)| *off == 0 && bytes.len() >= 4 && &bytes[..4] == b"PAR1");
+        if !valid_header {
+            return Err(fmt_err("invalid parquet header magic (expected PAR1)"));
+        }
+    }
     let sparse = SparseChunkReader {
         file_len: file_bytes,
         chunks: Arc::new(chunks),
@@ -752,15 +797,7 @@ pub async fn read_parquet_range_async<R: AsyncRangeReader + ?Sized>(
 
 /// Zero-dependency executor for immediately-ready futures (used by sync wrappers).
 fn poll_ready<F: Future>(fut: F) -> F::Output {
-    fn noop(_: *const ()) {}
-    fn clone(p: *const ()) -> RawWaker {
-        RawWaker::new(p, &VTABLE)
-    }
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-    // SAFETY: No-op waker carries a null data pointer that is never dereferenced.
-    #[allow(unsafe_code)]
-    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
-    let mut cx = Context::from_waker(&waker);
+    let mut cx = Context::from_waker(Waker::noop());
     let mut fut = Box::pin(fut);
     match Pin::as_mut(&mut fut).poll(&mut cx) {
         Poll::Ready(out) => out,
@@ -1162,6 +1199,68 @@ mod tests {
             assert_eq!(kept.columns[1].as_f64().unwrap(), &[10.0, 20.0]);
             assert_eq!(pruned.columns[0].as_text().unwrap(), &[] as &[String]);
             assert_eq!(pruned.columns[1].as_f64().unwrap(), &[] as &[f64]);
+        }
+    }
+
+    #[test]
+    fn coalesces_leading_par1_magic_and_rejects_corruption() {
+        let n = 12_000usize;
+        let large = build_parquet(
+            (0..n as i64).collect(),
+            (0..n).map(|i| i as f64).collect(),
+            vec!["payload_tag_value"; n],
+        );
+        assert!(large.len() > DEFAULT_FOOTER_PREFETCH);
+
+        // Projecting the first column merges `(0, 4)` into the data fetch -> 2 requests total
+        // (1 footer tail + 1 coalesced `[0..id_end)`).
+        let c = CountingRangeReader::new(BytesRangeReader::new(large.clone()));
+        let res = read_parquet_range(
+            &c,
+            &ParquetRangeOptions {
+                columns: Some(&["id"]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.rows, n);
+        assert_eq!(res.stats.range_requests, 2);
+        assert_eq!(c.requests(), 2);
+
+        // With `coalesce_gap = 0` on a later column, `(0, 4)` stays its own Range request
+        // (footer + head + tag = 3 requests) and still rejects corrupt header magic.
+        let c_sep = CountingRangeReader::new(BytesRangeReader::new(large.clone()));
+        let sep = read_parquet_range(
+            &c_sep,
+            &ParquetRangeOptions {
+                columns: Some(&["tag"]),
+                coalesce_gap: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sep.rows, n);
+        assert_eq!(sep.stats.range_requests, 3);
+        assert_eq!(c_sep.requests(), 3);
+
+        // Corrupt leading magic MUST fail closed on both coalesced and separated paths.
+        let mut bad = large.to_vec();
+        bad[0] = b'X';
+        let bad = Bytes::from(bad);
+        for (cols, gap) in [(&["id"][..], DEFAULT_COALESCE_GAP), (&["tag"][..], 0)] {
+            let err = read_parquet_range(
+                &BytesRangeReader::new(bad.clone()),
+                &ParquetRangeOptions {
+                    columns: Some(cols),
+                    coalesce_gap: gap,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("header magic"),
+                "cols={cols:?} gap={gap} unexpected error: {err}"
+            );
         }
     }
 }
