@@ -147,16 +147,21 @@ fn sum_impl(
             many = inputs.iter().map(|x| &x[lo..hi]).collect::<Vec<_>>();
             &many
         };
-        let local = zones.map(|z| {
+        let local = zones.and_then(|z| {
             let tile_lo = lo / L1_TILE_LEN;
-            let tile_hi = (tile_lo + BLOCK / L1_TILE_LEN).min(z.tile_bounds.len());
-            let bounds: Vec<(f64, f64)> = z.tile_bounds[tile_lo..tile_hi].to_vec();
-            let any_nan = (tile_lo..tile_hi).any(|t| z.tile_has_nan(t));
-            if any_nan {
-                ArenaZoneMap::from_tile_bounds(bounds)
-            } else {
-                ArenaZoneMap::from_tile_bounds_no_nan(bounds)
+            let tile_hi = tile_lo
+                .saturating_add(BLOCK / L1_TILE_LEN)
+                .min(z.tile_bounds.len());
+            let bounds = z.tile_bounds.get(tile_lo..tile_hi)?;
+            if bounds.is_empty() {
+                return None;
             }
+            let any_nan = (tile_lo..tile_hi).any(|t| z.tile_has_nan(t));
+            Some(if any_nan {
+                ArenaZoneMap::from_tile_bounds(bounds.to_vec())
+            } else {
+                ArenaZoneMap::from_tile_bounds_no_nan(bounds.to_vec())
+            })
         });
         match part
             .execute_tier2_with_zonemap(slices, local.as_ref())?
