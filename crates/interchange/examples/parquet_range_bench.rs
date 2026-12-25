@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
@@ -146,14 +146,7 @@ impl AsyncRangeReader for LocalHttpRangeReader {
 }
 
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
-    fn noop(_: *const ()) {}
-    fn clone(p: *const ()) -> RawWaker {
-        RawWaker::new(p, &VT)
-    }
-    static VT: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-    #[allow(unsafe_code)]
-    let w = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VT)) };
-    let mut cx = Context::from_waker(&w);
+    let mut cx = Context::from_waker(Waker::noop());
     let mut f = Box::pin(f);
     match f.as_mut().poll(&mut cx) {
         Poll::Ready(v) => v,
