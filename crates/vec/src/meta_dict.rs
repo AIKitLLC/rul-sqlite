@@ -644,32 +644,36 @@ impl TagPostingIndex {
             self.eval_has_tag_into(&tags[0], tomb_bits, out);
             return;
         }
-        let mut found = false;
+        let mut lists: Vec<&[u32]> = Vec::with_capacity(tags.len());
         for t in tags {
-            let Some(code) = self.dict.code(t) else {
-                continue;
-            };
-            let list = &self.postings[code as usize];
-            if list.is_empty() {
-                continue;
+            if let Some(code) = self.dict.code(t) {
+                let p = &self.postings[code as usize];
+                if !p.is_empty() {
+                    lists.push(p);
+                }
             }
-            if !found {
-                match tomb_bits {
-                    None => out.extend_from_slice(list),
-                    Some(tb) => {
-                        for &r in list {
-                            if !is_tombstoned(Some(tb), r as usize) {
-                                out.push(r);
-                            }
+        }
+        if lists.is_empty() {
+            return;
+        }
+        if lists.len() == 1 {
+            match tomb_bits {
+                None => out.extend_from_slice(lists[0]),
+                Some(tb) => {
+                    for &r in lists[0] {
+                        if !is_tombstoned(Some(tb), r as usize) {
+                            out.push(r);
                         }
                     }
                 }
-                found = true;
-            } else {
-                merge_union_into(out, list, tomb_bits, scratch);
-                std::mem::swap(out, scratch);
             }
+            return;
         }
+        if lists.len() == 2 {
+            merge_union_into(lists[0], lists[1], tomb_bits, out);
+            return;
+        }
+        union_sorted_lists_into(&mut lists, tomb_bits, out, scratch);
     }
 
     /// Retain in sorted `cand` only rows that contain `tag`.
@@ -738,20 +742,61 @@ impl TagPostingIndex {
             intersect_sorted_in_place(cand, scratch);
             return;
         }
-        scratch.clear();
-        let mut found = false;
         let mut tmp = Vec::new();
-        for list in lists {
-            if !found {
-                scratch.extend_from_slice(list);
-                found = true;
-            } else {
-                merge_union_into(scratch, list, None, &mut tmp);
-                std::mem::swap(scratch, &mut tmp);
-            }
-        }
+        union_sorted_lists_into(&mut lists, None, scratch, &mut tmp);
         intersect_sorted_in_place(cand, scratch);
     }
+}
+
+/// Union 3+ sorted posting lists into `out` via pairwise bottom-up merging (`O(sum(|L|) log T)`).
+fn union_sorted_lists_into(
+    lists: &mut [&[u32]],
+    tomb_bits: Option<&[u64]>,
+    out: &mut Vec<u32>,
+    scratch: &mut Vec<u32>,
+) {
+    lists.sort_unstable_by_key(|l| l.len());
+    let mut owned: Vec<Vec<u32>> = Vec::with_capacity(lists.len().div_ceil(2));
+    let mut i = 0;
+    while i + 1 < lists.len() {
+        let mut merged = Vec::with_capacity(lists[i].len() + lists[i + 1].len());
+        merge_union_into(lists[i], lists[i + 1], tomb_bits, &mut merged);
+        owned.push(merged);
+        i += 2;
+    }
+    if i < lists.len() {
+        scratch.clear();
+        match tomb_bits {
+            None => scratch.extend_from_slice(lists[i]),
+            Some(tb) => {
+                for &r in lists[i] {
+                    if !is_tombstoned(Some(tb), r as usize) {
+                        scratch.push(r);
+                    }
+                }
+            }
+        }
+        owned.push(std::mem::take(scratch));
+    }
+    while owned.len() > 2 {
+        let mut next: Vec<Vec<u32>> = Vec::with_capacity(owned.len().div_ceil(2));
+        let mut it = owned.into_iter();
+        while let Some(a) = it.next() {
+            if let Some(b) = it.next() {
+                scratch.clear();
+                merge_union_into(&a, &b, None, scratch);
+                let merged = std::mem::take(scratch);
+                next.push(merged);
+                // Reuse `a`'s allocation if no longer needed (avoid extra heap alloc).
+                *scratch = a;
+            } else {
+                next.push(a);
+            }
+        }
+        owned = next;
+    }
+    debug_assert_eq!(owned.len(), 2);
+    merge_union_into(&owned[0], &owned[1], None, out);
 }
 
 /// Filter strictly-ascending `cand` in place to elements also in strictly-ascending `posting`.
@@ -811,37 +856,61 @@ pub fn intersect_sorted_in_place(cand: &mut Vec<u32>, posting: &[u32]) {
 fn merge_union_into(a: &[u32], b: &[u32], tomb_bits: Option<&[u64]>, out: &mut Vec<u32>) {
     out.clear();
     let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        let val = match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => {
-                let v = a[i];
-                i += 1;
-                Some(v)
+    match tomb_bits {
+        None => {
+            while i < a.len() && j < b.len() {
+                let val = match a[i].cmp(&b[j]) {
+                    std::cmp::Ordering::Less => {
+                        let v = a[i];
+                        i += 1;
+                        v
+                    }
+                    std::cmp::Ordering::Greater => {
+                        let v = b[j];
+                        j += 1;
+                        v
+                    }
+                    std::cmp::Ordering::Equal => {
+                        let v = a[i];
+                        i += 1;
+                        j += 1;
+                        v
+                    }
+                };
+                out.push(val);
             }
-            std::cmp::Ordering::Greater => {
-                let v = b[j];
-                j += 1;
-                if is_tombstoned(tomb_bits, v as usize) {
-                    None
-                } else {
-                    Some(v)
+            out.extend_from_slice(&a[i..]);
+            out.extend_from_slice(&b[j..]);
+        }
+        Some(tb) => {
+            while i < a.len() && j < b.len() {
+                let val = match a[i].cmp(&b[j]) {
+                    std::cmp::Ordering::Less => {
+                        let v = a[i];
+                        i += 1;
+                        v
+                    }
+                    std::cmp::Ordering::Greater => {
+                        let v = b[j];
+                        j += 1;
+                        v
+                    }
+                    std::cmp::Ordering::Equal => {
+                        let v = a[i];
+                        i += 1;
+                        j += 1;
+                        v
+                    }
+                };
+                if !is_tombstoned(Some(tb), val as usize) {
+                    out.push(val);
                 }
             }
-            std::cmp::Ordering::Equal => {
-                let v = a[i];
-                i += 1;
-                j += 1;
-                Some(v)
+            for &v in &a[i..] {
+                if !is_tombstoned(Some(tb), v as usize) {
+                    out.push(v);
+                }
             }
-        };
-        if let Some(v) = val {
-            out.push(v);
-        }
-    }
-    out.extend_from_slice(&a[i..]);
-    match tomb_bits {
-        None => out.extend_from_slice(&b[j..]),
-        Some(tb) => {
             for &v in &b[j..] {
                 if !is_tombstoned(Some(tb), v as usize) {
                     out.push(v);
