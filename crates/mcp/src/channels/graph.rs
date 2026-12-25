@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use rulite_codegraph::arcade::perf_hotspot_score;
+use rulite_codegraph::explore::{BlastNode, ExploreEdge, ExploreMatch};
 use rulite_codegraph::rul_host::{
     expand_rul, report_json_from_report, report_summary_json_from_report,
     semantic_blast_radius_rul, RulHost,
@@ -841,6 +842,15 @@ impl McpServer {
                 kind_filter: kinds,
             };
             let res = rulite_codegraph::explore::explore_graph(&e.graph, &opts, scc);
+            // Issue #454: structuredContent must carry the matches, not
+            // just the counters — a client reading only structuredContent
+            // otherwise sees "returned: N" with no results. Budget
+            // semantics: `budget_bytes` caps the TEXT block (res.json);
+            // the structured `matches` below mirror exactly the same
+            // budget-truncated match list (same order, same fields as
+            // the text serialization), never a larger set — the total
+            // wire grows by roughly one extra copy of the matches.
+            let matches: Vec<Value> = res.matches.iter().map(explore_match_json).collect();
             let structured = json::obj(vec![
                 ("handle", Value::Str(handle.to_string())),
                 ("graph_epoch", json::num(epoch as f64)),
@@ -848,6 +858,7 @@ impl McpServer {
                 ("depth", json::num(res.depth as f64)),
                 ("total_candidates", json::num(res.total_candidates as f64)),
                 ("returned", json::num(res.matches.len() as f64)),
+                ("matches", Value::Arr(matches)),
                 ("budget_bytes", json::num(res.budget_bytes as f64)),
                 ("wire_bytes", json::num(res.wire_bytes as f64)),
                 ("budget_truncated", Value::Bool(res.budget_truncated)),
@@ -855,4 +866,90 @@ impl McpServer {
             Ok((res.json, structured))
         })
     }
+}
+
+/// One explore neighbor edge as a structured JSON value — mirrors the
+/// text serialization in `rulite_codegraph::explore` field-for-field
+/// (`line` omitted when 0, exactly as on the wire).
+fn explore_edge_json(e: &ExploreEdge) -> Value {
+    let mut pairs: Vec<(&str, Value)> = vec![
+        ("id", json::num(e.id as f64)),
+        ("name", Value::Str(e.name.clone())),
+        ("kind", Value::Str(e.kind.to_string())),
+        ("path", Value::Str(e.path.clone())),
+        ("module", Value::Str(e.module.clone())),
+        ("fqn", Value::Str(e.fqn.clone())),
+    ];
+    if e.line > 0 {
+        pairs.push(("line", json::num(e.line as f64)));
+    }
+    pairs.push(("edge", Value::Str(e.edge.clone())));
+    json::obj(pairs)
+}
+
+/// One blast-preview node as a structured JSON value (mirrors the text
+/// serialization field-for-field).
+fn blast_node_json(b: &BlastNode) -> Value {
+    json::obj(vec![
+        ("id", json::num(b.id as f64)),
+        ("name", Value::Str(b.name.clone())),
+        ("kind", Value::Str(b.kind.to_string())),
+        ("path", Value::Str(b.path.clone())),
+        ("module", Value::Str(b.module.clone())),
+        ("fqn", Value::Str(b.fqn.clone())),
+        ("hop", json::num(b.hop as f64)),
+    ])
+}
+
+/// One explore match as a structured JSON value — mirrors the text
+/// serialization in `rulite_codegraph::explore` field-for-field:
+/// `line` omitted when 0, `score` rounded to 4 decimals (the text
+/// block prints `{:.4}`), `complexity` present only for functions,
+/// blast fields present only when `blast_count > 0`.
+fn explore_match_json(m: &ExploreMatch) -> Value {
+    let mut pairs: Vec<(&str, Value)> = vec![
+        ("id", json::num(m.id as f64)),
+        ("name", Value::Str(m.name.clone())),
+        ("kind", Value::Str(m.kind.to_string())),
+        ("path", Value::Str(m.path.clone())),
+        ("module", Value::Str(m.module.clone())),
+        ("fqn", Value::Str(m.fqn.clone())),
+    ];
+    if m.line > 0 {
+        pairs.push(("line", json::num(m.line as f64)));
+    }
+    pairs.push(("score", json::num((m.score * 10_000.0).round() / 10_000.0)));
+    pairs.push(("reason", Value::Str(m.match_reason.to_string())));
+    pairs.push(("fan_in", json::num(m.fan_in as f64)));
+    pairs.push(("fan_out", json::num(m.fan_out as f64)));
+    pairs.push(("in_scc", Value::Bool(m.in_scc)));
+    if m.kind == "function" {
+        pairs.push((
+            "complexity",
+            json::obj(vec![
+                ("cyc", json::num(m.cyclomatic as f64)),
+                ("cog", json::num(m.cognitive as f64)),
+                ("loops", json::num(m.max_loop_depth as f64)),
+                ("loc", json::num(m.loc as f64)),
+            ]),
+        ));
+    }
+    pairs.push(("callers_total", json::num(m.callers_total as f64)));
+    pairs.push((
+        "callers",
+        Value::Arr(m.callers.iter().map(explore_edge_json).collect()),
+    ));
+    pairs.push(("callees_total", json::num(m.callees_total as f64)));
+    pairs.push((
+        "callees",
+        Value::Arr(m.callees.iter().map(explore_edge_json).collect()),
+    ));
+    if m.blast_count > 0 {
+        pairs.push(("blast_2hop_count", json::num(m.blast_count as f64)));
+        pairs.push((
+            "blast_preview",
+            Value::Arr(m.blast_preview.iter().map(blast_node_json).collect()),
+        ));
+    }
+    json::obj(pairs)
 }
