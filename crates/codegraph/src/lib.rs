@@ -642,6 +642,72 @@ pub(crate) fn collect_rs_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     )
 }
 
+/// Which declarations a call site can reach by the rules of its language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallTarget {
+    /// No restriction beyond the receiver flags of [`ResolvedCall`].
+    Any,
+    /// Bare `name()` in a language without an implicit receiver (Rust, Python, Go,
+    /// TS/JS, PHP): only an unscoped function, never a method (#452).
+    FreeFunction,
+}
+
+/// Named functions declared inside another function's body. Under a method they carry
+/// the enclosing type's scope, like a method, but are called bare (#452).
+#[derive(Default)]
+pub(crate) struct LocalFns {
+    /// Name -> `(function, function whose body declares it)`; `None` = visible file-wide.
+    by_name: HashMap<String, Vec<(NodeKey, Option<NodeKey>)>>,
+}
+
+impl LocalFns {
+    pub(crate) fn declare(&mut self, local: &NodeKey, parent: Option<&NodeKey>) {
+        self.by_name
+            .entry(local.2.clone())
+            .or_default()
+            .push((local.clone(), parent.cloned()));
+    }
+
+    /// True when a bare `name` in `caller` can mean a local function: one declared in
+    /// `caller`, in a function around it, or `caller` itself.
+    fn visible_from(&self, caller: &NodeKey, name: &str) -> bool {
+        let Some(decls) = self.by_name.get(name) else {
+            return false;
+        };
+        let mut around = vec![caller];
+        let mut next = 0;
+        while let Some(&at) = around.get(next) {
+            next += 1;
+            if decls
+                .iter()
+                .any(|(local, parent)| local == at || parent.as_ref().is_none_or(|p| p == at))
+            {
+                return true;
+            }
+            for (local, parent) in self.by_name.get(&at.2).into_iter().flatten() {
+                if let Some(parent) = parent {
+                    if local == at && !around.contains(&parent) {
+                        around.push(parent);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Lift the free-function restriction from calls that reach a local function.
+    pub(crate) fn admit<'c>(
+        &self,
+        calls: impl Iterator<Item = (&'c NodeKey, &'c mut ResolvedCall)>,
+    ) {
+        for (caller, call) in calls {
+            if call.target == CallTarget::FreeFunction && self.visible_from(caller, &call.name) {
+                call.target = CallTarget::Any;
+            }
+        }
+    }
+}
+
 /// One call site extracted by an ingest frontend.
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedCall {
@@ -653,6 +719,7 @@ pub(crate) struct ResolvedCall {
     /// True for non-`self` receiver calls (`other.method()`, `self.field.method()`): forbid
     /// bare-name cross-type same-file fallback and spurious self-recursion edges (#314 Phase 3).
     pub(crate) is_other_receiver: bool,
+    pub(crate) target: CallTarget,
 }
 
 #[inline]
@@ -980,6 +1047,7 @@ pub(crate) fn assemble_graph(
                     same_file_only: false,
                     same_scope_only: false,
                     is_other_receiver: false,
+                    target: CallTarget::Any,
                 },
             )
         })
@@ -1121,11 +1189,13 @@ pub(crate) fn assemble_graph_from_parts(
     // Pre-index candidates ONCE (zero per-call heap allocations):
     // - `by_name`: all node ids with that symbol name
     // - `fns_by_name`: function node ids with that symbol name
+    // - `free_fns_by_name`: the subset without a scope, i.e. not methods
     // - `type_or_mod_files`: paths that declare a Type or Module with a given name
     // - `node_modules`: cached `module_of_path` per node id
     // - `node_is_leaf`: cached `is_rust_leaf_target` per node id
     let mut by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len());
     let mut fns_by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len() / 2);
+    let mut free_fns_by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len() / 2);
     let mut type_or_trait_files: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut mod_files: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut node_modules: Vec<String> = Vec::with_capacity(keys.len());
@@ -1137,6 +1207,9 @@ pub(crate) fn assemble_graph_from_parts(
         match key.1 {
             NodeKind::Function => {
                 fns_by_name.entry(key.2.as_str()).or_default().push(id);
+                if key.3.is_empty() {
+                    free_fns_by_name.entry(key.2.as_str()).or_default().push(id);
+                }
             }
             NodeKind::Type | NodeKind::Trait => {
                 type_or_trait_files
@@ -1314,7 +1387,11 @@ pub(crate) fn assemble_graph_from_parts(
         let Some(&src) = id_of.get(caller) else {
             continue;
         };
-        let Some(fns) = fns_by_name.get(call.name.as_str()) else {
+        let candidates = match call.target {
+            CallTarget::Any => &fns_by_name,
+            CallTarget::FreeFunction => &free_fns_by_name,
+        };
+        let Some(fns) = candidates.get(call.name.as_str()) else {
             continue;
         };
         let src_mod = node_modules[src as usize].as_str();
@@ -1445,7 +1522,8 @@ pub(crate) fn assemble_graph_from_parts(
             //    - Non-`self` receiver calls (`self.field.m()`, `other.m()`) MUST NOT
             //      jump across distinct same-file types or self-loop onto the caller.
             //    - Bare calls prefer exact scope, then same base scope, then inherited
-            //      ancestor scope, then unscoped free fns.
+            //      ancestor scope, then unscoped free fns. Without an implicit receiver
+            //      (`CallTarget::FreeFunction`) `fns` holds only the last group.
             let same_file_hit = if call.same_scope_only {
                 fns.iter()
                     .copied()

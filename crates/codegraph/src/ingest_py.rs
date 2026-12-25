@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 
 use crate::complexity::PyFnTracker;
 use crate::{
-    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
-    RawNode, ResolvedCall,
+    assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
+    LocalFns, NodeKey, NodeKind, RawNode, ResolvedCall,
 };
 
 const SKIP_DIRS: &[&str] = &[
@@ -220,6 +220,7 @@ fn py_calls(line: &str) -> Vec<ResolvedCall> {
                             same_file_only: false,
                             same_scope_only: true,
                             is_other_receiver: false,
+                            target: CallTarget::Any,
                         }
                     } else if !chained && recv.chars().next().is_some_and(char::is_uppercase) {
                         ResolvedCall {
@@ -228,6 +229,7 @@ fn py_calls(line: &str) -> Vec<ResolvedCall> {
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
+                            target: CallTarget::Any,
                         }
                     } else {
                         ResolvedCall {
@@ -236,6 +238,7 @@ fn py_calls(line: &str) -> Vec<ResolvedCall> {
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
+                            target: CallTarget::Any,
                         }
                     }
                 } else {
@@ -245,6 +248,7 @@ fn py_calls(line: &str) -> Vec<ResolvedCall> {
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: false,
+                        target: CallTarget::FreeFunction,
                     }
                 };
                 out.push(call);
@@ -445,6 +449,8 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
         let mut in_def_sig = false;
         let mut import_buf = String::new();
         let mut import_paren_depth: i32 = 0;
+        let mut local_fns = LocalFns::default();
+        let first_call = pending_calls.len();
 
         for (line_idx, raw_line) in src.lines().enumerate() {
             let line_no = (line_idx + 1) as u32;
@@ -554,6 +560,11 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                     .map(|(k, _)| k.2.clone())
                     .unwrap_or_default();
                 let key: NodeKey = (rel.clone(), NodeKind::Function, fn_name.clone(), scope);
+                if let Some((parent, _)) = scope_stack.last() {
+                    if parent.1 == NodeKind::Function {
+                        local_fns.declare(&key, Some(parent));
+                    }
+                }
                 raw.entry(key.clone()).or_insert_with(|| RawNode {
                     tokens: tokenize(&fn_name),
                     line: line_no,
@@ -610,6 +621,11 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                 }
             }
         }
+        local_fns.admit(
+            pending_calls[first_call..]
+                .iter_mut()
+                .map(|(k, c)| (&*k, c)),
+        );
     }
 
     // Resolve class inheritance against declared Type nodes (same-file preferred, else first).

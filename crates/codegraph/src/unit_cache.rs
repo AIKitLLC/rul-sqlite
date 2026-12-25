@@ -25,7 +25,7 @@ use crate::incremental::CACHE_SCHEMA_VERSION;
 use crate::ingest_rust::RustFileUnit;
 #[cfg(feature = "ts-ast")]
 use crate::ingest_ts::TsFileUnit;
-use crate::{FnComplexity, NodeKey, NodeKind, ResolvedCall, UnitNode, EMBED_DIM};
+use crate::{CallTarget, FnComplexity, NodeKey, NodeKind, ResolvedCall, UnitNode, EMBED_DIM};
 
 const MAGIC: &[u8; 8] = b"RULCGU2\0";
 const HEADER_LEN: usize = 8 + 4 + 1 + 4 + 8;
@@ -106,7 +106,8 @@ impl Enc {
         self.opt_str(c.qualifier.as_deref());
         let flags = u8::from(c.same_file_only)
             | (u8::from(c.same_scope_only) << 1)
-            | (u8::from(c.is_other_receiver) << 2);
+            | (u8::from(c.is_other_receiver) << 2)
+            | (u8::from(c.target == CallTarget::FreeFunction) << 3);
         self.u8(flags);
     }
 }
@@ -206,7 +207,7 @@ impl<'a> Dec<'a> {
         let name = self.str()?;
         let qualifier = self.opt_str()?;
         let flags = self.u8()?;
-        if flags & !0b111 != 0 {
+        if flags & !0b1111 != 0 {
             return None;
         }
         Some(ResolvedCall {
@@ -215,6 +216,11 @@ impl<'a> Dec<'a> {
             same_file_only: (flags & 1) != 0,
             same_scope_only: (flags & 2) != 0,
             is_other_receiver: (flags & 4) != 0,
+            target: if (flags & 8) != 0 {
+                CallTarget::FreeFunction
+            } else {
+                CallTarget::Any
+            },
         })
     }
 }

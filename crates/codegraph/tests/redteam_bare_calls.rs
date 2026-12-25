@@ -7,13 +7,10 @@
 //!
 //! Java, Kotlin and C++ do have an implicit receiver: the `control_*` tests
 //! pin that, and genuine recursion, so a fix cannot over-correct.
-//!
-//! `#[ignore]`d probes fail today (run with `-- --include-ignored`). A fix drops
-//! the marker, never the assertion.
 
 mod redteam;
 
-use redteam::{assert_calls, files};
+use redteam::{assert_cached_calls, assert_calls, files};
 use rulite_codegraph::ingest_c_cpp::ingest_c_cpp_files;
 use rulite_codegraph::ingest_go::ingest_go_files;
 use rulite_codegraph::ingest_jvm::ingest_jvm_files;
@@ -31,7 +28,6 @@ const KERNELS: (&str, &str) = (
 // ---- Rust ----
 
 #[test]
-#[ignore = "known gap #452: bare call linked to the own type's method"]
 fn rust_method_delegating_to_imported_fn_of_same_name() {
     let g = ingest_rust_files(&files(&[
         KERNELS,
@@ -47,7 +43,6 @@ fn rust_method_delegating_to_imported_fn_of_same_name() {
 }
 
 #[test]
-#[ignore = "known gap #452: bare call linked to the own type's method"]
 fn rust_bare_call_is_not_a_sibling_method() {
     let g = ingest_rust_files(&files(&[
         KERNELS,
@@ -63,7 +58,6 @@ fn rust_bare_call_is_not_a_sibling_method() {
 }
 
 #[test]
-#[ignore = "known gap #452: bare call linked to the own type's method"]
 fn rust_external_fn_of_same_name_adds_no_edge() {
     let g = ingest_rust_files(&files(&[(
         "crates/engine/src/lib.rs",
@@ -73,7 +67,6 @@ fn rust_external_fn_of_same_name_adds_no_edge() {
 }
 
 #[test]
-#[ignore = "known gap #452: bare call linked to the own type's method"]
 fn rust_delegation_does_not_invent_a_cycle() {
     let g = ingest_rust_files(&files(&[
         (
@@ -93,7 +86,6 @@ fn rust_delegation_does_not_invent_a_cycle() {
 }
 
 #[test]
-#[ignore = "known gap #452: bare call linked to the own type's method"]
 fn rust_trait_impl_delegating_to_imported_fn() {
     let g = ingest_rust_files(&files(&[
         KERNELS,
@@ -113,7 +105,6 @@ fn rust_trait_impl_delegating_to_imported_fn() {
 /// Same shape as `Engine::group_by_multi` in this repo, through the real
 /// directory walk and `Cargo.toml` crate names.
 #[test]
-#[ignore = "known gap #452: bare call linked to the own type's method"]
 fn rust_cargo_workspace_on_disk_keeps_the_cross_crate_edge() {
     let root = std::env::temp_dir().join(format!("rulite-redteam-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -169,10 +160,91 @@ fn control_rust_genuine_recursion_survives() {
     );
 }
 
+#[test]
+fn rust_bare_call_is_not_another_types_method() {
+    let g = ingest_rust_files(&files(&[
+        (
+            "crates/a/src/cache.rs",
+            "pub struct Cache;\nimpl Cache {\n    pub fn evict_all(&self) {}\n}\n",
+        ),
+        (
+            "crates/a/src/lib.rs",
+            "use external_crate::evict_all;\npub fn run() {\n    evict_all()\n}\n",
+        ),
+    ]));
+    assert_calls(&g, &[]);
+}
+
+/// A nested `fn` carries the impl's scope in the graph but is called bare, from
+/// its enclosing function, from itself and from functions nested beside it.
+#[test]
+fn control_rust_fn_nested_in_method_is_called_bare() {
+    let g = ingest_rust_files(&files(&[(
+        "crates/a/src/lib.rs",
+        "pub struct A;\nimpl A {\n    pub fn run(&self) {\n        step(3);\n        fn step(n: u32) {\n            step(n - 1);\n            leaf();\n        }\n        fn leaf() {\n        }\n    }\n}\n",
+    )]));
+    assert_calls(
+        &g,
+        &[
+            "crates/a/src/lib.rs#A.run -> crates/a/src/lib.rs#A.step",
+            "crates/a/src/lib.rs#A.step -> crates/a/src/lib.rs#A.step",
+            "crates/a/src/lib.rs#A.step -> crates/a/src/lib.rs#A.leaf",
+        ],
+    );
+}
+
+#[test]
+fn rust_nested_fn_is_not_visible_from_a_sibling_method() {
+    let g = ingest_rust_files(&files(&[
+        KERNELS,
+        (
+            "crates/engine/src/lib.rs",
+            "use kernels::total;\npub struct Engine;\nimpl Engine {\n    pub fn a(&self) -> f64 {\n        fn total(n: u32) -> f64 {\n            0.0\n        }\n        total(1)\n    }\n    pub fn b(&self) -> f64 {\n        total(&[1.0])\n    }\n}\n",
+        ),
+    ]));
+    assert_calls(
+        &g,
+        &[
+            "crates/engine/src/lib.rs#Engine.a -> crates/engine/src/lib.rs#Engine.total",
+            "crates/engine/src/lib.rs#Engine.b -> crates/kernels/src/lib.rs#total",
+        ],
+    );
+}
+
+#[test]
+fn control_rust_fns_in_mod_blocks_are_called_bare() {
+    let g = ingest_rust_files(&files(&[(
+        "crates/a/src/lib.rs",
+        "pub fn base() {}\nmod inner {\n    pub fn one() {\n        two();\n        super::base();\n    }\n    fn two() {\n    }\n}\n",
+    )]));
+    assert_calls(
+        &g,
+        &[
+            "crates/a/src/lib.rs#one -> crates/a/src/lib.rs#two",
+            "crates/a/src/lib.rs#one -> crates/a/src/lib.rs#base",
+        ],
+    );
+}
+
+/// `crate::`, `super::` and `self::` name a module item, never a method.
+#[test]
+fn rust_module_path_call_is_not_the_own_method() {
+    let g = ingest_rust_files(&files(&[
+        ("crates/a/src/lib.rs", "pub fn total() -> f64 { 0.0 }\n"),
+        (
+            "crates/a/src/engine.rs",
+            "pub struct Engine;\nimpl Engine {\n    pub fn total(&self) -> f64 {\n        crate::total()\n    }\n}\n",
+        ),
+    ]));
+    assert_calls(
+        &g,
+        &["crates/a/src/engine.rs#Engine.total -> crates/a/src/lib.rs#total"],
+    );
+}
+
 // ---- Python ----
 
 #[test]
-#[ignore = "known gap #452: bare call linked to the own type's method"]
 fn python_method_delegating_to_imported_fn_of_same_name() {
     let g = ingest_py_files(&files(&[
         ("app/store.py", "def save(row):\n    return row\n"),
@@ -185,7 +257,6 @@ fn python_method_delegating_to_imported_fn_of_same_name() {
 }
 
 #[test]
-#[ignore = "known gap #452: bare call linked to the own type's method"]
 fn python_bare_call_is_not_a_sibling_method() {
     let g = ingest_py_files(&files(&[
         ("app/store.py", "def save(row):\n    return row\n"),
@@ -197,10 +268,44 @@ fn python_bare_call_is_not_a_sibling_method() {
     assert_calls(&g, &["app/model.py#Model.run -> app/store.py#save"]);
 }
 
+#[test]
+fn control_python_nested_def_in_method_is_called_bare() {
+    let g = ingest_py_files(&files(&[(
+        "app/model.py",
+        "class Model:\n    def run(self):\n        def step(n):\n            leaf()\n            return step(n - 1)\n        def leaf():\n            return 1\n        return step(3)\n",
+    )]));
+    assert_calls(
+        &g,
+        &[
+            "app/model.py#Model.run -> app/model.py#Model.step",
+            "app/model.py#Model.step -> app/model.py#Model.step",
+            "app/model.py#Model.step -> app/model.py#Model.leaf",
+        ],
+    );
+}
+
+/// The method of a class nested in a function is still a method.
+#[test]
+fn python_method_of_a_local_class_is_not_called_bare() {
+    let g = ingest_py_files(&files(&[(
+        "app/model.py",
+        "from vendor import save\n\ndef build():\n    class Model:\n        def save(self):\n            return save(self)\n    return Model\n",
+    )]));
+    assert_calls(&g, &[]);
+}
+
+#[test]
+fn python_bare_call_is_not_an_inherited_method() {
+    let g = ingest_py_files(&files(&[(
+        "app/model.py",
+        "from vendor import save\n\nclass Base:\n    def save(self):\n        return 1\n\nclass Model(Base):\n    def run(self):\n        return save(self)\n",
+    )]));
+    assert_calls(&g, &[]);
+}
+
 // ---- Go ----
 
 #[test]
-#[ignore = "known gap #452: bare call linked to the own type's method"]
 fn go_method_delegating_to_package_fn_of_same_name() {
     let g = ingest_go_files(&files(&[
         (
@@ -215,11 +320,19 @@ fn go_method_delegating_to_package_fn_of_same_name() {
     assert_calls(&g, &["calc/engine.go#Engine.Total -> calc/sum.go#Total"]);
 }
 
+#[test]
+fn go_bare_call_is_not_another_types_method() {
+    let g = ingest_go_files(&files(&[(
+        "calc/engine.go",
+        "package calc\n\ntype Engine struct{}\n\nfunc (e *Engine) Total() int {\n\treturn 1\n}\n\nfunc Run() int {\n\treturn Total()\n}\n",
+    )]));
+    assert_calls(&g, &[]);
+}
+
 // ---- TypeScript ----
 
 #[cfg(feature = "ts-ast")]
 #[test]
-#[ignore = "known gap #452: bare call linked to the own type's method"]
 fn ts_method_delegating_to_imported_fn_of_same_name() {
     let g = ingest_ts_files(&files(&[
         (
@@ -236,7 +349,6 @@ fn ts_method_delegating_to_imported_fn_of_same_name() {
 
 #[cfg(feature = "ts-ast")]
 #[test]
-#[ignore = "known gap #452: bare call linked to the own type's method"]
 fn ts_bare_call_is_not_a_sibling_method() {
     let g = ingest_ts_files(&files(&[
         (
@@ -251,10 +363,63 @@ fn ts_bare_call_is_not_a_sibling_method() {
     assert_calls(&g, &["src/model.ts#Model.run -> src/store.ts#save"]);
 }
 
+#[cfg(feature = "ts-ast")]
+#[test]
+fn control_ts_function_nested_in_method_is_called_bare() {
+    let g = ingest_ts_files(&files(&[(
+        "src/model.ts",
+        "export class Model {\n  run(): number {\n    const leaf = () => 1;\n    function step(n: number): number {\n      leaf();\n      return step(n - 1);\n    }\n    return step(3);\n  }\n}\n",
+    )]));
+    assert_calls(
+        &g,
+        &[
+            "src/model.ts#Model.run -> src/model.ts#Model.step",
+            "src/model.ts#Model.step -> src/model.ts#Model.step",
+            "src/model.ts#Model.step -> src/model.ts#leaf",
+        ],
+    );
+}
+
+#[cfg(feature = "ts-ast")]
+#[test]
+fn ts_bare_call_is_not_an_object_literal_method() {
+    let g = ingest_ts_files(&files(&[(
+        "src/api.ts",
+        "import { save } from 'vendor';\nexport const api = {\n  save: (x: number) => save(x),\n};\nexport function run() {\n  save(1);\n}\n",
+    )]));
+    assert_calls(&g, &[]);
+}
+
+/// Destructuring is the one way to call an object's method bare.
+#[cfg(feature = "ts-ast")]
+#[test]
+fn control_ts_destructured_object_method_is_called_bare() {
+    let g = ingest_ts_files(&files(&[(
+        "src/api.ts",
+        "const api = {\n  save: (x: number) => x,\n};\nexport function run() {\n  const { save } = api;\n  save(1);\n}\n",
+    )]));
+    assert_calls(&g, &["src/api.ts#run -> src/api.ts#api.save"]);
+}
+
+#[cfg(feature = "ts-ast")]
+#[test]
+fn js_method_delegating_to_a_required_fn_of_same_name() {
+    let g = ingest_ts_files(&files(&[
+        (
+            "src/store.js",
+            "function save(x) { return x; }\nmodule.exports = { save };\n",
+        ),
+        (
+            "src/model.js",
+            "const { save } = require('./store');\nclass Model {\n  save() {\n    return save(1);\n  }\n}\nmodule.exports = Model;\n",
+        ),
+    ]));
+    assert_calls(&g, &["src/model.js#Model.save -> src/store.js#save"]);
+}
+
 // ---- PHP ----
 
 #[test]
-#[ignore = "known gap #452: bare call linked to the own type's method"]
 fn php_method_delegating_to_global_fn_of_same_name() {
     let g = ingest_php_files(&files(&[
         (
@@ -269,6 +434,22 @@ fn php_method_delegating_to_global_fn_of_same_name() {
     assert_calls(
         &g,
         &["src/View.php#View.render_page -> src/helpers.php#render_page"],
+    );
+}
+
+/// A named function declared in a method body is global once the method has run.
+#[test]
+fn control_php_function_nested_in_method_is_called_bare() {
+    let g = ingest_php_files(&files(&[(
+        "src/View.php",
+        "<?php\nclass View {\n    public function boot() {\n        function render_row($x) {\n            return $x;\n        }\n        return render_row(1);\n    }\n    public function later() {\n        return render_row(2);\n    }\n}\n",
+    )]));
+    assert_calls(
+        &g,
+        &[
+            "src/View.php#View.boot -> src/View.php#View.render_row",
+            "src/View.php#View.later -> src/View.php#View.render_row",
+        ],
     );
 }
 
@@ -300,6 +481,47 @@ fn control_cpp_bare_call_is_the_own_method() {
         &[
             "src/a.cpp#A.walk -> src/a.cpp#A.walk",
             "src/a.cpp#A.walk -> src/a.cpp#A.step",
+        ],
+    );
+}
+
+// ---- Per-file unit cache ----
+
+#[test]
+fn cached_rust_ingest_resolves_bare_calls_like_uncached() {
+    assert_cached_calls(
+        "rs-cache",
+        "rust",
+        &[
+            ("lib.rs", KERNELS.1),
+            (
+                "engine.rs",
+                "use crate::total;\npub struct Engine;\nimpl Engine {\n    pub fn total(&self) -> f64 {\n        fn step() {}\n        step();\n        total(&[1.0])\n    }\n}\n",
+            ),
+        ],
+        &[
+            "engine.rs#Engine.total -> engine.rs#Engine.step",
+            "engine.rs#Engine.total -> lib.rs#total",
+        ],
+    );
+}
+
+#[cfg(feature = "ts-ast")]
+#[test]
+fn cached_ts_ingest_resolves_bare_calls_like_uncached() {
+    assert_cached_calls(
+        "ts-cache",
+        "ts",
+        &[
+            ("store.ts", "export function save(x: number): number { return x; }\n"),
+            (
+                "model.ts",
+                "import { save } from './store';\nexport class Model {\n  save(): number {\n    function step() { return 1; }\n    step();\n    return save(1);\n  }\n}\n",
+            ),
+        ],
+        &[
+            "model.ts#Model.save -> model.ts#Model.step",
+            "model.ts#Model.save -> store.ts#save",
         ],
     );
 }

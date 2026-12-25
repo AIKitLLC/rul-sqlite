@@ -15,7 +15,7 @@
 //! `BTreeMap<NodeKey, RawNode>` + pending-edges representation the Rust
 //! frontend uses, and hands off to [`crate::assemble_graph`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
@@ -36,8 +36,8 @@ use oxc_syntax::operator::LogicalOperator;
 
 use crate::{
     assemble_graph_from_parts, assemble_graph_with_resolution, embed_tokens_into, tokenize,
-    CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode, ResolvedCall, UnitNode,
-    EMBED_DIM,
+    CallTarget, CodeGraph, EdgeKind, FnComplexity, LocalFns, NodeKey, NodeKind, RawNode,
+    ResolvedCall, UnitNode, EMBED_DIM,
 };
 
 const MAX_NODE_SLICE_BYTES: usize = 8 * 1024;
@@ -154,6 +154,7 @@ fn resolved_call_from_object(obj: &Expression<'_>, method: String) -> ResolvedCa
             same_file_only: false,
             same_scope_only: true,
             is_other_receiver: false,
+            target: CallTarget::Any,
         },
         Expression::Identifier(id) if id.name.chars().next().is_some_and(char::is_uppercase) => {
             ResolvedCall {
@@ -162,6 +163,7 @@ fn resolved_call_from_object(obj: &Expression<'_>, method: String) -> ResolvedCa
                 same_file_only: false,
                 same_scope_only: false,
                 is_other_receiver: true,
+                target: CallTarget::Any,
             }
         }
         _ => ResolvedCall {
@@ -170,7 +172,17 @@ fn resolved_call_from_object(obj: &Expression<'_>, method: String) -> ResolvedCa
             same_file_only: false,
             same_scope_only: false,
             is_other_receiver: true,
+            target: CallTarget::Any,
         },
+    }
+}
+
+/// `require(..)`, `import(..)` or `await ..`: destructuring it yields module exports.
+fn is_module_load(init: &Expression<'_>) -> bool {
+    match init {
+        Expression::AwaitExpression(_) | Expression::ImportExpression(_) => true,
+        Expression::CallExpression(c) => callee_name(&c.callee).as_deref() == Some("require"),
+        _ => false,
     }
 }
 
@@ -182,6 +194,7 @@ fn callee_resolved_call(expr: &Expression<'_>) -> Option<ResolvedCall> {
             same_file_only: false,
             same_scope_only: false,
             is_other_receiver: false,
+            target: CallTarget::FreeFunction,
         }),
         Expression::StaticMemberExpression(m) => Some(resolved_call_from_object(
             &m.object,
@@ -328,6 +341,10 @@ struct TsFileVisitor<'s, 'g> {
     pending_export_all: &'g mut Vec<(NodeKey, String)>,
     pending_extends: &'g mut Vec<(NodeKey, String)>,
     pending_news: &'g mut Vec<(NodeKey, String)>,
+    /// `function` declarations under a method, which carry the class scope.
+    local_fns: LocalFns,
+    /// Names bound by `const { name } = object`: a bare call may mean a member of it.
+    destructured: HashSet<String>,
 }
 
 impl<'s, 'g> TsFileVisitor<'s, 'g> {
@@ -694,6 +711,14 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                     _ => {}
                 }
             }
+        } else if let (BindingPattern::ObjectPattern(p), Some(init)) = (&it.id, &it.init) {
+            if !is_module_load(unwrap_expr(init)) {
+                for prop in &p.properties {
+                    if let BindingPattern::BindingIdentifier(id) = &prop.value {
+                        self.destructured.insert(id.name.to_string());
+                    }
+                }
+            }
         }
         walk::walk_variable_declarator(self, it);
     }
@@ -706,6 +731,9 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                 ident.name.to_string(),
                 self.scope_stack.last().cloned().unwrap_or_default(),
             );
+            if !key.3.is_empty() {
+                self.local_fns.declare(&key, self.fn_stack.last());
+            }
             self.register_node(key.clone(), ident.span.start, it.span);
             self.fn_stack.push(key.clone());
             if it.body.is_some() {
@@ -1045,6 +1073,7 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                     same_file_only: false,
                     same_scope_only: false,
                     is_other_receiver: false,
+                    target: CallTarget::FreeFunction,
                 }),
                 JSXElementName::MemberExpression(m) => {
                     let obj_name = match &m.object {
@@ -1062,6 +1091,7 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: true,
+                        target: CallTarget::Any,
                     })
                 }
                 _ => None,
@@ -1530,6 +1560,7 @@ fn parse_ts_slice(slice: &[(String, &str)], allocator: &mut Allocator, out: &mut
             }
         }
 
+        let first_call = out.pending_calls.len();
         let mut visitor = TsFileVisitor {
             rel,
             source,
@@ -1546,8 +1577,31 @@ fn parse_ts_slice(slice: &[(String, &str)], allocator: &mut Allocator, out: &mut
             pending_export_all: &mut out.pending_export_all,
             pending_extends: &mut out.pending_extends,
             pending_news: &mut out.pending_news,
+            local_fns: LocalFns::default(),
+            destructured: HashSet::new(),
         };
         visitor.visit_program(&parsed.program);
+        let TsFileVisitor {
+            local_fns,
+            destructured,
+            ..
+        } = visitor;
+        let calls = &mut out.pending_calls[first_call..];
+        local_fns.admit(calls.iter_mut().map(|(k, c)| (&*k, c)));
+        for (caller, call) in calls {
+            // `const { save } = api; save()` is `api.save()`, still never the own method.
+            if call.target == CallTarget::FreeFunction && destructured.contains(&call.name) {
+                let own = (
+                    caller.0.clone(),
+                    caller.1,
+                    call.name.clone(),
+                    caller.3.clone(),
+                );
+                if caller.3.is_empty() || !out.raw.contains_key(&own) {
+                    call.target = CallTarget::Any;
+                }
+            }
+        }
 
         drop(parsed);
         allocator.reset();

@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
 use crate::{
-    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
-    RawNode, ResolvedCall,
+    assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
+    NodeKey, NodeKind, RawNode, ResolvedCall,
 };
 
 /// Collect `.kt` and `.java` files under `root`. `target`, `build`, and
@@ -276,6 +276,7 @@ fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<Resolved
                             same_file_only: false,
                             same_scope_only: true,
                             is_other_receiver: false,
+                            target: CallTarget::Any,
                         }
                     } else if !chained {
                         let qualifier = field_types.get(recv).cloned().or_else(|| {
@@ -290,6 +291,7 @@ fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<Resolved
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
+                            target: CallTarget::Any,
                         }
                     } else {
                         ResolvedCall {
@@ -298,6 +300,7 @@ fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<Resolved
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
+                            target: CallTarget::Any,
                         }
                     }
                 } else {
@@ -307,6 +310,7 @@ fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<Resolved
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: false,
+                        target: CallTarget::Any,
                     }
                 };
                 out.push(call);

@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
 use crate::{
-    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
-    RawNode, ResolvedCall,
+    assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
+    NodeKey, NodeKind, RawNode, ResolvedCall,
 };
 
 const SKIP_DIRS: &[&str] = &["vendor", "node_modules", "target", "dist", "build"];
@@ -235,6 +235,7 @@ fn go_calls(line: &str, recv_var: &str, imported_pkgs: &BTreeSet<String>) -> Vec
                             same_file_only: false,
                             same_scope_only: true,
                             is_other_receiver: false,
+                            target: CallTarget::Any,
                         }
                     } else if !chained
                         && (imported_pkgs.contains(recv)
@@ -246,6 +247,7 @@ fn go_calls(line: &str, recv_var: &str, imported_pkgs: &BTreeSet<String>) -> Vec
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
+                            target: CallTarget::Any,
                         }
                     } else {
                         ResolvedCall {
@@ -254,6 +256,7 @@ fn go_calls(line: &str, recv_var: &str, imported_pkgs: &BTreeSet<String>) -> Vec
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
+                            target: CallTarget::Any,
                         }
                     }
                 } else {
@@ -263,6 +266,7 @@ fn go_calls(line: &str, recv_var: &str, imported_pkgs: &BTreeSet<String>) -> Vec
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: false,
+                        target: CallTarget::FreeFunction,
                     }
                 };
                 out.push(call);

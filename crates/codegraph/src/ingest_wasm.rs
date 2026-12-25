@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::{
-    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
-    RawNode, ResolvedCall,
+    assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
+    NodeKey, NodeKind, RawNode, ResolvedCall,
 };
 
 const SKIP_DIRS: &[&str] = &["target", "node_modules", "vendor", "build", "dist", ".git"];
@@ -651,6 +651,7 @@ fn parse_wat_file(
                     same_file_only: true,
                     same_scope_only: false,
                     is_other_receiver: false,
+                    target: CallTarget::Any,
                 },
             ));
         }

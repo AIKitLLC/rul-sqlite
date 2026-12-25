@@ -26,8 +26,8 @@ use crate::arcade::module_of_path;
 use crate::complexity::{CStyleFnTracker, LangFlavor};
 use crate::{
     assemble_graph_from_parts, assemble_graph_with_resolution, embed_tokens_into, tokenize,
-    CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode, ResolutionContext, ResolvedCall,
-    UnitNode, EMBED_DIM,
+    CallTarget, CodeGraph, EdgeKind, FnComplexity, LocalFns, NodeKey, NodeKind, RawNode,
+    ResolutionContext, ResolvedCall, UnitNode, EMBED_DIM,
 };
 
 /// Result of lexically sanitizing one Rust source file.
@@ -1155,6 +1155,7 @@ fn extract_rust_calls(line: &str) -> Vec<(Option<String>, ResolvedCall)> {
                         same_file_only: is_self && RUST_STDLIB_METHODS.contains(&word),
                         same_scope_only: is_self,
                         is_other_receiver: !is_self,
+                        target: CallTarget::Any,
                     },
                 ));
             } else if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
@@ -1212,6 +1213,11 @@ fn extract_rust_calls(line: &str) -> Vec<(Option<String>, ResolvedCall)> {
                         same_file_only,
                         same_scope_only: same_file_only,
                         is_other_receiver: false,
+                        target: if matches!(last_seg, "crate" | "super" | "self") {
+                            CallTarget::FreeFunction
+                        } else {
+                            CallTarget::Any
+                        },
                     },
                 ));
             } else {
@@ -1228,6 +1234,7 @@ fn extract_rust_calls(line: &str) -> Vec<(Option<String>, ResolvedCall)> {
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: false,
+                        target: CallTarget::FreeFunction,
                     },
                 ));
             }
@@ -1295,6 +1302,8 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
         let mut use_lines = 0usize;
         let mut impl_buf = String::new();
         let mut impl_lines = 0usize;
+        let mut local_fns = LocalFns::default();
+        let first_call = pending_calls.len();
 
         for (line_idx, line) in sanitized.code.lines().enumerate() {
             let line_no = (line_idx + 1) as u32;
@@ -1472,7 +1481,13 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                                     .map(|(k, _, _)| k.2.clone())
                             })
                             .unwrap_or_default();
-                        declared = Some((rel.clone(), NodeKind::Function, name, scope));
+                        let key = (rel.clone(), NodeKind::Function, name, scope);
+                        if let Some((parent, _, _)) = stack.last() {
+                            if parent.1 == NodeKind::Function {
+                                local_fns.declare(&key, Some(parent));
+                            }
+                        }
+                        declared = Some(key);
                     }
                 }
             }
@@ -1765,6 +1780,11 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                 }
             }
         }
+        local_fns.admit(
+            pending_calls[first_call..]
+                .iter_mut()
+                .map(|(k, _, c)| (&*k, c)),
+        );
     }
 
     RustChunkParsed {

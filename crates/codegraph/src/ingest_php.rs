@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
 use crate::{
-    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
-    RawNode, ResolvedCall,
+    assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
+    LocalFns, NodeKey, NodeKind, RawNode, ResolvedCall,
 };
 
 const NOT_CALLS: &[&str] = &[
@@ -411,6 +411,7 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
                             same_file_only: false,
                             same_scope_only: true,
                             is_other_receiver: false,
+                            target: CallTarget::Any,
                         }
                     } else {
                         ResolvedCall {
@@ -419,6 +420,7 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
+                            target: CallTarget::Any,
                         }
                     }
                 } else if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
@@ -438,6 +440,7 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
                             same_file_only: false,
                             same_scope_only: true,
                             is_other_receiver: false,
+                            target: CallTarget::Any,
                         }
                     } else if is_valid_ident(qual) {
                         ResolvedCall {
@@ -446,6 +449,7 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
+                            target: CallTarget::Any,
                         }
                     } else {
                         ResolvedCall {
@@ -454,6 +458,7 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: false,
+                            target: CallTarget::Any,
                         }
                     }
                 } else {
@@ -463,6 +468,7 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: false,
+                        target: CallTarget::FreeFunction,
                     }
                 };
                 calls.push(call);
@@ -530,6 +536,8 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
         let mut heredoc_label: Option<String> = None;
         let mut pending_doc: Vec<String> = Vec::new();
         let mut in_block_comment = false;
+        let mut local_fns = LocalFns::default();
+        let first_call = pending_calls.len();
 
         for (idx, line) in text.lines().enumerate() {
             let line_no = (idx + 1) as u32;
@@ -613,7 +621,14 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                     .find(|(k, _)| k.1 == NodeKind::Type || k.1 == NodeKind::Trait)
                     .map(|(k, _)| k.2.clone())
                     .unwrap_or_default();
-                declared = Some((rel.clone(), NodeKind::Function, name, scope));
+                let key = (rel.clone(), NodeKind::Function, name, scope);
+                // A named function in a method body is global once the method has run.
+                if trimmed.starts_with("function ")
+                    && stack.last().is_some_and(|(k, _)| k.1 == NodeKind::Function)
+                {
+                    local_fns.declare(&key, None);
+                }
+                declared = Some(key);
             }
 
             let mut tracker_pushed_this_line = false;
@@ -795,6 +810,11 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                 }
             }
         }
+        local_fns.admit(
+            pending_calls[first_call..]
+                .iter_mut()
+                .map(|(k, c)| (&*k, c)),
+        );
     }
 
     let mut extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)> = Vec::new();
