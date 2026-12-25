@@ -715,18 +715,10 @@ fn aggregate_agg_partition(
 
     let sub_parts = writer.finish()?;
     let non_empty: Vec<PartitionFile> = sub_parts.into_iter().flatten().collect();
-    if non_empty.len() <= 1 {
-        let remaining_bytes = non_empty
-            .first()
-            .map_or(0, |p| p.records.saturating_mul(AGG_RECORD_BYTES))
-            .max(est_partition_bytes);
-        return Err(SpillError::MemoryBudgetExceeded {
-            depth,
-            partition_bytes: remaining_bytes,
-            memory_limit_bytes: config.memory_limit_bytes,
-        });
-    }
-
+    // Since `max_entries >= 1`, overflow guarantees at least two distinct keys.
+    // A single non-empty bucket here is therefore a depth-local hash collision
+    // rather than single-key skew; recurse so `depth + 1` re-salts until split
+    // or `MAX_RECURSION_DEPTH` terminates cleanly.
     for sub in non_empty {
         aggregate_agg_partition(temp_dir, sub, depth + 1, config, next_id, out)?;
     }
@@ -1087,7 +1079,7 @@ fn join_partition_pair(
         JOIN_RECORD_BYTES,
     );
 
-    let left_sub = repartition_join_file(
+    let (left_sub, left_has_multi_keys) = repartition_join_file(
         temp_dir,
         &left_part,
         "l",
@@ -1096,7 +1088,7 @@ fn join_partition_pair(
         config.memory_limit_bytes,
         next_id,
     )?;
-    let right_sub = repartition_join_file(
+    let (right_sub, right_has_multi_keys) = repartition_join_file(
         temp_dir,
         &right_part,
         "r",
@@ -1109,13 +1101,22 @@ fn join_partition_pair(
     let _ = fs::remove_file(&left_part.path);
     let _ = fs::remove_file(&right_part.path);
 
-    let non_empty_build = if build_on_left {
-        left_sub.iter().filter(|p| p.is_some()).count()
+    let (non_empty_build, build_has_multi_keys) = if build_on_left {
+        (
+            left_sub.iter().filter(|p| p.is_some()).count(),
+            left_has_multi_keys,
+        )
     } else {
-        right_sub.iter().filter(|p| p.is_some()).count()
+        (
+            right_sub.iter().filter(|p| p.is_some()).count(),
+            right_has_multi_keys,
+        )
     };
 
-    if non_empty_build <= 1 {
+    // Fail fast only when the build side contains a single repeated key.
+    // If multiple distinct keys merely collided at this depth, recurse so
+    // `depth + 1` re-salts them until split or `MAX_RECURSION_DEPTH`.
+    if non_empty_build <= 1 && !build_has_multi_keys {
         return Err(SpillError::MemoryBudgetExceeded {
             depth,
             partition_bytes: est_build_bytes,
@@ -1148,7 +1149,7 @@ fn repartition_join_file(
     num_partitions: usize,
     budget_bytes: usize,
     next_id: &mut u64,
-) -> Result<Vec<Option<PartitionFile>>, SpillError> {
+) -> Result<(Vec<Option<PartitionFile>>, bool), SpillError> {
     let prefix = format!("join-{side_tag}-d{depth}-s{}", *next_id);
     *next_id += 1;
     let mut writer = PartitionWriter::new(
@@ -1160,12 +1161,19 @@ fn repartition_join_file(
         encode_join_record,
     );
     let mut reader = PartitionReader::open(&part.path, JOIN_RECORD_BYTES, budget_bytes)?;
+    let mut first_key: Option<u64> = None;
+    let mut has_multiple_keys = false;
     while let Some(bytes) = reader.next_record_bytes()? {
         let (bits, row) = decode_join_record(bytes);
+        match first_key {
+            None => first_key = Some(bits),
+            Some(first) if bits != first => has_multiple_keys = true,
+            Some(_) => {}
+        }
         let p = (hash_key_for_depth(bits, depth) as usize) % num_partitions;
         writer.push(p, (bits, row))?;
     }
-    writer.finish()
+    Ok((writer.finish()?, has_multiple_keys))
 }
 
 #[cfg(test)]
@@ -1486,8 +1494,59 @@ mod tests {
         };
         let res = spill_hash_join_pairs(&left, &right, cfg);
         assert!(
-            matches!(res, Err(SpillError::MemoryBudgetExceeded { .. })),
-            "expected MemoryBudgetExceeded, got {res:?}"
+            matches!(res, Err(SpillError::MemoryBudgetExceeded { depth: 1, .. })),
+            "expected MemoryBudgetExceeded at depth 1, got {res:?}"
+        );
+        assert_dir_empty(parent.path());
+    }
+
+    #[test]
+    fn multi_depth_hash_collision_resalts_and_succeeds() {
+        let parent = TempSpillDir::create(None).unwrap();
+        let a = 1.0f64.to_bits();
+        // Find a distinct key `b` that collides with `a` mod 2 across depths 0..=4
+        // and splits cleanly at depth 5.
+        let mut b = 2u64;
+        loop {
+            let collides_0_to_4 =
+                (0..=4).all(|d| (hash_key_for_depth(a, d) & 1) == (hash_key_for_depth(b, d) & 1));
+            let splits_at_5 = (hash_key_for_depth(a, 5) & 1) != (hash_key_for_depth(b, 5) & 1);
+            if b != a && collides_0_to_4 && splits_at_5 {
+                break;
+            }
+            b += 1;
+        }
+        let keys = vec![f64::from_bits(a), f64::from_bits(b)];
+        let vals = vec![10.0, 20.0];
+
+        // 1-entry budget (48 B) forces recursive re-salting past depths 0..=4.
+        let got_agg = spill_group_by_sum_count(
+            &keys,
+            &vals,
+            SpillConfig {
+                memory_limit_bytes: 48,
+                max_partitions: 2,
+                spill_dir: Some(parent.path().to_path_buf()),
+            },
+        )
+        .unwrap();
+        assert_agg_bits_eq(&got_agg, &ref_group_by_f64(&keys, &vals));
+        assert_dir_empty(parent.path());
+
+        // 1-entry join budget (64 B) also re-salts past depths 0..=4 and joins cleanly.
+        let got_join = spill_hash_join_pairs(
+            &keys,
+            &[f64::from_bits(b), f64::from_bits(a)],
+            SpillConfig {
+                memory_limit_bytes: 64,
+                max_partitions: 2,
+                spill_dir: Some(parent.path().to_path_buf()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            got_join,
+            ref_join(&keys, &[f64::from_bits(b), f64::from_bits(a)])
         );
         assert_dir_empty(parent.path());
     }
