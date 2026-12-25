@@ -21,7 +21,7 @@ rulite-store = { workspace = true }
 # here, by the workspace's own layering rule.
 rulite-rul = { workspace = true }
 # Pure-Rust, WASM-safe TypeScript/JS/TSX AST parser (Tier 1 structural AST;
-# zero C FFI, compiles cleanly to wasm32-unknown-unknown, MSRV 1.97.0).
+# zero C FFI, compiles cleanly to wasm32-unknown-unknown, MSRV 1.98.0).
 oxc_allocator = "0.164"
 oxc_ast = "0.164"
 oxc_ast_visit = "0.164"
