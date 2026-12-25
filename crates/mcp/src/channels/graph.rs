@@ -818,7 +818,7 @@ impl McpServer {
     /// optional multi-hop blast preview + SCC cycle flag, strictly capped by
     /// `budget_bytes` with order-invariant deterministic JSON output.
     /// The structured `matches` are read back from that canonical text, so the
-    /// two representations cannot differ; the budget caps each one (#454).
+    /// two representations cannot differ; the budget caps the text (#454).
     #[allow(clippy::too_many_arguments)]
     pub fn graph_explore(
         &self,

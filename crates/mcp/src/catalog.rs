@@ -353,7 +353,7 @@ pub fn catalog() -> Vec<OpDef> {
                 ("depth", num_prop("neighborhood depth: 1 = direct callers/callees (default), 2..=3 adds blast preview")),
                 ("max_matches", num_prop("max ranked matches returned (default 5, cap 25)")),
                 ("max_neighbors", num_prop("max callers/callees per match (default 8, cap 50)")),
-                ("budget_bytes", num_prop("hard JSON wire-byte cap (default 8192, range 512..=65536); applies per representation: once to the text block, once to structuredContent")),
+                ("budget_bytes", num_prop("hard byte cap of the JSON text block (default 8192, range 512..=65536); structuredContent carries the same matches plus a few counters")),
                 ("kind", str_arr_prop("optional node kinds filter: file|module|function|type|trait")),
             ],
             required: &["handle", "query"],
