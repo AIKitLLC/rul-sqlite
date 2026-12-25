@@ -3,6 +3,23 @@
 All notable changes to `rul-sqlite` (`rulite`) are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **OIDC Trusted Publishing CI Workflows (#409):** Added `.github/workflows/publish-crates.yml`, `.github/workflows/publish-npm.yml`, and `publish-pypi` job in `.github/workflows/python-wheels.yml` (8/14 crates live on `crates.io` and `@aikitllc/rul-sqlite-wasm@0.4.0` live on `npm`).
+- **Direct Columnar SQL Bridge, Bounded AST Cache & SQLite Boundary Guard (#415):** Added `SqlDb::load_table_f64` (100k-row `channel_bench` bridge build `159 ms → 1 ms`), 64-entry LRU `Statement::Query` AST cache (≤ 4 KiB), and CI `cargo tree` guard barring `rusqlite`/`libsqlite3-sys` from core/wasm `normal,build` graphs (with native positive control).
+- **Size-Gated Zstd `RULB1` Bundle Entries (#416):** Added `DictionaryZstd`/`ColumnDataZstd`/`VectorDataZstd`, verify-before-decode SHA-256, `256 MiB` zip-bomb cap, and `wasm32`-safe error handling (`bundle_dict_bench`: raw `.dict` `-49.8%`, `FSB+U256` `-53.4%` vs raw `.dict`).
+- **Parquet `PAR1` Header Coalesce & Safe Waker (#417):** Coalesced `(0, 4)` header magic read into `coalesce_ranges` (`scenario_A` `22→21` reqs, `scenario_C` `4→3` reqs, `0` extra bytes) and replaced `unsafe Waker::from_raw` with `std::task::Waker::noop()` (ratcheted `range_reader.rs` `unsafe_budget` `1 → 0` in `docs/vitals_lock.json`).
+- **Parquet `SplitBlockBloom` (`RULP2`) & Pure-Rust Castagnoli `CRC32C` (#418 / #424):** Added 256-bit `SplitBlockBloom` (`SBBF_SALT`, `0.983%` FPR at 100k keys vs legacy `BundleBloom` `11.88%` at 65 KiB cap), backward-compatible `RULP2`, and slice-by-8 `crc32c_bytes` (`9.3×–17.7×` faster than `sha256_bytes` for local checks; SHA-256 kept mandatory on remote `RULB1`).
+- **Standalone `rul-sqlite-wasm-lite` Profile (#419 / #427):** Added zero-dep `no_std` C-ABI `wasm/lite/` (`2,801 B` raw / `2,188 B` gzip-9, CI ratchet `8,192 / 4,096 B`), Node smoke test, and additive CI job step.
+- **External Disk-Spilling HashAgg & Grace Hash Join (#420 / #425):** Added `rulite_kernels::spill` (`#[cfg(not(target_arch = "wasm32"))]`, RAII `TempSpillDir`, canonical `-0.0 == 0.0`, fail-closed skew guard). At 1M rows (`1 MiB` budget): `-49.6%` Agg RSS / `-70.3%` Join RSS (`1.69×–2.07×` SSD I/O overhead).
+- **Parameterized SQLi-Immune `sql_render` (#421 / #423):** Added `crates/sql/src/render.rs` (`RenderDialect::{Postgres, DuckDb, Sqlite}`, `$1..$N` / `?1..?N`, ANSI double-quote escaping, NUL/empty identifier rejection, live `rusqlite` parity suite).
+- **Offline Lean 4 Soundness Certificates (#422 / #426):** Added `proofs/lean4/` (`Init` only, zero Mathlib, zero Cargo/runtime dep) covering `RangePred`/`interval_may_match`, `i64_to_f64_floor`/`ceil`, and `SafeInt53` (`check.sh`: `0 sorry`/`0 sorryAx`/`0 admit`/`0 axiom`; local Lean kernel typecheck `[SKIP]` when `lean`/`lake` absent).
+
+### Changed
+- **Third-Party Crate Upgrades (#410–#414):** Bumped `lz4_flex 0.12 → 0.14.2` (#410), `zstd 0.13 → 0.14.6` (#411), `sqlparser 0.59 → 0.64.0` (#412), `oxc_* 0.158 → 0.164.0` (#413), and `arrow-*/parquet 57 → 60.2.0` with full lockfile deduplication to 1 copy each of `lz4_flex`/`zstd`/`zstd-safe` (#414).
+- **Benchmarks & Docs Refresh:** Published verified CI snapshot from `147635d` (`docs/benchmark.json`, `docs/reference.json`, `docs/bench_compare_2026-12-25.{md,json}`, `docs/run-index.json`), added `docs/bench_spill_420.md`, refreshed `docs/bench_bundle_dict_364.md`, `docs/bench_range_reader_229.md`, `docs/benchmarks_honestly.md`, `docs/feature_matrix_sqlite_2026-12-09.md`, `docs/quality.md`, `docs/distribution_listing_pack.md`, `docs/vitals_lock.json`, `wasm/README.md`, and `README.md`.
+
 ## [0.4.0] - 2026-12-23
 
 > Tag `v0.3.0` already exists at `e9f8ac9` (2026-12-21); this release bumps to `0.4.0` so crates.io and GitHub tags align cleanly.

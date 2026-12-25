@@ -46,9 +46,14 @@ covers Q1–Q5 separately. Shared runner timings are diagnostic.
 | Sketches | Q24–Q25 and quality_sketch_integrity | Heavy-tail accuracy |
 | Ingest | quality_duplicate_headers before publishing a table | Wider schemas and nested data |
 | Exact vector | Q26 and quality_unbounded_topk | 768-dimensional workloads |
-| ANN | quality_snapshot_shape rejects stale row counts | Same-size changes still require rebuild. Recall and throughput in #9 remain open |
-| F8 | quality_empty_range, Q3 and plan_cache_verifies_once_and_keys_correctly | Median ≤1 µs on a controlled machine |
-| MCP | quality_query_precision and live stdio smoke | Overhead on small inputs |
+| ANN | `vitals_lock_gate`, `bench_compare_2026-12-21_ann.md` (#9 bar cleared with opt-in SIMD SQ8/SQ4 + wave-parallel HNSW) | Same-size mutations still require rebuild; exact search remains default |
+| F8 | quality_empty_range, Q3, `plan_cache_verifies_once_and_keys_correctly` (#8 & #50 closed; `SumAll` handle ≤1 µs on controlled runs) | No general sub-µs SQL/storage/WASM guarantee |
+| Bundle & Bloom (#416, #418) | `zstd_bundle_roundtrip_tamper_and_size_limit_guards`, `RULP1`+`RULP2` `SplitBlockBloom`, RFC 3720 `crc32c_bytes` (SHA-256 kept mandatory on remote `RULB1`) | Loopback HTTP tests exclude WAN/R2 RTT |
+| Disk-spilling kernels (#420) | 11 spill parity/skew/RAII-cleanup tests in `rulite-kernels` + `spill_bench` (1M rows) | Output `Vec` stays materialized in RAM; 1.69×–2.07× SSD I/O overhead |
+| Parameterized `sql_render` (#421) | `crates/sql/tests/sql_render_parity.rs` (SQLi suite, NUL rejection, live `rusqlite` roundtrip) | L3 SQL subset only |
+| `wasm/lite` (#419) | `wasm/check_lite_size.py` (`2,801 B` raw / `2,188 B` gz, ratchet `8,192/4,096 B`) + `node wasm/lite/smoke.mjs` | Core edge primitives only (no SQL parser/planner) |
+| Offline Lean 4 (#422) | `bash proofs/lean4/check.sh` (`0 sorry`, `0 sorryAx`, `0 admit`, `0 axiom`, zero Cargo/runtime dep) | Lean kernel typecheck `[SKIP]` locally when `lean`/`lake` absent |
+| MCP | quality_query_precision, live stdio smoke, and `rusqlite`/`libsqlite3-sys` `cargo tree` isolation guard (#415) | Overhead on small inputs |
 | Codegraph | quality_expand_multiple_blocks and rul_expand_exact_vs_oracle_fixture | Hybrid latency and peak memory |
 
 ## Graph reproduction

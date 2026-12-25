@@ -95,10 +95,9 @@ bit-exact `f64` rerank distances and `(distance, row)` ascending tie-break.
 
 `wasm/package.json` defines conditional `exports` (`workerd`, `browser`, `node`,
 `default`) and TypeScript declarations (`types/index.d.ts`, `types/vec.d.ts`) for
-`@aikitllc/rul-sqlite-wasm` (not yet published to npm):
+**`@aikitllc/rul-sqlite-wasm@0.4.0`** (published on npm):
 
 ```sh
-# Once published:
 npm install @aikitllc/rul-sqlite-wasm
 ```
 
@@ -116,6 +115,29 @@ await init(wasmModule); // or await init() in browsers served over HTTP
 `build.sh` writes `{"type":"commonjs"}` into `pkg*-node/` and
 `{"type":"module"}` into `pkg*-{web,bundler}/` so both ESM `import` and CJS
 `require` resolve cleanly across Node, Deno, and Bun.
+
+## Lite edge profile (`wasm/lite/`, #419)
+
+Alongside the full `Engine` + `VectorIndex` modules above (`381,372 B` raw /
+`128,219 B` gzip-9 measured on 2026-12-24 for `pkg-web/` and `426,723 B` raw
+for `pkg-vec-web/`), `wasm/lite/` ships a standalone zero-dependency, `no_std`
+C-ABI WebAssembly module (no `wasm-bindgen`, no `vendor/rul-patched`):
+
+- **Exports (12):** 64 KiB aligned scratch buffer, NaN-safe zone-map
+  `interval_may_match`, Parquet-compatible 256-bit `SplitBlockBloom`
+  (`SBBF_SALT`, matching `#418`), exact `filter_agg_f64` (`count`/`sum`/`min`/`max`),
+  and Castagnoli `CRC32C` (`0x82F6_3B78`).
+- **Measured size (2026-12-24, `rustc 1.100.1`):** **`2,801 B` raw / `2,188 B` gzip-9**
+  (CI ratchet: `8,192 B` raw / `4,096 B` gzip-9 via `wasm/check_lite_size.py`).
+  *Scope note:* narrower than both full `rul-sqlite-wasm` and `AlienDW-Lite`
+  (`42.1 KiB` raw / `16.2 KiB` gz) because it exposes core edge primitives only,
+  without a SQL parser or query planner.
+
+```sh
+bash wasm/lite/build.sh
+python3 wasm/check_lite_size.py wasm/lite/rul_sqlite_lite.wasm
+node wasm/lite/smoke.mjs
+```
 
 ## API surface (wasm-bindgen, class `Engine`)
 
