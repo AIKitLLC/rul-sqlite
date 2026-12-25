@@ -109,7 +109,12 @@ impl ColumnZoneMap {
         for tile in col.chunks(TILE) {
             let mut mn = f64::INFINITY;
             let mut mx = f64::NEG_INFINITY;
+            let mut has_nan = false;
             for &v in tile {
+                if v.is_nan() {
+                    has_nan = true;
+                    break;
+                }
                 if v < mn {
                     mn = v;
                 }
@@ -117,8 +122,13 @@ impl ColumnZoneMap {
                     mx = v;
                 }
             }
-            mins.push(mn);
-            maxs.push(mx);
+            if has_nan {
+                mins.push(f64::NAN);
+                maxs.push(f64::NAN);
+            } else {
+                mins.push(mn);
+                maxs.push(mx);
+            }
         }
         ColumnZoneMap {
             mins,
@@ -180,7 +190,7 @@ pub fn filter_agg_pruned(
     for t in 0..st.tiles_total {
         if prune {
             if let Some(z) = zm {
-                if z.can_skip(t, pred) {
+                if z.n == filter_col.len() && z.tiles() == st.tiles_total && z.can_skip(t, pred) {
                     st.tiles_skipped += 1;
                     continue;
                 }
@@ -265,6 +275,9 @@ impl SparsePkIndex {
     }
     /// Tile range [t0, t1) that may contain values in [lo, hi).
     pub fn tile_bounds(&self, lo: f64, hi: f64) -> (usize, usize) {
+        if lo.is_nan() || hi.is_nan() {
+            return (0, 0);
+        }
         let t0 = self.zm.maxs.partition_point(|&mx| mx < lo);
         let t1 = self.zm.mins.partition_point(|&mn| mn < hi).max(t0);
         (t0, t1.min(self.zm.tiles()))
@@ -273,6 +286,9 @@ impl SparsePkIndex {
     /// only. Column bytes "touched" are bounded to <=2 tiles + the
     /// result slice, vs a full scan.
     pub fn range_bounds(&self, sorted_pk: &[f64], lo: f64, hi: f64) -> (usize, usize) {
+        if lo.is_nan() || hi.is_nan() {
+            return (0, 0);
+        }
         let (t0, t1) = self.tile_bounds(lo, hi);
         if t0 >= t1 {
             let p = sorted_pk.partition_point(|&v| v < lo);
@@ -306,12 +322,14 @@ impl SparsePkIndex {
 // ---------------------------------------------------------------------------
 
 fn hash_pair(v: f64) -> (u64, u64) {
+    // Normalize -0.0 to +0.0 so Bloom membership agrees with IEEE 754 `==` (FN = 0).
+    let bits = if v == 0.0 { 0u64 } else { v.to_bits() };
     // splitmix64 finaliser over the value's bits, two independent seeds.
-    let mut z = v.to_bits() ^ 0x9E37_79B9_7F4A_7C15;
+    let mut z = bits ^ 0x9E37_79B9_7F4A_7C15;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     let h1 = z ^ (z >> 31);
-    let mut z2 = v.to_bits().rotate_left(32) ^ 0xD1B5_4A32_D192_ED03;
+    let mut z2 = bits.rotate_left(32) ^ 0xD1B5_4A32_D192_ED03;
     z2 = (z2 ^ (z2 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z2 = (z2 ^ (z2 >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     (h1, z2 ^ (z2 >> 31))

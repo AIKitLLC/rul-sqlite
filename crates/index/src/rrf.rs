@@ -102,10 +102,15 @@ pub fn fuse_rrf_3way(
     if k == 0 {
         return Vec::new();
     }
-    let bm25_map: HashMap<u32, f64> = bm25_ranked.iter().copied().collect();
+    let mut bm25_map: HashMap<u32, f64> = HashMap::with_capacity(bm25_ranked.len());
     let mut bm25_rank: HashMap<u32, usize> = HashMap::with_capacity(bm25_ranked.len());
-    for (rank_idx, &(row, _)) in bm25_ranked.iter().enumerate() {
-        bm25_rank.insert(row, rank_idx + 1);
+    for &(row, score) in bm25_ranked {
+        if bm25_rank.contains_key(&row) {
+            continue;
+        }
+        let rank = bm25_rank.len() + 1;
+        bm25_rank.insert(row, rank);
+        bm25_map.insert(row, score);
     }
 
     let mut fts_all_sorted: Vec<u32> = fts_all_rows.to_vec();

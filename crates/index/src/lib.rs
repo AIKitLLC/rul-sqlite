@@ -92,6 +92,9 @@ fn f64_order_key(v: f64) -> u64 {
 fn stable_argsort_f64(col: &[f64]) -> Vec<usize> {
     let n = col.len();
     if n < 1024 {
+        if n == 1 {
+            assert!(!col[0].is_nan(), "NaN key is not supported in index build");
+        }
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&a, &b| col[a].partial_cmp(&col[b]).unwrap());
         return order;
@@ -183,6 +186,7 @@ pub fn build_pk_index(ds: &Dataset) -> PkIndex {
     // and sort workspace, preserving payload order even for equal keys.
     if ds.id.len() == ds.n
         && ds.amount.len() == ds.n
+        && (ds.n != 1 || !ds.id[0].is_nan())
         && ds.id.windows(2).all(|pair| pair[0] <= pair[1])
     {
         return PkIndex {
@@ -248,6 +252,9 @@ impl CodeIndex {
     /// All rows with `lo <= code < hi` (grouped by code, ascending
     /// within a code) — range access over the code column.
     pub fn rows_in_code_range(&self, lo: f64, hi: f64) -> &[usize] {
+        if lo.is_nan() || hi.is_nan() || hi <= lo {
+            return &[];
+        }
         let start = self.codes.partition_point(|&v| v < lo);
         let end = self.codes.partition_point(|&v| v < hi);
         if start >= end {
@@ -265,6 +272,9 @@ impl CodeIndex {
 
 impl PkIndex {
     pub fn point(&self, target: f64) -> Option<f64> {
+        if target.is_nan() {
+            return None;
+        }
         self.ids
             .binary_search_by(|v| v.partial_cmp(&target).unwrap())
             .ok()
