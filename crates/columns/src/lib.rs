@@ -63,7 +63,7 @@ pub struct ClusteredDataset {
 impl Dataset {
     pub fn clustered(&self) -> ClusteredDataset {
         let mut order: Vec<usize> = (0..self.amount.len()).collect();
-        order.sort_by(|&a, &b| self.amount[a].partial_cmp(&self.amount[b]).unwrap());
+        order.sort_by(|&a, &b| self.amount[a].total_cmp(&self.amount[b]));
         let pick = |col: &[f64]| order.iter().map(|&i| col[i]).collect::<Vec<f64>>();
         ClusteredDataset {
             id: pick(&self.id),

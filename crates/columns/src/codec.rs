@@ -292,6 +292,7 @@ pub fn filter_count_sum(
     let mut vd: Vec<i64> = Vec::with_capacity(TILE);
     let (mut cnt, mut sum) = (0i64, 0.0f64);
     for (ft, vt) in filter.tiles.iter().zip(&values.tiles) {
+        assert_eq!(ft.len, vt.len, "filter/value tile length mismatch");
         // Integer-domain comparison: exact whenever the threshold
         // is integer-valued (filter values are integers < 2^53 by
         // codec eligibility, so i64 equality == f64 equality).
@@ -303,6 +304,7 @@ pub fn filter_count_sum(
             };
         if ft.codec == CodecId::Delta
             && vt.codec == CodecId::Delta
+            && ft.len > 0
             && ft.data.len() >= 17
             && vt.data.len() >= 17
         {
@@ -326,8 +328,8 @@ pub fn filter_count_sum(
                     // below then use unchecked indexing (the getters are
                     // only instantiated for lanes 0/1/2).
                     if (fl > 2 || vl > 2)
-                        || fb2.len() < (n - 1) * fl as usize
-                        || vb2.len() < (n - 1) * vl as usize
+                        || Some(fb2.len()) != (n - 1).checked_mul(fl as usize)
+                        || Some(vb2.len()) != (n - 1).checked_mul(vl as usize)
                     {
                         decode_tile(ft.codec, &ft.data, ft.len, &mut fb);
                         decode_tile(vt.codec, &vt.data, vt.len, &mut vb);
@@ -677,6 +679,19 @@ pub fn decode_delta_prefix_u32_scratch(
 /// Decode a serialized tile, checking framing before reading fixed-width lanes.
 /// Discard the scratch buffer on failure. The caller bounds the row count.
 pub fn try_decode_tile(codec: CodecId, data: &[u8], len: usize, out: &mut Vec<f64>) -> Option<()> {
+    let result = try_decode_tile_inner(codec, data, len, out);
+    if result.is_none() {
+        out.clear();
+    }
+    result
+}
+
+fn try_decode_tile_inner(
+    codec: CodecId,
+    data: &[u8],
+    len: usize,
+    out: &mut Vec<f64>,
+) -> Option<()> {
     out.clear();
     match codec {
         CodecId::Raw => decode_raw_le_bytes(data, len, out)?,
@@ -701,7 +716,7 @@ pub fn try_decode_tile(codec: CodecId, data: &[u8], len: usize, out: &mut Vec<f6
         CodecId::Gorilla => decode_gorilla(data, len, out)?,
         CodecId::Lz4 => {
             let raw = lz4_flex::block::decompress(data, len.checked_mul(8)?).ok()?;
-            try_decode_tile(CodecId::Raw, &raw, len, out)?;
+            decode_raw_le_bytes(&raw, len, out)?;
         }
         #[cfg(not(target_arch = "wasm32"))]
         CodecId::Zstd => decode_zstd(data, len, out)?,
@@ -849,7 +864,8 @@ pub fn lz4_compress_bytes(src: &[u8]) -> Vec<u8> {
 
 /// Decompress an LZ4 block with an exact known uncompressed byte length.
 pub fn lz4_decompress_bytes(src: &[u8], uncompressed_len: usize) -> Option<Vec<u8>> {
-    lz4_flex::block::decompress(src, uncompressed_len).ok()
+    let out = lz4_flex::block::decompress(src, uncompressed_len).ok()?;
+    (out.len() == uncompressed_len).then_some(out)
 }
 
 /// Decompress an LZ4 block directly into a caller-provided buffer whose length

@@ -292,11 +292,14 @@ impl U256Column {
                 reason: "bad U256 header",
             });
         }
-        let rows = u64::from_le_bytes(bytes[4..12].try_into().map_err(|_| {
-            RefinementError::CorruptStorage {
+        let rows = usize::try_from(u64::from_le_bytes(bytes[4..12].try_into().map_err(
+            |_| RefinementError::CorruptStorage {
                 reason: "truncated U256 row count",
-            }
-        })?) as usize;
+            },
+        )?))
+        .map_err(|_| RefinementError::CorruptStorage {
+            reason: "U256 row count overflow",
+        })?;
         let expected = rows.checked_mul(32).and_then(|n| n.checked_add(12)).ok_or(
             RefinementError::CorruptStorage {
                 reason: "U256 byte length overflow",
@@ -410,11 +413,14 @@ impl FixedSizeBinaryColumn {
             }
         })?) as usize;
         let width = FixedWidth::from_byte_len(width_raw)?;
-        let rows = u64::from_le_bytes(bytes[6..14].try_into().map_err(|_| {
-            RefinementError::CorruptStorage {
+        let rows = usize::try_from(u64::from_le_bytes(bytes[6..14].try_into().map_err(
+            |_| RefinementError::CorruptStorage {
                 reason: "truncated row count",
-            }
-        })?) as usize;
+            },
+        )?))
+        .map_err(|_| RefinementError::CorruptStorage {
+            reason: "FixedSizeBinary row count overflow",
+        })?;
         let expected = rows
             .checked_mul(width.byte_len())
             .and_then(|n| n.checked_add(14))
