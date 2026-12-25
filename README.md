@@ -83,7 +83,7 @@ The F8 target of a 1 µs median is met for the verified SumAll handle
 (#8, closed 2026-12-12): the post-merge Linux run on a77beb2 measured a
 972 ns median on the paired dense-bounds shape (1M resident events,
 every timed answer exact vs the direct sum). Dense zero-based keys use
-arithmetic range bounds. On Rul v1.3.1 GA, general cached programs also
+arithmetic range bounds. On Rul v1.3.3 (`e63c76b5`), general cached programs also
 verify once into `VerifiedHandle` (`rul::engine::VerifiedProgram`) and
 execute with `telemetry.verify_ns == 0` across `PlanCache`, `Engine`,
 `AmountGt`, `RulHost`, `Bm25Index`/`FrozenBm25`, `rulite-vec`, and WASM.
@@ -91,6 +91,15 @@ Opt-in ANN (Direct-SIMD `Sq8Index`/`Sq4Index` + `HnswIndex` behind the adaptive
 planner, including zero-copy `MmapCollection` ANN on `1M × 768` stores) clears
 the `#9` recall/speed bar (`docs/bench_compare_2026-12-21_ann.md`); the default
 vector search remains exact. Generated columns and snapshot TTL shipped in #13.
+Recent additions (`v0.4.0` → `main` @ `147635d`): **8/14 crates** published on
+`crates.io` (`0.4.0`) and `@aikitllc/rul-sqlite-wasm@0.4.0` live on `npm`;
+size-gated zstd `RULB1` bundles (`#416`), Parquet `60.2.0` + `PAR1` header
+coalesce (`#414`, `#417`, `0 unsafe`), `SplitBlockBloom` (`RULP2`) +
+Castagnoli `crc32c_bytes` (`#418`), standalone `wasm/lite/` `no_std` module
+(`2,801 B` raw / `2,188 B` gzip-9, `#419`), disk-spilling HashAgg & Grace Join
+(`#420`), parameterized SQLi-immune `sql_render` (`#421`), and offline Lean 4
+certificates under `proofs/lean4/` (`#422`, zero runtime/Cargo dependency;
+local Lean kernel check `[SKIP]`).
 L4 uses its own format and cannot open SQLite database files.
 Full capability matrix vs SQLite:
 [`docs/feature_matrix_sqlite_2026-12-09.md`](docs/feature_matrix_sqlite_2026-12-09.md).
@@ -101,8 +110,9 @@ rulite is **not** a SQLite replacement at the file level: the L4 store
 uses its own snapshot format and **cannot open native SQLite `.db`
 files** — `.db` file-format compatibility was decided as a separate
 question in issue #4 (closed) and is not implied by L4 persistence.
-Issue #229 tracks a proposed feature-gated bulk *importer* for
-external formats, which is not native `.db` runtime compatibility.
+Issue #229 tracks the feature-gated read-only `import-sqlite` bulk
+*importer* (isolated from `wasm32` and core crates by CI `cargo tree` guard, `#415`),
+which is not native `.db` runtime compatibility.
 Likewise, SQL outside the documented L3 subset (subqueries, CTEs,
 `OR`/`NOT`/`LIKE`/`IS NULL`/`HAVING`, outer/cross/multi-way/
 non-equality joins, window functions, `NULL` literals) returns a

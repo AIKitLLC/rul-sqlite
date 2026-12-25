@@ -1,18 +1,17 @@
-# Distribution listing pack (prep only)
+# Distribution listing pack
 
-Prepared for issue #403 on 2026-12-24 from `main` @ `95ce3da`.
-**Prep only.** Nothing in this pack authorises publishing to crates.io /
-npm / PyPI, submitting to the MCP Registry or any awesome list, tagging, or
-creating a GitHub Release. Each of those stays a separate Tony GO.
+Refreshed **2026-12-24** from `main` @ `147635d` (originally prepared for issue #403 at `95ce3da`).
 
 ## Per-channel status
 
-| Channel | Status | Why |
+| Channel | Status | Details |
 |---|---|---|
-| crates.io | BLOCKED (2 blockers, see below) | `rulite-rul` cannot publish until upstream `rul` is on crates.io with a version requirement; the remaining crates publish only in leaf-first order because workspace deps are not on crates.io yet |
-| MCP Registry | BLOCKED (depends on crates.io) + NEEDS-TONY-GO | `server.json` at repo root is drafted and schema-valid (below), and `crates/mcp/README.md` now carries `mcp-name: io.github.aikitllc/rulite-mcp`; the registry still verifies the cargo package, so `rulite-mcp` must exist on crates.io first |
-| awesome-rust / awesome-wasm drafts | READY (drafts below) + NEEDS-TONY-GO to submit | Drafts use only numbers linked to bench docs on `main` |
-| npm / PyPI | PRE-PUBLISH HARDENED + NEEDS-TONY-GO | `wasm/package.json` (`publishConfig.access: "public"`, `homepage`/`bugs`/`author`/`keywords`, `LICENSE-*` in `files`, `prepublishOnly` guard) and `bindings/python/` (`authors`/`keywords`/`Issues`/`Documentation`, `LICENSE-*` copied) are ready; no package is published yet (HTTP 404) |
+| GitHub Release `v0.4.0` | **LIVE** | 4 OS/arch `rulite-mcp` zips + `rulite-codegraph-plugin-v0.4.0.tar.gz` + `SHA256SUMS.txt` |
+| crates.io | **8/14 LIVE (`0.4.0`)** · 6 BLOCKED | Live: `rulite-columns`, `rulite-frames`, `rulite-kernels`, `rulite-index`, `rulite-sql`, `rulite-store`, `rulite-test-xray`, `rulite-interchange`. Blocked (`rulite-rul`, `rulite-codegraph`, `rulite-engine`, `rulite-vec`, `rulite-bench`, `rulite-mcp`): upstream `rul` on crates.io is still `0.1.0` (`2026-10-28`). OIDC workflow `.github/workflows/publish-crates.yml` merged (`#409`); Trusted Publisher linking + `CRATES_TRUSTED_PUBLISHING_ENABLED=true` pending owner action |
+| npm | **LIVE (`0.4.0`)** | `@aikitllc/rul-sqlite-wasm@0.4.0` live (`HTTP 200`, dual-licensed MIT/Apache-2.0) and `@aikitllc/dsh-plugin-rul-sqlite@0.1.0` live. OIDC workflow `.github/workflows/publish-npm.yml` merged (`#409`); Trusted Publisher linking pending owner action |
+| PyPI (`rulite-vec`) | **BLOCKED (`HTTP 404`)** | 3 `v0.4.0` wheels (`macos_11_0_arm64`, `manylinux2014_x86_64`, `win_amd64`) built and pass `twine check`. Requires owner login + Pending Publisher (`python-wheels.yml` / `pypi`) then `gh workflow run python-wheels.yml --ref main -f publish_pypi=true` |
+| MCP Registry | **BLOCKED (depends on crates.io)** | `server.json` valid and `mcp-name: io.github.aikitllc/rulite-mcp` present in `crates/mcp/README.md`; waits for `rulite-mcp` on crates.io |
+| awesome-rust / awesome-wasm drafts | READY (drafts below) + NEEDS-TONY-GO | Drafts use only numbers linked to bench docs on `main` |
 
 ## crates.io dry-run audit
 
@@ -56,10 +55,8 @@ description and the `mcp-name: io.github.aikitllc/rulite-mcp` line.
 ### Hard blocker detail — upstream `rul`
 
 `rulite-rul` is the only native crate that depends on `rul`
-(`rul = { git = "https://github.com/rul-lang/rul", rev = "459e1d6…" }` in the
-workspace `Cargo.toml`; note upstream `rul-lang/rul` `v1.3.3` @ `e63c76b5`
-landed after `v1.3.2` with `#126` and `#127` soundness fixes, while
-crates.io still serves only `rul 0.1.0`). crates.io will not accept a
+(`rul = { git = "https://github.com/rul-lang/rul", rev = "e63c76b5af0c539a3f598c9ca81a812d28ad1fe4" }` — `v1.3.3` — in the
+workspace `Cargo.toml`; crates.io still serves only `rul 0.1.0` from `2026-10-28`). crates.io will not accept a
 dependency without a version requirement, and the version must resolve to a
 crate published on crates.io. Publishing the rulite stack therefore needs one of:
 

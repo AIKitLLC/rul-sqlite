@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "description": "Machine-enforced architectural, safety, determinism, quality, and measurement vitals lock for AIKitLLC/rul-sqlite (enforced by scripts/check --guards-only and crates/vec/tests/vitals_lock_gate.rs on every PR).",
-  "last_verified_date": "2026-12-21",
+  "last_verified_date": "2026-12-24",
   "host_scope": {
     "machine": "Apple M1 Max (10-core: 8P + 2E, 32 GiB RAM, macOS arm64)",
     "rustc": "1.100.1",
@@ -9,7 +9,7 @@
   },
   "unsafe_budget": {
     "crates/store/src/mmap.rs": 1,
-    "crates/interchange/src/range_reader.rs": 1,
+    "crates/interchange/src/range_reader.rs": 0,
     "crates/columns/src/codec.rs": 12
   },
   "zero_ext_dep_crates": {
@@ -32,6 +32,9 @@
     "docs/bench_scale_matrix_2026-12-21.json",
     "docs/bench_head2head_2026-12-21.md",
     "docs/bench_trading_2026-12-21.md",
+    "docs/bench_bundle_dict_364.md",
+    "docs/bench_range_reader_229.md",
+    "docs/bench_spill_420.md",
     "docs/benchmarks_honestly.md",
     "docs/feature_matrix_sqlite_2026-12-09.md",
     "docs/benchmark.json",

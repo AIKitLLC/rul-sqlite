@@ -1,6 +1,6 @@
 # Benchmarks, honestly
 
-**Last refreshed 2026-12-21** against `main` @ `e9f8ac9` + 1M/10M/100M scale matrix (#42) + SIMD SQ8/SQ4 + wave-parallel HNSW / persisted `RULH1` + zero-alloc filtered hot search + 4-engine head-to-head comparison (published 1M SQLite snapshot [`benchmark.json`](benchmark.json) @ `05a08355`, SQLite 3.55.0 / `rusqlite 0.44`, Rul v1.3.1 @ `bd5af990`; **1M / 10M / 100M scale matrix** vs DuckDB 2.0.1 & SQLite 3.55.0 in [`bench_scale_matrix_2026-12-21.md`](bench_scale_matrix_2026-12-21.md); F2 ANN & `1M × 768` mmap report in [`bench_compare_2026-12-21_ann.md`](bench_compare_2026-12-21_ann.md); Quality+Speed trading & persisted mmap report in [`bench_trading_2026-12-21.md`](bench_trading_2026-12-21.md); 4-engine same-host head-to-head vs `sqlite-vec`/`LanceDB`/`DuckDB VSS` in [`bench_head2head_2026-12-21.md`](bench_head2head_2026-12-21.md)).
+**Last refreshed 2026-12-24** against `main` @ `147635d` (**Rul v1.3.3** @ `e63c76b5`, official `rul-lang/rul`, `arrow-*/parquet 60.2.0`, `sqlparser 0.64.0`, `oxc 0.164.0`, `zstd 0.14.6`, `lz4_flex 0.14.2`). Published 1M SQLite snapshot [`benchmark.json`](benchmark.json) @ `147635d9` (`2026-12-25T01:01:15Z`, SQLite 3.55.0 / `rusqlite 0.44`, DuckDB 2.0.1, Polars 2.2.0, Node v24.24.0); **same-host `Frame delta`** (`b1e895c → 147635d`): Q1 `+1.16%`, Q2 `+0.27%`, Q5 `-0.25%` (all inside ±3%). Subsystem reports: **1M/10M/100M scale matrix** ([`bench_scale_matrix_2026-12-21.md`](bench_scale_matrix_2026-12-21.md)), F2 ANN & `1M × 768` mmap ([`bench_compare_2026-12-21_ann.md`](bench_compare_2026-12-21_ann.md)), Quality+Speed trading & persisted mmap ([`bench_trading_2026-12-21.md`](bench_trading_2026-12-21.md)), 4-engine head-to-head ([`bench_head2head_2026-12-21.md`](bench_head2head_2026-12-21.md)), `RULB1` zstd/`SplitBlockBloom`/CRC32C ([`bench_bundle_dict_364.md`](bench_bundle_dict_364.md)), Parquet Range `PAR1` coalesce ([`bench_range_reader_229.md`](bench_range_reader_229.md)), and disk-spilling HashAgg/Grace Join ([`bench_spill_420.md`](bench_spill_420.md)).
 
 The standalone statement of this project's claim discipline: what a
 number on the [Pages site](index.html) means, what it does not mean,
@@ -20,21 +20,34 @@ and size), the **machine class**, the **versions** compared, and a
 [reproduction instructions](../scripts/bench_compare/README.md).
 A number quoted without that scope is not a claim this project makes.
 
-## Current published snapshot (2026-12-20, SQLite 3.55.0)
+## Current published snapshot (2026-12-25 UTC, `147635d`, SQLite 3.55.0)
 
 Dataset: in-memory, single-table `events(id, category, amount)`,
 1,000,000 rows, deterministic `splitmix64` (`seed = 0xA17_5EED_0000_0001`),
 medians of 15 reps (3 warmups) on GitHub Actions Linux x86\_64
-(`AMD EPYC 9V45`, 4 logical CPUs), comparing `rul-sqlite` (`rustc 1.100.1`),
+(`AMD EPYC 7763 64-Core Processor`, 4 logical CPUs), comparing `rul-sqlite` (`rustc 1.100.1`),
 **SQLite 3.55.0** (`rusqlite 0.44`), **DuckDB 2.0.1**, **Polars 2.2.0**,
 and `rul-sqlite` **WASM (Node.js v24.24.0)** — raw samples in
-[`benchmark.json`](benchmark.json) (`rev 05a08355`, `2026-12-20T16:26:48Z`):
+[`benchmark.json`](benchmark.json) (`rev 147635d9`, `2026-12-25T01:01:15+00:00`):
 
 | Query | `rul-sqlite` | `WASM (Node.js)` | vs SQLite 3.55.0 | vs best external competitor |
 |---|---:|---:|---:|---:|
-| Q1 full-scan COUNT+SUM | 0.085 ms | 0.242 ms | ~328× (27.83 ms) | ~6.8× (`DuckDB memory t4`, 0.578 ms) |
-| Q2 filter agg (~1%) | 0.208 ms | 1.901 ms | ~114× (23.78 ms) | ~4.6× (`DuckDB memory t4`, 0.951 ms) |
-| Q5 GROUP BY 16 groups | 0.532 ms | 0.721 ms | ~401× (213.34 ms sorter; see best-plan note below) | ~4.7× (`DuckDB memory t4`, 2.490 ms) |
+| Q1 full-scan COUNT+SUM | 0.153 ms | 0.309 ms | ~292× (44.62 ms) | ~5.7× (`DuckDB memory t4`, 0.871 ms) |
+| Q2 filter agg (~1%) | 0.246 ms | 3.228 ms | ~145× (35.76 ms) | ~6.4× (`DuckDB memory t4`, 1.580 ms) |
+| Q3 PK range 1,000 rows † | 0.150 µs | 5.31 µs | ~343× (51.47 µs) | overhead-dominated (see † note) |
+| Q4 point lookup (15-key †) | 0.040 µs | 2.19 µs | ~17.5× (0.701 µs) | overhead-dominated (see † note) |
+| Q5 GROUP BY 16 groups | 0.759 ms | 1.053 ms | ~412× (312.53 ms sorter; see best-plan note below) | ~4.5× (`DuckDB memory t4`, 3.413 ms) |
+
+> **Why cross-host `bench_compare_2026-12-25.md` shows `+59%..+87%` vs `2026-12-24_run0002`:** `run0002` ran on `Intel(R) Xeon(R) 6975P-C` whereas `2026-12-25` ran on `AMD EPYC 7763` (`SQLite` also moved `26.26 → 44.62 ms`, `+70%`, and `Polars` moved `1.06 → 1.86 ms`, `+75%`). The same-host interleaved **`Frame delta`** check (`b1e895c → 147635d`, `AMD EPYC 9V74`, CI run `51697915394`) confirms **no regression**: `Q1 +1.16%`, `Q2 +0.27%`, `Q5 -0.25%` (all inside ±3%).
+
+### Recent subsystems benchmarked honestly on `main` @ `147635d` (Apple M1 Max, release)
+
+- **Bundle Zstd, `SplitBlockBloom` (`RULP2`) & Castagnoli `CRC32C` (`#416`, `#418` — [`bench_bundle_dict_364.md`](bench_bundle_dict_364.md)):** size-gated zstd cuts raw `.dict` bundles `589,858 → 295,888 B` (`-49.8%`) and `FSB(20/32)+U256` bundles `468,649 → 274,999 B` (`-53.4%` vs raw `.dict`; random `tx_hash` stays raw). At 100k keys, `SplitBlockBloom` holds `0.983%` FPR (`131 KiB`) vs legacy `BundleBloom`'s `11.88%` (`65 KiB` cap), though at 10k equal bytes legacy FPR is slightly lower (`0.212%` vs `0.373%`). `crc32c_bytes` runs `9.3×–17.7×` faster than `sha256_bytes` (local checks only; SHA-256 remains mandatory for remote `RULB1`).
+- **Parquet Range `PAR1` coalesce & `0 unsafe` (`#414`, `#417` — [`bench_range_reader_229.md`](bench_range_reader_229.md)):** `arrow-*/parquet 60.2.0` + coalescing `(0, 4)` drops `scenario_A` `22 → 21` Range reqs and `scenario_C` `4 → 3` reqs (`-25%`) with `0` extra bytes transferred and `0 unsafe` in `range_reader.rs`.
+- **External disk-spilling HashAgg & Grace Join (`#420` — [`bench_spill_420.md`](bench_spill_420.md)):** at 1M rows (`1 MiB` budget, APFS SSD), `HashAgg` RSS drops `117.53 → 59.23 MiB` (`-49.6%`) and `HashJoin` RSS drops `121.55 → 36.06 MiB` (`-70.3%`), trading **`1.69×–2.07×`** elapsed time for disk I/O.
+- **`SqlDb::load_table_f64` (`#415`):** `channel_bench` (100k rows) cold SQL bridge build dropped **`159 ms → 1 ms`** (~`159×`); `GROUP BY` query latency stays execution-dominated (`1.06×` ratio).
+- **`rul-sqlite-wasm-lite` (`#419`):** standalone `no_std` C-ABI module (`wasm/lite/`) measures **`2,801 B` raw / `2,188 B` gzip-9** (`8,192 / 4,096 B` ratchet) vs `381,372 B` / `128,219 B` full module (and `AlienDW-Lite` `42.1 KiB` / `16.2 KiB` gz — narrower scope: zone-map/SBBF/filter-agg/CRC32C only, no query planner).
+- **Offline Lean 4 certificates (`#422`, `proofs/lean4/`):** zero runtime/Cargo dependency; static guard reports `0 sorry`/`0 sorryAx`/`0 admit`/`0 axiom`, **but Lean kernel typechecking is `[SKIP]` / UNVERIFIED locally** because `lean`/`lake`/`elan` are not installed on this host.
 
 Compare engines **within one run** — never across hosts or dates. Two
 SQLite-fairness caveats apply directly to this table:
@@ -111,7 +124,7 @@ that the caveats and losses ship beside the numbers:
   and **cannot open native SQLite `.db` files** (explicitly out of
   scope, #4 / #319; #229 is a proposed bulk importer spec only). See
   [`feature_matrix_sqlite_2026-12-09.md`](feature_matrix_sqlite_2026-12-09.md).
-- **Verify-once & plan cache (#8 & #50 closed):** on Rul v1.3.1 GA,
+- **Verify-once & plan cache (#8 & #50 closed):** on Rul v1.3.3 GA (`e63c76b5`),
   cached programs verify once (`VerifiedHandle` /
   `rul::engine::VerifiedProgram`, `verify_ns == 0` across `PlanCache`,
   `Engine`, `AmountGt`, `RulHost`, BM25, `rulite-vec`, and WASM), and
