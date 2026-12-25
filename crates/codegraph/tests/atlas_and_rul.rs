@@ -61,8 +61,16 @@ fn atlas_ingest_dir_for_lang_aliases_and_whitespace() {
         assert!((0..g.node_count() as u32).any(|i| g.name_of(i) == "rs_fn"));
     }
     for alias in ["typescript", "ts", "js", "javascript"] {
-        let g = ingest_dir_for_lang(&dir, alias).unwrap();
-        assert!((0..g.node_count() as u32).any(|i| g.name_of(i) == "tsFn"));
+        #[cfg(feature = "ts-ast")]
+        {
+            let g = ingest_dir_for_lang(&dir, alias).unwrap();
+            assert!((0..g.node_count() as u32).any(|i| g.name_of(i) == "tsFn"));
+        }
+        #[cfg(not(feature = "ts-ast"))]
+        {
+            let err = ingest_dir_for_lang(&dir, alias).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        }
     }
     for alias in ["go", "golang"] {
         let g = ingest_dir_for_lang(&dir, alias).unwrap();

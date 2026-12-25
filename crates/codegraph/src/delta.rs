@@ -498,6 +498,7 @@ pub fn delta_json(base: &Report, head: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "ts-ast")]
     use crate::ingest_ts::ingest_ts_dir;
     use crate::{build_report, ingest_dir};
     use std::fs;
@@ -565,6 +566,7 @@ mod tests {
         let _ = fs::remove_dir_all(&hd);
     }
 
+    #[cfg(feature = "ts-ast")]
     #[test]
     fn delta_works_on_ts_graphs_too() {
         // The delta is frontend-agnostic: two TS ingests of the

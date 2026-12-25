@@ -14,6 +14,7 @@ use rulite_codegraph::ingest_jvm::{ingest_jvm_dir, ingest_jvm_files};
 use rulite_codegraph::ingest_php::{ingest_php_dir, ingest_php_files};
 use rulite_codegraph::ingest_py::{ingest_py_dir, ingest_py_files};
 use rulite_codegraph::ingest_scip::{ingest_scip_bytes, ingest_scip_path};
+#[cfg(feature = "ts-ast")]
 use rulite_codegraph::ingest_ts::{ingest_ts_dir, ingest_ts_files};
 use rulite_codegraph::{ingest_dir, ingest_rust_files, CodeGraph, EdgeKind, NodeKind};
 
@@ -252,7 +253,7 @@ fn auto_dir_strict_utf8_for_rust_vs_skip_for_other_langs() {
         ),
     ]);
     let ns = names_set(&mem);
-    assert!(ns.contains("mtsFn"));
+    assert_eq!(ns.contains("mtsFn"), cfg!(feature = "ts-ast"));
     assert!(ns.contains("cppUpperFn"));
     assert!(!ns.contains("dtsSkip"));
 }
@@ -937,6 +938,7 @@ fn scip_external_symbols_relationships_fallback_attribution_and_determinism() {
 // ingest_ts.rs (2 tests)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "ts-ast")]
 #[test]
 fn ts_extensions_export_default_class_expr_optional_private_and_jsx_member() {
     let g = ingest_ts_files(&[
@@ -969,6 +971,7 @@ export default function () {
     assert!((0..g.node_count() as u32).all(|i| !g.path_of(i).contains('\\')));
 }
 
+#[cfg(feature = "ts-ast")]
 #[test]
 fn ts_complexity_metrics_crlf_utf8_slicing_and_determinism() {
     let dir = unique_tmp("ts_comp");
@@ -1035,8 +1038,9 @@ fn rust_use_statements_sharing_a_line_are_parsed_separately() {
 #[test]
 fn directory_symlinks_are_not_followed_by_any_frontend() {
     type Ingest = fn(&Path) -> std::io::Result<CodeGraph>;
-    let frontends: [(&str, Ingest, &str, &str); 10] = [
+    let frontends: Vec<(&str, Ingest, &str, &str)> = vec![
         ("rust", ingest_dir, "f.rs", "pub fn f() {\n}\n"),
+        #[cfg(feature = "ts-ast")]
         ("ts", ingest_ts_dir, "f.ts", "export function f() {\n}\n"),
         ("jvm", ingest_jvm_dir, "f.kt", "fun f() {\n}\n"),
         ("py", ingest_py_dir, "f.py", "def f():\n    pass\n"),

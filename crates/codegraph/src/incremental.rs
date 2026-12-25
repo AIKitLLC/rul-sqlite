@@ -33,11 +33,12 @@ use crate::ingest_rust::{
     assemble_rust_units, discover_cargo_workspace_deps, parse_rust_dir_units,
     parse_rust_subset_units,
 };
+#[cfg(feature = "ts-ast")]
 use crate::ingest_ts::{assemble_ts_units, parse_ts_dir_units, parse_ts_subset_units};
 use crate::store_bridge::{load_graph_owned, save_graph_replace_dir};
-use crate::unit_cache::{
-    load_rust_units, load_ts_units, save_rust_units_atomic, save_ts_units_atomic,
-};
+use crate::unit_cache::{load_rust_units, save_rust_units_atomic};
+#[cfg(feature = "ts-ast")]
+use crate::unit_cache::{load_ts_units, save_ts_units_atomic};
 use crate::{CodeGraph, EMBED_DIM};
 
 /// Bump whenever `CodeGraph` schema, parser output, or embedding format changes.
@@ -873,6 +874,7 @@ pub fn ingest_dir_cached(
     std::fs::create_dir_all(&store_dir)?;
 
     let (graph, incremental_reparse, reparsed_files) = match canon_lang {
+        #[cfg(feature = "ts-ast")]
         "ts" => {
             let units_path = cache_dir.join("units.ts.lz4");
             let inc_units = if can_try_incremental {
@@ -1126,59 +1128,67 @@ mod tests {
             )
             .unwrap();
         }
-        let r0 = ingest_dir_cached(&ts_repo, "ts", &ts_cache).unwrap();
-        assert!(!r0.cache_hit);
-        assert!(!r0.incremental_reparse);
-        assert_eq!(r0.reparsed_files, 8);
-        let store_files_e1 = std::fs::read_dir(ts_cache.join("store")).unwrap().count();
+        #[cfg(feature = "ts-ast")]
+        {
+            let r0 = ingest_dir_cached(&ts_repo, "ts", &ts_cache).unwrap();
+            assert!(!r0.cache_hit);
+            assert!(!r0.incremental_reparse);
+            assert_eq!(r0.reparsed_files, 8);
+            let store_files_e1 = std::fs::read_dir(ts_cache.join("store")).unwrap().count();
 
-        // Edit ONLY m3.ts (add a new helper function & call).
-        std::fs::write(
-            ts_repo.join("m3.ts"),
-            "import { fn4 } from './m4';\nexport function helper3(): number { return 42; }\nexport function fn3(): number { return helper3() + fn4(); }\n",
-        )
-        .unwrap();
-        let ts_oracle = ingest_dir_for_lang(&ts_repo, "ts").unwrap();
-        let r1 = ingest_dir_cached(&ts_repo, "ts", &ts_cache).unwrap();
-        assert!(!r1.cache_hit);
-        assert!(r1.incremental_reparse, "expected TS dirty unit reparse");
-        assert_eq!(r1.reparsed_files, 1);
-        assert_eq!(r1.changed_files, 1);
-        assert_eq!(r1.graph, ts_oracle);
-        assert_eq!(
-            crate::build_report(&r1.graph).to_json(),
-            crate::build_report(&ts_oracle).to_json()
-        );
+            // Edit ONLY m3.ts (add a new helper function & call).
+            std::fs::write(
+                ts_repo.join("m3.ts"),
+                "import { fn4 } from './m4';\nexport function helper3(): number { return 42; }\nexport function fn3(): number { return helper3() + fn4(); }\n",
+            )
+            .unwrap();
+            let ts_oracle = ingest_dir_for_lang(&ts_repo, "ts").unwrap();
+            let r1 = ingest_dir_cached(&ts_repo, "ts", &ts_cache).unwrap();
+            assert!(!r1.cache_hit);
+            assert!(r1.incremental_reparse, "expected TS dirty unit reparse");
+            assert_eq!(r1.reparsed_files, 1);
+            assert_eq!(r1.changed_files, 1);
+            assert_eq!(r1.graph, ts_oracle);
+            assert_eq!(
+                crate::build_report(&r1.graph).to_json(),
+                crate::build_report(&ts_oracle).to_json()
+            );
 
-        // Corrupt units.ts.lz4 and edit m5.ts -> fail closed cleanly to full ingest and repair.
-        std::fs::write(ts_cache.join("units.ts.lz4"), b"CORRUPT_UNITS").unwrap();
-        std::fs::write(
-            ts_repo.join("m5.ts"),
-            "export function fn5(): number { return 99; }\n",
-        )
-        .unwrap();
-        let ts_oracle2 = ingest_dir_for_lang(&ts_repo, "ts").unwrap();
-        let r2 = ingest_dir_cached(&ts_repo, "ts", &ts_cache).unwrap();
-        assert!(!r2.cache_hit);
-        assert!(!r2.incremental_reparse);
-        assert_eq!(r2.graph, ts_oracle2);
+            // Corrupt units.ts.lz4 and edit m5.ts -> fail closed cleanly to full ingest and repair.
+            std::fs::write(ts_cache.join("units.ts.lz4"), b"CORRUPT_UNITS").unwrap();
+            std::fs::write(
+                ts_repo.join("m5.ts"),
+                "export function fn5(): number { return 99; }\n",
+            )
+            .unwrap();
+            let ts_oracle2 = ingest_dir_for_lang(&ts_repo, "ts").unwrap();
+            let r2 = ingest_dir_cached(&ts_repo, "ts", &ts_cache).unwrap();
+            assert!(!r2.cache_hit);
+            assert!(!r2.incremental_reparse);
+            assert_eq!(r2.graph, ts_oracle2);
 
-        // Next edit uses repaired unit cache again AND old-epoch store files were GC'd (O(1) count).
-        std::fs::write(
-            ts_repo.join("m6.ts"),
-            "export function fn6(): number { return 100; }\n",
-        )
-        .unwrap();
-        let ts_oracle3 = ingest_dir_for_lang(&ts_repo, "ts").unwrap();
-        let r3 = ingest_dir_cached(&ts_repo, "ts", &ts_cache).unwrap();
-        assert!(r3.incremental_reparse);
-        assert_eq!(r3.reparsed_files, 1);
-        assert_eq!(r3.graph, ts_oracle3);
-        let store_files_e4 = std::fs::read_dir(ts_cache.join("store")).unwrap().count();
-        assert_eq!(
-            store_files_e4, store_files_e1,
-            "superseded epoch files must be GC'd to keep cache disk O(1)"
-        );
+            // Next edit uses repaired unit cache again AND old-epoch store files were GC'd (O(1) count).
+            std::fs::write(
+                ts_repo.join("m6.ts"),
+                "export function fn6(): number { return 100; }\n",
+            )
+            .unwrap();
+            let ts_oracle3 = ingest_dir_for_lang(&ts_repo, "ts").unwrap();
+            let r3 = ingest_dir_cached(&ts_repo, "ts", &ts_cache).unwrap();
+            assert!(r3.incremental_reparse);
+            assert_eq!(r3.reparsed_files, 1);
+            assert_eq!(r3.graph, ts_oracle3);
+            let store_files_e4 = std::fs::read_dir(ts_cache.join("store")).unwrap().count();
+            assert_eq!(
+                store_files_e4, store_files_e1,
+                "superseded epoch files must be GC'd to keep cache disk O(1)"
+            );
+        }
+        #[cfg(not(feature = "ts-ast"))]
+        {
+            let err = ingest_dir_cached(&ts_repo, "ts", &ts_cache).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        }
 
         // --- Rust: 6 files, edit 1 file -> incremental_reparse == true, reparsed_files == 1 ---
         let rs_repo = tmp_dir("rs_unit_repo");

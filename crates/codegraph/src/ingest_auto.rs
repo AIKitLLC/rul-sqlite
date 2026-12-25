@@ -28,6 +28,7 @@ const SKIP_DIRS: &[&str] = &[
 #[derive(Default)]
 struct LangFlags {
     rust: bool,
+    #[cfg(feature = "ts-ast")]
     ts: bool,
     jvm: bool,
     py: bool,
@@ -53,6 +54,7 @@ fn detect_languages(root: &Path) -> std::io::Result<LangFlags> {
     for ext in files.iter().filter_map(|p| p.extension()?.to_str()) {
         match ext.to_ascii_lowercase().as_str() {
             "rs" => flags.rust = true,
+            #[cfg(feature = "ts-ast")]
             "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => flags.ts = true,
             "kt" | "java" => flags.jvm = true,
             "py" => flags.py = true,
@@ -399,6 +401,10 @@ pub fn overlay_scip(base: CodeGraph, scip: CodeGraph) -> CodeGraph {
 /// If top-level `.scip` files exist (`root/*.scip` or `root/.scip/*.scip`),
 /// compiler-verified SCIP edges automatically overlay heuristic edges for
 /// SCIP-covered files (issue #301).
+///
+/// TypeScript/JavaScript/TSX ingestion requires the default `ts-ast` Cargo feature;
+/// when disabled, `.ts`/`.tsx`/`.mts`/`.cts`/`.js`/`.jsx`/`.mjs`/`.cjs` files are
+/// skipped cleanly while all other frontends and SCIP overlay continue normally.
 pub fn ingest_auto_dir(root: &Path) -> std::io::Result<CodeGraph> {
     let flags = detect_languages(root)?;
     let mut graphs = Vec::new();
@@ -406,6 +412,7 @@ pub fn ingest_auto_dir(root: &Path) -> std::io::Result<CodeGraph> {
         graphs
             .push(crate::ingest_dir_with_policy(root, crate::DecodePolicy::SkipInvalidUtf8)?.graph);
     }
+    #[cfg(feature = "ts-ast")]
     if flags.ts {
         graphs.push(crate::ingest_ts::ingest_ts_dir(root)?);
     }
@@ -450,8 +457,12 @@ pub fn ingest_auto_dir(root: &Path) -> std::io::Result<CodeGraph> {
 
 /// Pure in-memory, WASM-safe polyglot auto-detect ingest over
 /// `(relative_path, source_text)` pairs (zero filesystem calls).
+///
+/// TypeScript/JavaScript/TSX sources require the default `ts-ast` Cargo feature;
+/// when disabled, they are skipped cleanly without panicking.
 pub fn ingest_auto_files(files: &[(String, String)]) -> CodeGraph {
     let mut rust_files = Vec::new();
+    #[cfg(feature = "ts-ast")]
     let mut ts_files = Vec::new();
     let mut jvm_files = Vec::new();
     let mut py_files = Vec::new();
@@ -472,6 +483,7 @@ pub fn ingest_auto_files(files: &[(String, String)]) -> CodeGraph {
             .map(str::to_ascii_lowercase);
         match ext.as_deref() {
             Some("rs") => rust_files.push((norm, content.clone())),
+            #[cfg(feature = "ts-ast")]
             Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs") => {
                 ts_files.push((norm, content.clone()));
             }
@@ -493,6 +505,7 @@ pub fn ingest_auto_files(files: &[(String, String)]) -> CodeGraph {
     if !rust_files.is_empty() {
         graphs.push(crate::ingest_rust_files(&rust_files));
     }
+    #[cfg(feature = "ts-ast")]
     if !ts_files.is_empty() {
         graphs.push(crate::ingest_ts::ingest_ts_files(&ts_files));
     }
@@ -725,5 +738,120 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_mixed_repo_with_ts_rs_py_scip_handles_ts_ast_feature_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "rulite-auto-ts-feature-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+
+        let ts_src = "export function ts_only_fn(x: number): number { return x + 1; }\n";
+        let tsx_src = "export const Panel = () => null;\n";
+        let rs_src = "pub fn rust_keep_fn() -> u32 { 7 }\n";
+        let py_src = "def py_keep_fn():\n    return 9\n";
+        fs::write(dir.join("src/web.ts"), ts_src).unwrap();
+        fs::write(dir.join("src/panel.tsx"), tsx_src).unwrap();
+        fs::write(
+            dir.join("src/types.d.ts"),
+            "export declare function dts_skip(): void;\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/core.rs"), rs_src).unwrap();
+        fs::write(dir.join("src/job.py"), py_src).unwrap();
+
+        // Include a SCIP file covering `src/core.rs` to verify overlay works alongside `.ts`.
+        let sym_rs = "rust-analyzer cargo mix 0.1.0 src/`core.rs`/rust_keep_fn().";
+        let doc_rs = encode_doc("src/core.rs", &[encode_occ(sym_rs, 1, 0)]);
+        let mut scip_bytes = Vec::new();
+        encode_ld(2, &doc_rs, &mut scip_bytes);
+        fs::write(dir.join("index.scip"), &scip_bytes).unwrap();
+
+        let g1 = ingest_auto_dir(&dir).unwrap();
+        let g2 = ingest_auto_dir(&dir).unwrap();
+        assert_eq!(g1, g2);
+
+        let names: Vec<&str> = (0..g1.node_count() as u32)
+            .filter(|&id| g1.kind_of(id) == NodeKind::Function)
+            .map(|id| g1.name_of(id))
+            .collect();
+        assert!(
+            names.contains(&"rust_keep_fn"),
+            "missing rust_keep_fn: {names:?}"
+        );
+        assert!(
+            names.contains(&"py_keep_fn"),
+            "missing py_keep_fn: {names:?}"
+        );
+        assert!(
+            !names.contains(&"dts_skip"),
+            ".d.ts must always be skipped: {names:?}"
+        );
+        if cfg!(feature = "ts-ast") {
+            assert!(
+                names.contains(&"ts_only_fn"),
+                "missing ts_only_fn: {names:?}"
+            );
+        } else {
+            assert!(
+                !names.contains(&"ts_only_fn"),
+                "ts_only_fn must be skipped when ts-ast is disabled: {names:?}"
+            );
+            assert!(
+                !names.contains(&"Panel"),
+                "Panel must be skipped when ts-ast is disabled: {names:?}"
+            );
+        }
+
+        // In-memory parity + reverse order determinism.
+        let mem_fwd = vec![
+            ("src/web.ts".to_string(), ts_src.to_string()),
+            ("src/panel.tsx".to_string(), tsx_src.to_string()),
+            (
+                "src/types.d.ts".to_string(),
+                "export declare function dts_skip(): void;\n".to_string(),
+            ),
+            ("src/core.rs".to_string(), rs_src.to_string()),
+            ("src/job.py".to_string(), py_src.to_string()),
+        ];
+        let mut mem_rev = mem_fwd.clone();
+        mem_rev.reverse();
+        let m1 = ingest_auto_files(&mem_fwd);
+        let m2 = ingest_auto_files(&mem_rev);
+        assert_eq!(m1, m2);
+        let m_names: Vec<&str> = (0..m1.node_count() as u32)
+            .filter(|&id| m1.kind_of(id) == NodeKind::Function)
+            .map(|id| m1.name_of(id))
+            .collect();
+        assert!(m_names.contains(&"rust_keep_fn"));
+        assert!(m_names.contains(&"py_keep_fn"));
+        assert!(!m_names.contains(&"dts_skip"));
+        assert_eq!(m_names.contains(&"ts_only_fn"), cfg!(feature = "ts-ast"));
+
+        // TS-only directory & in-memory input must never panic when ts-ast is disabled.
+        let ts_only_dir = std::env::temp_dir().join(format!(
+            "rulite-auto-ts-only-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&ts_only_dir);
+        fs::create_dir_all(&ts_only_dir).unwrap();
+        fs::write(ts_only_dir.join("only.ts"), ts_src).unwrap();
+        let ts_dir_g = ingest_auto_dir(&ts_only_dir).unwrap();
+        let ts_mem_g = ingest_auto_files(&[("only.ts".to_string(), ts_src.to_string())]);
+        assert_eq!(ts_dir_g, ts_mem_g);
+        if cfg!(feature = "ts-ast") {
+            assert!(ts_dir_g.node_count() >= 2);
+        } else {
+            assert_eq!(ts_dir_g.node_count(), 0);
+            assert_eq!(ts_dir_g.edge_count(), 0);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&ts_only_dir);
     }
 }

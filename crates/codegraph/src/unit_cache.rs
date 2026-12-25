@@ -23,11 +23,13 @@ use rulite_columns::codec::{lz4_compress_bytes, lz4_decompress_bytes};
 
 use crate::incremental::CACHE_SCHEMA_VERSION;
 use crate::ingest_rust::RustFileUnit;
+#[cfg(feature = "ts-ast")]
 use crate::ingest_ts::TsFileUnit;
 use crate::{FnComplexity, NodeKey, NodeKind, ResolvedCall, UnitNode, EMBED_DIM};
 
 const MAGIC: &[u8; 8] = b"RULCGU2\0";
 const HEADER_LEN: usize = 8 + 4 + 1 + 4 + 8;
+#[cfg(feature = "ts-ast")]
 const KIND_TS: u8 = 1;
 const KIND_RUST: u8 = 2;
 /// Sentinel length in `encode_node_key` meaning `key.0 == unit_rel`.
@@ -259,6 +261,7 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8], stamp_ns: u128) -> io::Result<(
     Ok(())
 }
 
+#[cfg(feature = "ts-ast")]
 pub(crate) fn save_ts_units_atomic(
     path: &Path,
     units: &BTreeMap<String, TsFileUnit>,
@@ -304,6 +307,7 @@ pub(crate) fn save_ts_units_atomic(
     write_atomic_bytes(path, &env, stamp_ns)
 }
 
+#[cfg(feature = "ts-ast")]
 pub(crate) fn load_ts_units(path: &Path) -> Option<BTreeMap<String, TsFileUnit>> {
     let bytes = std::fs::read(path).ok()?;
     let raw = unwrap_envelope(&bytes, KIND_TS)?;

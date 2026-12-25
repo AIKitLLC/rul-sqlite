@@ -38,14 +38,21 @@ pub const ALL_RECOVERY_ALGORITHMS: [RecoveryAlgorithm; 5] = [
 /// Unified multi-language directory (or SCIP file/dir) ingest entrypoint.
 ///
 /// Supported language selectors (case-insensitive):
-/// `"rust"` (`"rs"`), `"ts"` (`"typescript"`, `"js"`, `"javascript"`),
+/// `"rust"` (`"rs"`), `"ts"` (`"typescript"`, `"js"`, `"javascript"` — requires
+/// default Cargo feature `ts-ast`; returns `io::ErrorKind::Unsupported` when disabled),
 /// `"jvm"` (`"kotlin"`, `"java"`), `"python"` (`"py"`), `"go"` (`"golang"`),
 /// `"c"`, `"cpp"` (`"c++"`, `"cxx"`), `"php"`, `"wasm"` (`"wit"`, `"wat"`),
 /// `"alien"` (`"aln"`), `"scip"`, and `"auto"`.
 pub fn ingest_dir_for_lang(root: &Path, lang: &str) -> io::Result<CodeGraph> {
     match lang.trim().to_ascii_lowercase().as_str() {
         "rust" | "rs" => crate::ingest_dir(root),
+        #[cfg(feature = "ts-ast")]
         "ts" | "typescript" | "js" | "javascript" => crate::ingest_ts::ingest_ts_dir(root),
+        #[cfg(not(feature = "ts-ast"))]
+        "ts" | "typescript" | "js" | "javascript" => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "language \"ts\" requires Cargo feature `ts-ast`",
+        )),
         "jvm" | "kotlin" | "java" => crate::ingest_jvm::ingest_jvm_dir(root),
         "python" | "py" => crate::ingest_py::ingest_py_dir(root),
         "go" | "golang" => crate::ingest_go::ingest_go_dir(root),
@@ -69,14 +76,20 @@ pub fn ingest_dir_for_lang(root: &Path, lang: &str) -> io::Result<CodeGraph> {
 /// `(relative_path, source_text)` pairs — zero filesystem (`std::fs`) calls.
 ///
 /// Supported language selectors (case-insensitive):
-/// `"rust"` (`"rs"`), `"ts"` (`"typescript"`, `"js"`, `"javascript"`),
+/// `"rust"` (`"rs"`), `"ts"` (`"typescript"`, `"js"`, `"javascript"` — requires
+/// default Cargo feature `ts-ast`; returns an empty [`CodeGraph`] when disabled),
 /// `"jvm"` (`"kotlin"`, `"java"`), `"python"` (`"py"`), `"go"` (`"golang"`),
 /// `"c"`, `"cpp"` (`"c++"`, `"cxx"`), `"php"`, `"wasm"` (`"wit"`, `"wat"`),
 /// `"alien"` (`"aln"`), and `"auto"` (default fallback).
 pub fn ingest_memory_files(files: &[(String, String)], lang: &str) -> CodeGraph {
     match lang.trim().to_ascii_lowercase().as_str() {
         "rust" | "rs" => crate::ingest_rust_files(files),
+        #[cfg(feature = "ts-ast")]
         "ts" | "typescript" | "js" | "javascript" => crate::ingest_ts::ingest_ts_files(files),
+        #[cfg(not(feature = "ts-ast"))]
+        "ts" | "typescript" | "js" | "javascript" => {
+            crate::assemble_graph(BTreeMap::new(), Vec::new(), Vec::new(), Vec::new())
+        }
         "jvm" | "kotlin" | "java" => crate::ingest_jvm::ingest_jvm_files(files),
         "python" | "py" => crate::ingest_py::ingest_py_files(files),
         "go" | "golang" => crate::ingest_go::ingest_go_files(files),
@@ -615,9 +628,17 @@ mod tests {
         assert!(g_rs.count_kind(NodeKind::Type) >= 1);
         assert!(g_rs.count_kind(NodeKind::Function) >= 2);
 
-        let g_ts = ingest_dir_for_lang(tmp.path(), "ts").unwrap();
-        assert!(g_ts.count_kind(NodeKind::Type) >= 1);
-        assert!(g_ts.count_kind(NodeKind::Function) >= 2);
+        #[cfg(feature = "ts-ast")]
+        {
+            let g_ts = ingest_dir_for_lang(tmp.path(), "ts").unwrap();
+            assert!(g_ts.count_kind(NodeKind::Type) >= 1);
+            assert!(g_ts.count_kind(NodeKind::Function) >= 2);
+        }
+        #[cfg(not(feature = "ts-ast"))]
+        {
+            let err = ingest_dir_for_lang(tmp.path(), "ts").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        }
 
         let g_py = ingest_dir_for_lang(tmp.path(), "python").unwrap();
         assert!(g_py.count_kind(NodeKind::Type) >= 2);
@@ -632,9 +653,10 @@ mod tests {
         assert!(g_go.count_kind(NodeKind::Function) >= 2);
 
         let g_auto = ingest_dir_for_lang(tmp.path(), "auto").unwrap();
+        let expected_files = if cfg!(feature = "ts-ast") { 4 } else { 3 };
         assert!(
-            g_auto.count_kind(NodeKind::File) >= 4,
-            "auto ingest should merge all 4 languages, got {} files",
+            g_auto.count_kind(NodeKind::File) >= expected_files,
+            "auto ingest should merge all {expected_files} enabled languages, got {} files",
             g_auto.count_kind(NodeKind::File)
         );
 
@@ -709,14 +731,17 @@ mod tests {
         assert_eq!(parents[py_derived_m as usize], Some(py_derived));
 
         // TS checks
-        let ts_file = find_in("repo.ts", NodeKind::File, "ts/repo.ts");
-        let ts_top = find_in("repo.ts", NodeKind::Function, "initRepo");
-        let ts_cls = find_in("repo.ts", NodeKind::Type, "UserRepo");
-        let ts_save = find_in("repo.ts", NodeKind::Function, "save");
-        assert_eq!(parents[ts_file as usize], None);
-        assert_eq!(parents[ts_top as usize], Some(ts_file));
-        assert_eq!(parents[ts_cls as usize], Some(ts_file));
-        assert_eq!(parents[ts_save as usize], Some(ts_cls));
+        #[cfg(feature = "ts-ast")]
+        {
+            let ts_file = find_in("repo.ts", NodeKind::File, "ts/repo.ts");
+            let ts_top = find_in("repo.ts", NodeKind::Function, "initRepo");
+            let ts_cls = find_in("repo.ts", NodeKind::Type, "UserRepo");
+            let ts_save = find_in("repo.ts", NodeKind::Function, "save");
+            assert_eq!(parents[ts_file as usize], None);
+            assert_eq!(parents[ts_top as usize], Some(ts_file));
+            assert_eq!(parents[ts_cls as usize], Some(ts_file));
+            assert_eq!(parents[ts_save as usize], Some(ts_cls));
+        }
     }
 
     #[test]
@@ -895,9 +920,10 @@ mod tests {
             b1.summary.edges_by_kind.iter().sum::<usize>(),
             b1.summary.total_edges
         );
+        let expected_files = if cfg!(feature = "ts-ast") { 8 } else { 6 };
         assert!(
-            b1.summary.files >= 8,
-            "expected >= 8 polyglot files, got {}",
+            b1.summary.files >= expected_files,
+            "expected >= {expected_files} polyglot files, got {}",
             b1.summary.files
         );
         assert!(
@@ -1133,8 +1159,13 @@ mod tests {
         assert!(g_rs.count_kind(NodeKind::Function) >= 3);
 
         let g_ts = ingest_memory_files(&polyglot[2..4], "ts");
-        assert!(g_ts.count_kind(NodeKind::Type) >= 1);
-        assert!(g_ts.count_kind(NodeKind::Function) >= 2);
+        #[cfg(feature = "ts-ast")]
+        {
+            assert!(g_ts.count_kind(NodeKind::Type) >= 1);
+            assert!(g_ts.count_kind(NodeKind::Function) >= 2);
+        }
+        #[cfg(not(feature = "ts-ast"))]
+        assert_eq!(g_ts.node_count(), 0);
 
         let g_py = ingest_memory_files(&polyglot[4..6], "python");
         assert!(g_py.count_kind(NodeKind::Type) >= 2);
