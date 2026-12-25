@@ -219,6 +219,54 @@ jobs:
         run: node wasm/docs-wasm.test.mjs
       - name: Check workspace WASM crates (rulite-rul, rulite-codegraph)
         run: cargo check --locked -p rulite-rul -p rulite-codegraph --target wasm32-unknown-unknown
+      - name: Guard — rusqlite/libsqlite3-sys must never enter core or wasm normal/build graphs
+        run: |
+          set -euo pipefail
+          check_absent() {
+            local label="$1"
+            shift
+            local err_file out rc
+            err_file=$(mktemp)
+            set +e
+            out=$(cargo tree --locked "$@" 2>"$err_file")
+            rc=$?
+            set -e
+            if [ "$rc" -ne 0 ]; then
+              if grep -q "did not match any packages" "$err_file"; then
+                rm -f "$err_file"
+                return 0
+              fi
+              echo "ERROR: cargo tree failed for $label (exit $rc):"
+              cat "$err_file"
+              rm -f "$err_file"
+              exit 1
+            fi
+            rm -f "$err_file"
+            if [ -n "$out" ]; then
+              echo "ERROR: unexpected SQLite dependency in $label:"
+              echo "$out"
+              exit 1
+            fi
+          }
+          for pkg in rusqlite libsqlite3-sys; do
+            check_absent "core crates native ($pkg)" \
+              -p rulite-columns -p rulite-frames -p rulite-kernels -p rulite-index \
+              -p rulite-sql -p rulite-store -p rulite-rul -p rulite-codegraph \
+              -p rulite-engine -p rulite-mcp \
+              --all-features -e normal,build -i "$pkg"
+            check_absent "wasm/Cargo.toml ($pkg)" \
+              --manifest-path wasm/Cargo.toml \
+              --target wasm32-unknown-unknown --all-features -e normal,build -i "$pkg"
+            check_absent "rulite-interchange wasm32 ($pkg)" \
+              -p rulite-interchange \
+              --target wasm32-unknown-unknown --all-features -e normal,build -i "$pkg"
+          done
+          # Positive control: verify the guard detects libsqlite3-sys when enabled natively.
+          pos=$(cargo tree --locked -p rulite-interchange --features import-sqlite -e normal,build -i libsqlite3-sys)
+          if [ -z "$pos" ]; then
+            echo "ERROR: guard self-test failed to detect libsqlite3-sys in rulite-interchange --features import-sqlite"
+            exit 1
+          fi
       - run: node wasm/cache.test.mjs
       - name: Compare native 1, 8 and 16 workers with actual WebAssembly
         run: |

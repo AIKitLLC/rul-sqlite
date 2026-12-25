@@ -40,40 +40,20 @@ impl McpServer {
     }
 }
 
-/// its public SQL surface (CREATE + chunked multi-row INSERT, the
-/// same path the sql crate's parity tests use). Cost is
-/// O(rows) text — paid lazily, once, on the first `sql_query`.
+/// Build a `SqlDb` directly over the snapshot's columnar `f64` slices
+/// (zero text formatting or `INSERT` SQL parsing). Cost is O(rows) copy
+/// — paid lazily, once, on the first `sql_query`.
 pub fn build_snapshot_sqldb(ds: &Dataset) -> SqlDb {
     let mut db = SqlDb::new();
-    db.execute("CREATE TABLE events (id INTEGER, category INTEGER, amount INTEGER)")
-        .expect("bridge CREATE TABLE");
-    const CHUNK: usize = 2_000;
-    let fmt = |v: f64| -> String {
-        if v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
-            format!("{}", v as i64)
-        } else {
-            format!("{v}")
-        }
-    };
-    let mut start = 0;
-    while start < ds.n {
-        let end = (start + CHUNK).min(ds.n);
-        let mut s = String::with_capacity((end - start) * 24);
-        s.push_str("INSERT INTO events VALUES ");
-        for i in start..end {
-            if i > start {
-                s.push(',');
-            }
-            s.push_str(&format!(
-                "({},{},{})",
-                fmt(ds.id[i]),
-                fmt(ds.category[i]),
-                fmt(ds.amount[i])
-            ));
-        }
-        db.execute(&s).expect("bridge INSERT chunk");
-        start = end;
-    }
+    db.load_table_f64(
+        "events",
+        &[
+            ("id", &ds.id),
+            ("category", &ds.category),
+            ("amount", &ds.amount),
+        ],
+    )
+    .expect("bridge load_table_f64");
     db
 }
 
@@ -101,5 +81,39 @@ fn sql_value_json(v: &rulite_sql::Value) -> Value {
         rulite_sql::Value::Num(n) => json::num(*n),
         rulite_sql::Value::Text(s) => Value::Str(s.clone()),
         rulite_sql::Value::Null => Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rulite_engine::gen_dataset;
+
+    #[test]
+    fn build_snapshot_sqldb_matches_insert_oracle() {
+        let ds = gen_dataset(64);
+        let mut fast = build_snapshot_sqldb(&ds);
+        let mut oracle = SqlDb::new();
+        oracle
+            .execute("CREATE TABLE events (id INTEGER, category INTEGER, amount INTEGER)")
+            .unwrap();
+        let mut ins = String::from("INSERT INTO events VALUES ");
+        for i in 0..ds.n {
+            if i > 0 {
+                ins.push(',');
+            }
+            ins.push_str(&format!(
+                "({},{},{})",
+                ds.id[i] as i64, ds.category[i] as i64, ds.amount[i] as i64
+            ));
+        }
+        oracle.execute(&ins).unwrap();
+
+        for q in [
+            "SELECT id, category, amount FROM events ORDER BY id",
+            "SELECT category, COUNT(*), SUM(amount) FROM events GROUP BY category ORDER BY category",
+        ] {
+            assert_eq!(fast.execute(q).unwrap(), oracle.execute(q).unwrap(), "{q}");
+        }
     }
 }
