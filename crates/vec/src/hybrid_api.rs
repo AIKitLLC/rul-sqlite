@@ -16,8 +16,9 @@ use crate::hybrid::{
     exact_vector_distance, fuse_rrf_3way, HybridHit, HybridOutcome, HybridQuery, HybridTextIndex,
 };
 use crate::meta_dict::{
-    decode_dict_meta_kind, encode_dict_meta_kind, normalize_dict_value, normalize_tags,
-    DictCodeIndex, DictFilter, DictMetaKind, DictMetaSpec, SegmentDictCache, TagPostingIndex,
+    decode_dict_meta_kind, encode_dict_meta_kind, f64_to_dict_code, normalize_dict_value,
+    normalize_tags, DictCodeIndex, DictFilter, DictMetaKind, DictMetaSpec, SegmentDictCache,
+    TagPostingIndex,
 };
 use crate::{
     collect_id_set, join_id, merge_segment_hits, metric_tag, split_id, valid_collection_name,
@@ -120,12 +121,14 @@ fn load_schema_kinds_mmap(
         let code_slice = codes.as_slice();
         for i in 0..mt.rows() {
             if let Some(k) = decode_dict_meta_kind(kind_codes[i]) {
-                if let Some(name) = dict.value(code_slice[i] as u32) {
-                    let s = name.to_string();
-                    if k == DictMetaKind::Tag {
-                        tag_names.push(s.clone());
+                if let Some(code) = f64_to_dict_code(code_slice[i]) {
+                    if let Some(name) = dict.value(code) {
+                        let s = name.to_string();
+                        if k == DictMetaKind::Tag {
+                            tag_names.push(s.clone());
+                        }
+                        kinds.insert(s, k);
                     }
-                    kinds.insert(s, k);
                 }
             }
         }
@@ -362,15 +365,20 @@ fn build_tag_postings_from_mmap(
             let cc = ccodes.as_slice();
             let tc = tcodes.as_slice();
             for i in 0..t_mt.rows() {
-                let Some(cname) = cdict.value(cc[i] as u32) else {
+                let Some(cname_code) = f64_to_dict_code(cc[i]) else {
+                    continue;
+                };
+                let Some(cname) = cdict.value(cname_code) else {
                     continue;
                 };
                 let Some(&ord) = name_to_ord.get(cname) else {
                     continue;
                 };
                 if let Some(&seg_row) = id_to_row.get(&join_id(t_hi[i], t_lo[i])) {
-                    if let Some(tval) = tdict.value(tc[i] as u32) {
-                        per_col[ord].push((seg_row, tval.to_string()));
+                    if let Some(tval_code) = f64_to_dict_code(tc[i]) {
+                        if let Some(tval) = tdict.value(tval_code) {
+                            per_col[ord].push((seg_row, tval.to_string()));
+                        }
                     }
                 }
             }
@@ -1090,7 +1098,7 @@ impl Collection {
             k,
             &plan,
             ann.as_deref(),
-            base_sel,
+            Some(base_sel),
         )?;
 
         let delta_hits = if let Some(d_td) = delta_td.as_deref().filter(|d| d.rows() > 0) {
@@ -1144,9 +1152,9 @@ impl Collection {
         k: usize,
         plan: &SearchPlan,
         ann: Option<&crate::BaseAnn>,
-        sel: Vec<u32>,
+        sel: Option<Vec<u32>>,
     ) -> Result<Vec<(usize, Hit)>> {
-        if base_n == 0 || k == 0 || sel.is_empty() {
+        if base_n == 0 || k == 0 || sel.as_ref().is_some_and(Vec::is_empty) {
             return Ok(Vec::new());
         }
         let nbs: Vec<Neighbor> = match (plan.backend, ann) {
@@ -1159,7 +1167,7 @@ impl Collection {
                         k,
                         self.metric,
                         rerank_k,
-                        Some(&sel),
+                        sel.as_deref(),
                         RowFilter::All,
                     )?,
                     QuantCodec::Sq4 => a.sq4.as_ref().expect("planned Sq4").search_filtered(
@@ -1168,7 +1176,7 @@ impl Collection {
                         k,
                         self.metric,
                         rerank_k,
-                        Some(&sel),
+                        sel.as_deref(),
                         RowFilter::All,
                     )?,
                     QuantCodec::Sq8 => a.sq8.as_ref().expect("planned Sq8").search_filtered(
@@ -1177,7 +1185,7 @@ impl Collection {
                         k,
                         self.metric,
                         rerank_k,
-                        Some(&sel),
+                        sel.as_deref(),
                         RowFilter::All,
                     )?,
                 }
@@ -1187,24 +1195,36 @@ impl Collection {
                 let ef = plan
                     .ef
                     .unwrap_or_else(|| k.saturating_mul(8).clamp(64, 512));
-                let mut words = vec![0u64; base_n.div_ceil(64)];
-                for &r in &sel {
-                    let ri = r as usize;
-                    words[ri >> 6] |= 1u64 << (ri & 63);
-                }
                 let mut scratch = a.take_scratch(base_n);
-                let res = hnsw.search_filtered_with_scratch(
-                    vec_col,
-                    query,
-                    k,
-                    self.metric,
-                    ef,
-                    RowFilter::IncludeBitset {
-                        words: &words,
-                        allowed_count: sel.len(),
-                    },
-                    &mut scratch,
-                );
+                let res = if let Some(ref rows) = sel {
+                    let mut words = vec![0u64; base_n.div_ceil(64)];
+                    for &r in rows {
+                        let ri = r as usize;
+                        words[ri >> 6] |= 1u64 << (ri & 63);
+                    }
+                    hnsw.search_filtered_with_scratch(
+                        vec_col,
+                        query,
+                        k,
+                        self.metric,
+                        ef,
+                        RowFilter::IncludeBitset {
+                            words: &words,
+                            allowed_count: rows.len(),
+                        },
+                        &mut scratch,
+                    )
+                } else {
+                    hnsw.search_filtered_with_scratch(
+                        vec_col,
+                        query,
+                        k,
+                        self.metric,
+                        ef,
+                        RowFilter::All,
+                        &mut scratch,
+                    )
+                };
                 a.return_scratch(scratch);
                 res?
             }
@@ -1215,7 +1235,7 @@ impl Collection {
                     query: query.to_vec(),
                     k,
                     metric: self.metric,
-                    filter: Some(sel),
+                    filter: sel,
                 },
             )?,
         };
@@ -1364,33 +1384,66 @@ impl Collection {
             hnsw_m: ann.as_ref().map_or(16, |a| a.hnsw_m),
         });
 
-        let base_hits = match base_sel_opt.as_ref() {
-            Some(sel) => self.run_base_with_sel(
-                base_vec,
-                b_hi,
-                b_lo,
-                base_n,
-                query.vector,
-                vec_k,
-                &plan,
-                ann.as_deref(),
-                sel.clone(),
-            )?,
-            None => {
-                let all: Vec<u32> = (0..base_n as u32).collect();
-                self.run_base_with_sel(
-                    base_vec,
-                    b_hi,
-                    b_lo,
-                    base_n,
-                    query.vector,
-                    vec_k,
-                    &plan,
-                    ann.as_deref(),
-                    all,
-                )?
+        if k == 0 || filtered_rows == 0 {
+            return Ok(HybridOutcome {
+                hits: Vec::new(),
+                plan,
+                delta_scanned: delta_rows,
+                filtered_rows,
+            });
+        }
+
+        // Build the single `id -> logical_pos` map BEFORE moving `base_sel_opt` /
+        // `delta_sel_opt` into vector search (avoids cloning `sel` AND eliminates
+        // the redundant `live_ids` HashSet and `logical_to_id` HashMap).
+        let id_to_logical_opt: Option<HashMap<u64, u32>> = if use_text {
+            let mut id_to_logical: HashMap<u64, u32> = HashMap::with_capacity(filtered_rows);
+            match &base_sel_opt {
+                Some(sel) => {
+                    for &r in sel {
+                        id_to_logical.insert(join_id(b_hi[r as usize], b_lo[r as usize]), r);
+                    }
+                }
+                None => {
+                    for r in 0..base_n {
+                        id_to_logical.insert(join_id(b_hi[r], b_lo[r]), r as u32);
+                    }
+                }
             }
+            if let Some(d_td) = delta_td.as_deref().filter(|d| d.rows() > 0) {
+                let d_hi = d_td.columns[0].as_f64();
+                let d_lo = d_td.columns[1].as_f64();
+                match &delta_sel_opt {
+                    Some(sel) => {
+                        for &r in sel {
+                            let lpos = (base_n + r as usize) as u32;
+                            id_to_logical.insert(join_id(d_hi[r as usize], d_lo[r as usize]), lpos);
+                        }
+                    }
+                    None => {
+                        for r in 0..d_td.rows() {
+                            let lpos = (base_n + r) as u32;
+                            id_to_logical.insert(join_id(d_hi[r], d_lo[r]), lpos);
+                        }
+                    }
+                }
+            }
+            Some(id_to_logical)
+        } else {
+            None
         };
+
+        let base_hits = self.run_base_with_sel(
+            base_vec,
+            b_hi,
+            b_lo,
+            base_n,
+            query.vector,
+            vec_k,
+            &plan,
+            ann.as_deref(),
+            base_sel_opt,
+        )?;
 
         let delta_hits = if let Some(d_td) = delta_td.as_deref().filter(|d| d.rows() > 0) {
             let d_vec = d_td.columns[2].as_vector().expect("delta vec");
@@ -1403,7 +1456,7 @@ impl Collection {
                     query: query.vector.to_vec(),
                     k: vec_k,
                     metric: self.metric,
-                    filter: delta_sel_opt.clone(),
+                    filter: delta_sel_opt,
                 },
             )?;
             nbs.into_iter()
@@ -1446,56 +1499,10 @@ impl Collection {
             });
         }
 
-        // Map live logical rows in this pinned epoch for exact RRF fusion + distance oracle.
-        let mut live_ids: HashSet<u64> = HashSet::with_capacity(filtered_rows);
-        let mut id_to_logical: HashMap<u64, u32> = HashMap::with_capacity(filtered_rows);
-        let mut logical_to_id: HashMap<u32, u64> = HashMap::with_capacity(filtered_rows);
-        match &base_sel_opt {
-            Some(sel) => {
-                for &r in sel {
-                    let id = join_id(b_hi[r as usize], b_lo[r as usize]);
-                    live_ids.insert(id);
-                    id_to_logical.insert(id, r);
-                    logical_to_id.insert(r, id);
-                }
-            }
-            None => {
-                for r in 0..base_n {
-                    let id = join_id(b_hi[r], b_lo[r]);
-                    live_ids.insert(id);
-                    id_to_logical.insert(id, r as u32);
-                    logical_to_id.insert(r as u32, id);
-                }
-            }
-        }
-        if let Some(d_td) = delta_td.as_deref().filter(|d| d.rows() > 0) {
-            let d_hi = d_td.columns[0].as_f64();
-            let d_lo = d_td.columns[1].as_f64();
-            match &delta_sel_opt {
-                Some(sel) => {
-                    for &r in sel {
-                        let id = join_id(d_hi[r as usize], d_lo[r as usize]);
-                        let lpos = (base_n + r as usize) as u32;
-                        live_ids.insert(id);
-                        id_to_logical.insert(id, lpos);
-                        logical_to_id.insert(lpos, id);
-                    }
-                }
-                None => {
-                    for r in 0..d_td.rows() {
-                        let id = join_id(d_hi[r], d_lo[r]);
-                        let lpos = (base_n + r) as u32;
-                        live_ids.insert(id);
-                        id_to_logical.insert(id, lpos);
-                        logical_to_id.insert(lpos, id);
-                    }
-                }
-            }
-        }
-
+        let id_to_logical = id_to_logical_opt.expect("built when use_text");
         let t_idx = text_idx.unwrap();
         let tq = text_q.unwrap();
-        let bm25_ext = t_idx.score_bm25(tq, Some(&live_ids));
+        let bm25_ext = t_idx.score_bm25_with(tq, |id| id_to_logical.contains_key(&id));
         let mut bm25_logical: Vec<(u32, f64)> = bm25_ext
             .into_iter()
             .filter_map(|(id, s)| id_to_logical.get(&id).map(|&lp| (lp, s)))
@@ -1503,12 +1510,12 @@ impl Collection {
         bm25_logical.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
 
         let fts_all_logical: Vec<u32> = t_idx
-            .fts_match(tq, MatchMode::All, Some(&live_ids))
+            .fts_match_with(tq, MatchMode::All, |id| id_to_logical.contains_key(&id))
             .into_iter()
             .filter_map(|id| id_to_logical.get(&id).copied())
             .collect();
         let fts_any_set: HashSet<u32> = t_idx
-            .fts_match(tq, MatchMode::Any, Some(&live_ids))
+            .fts_match_with(tq, MatchMode::Any, |id| id_to_logical.contains_key(&id))
             .into_iter()
             .filter_map(|id| id_to_logical.get(&id).copied())
             .collect();
@@ -1517,6 +1524,8 @@ impl Collection {
             .filter_map(|h| id_to_logical.get(&h.id).map(|&lp| (lp, h.distance)))
             .collect();
 
+        let d_hi_opt = delta_td.as_deref().map(|d| d.columns[0].as_f64());
+        let d_lo_opt = delta_td.as_deref().map(|d| d.columns[1].as_f64());
         let d_vec_opt = delta_td.as_deref().and_then(|d| d.columns[2].as_vector());
         let fused = fuse_rrf_3way(
             &bm25_logical,
@@ -1539,15 +1548,27 @@ impl Collection {
         );
         let hits = fused
             .into_iter()
-            .map(|rh| HybridHit {
-                id: logical_to_id[&rh.row],
-                rrf_score: rh.rrf_score,
-                vector_distance: rh.vector_distance,
-                bm25_score: rh.bm25_score,
-                fts_matched: fts_any_set.contains(&rh.row),
-                vector_rank: rh.vector_rank,
-                bm25_rank: rh.bm25_rank,
-                fts_rank: rh.fts_rank,
+            .map(|rh| {
+                let lp = rh.row as usize;
+                let id = if lp < base_n {
+                    join_id(b_hi[lp], b_lo[lp])
+                } else {
+                    let dr = lp - base_n;
+                    join_id(
+                        d_hi_opt.expect("delta hi")[dr],
+                        d_lo_opt.expect("delta lo")[dr],
+                    )
+                };
+                HybridHit {
+                    id,
+                    rrf_score: rh.rrf_score,
+                    vector_distance: rh.vector_distance,
+                    bm25_score: rh.bm25_score,
+                    fts_matched: fts_any_set.contains(&rh.row),
+                    vector_rank: rh.vector_rank,
+                    bm25_rank: rh.bm25_rank,
+                    fts_rank: rh.fts_rank,
+                }
             })
             .collect();
         Ok(HybridOutcome {
@@ -1772,9 +1793,9 @@ impl MmapCollection {
         k: usize,
         plan: &SearchPlan,
         ann: Option<&crate::MmapBaseAnn>,
-        sel: Vec<u32>,
+        sel: Option<Vec<u32>>,
     ) -> Result<Vec<(usize, Hit)>> {
-        if base_n == 0 || k == 0 || sel.is_empty() {
+        if base_n == 0 || k == 0 || sel.as_ref().is_some_and(Vec::is_empty) {
             return Ok(Vec::new());
         }
         let nbs: Vec<Neighbor> = match (plan.backend, ann) {
@@ -1794,7 +1815,7 @@ impl MmapCollection {
                                 k,
                                 self.metric,
                                 rerank_k,
-                                Some(&sel),
+                                sel.as_deref(),
                                 RowFilter::All,
                             )?,
                         QuantCodec::Sq4 => a
@@ -1809,7 +1830,7 @@ impl MmapCollection {
                                 k,
                                 self.metric,
                                 rerank_k,
-                                Some(&sel),
+                                sel.as_deref(),
                                 RowFilter::All,
                             )?,
                         QuantCodec::Sq8 => a
@@ -1824,7 +1845,7 @@ impl MmapCollection {
                                 k,
                                 self.metric,
                                 rerank_k,
-                                Some(&sel),
+                                sel.as_deref(),
                                 RowFilter::All,
                             )?,
                     }
@@ -1843,7 +1864,7 @@ impl MmapCollection {
                             k,
                             self.metric,
                             rerank_k,
-                            Some(&sel),
+                            sel.as_deref(),
                             RowFilter::All,
                         )?,
                         QuantCodec::Sq4 => a.sq4.as_ref().expect("planned Sq4").search_filtered(
@@ -1852,7 +1873,7 @@ impl MmapCollection {
                             k,
                             self.metric,
                             rerank_k,
-                            Some(&sel),
+                            sel.as_deref(),
                             RowFilter::All,
                         )?,
                         QuantCodec::Sq8 => a.sq8.as_ref().expect("planned Sq8").search_filtered(
@@ -1861,7 +1882,7 @@ impl MmapCollection {
                             k,
                             self.metric,
                             rerank_k,
-                            Some(&sel),
+                            sel.as_deref(),
                             RowFilter::All,
                         )?,
                     }
@@ -1870,14 +1891,20 @@ impl MmapCollection {
             (SearchBackend::Hnsw, Some(a)) => {
                 let hnsw = a.hnsw.as_ref().expect("planned Hnsw");
                 let ef = plan.ef.unwrap_or_else(|| k.saturating_mul(6).max(64));
-                let mut words = vec![0u64; base_n.div_ceil(64)];
-                for &r in &sel {
-                    words[(r as usize) >> 6] |= 1u64 << (r & 63);
-                }
                 let mut scratch = HnswSearchScratch::new(base_n);
-                let rf = RowFilter::IncludeBitset {
-                    words: &words,
-                    allowed_count: sel.len(),
+                let include_words = sel.as_ref().map(|rows| {
+                    let mut words = vec![0u64; base_n.div_ceil(64)];
+                    for &r in rows {
+                        words[(r as usize) >> 6] |= 1u64 << (r & 63);
+                    }
+                    words
+                });
+                let rf = match (&include_words, &sel) {
+                    (Some(words), Some(rows)) => RowFilter::IncludeBitset {
+                        words,
+                        allowed_count: rows.len(),
+                    },
+                    _ => RowFilter::All,
                 };
                 if let Some(raw_bytes) = vec_col.raw_le_bytes() {
                     hnsw.search_filtered_le_bytes_with_scratch(
@@ -1916,7 +1943,7 @@ impl MmapCollection {
                     query: query.to_vec(),
                     k,
                     metric: self.metric,
-                    filter: Some(sel),
+                    filter: sel,
                 };
                 self.run_mmap_nearest(vec_col, base_n, &req)?
             }
@@ -2022,7 +2049,7 @@ impl MmapCollection {
             k,
             &plan,
             ann.as_deref(),
-            base_sel,
+            Some(base_sel),
         )?;
 
         let delta_hits = if let Some(d_mt) = delta_mt.filter(|d| d.rows() > 0) {
@@ -2249,33 +2276,63 @@ impl MmapCollection {
                 .map_or(16, |h| h.m()),
         });
 
-        let base_hits = match base_sel_opt.as_ref() {
-            Some(sel) => self.run_mmap_base_with_sel(
-                base_vec,
-                b_hi,
-                b_lo,
-                base_n,
-                query.vector,
-                vec_k,
-                &plan,
-                ann.as_deref(),
-                sel.clone(),
-            )?,
-            None => {
-                let all: Vec<u32> = (0..base_n as u32).collect();
-                self.run_mmap_base_with_sel(
-                    base_vec,
-                    b_hi,
-                    b_lo,
-                    base_n,
-                    query.vector,
-                    vec_k,
-                    &plan,
-                    ann.as_deref(),
-                    all,
-                )?
+        if k == 0 || filtered_rows == 0 {
+            return Ok(HybridOutcome {
+                hits: Vec::new(),
+                plan,
+                delta_scanned: delta_rows,
+                filtered_rows,
+            });
+        }
+
+        let id_to_logical_opt: Option<HashMap<u64, u32>> = if use_text {
+            let mut id_to_logical: HashMap<u64, u32> = HashMap::with_capacity(filtered_rows);
+            match &base_sel_opt {
+                Some(sel) => {
+                    for &r in sel {
+                        id_to_logical.insert(join_id(b_hi[r as usize], b_lo[r as usize]), r);
+                    }
+                }
+                None => {
+                    for r in 0..base_n {
+                        id_to_logical.insert(join_id(b_hi[r], b_lo[r]), r as u32);
+                    }
+                }
             }
+            if let Some(d_mt) = delta_mt.filter(|d| d.rows() > 0) {
+                let d_hi = d_mt.columns[0].as_f64();
+                let d_lo = d_mt.columns[1].as_f64();
+                match &delta_sel_opt {
+                    Some(sel) => {
+                        for &r in sel {
+                            let lpos = (base_n + r as usize) as u32;
+                            id_to_logical.insert(join_id(d_hi[r as usize], d_lo[r as usize]), lpos);
+                        }
+                    }
+                    None => {
+                        for r in 0..d_mt.rows() {
+                            let lpos = (base_n + r) as u32;
+                            id_to_logical.insert(join_id(d_hi[r], d_lo[r]), lpos);
+                        }
+                    }
+                }
+            }
+            Some(id_to_logical)
+        } else {
+            None
         };
+
+        let base_hits = self.run_mmap_base_with_sel(
+            base_vec,
+            b_hi,
+            b_lo,
+            base_n,
+            query.vector,
+            vec_k,
+            &plan,
+            ann.as_deref(),
+            base_sel_opt,
+        )?;
 
         let delta_hits = if let Some(d_mt) = delta_mt.filter(|d| d.rows() > 0) {
             let d_vec = d_mt.columns[2].as_vector().expect("delta vec");
@@ -2286,7 +2343,7 @@ impl MmapCollection {
                 query: query.vector.to_vec(),
                 k: vec_k,
                 metric: self.metric,
-                filter: delta_sel_opt.clone(),
+                filter: delta_sel_opt,
             };
             self.run_mmap_nearest(d_vec, d_mt.rows(), &req)?
                 .into_iter()
@@ -2329,55 +2386,10 @@ impl MmapCollection {
             });
         }
 
-        let mut live_ids: HashSet<u64> = HashSet::with_capacity(filtered_rows);
-        let mut id_to_logical: HashMap<u64, u32> = HashMap::with_capacity(filtered_rows);
-        let mut logical_to_id: HashMap<u32, u64> = HashMap::with_capacity(filtered_rows);
-        match &base_sel_opt {
-            Some(sel) => {
-                for &r in sel {
-                    let id = join_id(b_hi[r as usize], b_lo[r as usize]);
-                    live_ids.insert(id);
-                    id_to_logical.insert(id, r);
-                    logical_to_id.insert(r, id);
-                }
-            }
-            None => {
-                for r in 0..base_n {
-                    let id = join_id(b_hi[r], b_lo[r]);
-                    live_ids.insert(id);
-                    id_to_logical.insert(id, r as u32);
-                    logical_to_id.insert(r as u32, id);
-                }
-            }
-        }
-        if let Some(d_mt) = delta_mt.filter(|d| d.rows() > 0) {
-            let d_hi = d_mt.columns[0].as_f64();
-            let d_lo = d_mt.columns[1].as_f64();
-            match &delta_sel_opt {
-                Some(sel) => {
-                    for &r in sel {
-                        let id = join_id(d_hi[r as usize], d_lo[r as usize]);
-                        let lpos = (base_n + r as usize) as u32;
-                        live_ids.insert(id);
-                        id_to_logical.insert(id, lpos);
-                        logical_to_id.insert(lpos, id);
-                    }
-                }
-                None => {
-                    for r in 0..d_mt.rows() {
-                        let id = join_id(d_hi[r], d_lo[r]);
-                        let lpos = (base_n + r) as u32;
-                        live_ids.insert(id);
-                        id_to_logical.insert(id, lpos);
-                        logical_to_id.insert(lpos, id);
-                    }
-                }
-            }
-        }
-
+        let id_to_logical = id_to_logical_opt.expect("built when use_text");
         let t_idx = text_idx.unwrap();
         let tq = text_q.unwrap();
-        let bm25_ext = t_idx.score_bm25(tq, Some(&live_ids));
+        let bm25_ext = t_idx.score_bm25_with(tq, |id| id_to_logical.contains_key(&id));
         let mut bm25_logical: Vec<(u32, f64)> = bm25_ext
             .into_iter()
             .filter_map(|(id, s)| id_to_logical.get(&id).map(|&lp| (lp, s)))
@@ -2385,12 +2397,12 @@ impl MmapCollection {
         bm25_logical.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
 
         let fts_all_logical: Vec<u32> = t_idx
-            .fts_match(tq, MatchMode::All, Some(&live_ids))
+            .fts_match_with(tq, MatchMode::All, |id| id_to_logical.contains_key(&id))
             .into_iter()
             .filter_map(|id| id_to_logical.get(&id).copied())
             .collect();
         let fts_any_set: HashSet<u32> = t_idx
-            .fts_match(tq, MatchMode::Any, Some(&live_ids))
+            .fts_match_with(tq, MatchMode::Any, |id| id_to_logical.contains_key(&id))
             .into_iter()
             .filter_map(|id| id_to_logical.get(&id).copied())
             .collect();
@@ -2399,6 +2411,8 @@ impl MmapCollection {
             .filter_map(|h| id_to_logical.get(&h.id).map(|&lp| (lp, h.distance)))
             .collect();
 
+        let d_hi_opt = delta_mt.map(|d| d.columns[0].as_f64());
+        let d_lo_opt = delta_mt.map(|d| d.columns[1].as_f64());
         let d_vec_opt = delta_mt.and_then(|d| d.columns[2].as_vector());
         let mut row_scratch = vec![0.0f32; self.dim];
         let fused = fuse_rrf_3way(
@@ -2421,15 +2435,27 @@ impl MmapCollection {
         );
         let hits = fused
             .into_iter()
-            .map(|rh| HybridHit {
-                id: logical_to_id[&rh.row],
-                rrf_score: rh.rrf_score,
-                vector_distance: rh.vector_distance,
-                bm25_score: rh.bm25_score,
-                fts_matched: fts_any_set.contains(&rh.row),
-                vector_rank: rh.vector_rank,
-                bm25_rank: rh.bm25_rank,
-                fts_rank: rh.fts_rank,
+            .map(|rh| {
+                let lp = rh.row as usize;
+                let id = if lp < base_n {
+                    join_id(b_hi[lp], b_lo[lp])
+                } else {
+                    let dr = lp - base_n;
+                    join_id(
+                        d_hi_opt.expect("delta hi")[dr],
+                        d_lo_opt.expect("delta lo")[dr],
+                    )
+                };
+                HybridHit {
+                    id,
+                    rrf_score: rh.rrf_score,
+                    vector_distance: rh.vector_distance,
+                    bm25_score: rh.bm25_score,
+                    fts_matched: fts_any_set.contains(&rh.row),
+                    vector_rank: rh.vector_rank,
+                    bm25_rank: rh.bm25_rank,
+                    fts_rank: rh.fts_rank,
+                }
             })
             .collect();
         Ok(HybridOutcome {

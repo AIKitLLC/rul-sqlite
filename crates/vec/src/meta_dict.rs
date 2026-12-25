@@ -27,8 +27,6 @@
 //! - Conjunctions (`AND`) pass all predicates in one slice; every predicate
 //!   is evaluated and intersected BEFORE vector distance scoring.
 
-use std::collections::HashSet;
-
 use rulite_columns::{Dictionary, TextColumn};
 
 /// Logical metadata column kind for dictionary-encoded vector metadata.
@@ -258,6 +256,15 @@ fn is_tombstoned(tomb_bits: Option<&[u64]>, row: usize) -> bool {
     }
 }
 
+#[inline]
+pub(crate) fn f64_to_dict_code(c: f64) -> Option<u32> {
+    if c.is_finite() && c >= 0.0 && c <= u32::MAX as f64 && c.fract() == 0.0 {
+        Some(c as u32)
+    } else {
+        None
+    }
+}
+
 /// Packed `u32` dictionary-code view over one `ColKind::Text` metadata column
 /// (`4 B/row`, backed by `rulite_columns::Dictionary`).
 pub struct DictCodeIndex {
@@ -267,12 +274,12 @@ pub struct DictCodeIndex {
 
 impl DictCodeIndex {
     /// Build a compact `u32` code cache from a `rulite-columns` dictionary and
-    /// its persisted `f64` code slice.
+    /// its persisted `f64` code slice. Corrupt/non-integer/out-of-range codes
+    /// map to the `u32::MAX` sentinel so they never alias entry `0` or panic.
     pub fn from_parts(dict: &Dictionary, codes: &[f64]) -> Self {
         let mut codes_u32 = Vec::with_capacity(codes.len());
         for &c in codes {
-            debug_assert!(c >= 0.0 && c <= u32::MAX as f64 && c == c.trunc());
-            codes_u32.push(c as u32);
+            codes_u32.push(f64_to_dict_code(c).unwrap_or(u32::MAX));
         }
         Self {
             dict: dict.clone(),
@@ -330,6 +337,9 @@ impl DictCodeIndex {
     /// (zero allocations when `out` is pre-sized).
     pub fn eval_eq_into(&self, code: u32, tomb_bits: Option<&[u64]>, out: &mut Vec<u32>) {
         out.clear();
+        if code as usize >= self.dict.len() {
+            return;
+        }
         match tomb_bits {
             None => {
                 for (r, &c) in self.codes_u32.iter().enumerate() {
@@ -350,6 +360,10 @@ impl DictCodeIndex {
 
     /// Filter an already-sorted candidate slice in place to rows matching `code`.
     pub fn eval_eq_retain(&self, code: u32, cand: &mut Vec<u32>) {
+        if code as usize >= self.dict.len() {
+            cand.clear();
+            return;
+        }
         let codes = &self.codes_u32;
         cand.retain(|&r| codes[r as usize] == code);
     }
@@ -362,7 +376,8 @@ impl DictCodeIndex {
         out: &mut Vec<u32>,
     ) {
         out.clear();
-        if target_codes.is_empty() {
+        let max_code = self.dict.len();
+        if target_codes.is_empty() || max_code == 0 {
             return;
         }
         if target_codes.len() == 1 {
@@ -371,13 +386,34 @@ impl DictCodeIndex {
         }
         if target_codes.len() <= 8 {
             for (r, &c) in self.codes_u32.iter().enumerate() {
-                if !is_tombstoned(tomb_bits, r) && target_codes.contains(&c) {
+                if (c as usize) < max_code
+                    && !is_tombstoned(tomb_bits, r)
+                    && target_codes.contains(&c)
+                {
                     out.push(r as u32);
                 }
             }
             return;
         }
-        let max_code = self.dict.len();
+        if max_code <= 1024 {
+            let mut bits = [0u64; 16];
+            for &tc in target_codes {
+                let idx = tc as usize;
+                if idx < max_code {
+                    bits[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+            for (r, &c) in self.codes_u32.iter().enumerate() {
+                let ci = c as usize;
+                if ci < max_code
+                    && !is_tombstoned(tomb_bits, r)
+                    && (bits[ci >> 6] & (1u64 << (ci & 63))) != 0
+                {
+                    out.push(r as u32);
+                }
+            }
+            return;
+        }
         let mut bits = vec![0u64; max_code.div_ceil(64)];
         for &tc in target_codes {
             let idx = tc as usize;
@@ -387,8 +423,8 @@ impl DictCodeIndex {
         }
         for (r, &c) in self.codes_u32.iter().enumerate() {
             let ci = c as usize;
-            if !is_tombstoned(tomb_bits, r)
-                && ci < max_code
+            if ci < max_code
+                && !is_tombstoned(tomb_bits, r)
                 && (bits[ci >> 6] & (1u64 << (ci & 63))) != 0
             {
                 out.push(r as u32);
@@ -398,7 +434,8 @@ impl DictCodeIndex {
 
     /// Filter sorted candidate rows in place to those whose code is in `target_codes`.
     pub fn eval_in_retain(&self, target_codes: &[u32], cand: &mut Vec<u32>) {
-        if target_codes.is_empty() {
+        let max_code = self.dict.len();
+        if target_codes.is_empty() || max_code == 0 {
             cand.clear();
             return;
         }
@@ -408,11 +445,37 @@ impl DictCodeIndex {
         }
         let codes = &self.codes_u32;
         if target_codes.len() <= 8 {
-            cand.retain(|&r| target_codes.contains(&codes[r as usize]));
+            cand.retain(|&r| {
+                let c = codes[r as usize];
+                (c as usize) < max_code && target_codes.contains(&c)
+            });
             return;
         }
-        let set: HashSet<u32> = target_codes.iter().copied().collect();
-        cand.retain(|&r| set.contains(&codes[r as usize]));
+        if max_code <= 1024 {
+            let mut bits = [0u64; 16];
+            for &tc in target_codes {
+                let idx = tc as usize;
+                if idx < max_code {
+                    bits[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+            cand.retain(|&r| {
+                let ci = codes[r as usize] as usize;
+                ci < max_code && (bits[ci >> 6] & (1u64 << (ci & 63))) != 0
+            });
+            return;
+        }
+        let mut bits = vec![0u64; max_code.div_ceil(64)];
+        for &tc in target_codes {
+            let idx = tc as usize;
+            if idx < max_code {
+                bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+        cand.retain(|&r| {
+            let ci = codes[r as usize] as usize;
+            ci < max_code && (bits[ci >> 6] & (1u64 << (ci & 63))) != 0
+        });
     }
 }
 
@@ -535,6 +598,10 @@ impl TagPostingIndex {
             }
             return;
         }
+        if tags.len() == 1 {
+            self.eval_has_tag_into(&tags[0], tomb_bits, out);
+            return;
+        }
         let mut lists: Vec<&[u32]> = Vec::with_capacity(tags.len());
         for t in tags {
             let Some(code) = self.dict.code(t) else {
@@ -573,32 +640,40 @@ impl TagPostingIndex {
         if tags.is_empty() {
             return;
         }
-        let mut found = false;
+        if tags.len() == 1 {
+            self.eval_has_tag_into(&tags[0], tomb_bits, out);
+            return;
+        }
+        let mut lists: Vec<&[u32]> = Vec::with_capacity(tags.len());
         for t in tags {
-            let Some(code) = self.dict.code(t) else {
-                continue;
-            };
-            let list = &self.postings[code as usize];
-            if list.is_empty() {
-                continue;
+            if let Some(code) = self.dict.code(t) {
+                let p = &self.postings[code as usize];
+                if !p.is_empty() {
+                    lists.push(p);
+                }
             }
-            if !found {
-                match tomb_bits {
-                    None => out.extend_from_slice(list),
-                    Some(tb) => {
-                        for &r in list {
-                            if !is_tombstoned(Some(tb), r as usize) {
-                                out.push(r);
-                            }
+        }
+        if lists.is_empty() {
+            return;
+        }
+        if lists.len() == 1 {
+            match tomb_bits {
+                None => out.extend_from_slice(lists[0]),
+                Some(tb) => {
+                    for &r in lists[0] {
+                        if !is_tombstoned(Some(tb), r as usize) {
+                            out.push(r);
                         }
                     }
                 }
-                found = true;
-            } else {
-                merge_union_into(out, list, tomb_bits, scratch);
-                std::mem::swap(out, scratch);
             }
+            return;
         }
+        if lists.len() == 2 {
+            merge_union_into(lists[0], lists[1], tomb_bits, out);
+            return;
+        }
+        union_sorted_lists_into(&mut lists, tomb_bits, out, scratch);
     }
 
     /// Retain in sorted `cand` only rows that contain `tag`.
@@ -613,6 +688,10 @@ impl TagPostingIndex {
     /// Retain in sorted `cand` only rows that contain ALL `tags`.
     pub fn retain_has_all(&self, tags: &[String], cand: &mut Vec<u32>) {
         if tags.is_empty() || cand.is_empty() {
+            return;
+        }
+        if tags.len() == 1 {
+            self.retain_has_tag(&tags[0], cand);
             return;
         }
         let mut lists: Vec<&[u32]> = Vec::with_capacity(tags.len());
@@ -658,20 +737,66 @@ impl TagPostingIndex {
             intersect_sorted_in_place(cand, lists[0]);
             return;
         }
-        scratch.clear();
-        let mut found = false;
-        let mut tmp = Vec::new();
-        for list in lists {
-            if !found {
-                scratch.extend_from_slice(list);
-                found = true;
-            } else {
-                merge_union_into(scratch, list, None, &mut tmp);
-                std::mem::swap(scratch, &mut tmp);
-            }
+        if lists.len() == 2 {
+            merge_union_into(lists[0], lists[1], None, scratch);
+            intersect_sorted_in_place(cand, scratch);
+            return;
         }
+        let mut tmp = Vec::new();
+        union_sorted_lists_into(&mut lists, None, scratch, &mut tmp);
         intersect_sorted_in_place(cand, scratch);
     }
+}
+
+/// Union 3+ sorted posting lists into `out` via pairwise bottom-up merging (`O(sum(|L|) log T)`).
+fn union_sorted_lists_into(
+    lists: &mut [&[u32]],
+    tomb_bits: Option<&[u64]>,
+    out: &mut Vec<u32>,
+    scratch: &mut Vec<u32>,
+) {
+    lists.sort_unstable_by_key(|l| l.len());
+    let mut owned: Vec<Vec<u32>> = Vec::with_capacity(lists.len().div_ceil(2));
+    let mut i = 0;
+    while i + 1 < lists.len() {
+        let mut merged = Vec::with_capacity(lists[i].len() + lists[i + 1].len());
+        merge_union_into(lists[i], lists[i + 1], tomb_bits, &mut merged);
+        owned.push(merged);
+        i += 2;
+    }
+    if i < lists.len() {
+        scratch.clear();
+        match tomb_bits {
+            None => scratch.extend_from_slice(lists[i]),
+            Some(tb) => {
+                for &r in lists[i] {
+                    if !is_tombstoned(Some(tb), r as usize) {
+                        scratch.push(r);
+                    }
+                }
+            }
+        }
+        owned.push(std::mem::take(scratch));
+    }
+    while owned.len() > 2 {
+        let mut next: Vec<Vec<u32>> = Vec::with_capacity(owned.len().div_ceil(2));
+        let mut it = owned.into_iter();
+        while let Some(a) = it.next() {
+            if let Some(b) = it.next() {
+                scratch.clear();
+                merge_union_into(&a, &b, None, scratch);
+                let merged = std::mem::take(scratch);
+                next.push(merged);
+                // Reuse `a`'s allocation if no longer needed (avoid extra heap alloc).
+                *scratch = a;
+            } else {
+                next.push(a);
+            }
+        }
+        owned = next;
+    }
+    debug_assert_eq!(owned.len(), 2);
+    merge_union_into(&owned[0], &owned[1], None, out);
 }
 
 /// Filter strictly-ascending `cand` in place to elements also in strictly-ascending `posting`.
@@ -708,7 +833,7 @@ pub fn intersect_sorted_in_place(cand: &mut Vec<u32>, posting: &[u32]) {
             if posting[lo] < target {
                 let mut step = 1usize;
                 let mut base = lo + 1;
-                while base + step < posting.len() && posting[base + step] < target {
+                while step < posting.len().saturating_sub(base) && posting[base + step] < target {
                     base += step;
                     step <<= 1;
                 }
@@ -731,37 +856,61 @@ pub fn intersect_sorted_in_place(cand: &mut Vec<u32>, posting: &[u32]) {
 fn merge_union_into(a: &[u32], b: &[u32], tomb_bits: Option<&[u64]>, out: &mut Vec<u32>) {
     out.clear();
     let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        let val = match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => {
-                let v = a[i];
-                i += 1;
-                Some(v)
+    match tomb_bits {
+        None => {
+            while i < a.len() && j < b.len() {
+                let val = match a[i].cmp(&b[j]) {
+                    std::cmp::Ordering::Less => {
+                        let v = a[i];
+                        i += 1;
+                        v
+                    }
+                    std::cmp::Ordering::Greater => {
+                        let v = b[j];
+                        j += 1;
+                        v
+                    }
+                    std::cmp::Ordering::Equal => {
+                        let v = a[i];
+                        i += 1;
+                        j += 1;
+                        v
+                    }
+                };
+                out.push(val);
             }
-            std::cmp::Ordering::Greater => {
-                let v = b[j];
-                j += 1;
-                if is_tombstoned(tomb_bits, v as usize) {
-                    None
-                } else {
-                    Some(v)
+            out.extend_from_slice(&a[i..]);
+            out.extend_from_slice(&b[j..]);
+        }
+        Some(tb) => {
+            while i < a.len() && j < b.len() {
+                let val = match a[i].cmp(&b[j]) {
+                    std::cmp::Ordering::Less => {
+                        let v = a[i];
+                        i += 1;
+                        v
+                    }
+                    std::cmp::Ordering::Greater => {
+                        let v = b[j];
+                        j += 1;
+                        v
+                    }
+                    std::cmp::Ordering::Equal => {
+                        let v = a[i];
+                        i += 1;
+                        j += 1;
+                        v
+                    }
+                };
+                if !is_tombstoned(Some(tb), val as usize) {
+                    out.push(val);
                 }
             }
-            std::cmp::Ordering::Equal => {
-                let v = a[i];
-                i += 1;
-                j += 1;
-                Some(v)
+            for &v in &a[i..] {
+                if !is_tombstoned(Some(tb), v as usize) {
+                    out.push(v);
+                }
             }
-        };
-        if let Some(v) = val {
-            out.push(v);
-        }
-    }
-    out.extend_from_slice(&a[i..]);
-    match tomb_bits {
-        None => out.extend_from_slice(&b[j..]),
-        Some(tb) => {
             for &v in &b[j..] {
                 if !is_tombstoned(Some(tb), v as usize) {
                     out.push(v);

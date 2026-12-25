@@ -362,7 +362,7 @@ fn slice3_ann_concurrent_readers_with_mutations_compaction_and_rebuilds() {
             s.spawn(move || {
                 let mut iter = 0u64;
                 while !d.load(Ordering::Relaxed) || iter < 20 {
-                    let hits = if (iter + tid) % 2 == 0 {
+                    let hits = if (iter + tid).is_multiple_of(2) {
                         c.search_ann(&q, 10, 32, None).unwrap()
                     } else {
                         c.search_ann(&q, 10, 32, Some(&f)).unwrap()
@@ -373,7 +373,7 @@ fn slice3_ann_concurrent_readers_with_mutations_compaction_and_rebuilds() {
                         assert!(seen.insert(h.id), "duplicate id under concurrent mutation");
                     }
                     // Also test Cosine zero-norm query concurrently!
-                    if iter % 7 == 0 {
+                    if iter.is_multiple_of(7) {
                         let zh = c.search_ann(&vec![0.0f32; dim], 5, 16, None).unwrap();
                         assert!(zh.iter().all(|h| h.distance == 1.0));
                     }
