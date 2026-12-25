@@ -59,6 +59,7 @@
 //! does.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use rulite_columns::TextColumn;
 use rulite_frames::Pred;
@@ -186,17 +187,70 @@ impl Table {
     }
 }
 
+/// Maximum number of parsed `SELECT` ASTs retained per [`SqlDb`].
+const MAX_AST_CACHE: usize = 64;
+/// Maximum SQL byte length eligible for AST caching (avoids retaining huge query text).
+const MAX_CACHED_SQL_BYTES: usize = 4_096;
+
 /// The database: an ordered catalog of tables held as SoA columns
 /// (numeric f64 columns and dictionary-encoded TEXT columns — the
 /// same storage types as the rest of rulite).
 #[derive(Default)]
 pub struct SqlDb {
     tables: Vec<Table>,
+    /// Bounded LRU cache of syntax-only `SELECT` ASTs (independent of schema/data).
+    ast_cache: HashMap<String, (Arc<Statement>, u64)>,
+    ast_clock: u64,
 }
 
 impl SqlDb {
     pub fn new() -> SqlDb {
-        SqlDb { tables: Vec::new() }
+        SqlDb::default()
+    }
+    /// Directly load a numeric (`f64`) table from columnar slices without
+    /// formatting or parsing SQL `INSERT` text.
+    ///
+    /// Fails with [`SqlError::Schema`] on an empty/duplicate table name,
+    /// empty column list, empty/duplicate column names (ASCII
+    /// case-insensitive), or mismatched column lengths.
+    pub fn load_table_f64(&mut self, name: &str, cols: &[(&str, &[f64])]) -> Result<()> {
+        if name.is_empty() {
+            return Err(SqlError::Schema("empty table name".into()));
+        }
+        if cols.is_empty() {
+            return Err(SqlError::Schema(
+                "table must have at least one column".into(),
+            ));
+        }
+        if self.table(name).is_some() {
+            return Err(SqlError::Schema(format!("table {name} already exists")));
+        }
+        let expected_len = cols[0].1.len();
+        let mut seen = HashSet::with_capacity(cols.len());
+        let mut schema = Vec::with_capacity(cols.len());
+        let mut data = Vec::with_capacity(cols.len());
+        for &(cname, values) in cols {
+            if cname.is_empty() {
+                return Err(SqlError::Schema("empty column name".into()));
+            }
+            if !seen.insert(cname.to_ascii_lowercase()) {
+                return Err(SqlError::Schema(format!("duplicate column {cname}")));
+            }
+            if values.len() != expected_len {
+                return Err(SqlError::Schema(format!(
+                    "column {cname} has {} rows, expected {expected_len}",
+                    values.len()
+                )));
+            }
+            schema.push((cname.to_string(), ColTy::Num));
+            data.push(ColData::Num(values.to_vec()));
+        }
+        self.tables.push(Table {
+            name: name.to_string(),
+            cols: schema,
+            data,
+        });
+        Ok(())
     }
     pub fn table(&self, name: &str) -> Option<&Table> {
         self.tables
@@ -770,6 +824,12 @@ fn aggset_value(func: AggFn, set: &AggSet) -> Value {
 impl SqlDb {
     /// Execute exactly one SQL statement.
     pub fn execute(&mut self, sql: &str) -> Result<ExecResult> {
+        if let Some(stmt) = self.cached_query_ast(sql) {
+            return match stmt.as_ref() {
+                Statement::Query(q) => Ok(ExecResult::Rows(self.exec_query(q)?)),
+                _ => unreachable!("ast_cache stores Statement::Query only"),
+            };
+        }
         let stmts = Parser::parse_sql(&SQLiteDialect {}, sql)
             .map_err(|e| SqlError::Parse(e.to_string()))?;
         if stmts.len() != 1 {
@@ -778,7 +838,16 @@ impl SqlDb {
                 stmts.len()
             )));
         }
-        match &stmts[0] {
+        let stmt = stmts.into_iter().next().expect("checked len == 1");
+        if matches!(&stmt, Statement::Query(_)) && sql.len() <= MAX_CACHED_SQL_BYTES {
+            let arc = Arc::new(stmt);
+            self.insert_cached_query_ast(sql, Arc::clone(&arc));
+            return match arc.as_ref() {
+                Statement::Query(q) => Ok(ExecResult::Rows(self.exec_query(q)?)),
+                _ => unreachable!("matched Statement::Query above"),
+            };
+        }
+        match &stmt {
             Statement::Query(q) => Ok(ExecResult::Rows(self.exec_query(q)?)),
             Statement::CreateTable(ct) => self.exec_create(ct),
             Statement::Insert(ins) => self.exec_insert(ins),
@@ -791,6 +860,36 @@ impl SqlDb {
                 stmt_kind(other)
             )),
         }
+    }
+
+    fn next_ast_tick(&mut self) -> u64 {
+        self.ast_clock = self.ast_clock.wrapping_add(1);
+        self.ast_clock
+    }
+
+    fn cached_query_ast(&mut self, sql: &str) -> Option<Arc<Statement>> {
+        if !self.ast_cache.contains_key(sql) {
+            return None;
+        }
+        let tick = self.next_ast_tick();
+        let entry = self.ast_cache.get_mut(sql)?;
+        entry.1 = tick;
+        Some(Arc::clone(&entry.0))
+    }
+
+    fn insert_cached_query_ast(&mut self, sql: &str, stmt: Arc<Statement>) {
+        if self.ast_cache.len() >= MAX_AST_CACHE && !self.ast_cache.contains_key(sql) {
+            if let Some(evict_key) = self
+                .ast_cache
+                .iter()
+                .min_by_key(|(_, (_, tick))| *tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.ast_cache.remove(&evict_key);
+            }
+        }
+        let tick = self.next_ast_tick();
+        self.ast_cache.insert(sql.to_string(), (stmt, tick));
     }
 
     /// Execute several `;`-separated statements (test/CLI helper).
@@ -1918,5 +2017,133 @@ fn limit_literal(e: &Expr) -> Result<usize> {
         _ => Err(SqlError::Schema(
             "LIMIT/OFFSET must be a non-negative integer literal".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_table_f64_matches_create_and_insert_and_validates_schema() {
+        let ids = [1.0, 2.0, 3.0, 4.0];
+        let cats = [10.0, 20.0, 10.0, 20.0];
+        let amts = [5.0, 7.0, 11.0, 13.0];
+
+        let mut fast = SqlDb::new();
+        fast.load_table_f64(
+            "events",
+            &[("id", &ids), ("category", &cats), ("amount", &amts)],
+        )
+        .unwrap();
+
+        let mut slow = SqlDb::new();
+        slow.execute_script(
+            "CREATE TABLE events (id INTEGER, category INTEGER, amount INTEGER);
+             INSERT INTO events VALUES (1, 10, 5), (2, 20, 7), (3, 10, 11), (4, 20, 13);",
+        )
+        .unwrap();
+
+        for q in [
+            "SELECT id, category, amount FROM events ORDER BY id",
+            "SELECT category, COUNT(*), SUM(amount) FROM events GROUP BY category ORDER BY category",
+            "SELECT SUM(amount) FROM events WHERE id >= 2 AND id <= 3",
+        ] {
+            assert_eq!(fast.execute(q).unwrap(), slow.execute(q).unwrap(), "{q}");
+        }
+        assert_eq!(
+            fast.execute("UPDATE events SET amount = 100 WHERE id = 2")
+                .unwrap(),
+            slow.execute("UPDATE events SET amount = 100 WHERE id = 2")
+                .unwrap()
+        );
+        assert_eq!(
+            fast.execute("SELECT SUM(amount) FROM events").unwrap(),
+            slow.execute("SELECT SUM(amount) FROM events").unwrap()
+        );
+
+        assert!(matches!(
+            fast.load_table_f64("", &[("a", &[1.0])]),
+            Err(SqlError::Schema(_))
+        ));
+        assert!(matches!(
+            fast.load_table_f64("empty", &[]),
+            Err(SqlError::Schema(_))
+        ));
+        assert!(matches!(
+            fast.load_table_f64("events", &[("a", &[1.0])]),
+            Err(SqlError::Schema(_))
+        ));
+        assert!(matches!(
+            fast.load_table_f64("bad_col", &[("", &[1.0])]),
+            Err(SqlError::Schema(_))
+        ));
+        assert!(matches!(
+            fast.load_table_f64("dup_col", &[("A", &[1.0]), ("a", &[2.0])]),
+            Err(SqlError::Schema(_))
+        ));
+        assert!(matches!(
+            fast.load_table_f64("mismatch", &[("a", &[1.0, 2.0]), ("b", &[1.0])]),
+            Err(SqlError::Schema(_))
+        ));
+    }
+
+    #[test]
+    fn ast_cache_is_bounded_lru_and_reflects_mutations() {
+        let mut db = SqlDb::new();
+        db.load_table_f64("events", &[("id", &[1.0, 2.0]), ("amount", &[10.0, 20.0])])
+            .unwrap();
+
+        let q = "SELECT SUM(amount) FROM events";
+        assert_eq!(
+            db.execute(q).unwrap(),
+            ExecResult::Rows(vec![vec![Value::Num(30.0)]])
+        );
+        assert_eq!(db.ast_cache.len(), 1);
+        let first_ptr = Arc::as_ptr(&db.ast_cache.get(q).unwrap().0);
+
+        // Mutating data must reflect in subsequent cached SELECT executions.
+        db.execute("INSERT INTO events VALUES (3, 30)").unwrap();
+        assert_eq!(
+            db.ast_cache.len(),
+            1,
+            "INSERT must not enter query AST cache"
+        );
+        assert_eq!(
+            db.execute(q).unwrap(),
+            ExecResult::Rows(vec![vec![Value::Num(60.0)]])
+        );
+        let hit_ptr = Arc::as_ptr(&db.ast_cache.get(q).unwrap().0);
+        assert_eq!(first_ptr, hit_ptr, "repeated SELECT must reuse cached AST");
+
+        // Oversized SQL text bypasses cache.
+        let padded = format!(
+            "SELECT SUM(amount) FROM events{}",
+            " ".repeat(MAX_CACHED_SQL_BYTES)
+        );
+        assert_eq!(
+            db.execute(&padded).unwrap(),
+            ExecResult::Rows(vec![vec![Value::Num(60.0)]])
+        );
+        assert_eq!(db.ast_cache.len(), 1);
+
+        // Fill past MAX_AST_CACHE while touching `q` once so `q` survives LRU eviction.
+        for i in 0..MAX_AST_CACHE {
+            if i == MAX_AST_CACHE / 2 {
+                let _ = db.execute(q).unwrap();
+            }
+            let qi = format!("SELECT id FROM events WHERE id = {i}");
+            let _ = db.execute(&qi).unwrap();
+        }
+        assert_eq!(db.ast_cache.len(), MAX_AST_CACHE);
+        assert!(
+            db.ast_cache.contains_key(q),
+            "recently used query should stay in LRU cache"
+        );
+        assert!(
+            !db.ast_cache
+                .contains_key("SELECT id FROM events WHERE id = 0"),
+            "oldest untouched query should be evicted"
+        );
     }
 }
