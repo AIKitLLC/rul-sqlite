@@ -23,7 +23,7 @@ use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
 use rulite_store::{ColKind, ColumnDef, Store};
 
-use crate::{decode_batches, fmt_err, publish, InCol, InTable, IxError, Result};
+use crate::{decode_batches, fmt_err, publish, InCol, InTable, Result};
 
 /// Default tail prefetch size (64 KiB) for footer-first Parquet metadata reads.
 /// Most Parquet footers fit inside 64 KiB, completing metadata discovery in 1 Range request.
@@ -855,12 +855,6 @@ pub fn import_parquet_range<R: RangeReader + ?Sized>(
 ) -> Result<(u64, RangeReadStats)> {
     let adapter = SyncRangeAdapter(reader);
     poll_ready(import_parquet_range_async(store, id, name, &adapter, opts))
-}
-
-impl From<std::io::Error> for IxError {
-    fn from(e: std::io::Error) -> Self {
-        IxError::Format(format!("io: {e}"))
-    }
 }
 
 #[cfg(test)]
