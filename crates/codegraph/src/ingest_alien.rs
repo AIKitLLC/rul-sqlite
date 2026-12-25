@@ -25,6 +25,7 @@
 //! (`MAX_SEXP_DEPTH = 256`), guaranteeing `O(1)` call stack against adversarial
 //! deeply nested parentheses.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -46,7 +47,7 @@ const SKIP_DIRS: &[&str] = &[
     ".gradle",
 ];
 
-/// Hard nesting limit for iterative S-expression parsing and bounded AST drop.
+/// Hard nesting limit for iterative S-expression parsing (bounds AST drop depth to 256).
 const MAX_SEXP_DEPTH: usize = 256;
 
 /// Collect `.aln` files under `root` in deterministic sorted order.
@@ -67,25 +68,25 @@ pub(crate) fn collect_alien_files(root: &Path) -> std::io::Result<Vec<PathBuf>> 
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-enum Sexp {
+enum Sexp<'a> {
     Atom {
-        text: String,
+        text: Cow<'a, str>,
         line: u32,
         is_string: bool,
     },
     List {
-        items: Vec<Sexp>,
+        items: Vec<Sexp<'a>>,
         start_line: u32,
         end_line: u32,
     },
     Quoted {
-        inner: Box<Sexp>,
+        inner: Box<Sexp<'a>>,
         start_line: u32,
         end_line: u32,
         is_quasiquote: bool,
     },
     Unquote {
-        inner: Box<Sexp>,
+        inner: Box<Sexp<'a>>,
         start_line: u32,
         end_line: u32,
     },
@@ -93,7 +94,7 @@ enum Sexp {
     Vector { start_line: u32, end_line: u32 },
 }
 
-impl Sexp {
+impl<'a> Sexp<'a> {
     fn start_line(&self) -> u32 {
         match self {
             Sexp::Atom { line, .. } => *line,
@@ -120,12 +121,12 @@ impl Sexp {
                 text,
                 is_string: false,
                 ..
-            } => Some(text.as_str()),
+            } => Some(text.as_ref()),
             _ => None,
         }
     }
 
-    fn as_list(&self) -> Option<&[Sexp]> {
+    fn as_list(&self) -> Option<&[Sexp<'a>]> {
         match self {
             Sexp::List { items, .. } => Some(items.as_slice()),
             _ => None,
@@ -140,18 +141,21 @@ enum QuoteKind {
     Unquote,
 }
 
-enum ParseFrame {
-    List { items: Vec<Sexp>, start_line: u32 },
-    Quote { kind: QuoteKind, start_line: u32 },
+enum ParseFrame<'a> {
+    List {
+        items: Vec<Sexp<'a>>,
+        start_line: u32,
+    },
+    Quote {
+        kind: QuoteKind,
+        start_line: u32,
+    },
 }
 
-fn push_sexp(top: &mut Vec<Sexp>, frames: &mut Vec<ParseFrame>, mut node: Sexp) {
+fn push_sexp<'a>(top: &mut Vec<Sexp<'a>>, frames: &mut Vec<ParseFrame<'a>>, mut node: Sexp<'a>) {
     loop {
-        match frames.last_mut() {
-            Some(ParseFrame::Quote { .. }) => {
-                let Some(ParseFrame::Quote { kind, start_line }) = frames.pop() else {
-                    unreachable!()
-                };
+        match frames.pop() {
+            Some(ParseFrame::Quote { kind, start_line }) => {
                 let end_line = node.end_line().max(start_line);
                 node = match kind {
                     QuoteKind::Quote => Sexp::Quoted {
@@ -173,8 +177,12 @@ fn push_sexp(top: &mut Vec<Sexp>, frames: &mut Vec<ParseFrame>, mut node: Sexp) 
                     },
                 };
             }
-            Some(ParseFrame::List { items, .. }) => {
+            Some(ParseFrame::List {
+                mut items,
+                start_line,
+            }) => {
                 items.push(node);
+                frames.push(ParseFrame::List { items, start_line });
                 return;
             }
             None => {
@@ -185,10 +193,33 @@ fn push_sexp(top: &mut Vec<Sexp>, frames: &mut Vec<ParseFrame>, mut node: Sexp) 
     }
 }
 
-fn skip_string(bytes: &[u8], pos: &mut usize, line: &mut u32) -> String {
+fn utf8_char_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first & 0xE0 == 0xC0 {
+        2
+    } else if first & 0xF0 == 0xE0 {
+        3
+    } else {
+        4
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn skip_string(src: &str, pos: &mut usize, line: &mut u32) {
+    let bytes = src.as_bytes();
     // Assumes bytes[*pos] == b'"'.
     *pos += 1;
-    let mut out = String::new();
     while *pos < bytes.len() {
         let ch = bytes[*pos];
         *pos += 1;
@@ -197,75 +228,88 @@ fn skip_string(bytes: &[u8], pos: &mut usize, line: &mut u32) -> String {
             b'\\' => {
                 if *pos < bytes.len() {
                     let esc = bytes[*pos];
-                    *pos += 1;
                     if esc == b'\n' {
                         *line = line.saturating_add(1);
+                        *pos += 1;
+                    } else if esc < 0x80 {
+                        *pos += 1;
+                    } else {
+                        *pos = (*pos + utf8_char_len(esc)).min(bytes.len());
                     }
-                    if out.len() < 128 {
-                        match esc {
-                            b'n' => out.push('\n'),
-                            b't' => out.push('\t'),
-                            b'r' => out.push('\r'),
-                            other => out.push(other as char),
+                }
+            }
+            b'\n' => {
+                *line = line.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn read_escaped_symbol<'a>(src: &'a str, pos: &mut usize, line: &mut u32) -> Cow<'a, str> {
+    let bytes = src.as_bytes();
+    // Assumes bytes[*pos] == b'|'.
+    *pos += 1;
+    let start = *pos;
+    let mut has_escape = false;
+    let mut out = String::new();
+    while *pos < bytes.len() {
+        let ch = bytes[*pos];
+        match ch {
+            b'|' => {
+                let end = *pos;
+                *pos += 1;
+                return if !has_escape {
+                    Cow::Borrowed(truncate_utf8_bytes(&src[start..end], 256))
+                } else {
+                    Cow::Owned(out)
+                };
+            }
+            b'\\' => {
+                if !has_escape {
+                    has_escape = true;
+                    out.push_str(truncate_utf8_bytes(&src[start..*pos], 256));
+                }
+                *pos += 1;
+                if *pos < bytes.len() {
+                    if let Some(c) = src[*pos..].chars().next() {
+                        *pos += c.len_utf8();
+                        if c == '\n' {
+                            *line = line.saturating_add(1);
+                        }
+                        if out.len() + c.len_utf8() <= 256 {
+                            out.push(c);
                         }
                     }
                 }
             }
             b'\n' => {
                 *line = line.saturating_add(1);
-                if out.len() < 128 {
+                *pos += 1;
+                if has_escape && out.len() < 256 {
                     out.push('\n');
                 }
             }
-            other => {
-                if out.len() < 128 && other.is_ascii() {
-                    out.push(other as char);
+            _ => {
+                let len = utf8_char_len(ch);
+                let next = (*pos + len).min(bytes.len());
+                if has_escape && out.len() + (next - *pos) <= 256 {
+                    out.push_str(&src[*pos..next]);
                 }
+                *pos = next;
             }
         }
     }
-    out
-}
-
-fn read_escaped_symbol(bytes: &[u8], pos: &mut usize, line: &mut u32) -> String {
-    // Assumes bytes[*pos] == b'|'.
-    *pos += 1;
-    let mut out = String::new();
-    while *pos < bytes.len() {
-        let ch = bytes[*pos];
-        *pos += 1;
-        match ch {
-            b'|' => break,
-            b'\\' => {
-                if *pos < bytes.len() {
-                    let esc = bytes[*pos];
-                    *pos += 1;
-                    if esc == b'\n' {
-                        *line = line.saturating_add(1);
-                    }
-                    if out.len() < 256 {
-                        out.push(esc as char);
-                    }
-                }
-            }
-            b'\n' => {
-                *line = line.saturating_add(1);
-                if out.len() < 256 {
-                    out.push('\n');
-                }
-            }
-            other => {
-                if out.len() < 256 {
-                    out.push(other as char);
-                }
-            }
-        }
+    if !has_escape {
+        Cow::Borrowed(truncate_utf8_bytes(&src[start..], 256))
+    } else {
+        Cow::Owned(out)
     }
-    out
 }
 
 /// Iteratively skip a balanced parenthesized region (starting after the opening `(`).
-fn skip_balanced_parens(bytes: &[u8], pos: &mut usize, line: &mut u32) {
+fn skip_balanced_parens(src: &str, pos: &mut usize, line: &mut u32) {
+    let bytes = src.as_bytes();
     let mut depth: usize = 1;
     while *pos < bytes.len() && depth > 0 {
         match bytes[*pos] {
@@ -275,13 +319,13 @@ fn skip_balanced_parens(bytes: &[u8], pos: &mut usize, line: &mut u32) {
                 }
             }
             b'"' => {
-                let _ = skip_string(bytes, pos, line);
+                skip_string(src, pos, line);
             }
             b'|' => {
-                let _ = read_escaped_symbol(bytes, pos, line);
+                let _ = read_escaped_symbol(src, pos, line);
             }
             b'(' => {
-                depth += 1;
+                depth = depth.saturating_add(1);
                 *pos += 1;
             }
             b')' => {
@@ -308,12 +352,12 @@ fn is_atom_delim(b: u8) -> bool {
 
 /// Iteratively parse Alien S-expressions with exact 1-based line tracking and
 /// `MAX_SEXP_DEPTH` protection against adversarial nesting.
-fn parse_sexps(src: &str) -> Vec<Sexp> {
+fn parse_sexps(src: &str) -> Vec<Sexp<'_>> {
     let bytes = src.as_bytes();
     let mut pos: usize = 0;
     let mut line: u32 = 1;
-    let mut top: Vec<Sexp> = Vec::new();
-    let mut frames: Vec<ParseFrame> = Vec::new();
+    let mut top: Vec<Sexp<'_>> = Vec::new();
+    let mut frames: Vec<ParseFrame<'_>> = Vec::new();
 
     while pos < bytes.len() {
         let ch = bytes[pos];
@@ -333,7 +377,7 @@ fn parse_sexps(src: &str) -> Vec<Sexp> {
             b'#' if pos + 1 < bytes.len() && bytes[pos + 1] == b'(' => {
                 let start_line = line;
                 pos += 2;
-                skip_balanced_parens(bytes, &mut pos, &mut line);
+                skip_balanced_parens(src, &mut pos, &mut line);
                 push_sexp(
                     &mut top,
                     &mut frames,
@@ -347,7 +391,7 @@ fn parse_sexps(src: &str) -> Vec<Sexp> {
                 let start_line = line;
                 pos += 1;
                 if frames.len() >= MAX_SEXP_DEPTH {
-                    skip_balanced_parens(bytes, &mut pos, &mut line);
+                    skip_balanced_parens(src, &mut pos, &mut line);
                     push_sexp(
                         &mut top,
                         &mut frames,
@@ -417,12 +461,12 @@ fn parse_sexps(src: &str) -> Vec<Sexp> {
             }
             b'"' => {
                 let start_line = line;
-                let text = skip_string(bytes, &mut pos, &mut line);
+                skip_string(src, &mut pos, &mut line);
                 push_sexp(
                     &mut top,
                     &mut frames,
                     Sexp::Atom {
-                        text,
+                        text: Cow::Borrowed(""),
                         line: start_line,
                         is_string: true,
                     },
@@ -430,7 +474,7 @@ fn parse_sexps(src: &str) -> Vec<Sexp> {
             }
             b'|' => {
                 let start_line = line;
-                let text = read_escaped_symbol(bytes, &mut pos, &mut line);
+                let text = read_escaped_symbol(src, &mut pos, &mut line);
                 push_sexp(
                     &mut top,
                     &mut frames,
@@ -447,12 +491,11 @@ fn parse_sexps(src: &str) -> Vec<Sexp> {
                 while pos < bytes.len() && !is_atom_delim(bytes[pos]) {
                     pos += 1;
                 }
-                let text = src[start..pos].to_string();
                 push_sexp(
                     &mut top,
                     &mut frames,
                     Sexp::Atom {
-                        text,
+                        text: Cow::Borrowed(&src[start..pos]),
                         line: start_line,
                         is_string: false,
                     },
@@ -749,7 +792,15 @@ fn is_numeric_atom(s: &str) -> bool {
     false
 }
 
-fn is_callable_symbol(sym: &str) -> bool {
+fn ascii_lower_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+fn is_callable_prefix(sym: &str) -> bool {
     if sym.is_empty() {
         return false;
     }
@@ -757,11 +808,7 @@ fn is_callable_symbol(sym: &str) -> bool {
     if matches!(first, b':' | b'!' | b'&' | b'\'' | b'`' | b',' | b'#') {
         return false;
     }
-    if is_numeric_atom(sym) {
-        return false;
-    }
-    let lower = sym.to_ascii_lowercase();
-    !is_alien_special_or_builtin(&lower)
+    !is_numeric_atom(sym)
 }
 
 fn strip_type_prefix(sym: &str) -> &str {
@@ -769,14 +816,18 @@ fn strip_type_prefix(sym: &str) -> &str {
 }
 
 fn is_test_aln_path(rel: &str) -> bool {
-    let norm = rel.replace('\\', "/");
+    let norm: Cow<'_, str> = if rel.contains('\\') {
+        Cow::Owned(rel.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(rel)
+    };
     let mut parts = norm.rsplit('/');
     let file = parts.next().unwrap_or("");
     if parts.any(|seg| seg == "tests" || seg == "__tests__") {
         return true;
     }
     let stem = file.rsplit_once('.').map_or(file, |(b, _)| b);
-    let lower = stem.to_ascii_lowercase();
+    let lower = ascii_lower_cow(stem);
     lower.starts_with("test_") || lower.ends_with("_test") || lower.starts_with("check_")
 }
 
@@ -808,7 +859,7 @@ fn is_capability_list(sexp: &Sexp) -> bool {
 
 #[derive(Clone, Debug)]
 struct RawCallSite {
-    caller: NodeKey,
+    caller: usize,
     /// Optional module/alias prefix from `(alias/fn ...)`, lowercased.
     qualifier: Option<String>,
     /// Lowercased callee function/helper name (without qualifier).
@@ -817,7 +868,7 @@ struct RawCallSite {
 
 #[derive(Clone, Debug)]
 struct RawTypeRef {
-    owner: NodeKey,
+    owner: usize,
     qualifier: Option<String>,
     name_lower: String,
 }
@@ -837,10 +888,12 @@ struct FileParsed {
     is_test: bool,
     module_name: Option<String>,
     module_key: Option<NodeKey>,
+    /// Interned owner `NodeKey`s referenced by index from calls, type refs, and trait supers.
+    owners: Vec<NodeKey>,
     /// `alias_lower -> module_name_lower` from `(import mod :as alias)`.
     aliases: BTreeMap<String, String>,
     /// `(module_name_lower, optional :only lowercased symbol filter)`.
-    unqualified_imports: Vec<(String, Option<BTreeSet<String>>)>,
+    unqualified_imports: BTreeSet<(String, Option<BTreeSet<String>>)>,
     /// Exported symbol names if `(export ...)` appeared in `(module ...)`.
     exported_symbols: Option<BTreeSet<String>>,
     /// All functions declared in this file, keyed by lowercased name.
@@ -855,11 +908,58 @@ struct FileParsed {
     helper_to_type: BTreeMap<String, NodeKey>,
     raw_calls: Vec<RawCallSite>,
     raw_type_refs: Vec<RawTypeRef>,
-    /// `(child_key, trait_qualifier, trait_lower)` from `(trait ... :super ...)`.
-    raw_trait_supers: Vec<(NodeKey, Option<String>, String)>,
+    /// `(child_owner_idx, trait_qualifier, trait_lower)` from `(trait ... :super ...)`.
+    raw_trait_supers: Vec<(usize, Option<String>, String)>,
     pending_impl_inherits: Vec<PendingImplInherit>,
     /// `(file_key, imported_module_lower)`.
     raw_imports: Vec<(NodeKey, String)>,
+}
+
+impl FileParsed {
+    fn intern_owner(&mut self, key: NodeKey) -> usize {
+        let id = self.owners.len();
+        self.owners.push(key);
+        id
+    }
+}
+
+#[derive(Default)]
+struct LocalScope {
+    counts: BTreeMap<String, usize>,
+    trail: Vec<String>,
+}
+
+impl LocalScope {
+    fn mark(&self) -> usize {
+        self.trail.len()
+    }
+
+    fn insert(&mut self, name: String) {
+        if let Some(cnt) = self.counts.get_mut(&name) {
+            *cnt += 1;
+        } else {
+            self.counts.insert(name.clone(), 1);
+        }
+        self.trail.push(name);
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.counts.contains_key(name)
+    }
+
+    fn rollback(&mut self, mark: usize) {
+        while self.trail.len() > mark {
+            if let Some(name) = self.trail.pop() {
+                if let Some(cnt) = self.counts.get_mut(&name) {
+                    if *cnt <= 1 {
+                        self.counts.remove(&name);
+                    } else {
+                        *cnt -= 1;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -922,11 +1022,20 @@ fn split_qualified(sym: &str) -> (Option<String>, String) {
     (None, sym.to_ascii_lowercase())
 }
 
+fn split_qualified_cow(sym: &str) -> (Option<Cow<'_, str>>, Cow<'_, str>) {
+    if let Some((qual, rest)) = sym.rsplit_once('/') {
+        if !qual.is_empty() && !rest.is_empty() {
+            return (Some(ascii_lower_cow(qual)), ascii_lower_cow(rest));
+        }
+    }
+    (None, ascii_lower_cow(sym))
+}
+
 /// Extract referenced user type/trait names from a type expression such as
 /// `Option`, `(Option (Result i64 UserId))`, `(dyn Weight)`, `&Buf`, `!vec`.
 fn collect_type_refs(
-    sexp: &Sexp,
-    owner: &NodeKey,
+    sexp: &Sexp<'_>,
+    owner: usize,
     tyvars: &BTreeSet<String>,
     out: &mut Vec<RawTypeRef>,
 ) {
@@ -936,7 +1045,7 @@ fn collect_type_refs(
             is_string: false,
             ..
         } => {
-            let clean = strip_type_prefix(text);
+            let clean = strip_type_prefix(text.as_ref());
             if clean.is_empty()
                 || clean.starts_with(':')
                 || clean.starts_with('\'')
@@ -944,15 +1053,17 @@ fn collect_type_refs(
             {
                 return;
             }
-            let (qual, name_lower) = split_qualified(clean);
-            if qual.is_none() && (is_builtin_type_name(&name_lower) || tyvars.contains(&name_lower))
+            let (qual, name_lower) = split_qualified_cow(clean);
+            if qual.is_none()
+                && (is_builtin_type_name(name_lower.as_ref())
+                    || tyvars.contains(name_lower.as_ref()))
             {
                 return;
             }
             out.push(RawTypeRef {
-                owner: owner.clone(),
-                qualifier: qual,
-                name_lower,
+                owner,
+                qualifier: qual.map(Cow::into_owned),
+                name_lower: name_lower.into_owned(),
             });
         }
         Sexp::List { items, .. } => {
@@ -961,7 +1072,7 @@ fn collect_type_refs(
             }
             let head_lower = items[0]
                 .as_sym()
-                .map(|s| strip_type_prefix(s).to_ascii_lowercase());
+                .map(|s| ascii_lower_cow(strip_type_prefix(s)));
             match head_lower.as_deref() {
                 // Skip refinement predicates like `(i64 (>= result 0))` or `(i64 p (> p 0))`:
                 // only inspect the base type at index 0 (already builtin if i64, or recurse if custom).
@@ -1013,9 +1124,9 @@ fn collect_type_refs(
                     // Only walk type arguments if this isn't a refinement `(Base pred)` where
                     // the second item is a predicate call list like `(>= result 0)`.
                     let looks_refined = items.get(1).and_then(Sexp::as_list).is_some_and(|l| {
-                        l.first()
-                            .and_then(Sexp::as_sym)
-                            .is_some_and(|h| is_alien_special_or_builtin(&h.to_ascii_lowercase()))
+                        l.first().and_then(Sexp::as_sym).is_some_and(|h| {
+                            is_alien_special_or_builtin(ascii_lower_cow(h).as_ref())
+                        })
                     });
                     if !looks_refined {
                         for arg in &items[1..] {
@@ -1033,10 +1144,10 @@ fn collect_type_refs(
 /// Extract parameter binder names (into `locals`) and type refs (into `type_refs`)
 /// from an Alien parameter list `((x i64) (y (Option str)) &rest args)`.
 fn extract_params(
-    param_list: &Sexp,
-    owner: &NodeKey,
+    param_list: &Sexp<'_>,
+    owner: usize,
     tyvars: &BTreeSet<String>,
-    locals: &mut BTreeSet<String>,
+    locals: &mut LocalScope,
     type_refs: &mut Vec<RawTypeRef>,
 ) {
     let Some(items) = param_list.as_list() else {
@@ -1054,7 +1165,7 @@ fn extract_params(
                 is_string: false,
                 ..
             } => {
-                if !text.starts_with('&') && text != "." {
+                if !text.starts_with('&') && text.as_ref() != "." {
                     locals.insert(text.to_ascii_lowercase());
                 }
             }
@@ -1076,9 +1187,9 @@ fn extract_params(
 /// Extract pattern-bound variables (into `locals`) and ADT/type pattern references
 /// (into `type_refs`) from an Alien `match` / `if-match` / `recv-match` pattern.
 fn collect_pattern_binders(
-    pat: &Sexp,
-    owner: &NodeKey,
-    locals: &mut BTreeSet<String>,
+    pat: &Sexp<'_>,
+    owner: usize,
+    locals: &mut LocalScope,
     type_refs: &mut Vec<RawTypeRef>,
 ) {
     match pat {
@@ -1087,7 +1198,8 @@ fn collect_pattern_binders(
             is_string: false,
             ..
         } => {
-            let lower = text.to_ascii_lowercase();
+            let text = text.as_ref();
+            let lower = ascii_lower_cow(text);
             if lower == "_"
                 || lower == "nil"
                 || lower == "t"
@@ -1102,14 +1214,14 @@ fn collect_pattern_binders(
             // Capitalized bare symbol in pattern position is typically a 0-ary ADT variant
             // (e.g. `None`, `EmptyData`) rather than a variable binder.
             if text.chars().next().is_some_and(|c| c.is_ascii_uppercase()) || text.contains('/') {
-                let (qual, name_lower) = split_qualified(text);
+                let (qual, name_lower) = split_qualified_cow(text);
                 type_refs.push(RawTypeRef {
-                    owner: owner.clone(),
-                    qualifier: qual,
-                    name_lower,
+                    owner,
+                    qualifier: qual.map(Cow::into_owned),
+                    name_lower: name_lower.into_owned(),
                 });
             } else {
-                locals.insert(lower);
+                locals.insert(lower.into_owned());
             }
         }
         Sexp::List { items, .. } => {
@@ -1117,8 +1229,8 @@ fn collect_pattern_binders(
                 return;
             }
             let head = items[0].as_sym().unwrap_or("");
-            let head_lower = head.to_ascii_lowercase();
-            match head_lower.as_str() {
+            let head_lower = ascii_lower_cow(head);
+            match head_lower.as_ref() {
                 "quote" => {}
                 ":" => {
                     // Typed pattern `(: pat Type)`
@@ -1156,11 +1268,11 @@ fn collect_pattern_binders(
                 _ => {
                     // ADT variant or struct constructor pattern `(Some v)` / `(res/Ok x)`
                     if !head.is_empty() && !head.starts_with(':') {
-                        let (qual, name_lower) = split_qualified(head);
+                        let (qual, name_lower) = split_qualified_cow(head);
                         type_refs.push(RawTypeRef {
-                            owner: owner.clone(),
-                            qualifier: qual,
-                            name_lower,
+                            owner,
+                            qualifier: qual.map(Cow::into_owned),
+                            name_lower: name_lower.into_owned(),
                         });
                     }
                     for sub in &items[1..] {
@@ -1175,28 +1287,28 @@ fn collect_pattern_binders(
 
 fn record_call_symbol(
     sym: &str,
-    caller: &NodeKey,
-    locals: &BTreeSet<String>,
+    caller: usize,
+    locals: &LocalScope,
     out_calls: &mut Vec<RawCallSite>,
 ) {
-    if !is_callable_symbol(sym) {
+    if !is_callable_prefix(sym) {
         return;
     }
-    let (qualifier, callee_lower) = split_qualified(sym);
-    if qualifier.is_none() && locals.contains(&callee_lower) {
-        return;
-    }
-    if qualifier.is_none() && is_alien_special_or_builtin(&callee_lower) {
+    let (qualifier, callee_lower) = split_qualified_cow(sym);
+    if qualifier.is_none()
+        && (locals.contains(callee_lower.as_ref())
+            || is_alien_special_or_builtin(callee_lower.as_ref()))
+    {
         return;
     }
     out_calls.push(RawCallSite {
-        caller: caller.clone(),
-        qualifier,
-        callee_lower,
+        caller,
+        qualifier: qualifier.map(Cow::into_owned),
+        callee_lower: callee_lower.into_owned(),
     });
 }
 
-fn collect_tokens_from_sexp(sexp: &Sexp, tokens: &mut Vec<String>) {
+fn collect_tokens_from_sexp(sexp: &Sexp<'_>, tokens: &mut Vec<String>) {
     match sexp {
         Sexp::Atom {
             text,
@@ -1204,7 +1316,7 @@ fn collect_tokens_from_sexp(sexp: &Sexp, tokens: &mut Vec<String>) {
             ..
         } => {
             if tokens.len() < 512 {
-                tokens.extend(tokenize(text));
+                tokens.extend(tokenize(text.as_ref()));
             }
         }
         Sexp::List { items, .. } => {
@@ -1226,9 +1338,9 @@ fn collect_tokens_from_sexp(sexp: &Sexp, tokens: &mut Vec<String>) {
 /// type references, and exact `FnComplexity` metrics.
 #[allow(clippy::too_many_arguments)]
 fn walk_expr(
-    sexp: &Sexp,
-    caller: &NodeKey,
-    locals: &BTreeSet<String>,
+    sexp: &Sexp<'_>,
+    caller: usize,
+    locals: &mut LocalScope,
     nesting: u16,
     loop_depth: u8,
     comp: &mut ComplexityAcc,
@@ -1270,8 +1382,8 @@ fn walk_expr(
                 }
                 return;
             };
-            let head_lower = head.to_ascii_lowercase();
-            match head_lower.as_str() {
+            let head_lower = ascii_lower_cow(head);
+            match head_lower.as_ref() {
                 "quote" => {}
                 "quasiquote" => {
                     let mut unquotes = Vec::new();
@@ -1285,7 +1397,7 @@ fn walk_expr(
                     }
                 }
                 "let" | "par-let" => {
-                    let mut inner_locals = locals.clone();
+                    let mut pending: Vec<String> = Vec::new();
                     let empty_tv = BTreeSet::new();
                     if let Some(bnds) = items.get(1).and_then(Sexp::as_list) {
                         for b in bnds {
@@ -1301,27 +1413,25 @@ fn walk_expr(
                                     &pair[0],
                                     caller,
                                     &empty_tv,
-                                    &mut inner_locals,
+                                    &mut |name| pending.push(name),
                                     type_refs,
                                 );
                             }
                         }
                     }
+                    let mark = locals.mark();
+                    for name in pending {
+                        locals.insert(name);
+                    }
                     for body in items.iter().skip(2) {
                         walk_expr(
-                            body,
-                            caller,
-                            &inner_locals,
-                            nesting,
-                            loop_depth,
-                            comp,
-                            calls,
-                            type_refs,
+                            body, caller, locals, nesting, loop_depth, comp, calls, type_refs,
                         );
                     }
+                    locals.rollback(mark);
                 }
                 "let*" => {
-                    let mut inner_locals = locals.clone();
+                    let mark = locals.mark();
                     let empty_tv = BTreeSet::new();
                     if let Some(bnds) = items.get(1).and_then(Sexp::as_list) {
                         for b in bnds {
@@ -1329,13 +1439,7 @@ fn walk_expr(
                                 // Sequential `let*`: init sees previous binders.
                                 if let Some(init) = pair.get(1) {
                                     walk_expr(
-                                        init,
-                                        caller,
-                                        &inner_locals,
-                                        nesting,
-                                        loop_depth,
-                                        comp,
-                                        calls,
+                                        init, caller, locals, nesting, loop_depth, comp, calls,
                                         type_refs,
                                     );
                                 }
@@ -1343,7 +1447,7 @@ fn walk_expr(
                                     &pair[0],
                                     caller,
                                     &empty_tv,
-                                    &mut inner_locals,
+                                    &mut |name| locals.insert(name),
                                     type_refs,
                                 );
                             }
@@ -1351,48 +1455,42 @@ fn walk_expr(
                     }
                     for body in items.iter().skip(2) {
                         walk_expr(
-                            body,
-                            caller,
-                            &inner_locals,
-                            nesting,
-                            loop_depth,
-                            comp,
-                            calls,
-                            type_refs,
+                            body, caller, locals, nesting, loop_depth, comp, calls, type_refs,
                         );
                     }
+                    locals.rollback(mark);
                 }
                 "bind" | "mv-let" | "let-mv" => {
-                    let mut inner_locals = locals.clone();
                     let empty_tv = BTreeSet::new();
                     if let Some(producer) = items.get(2) {
                         walk_expr(
                             producer, caller, locals, nesting, loop_depth, comp, calls, type_refs,
                         );
                     }
+                    let mark = locals.mark();
                     if let Some(bnds) = items.get(1).and_then(Sexp::as_list) {
                         for b in bnds {
-                            bind_let_lhs(b, caller, &empty_tv, &mut inner_locals, type_refs);
+                            bind_let_lhs(
+                                b,
+                                caller,
+                                &empty_tv,
+                                &mut |name| locals.insert(name),
+                                type_refs,
+                            );
                         }
                     }
                     for body in items.iter().skip(3) {
                         walk_expr(
-                            body,
-                            caller,
-                            &inner_locals,
-                            nesting,
-                            loop_depth,
-                            comp,
-                            calls,
-                            type_refs,
+                            body, caller, locals, nesting, loop_depth, comp, calls, type_refs,
                         );
                     }
+                    locals.rollback(mark);
                 }
                 "lambda" => {
-                    let mut inner_locals = locals.clone();
+                    let mark = locals.mark();
                     let empty_tv = BTreeSet::new();
                     if let Some(params) = items.get(1) {
-                        extract_params(params, caller, &empty_tv, &mut inner_locals, type_refs);
+                        extract_params(params, caller, &empty_tv, locals, type_refs);
                     }
                     let mut body_start = 2;
                     if items.get(body_start).and_then(Sexp::as_sym) == Some("->") {
@@ -1413,7 +1511,7 @@ fn walk_expr(
                         walk_expr(
                             body,
                             caller,
-                            &inner_locals,
+                            locals,
                             nesting.saturating_add(1),
                             loop_depth,
                             comp,
@@ -1421,6 +1519,7 @@ fn walk_expr(
                             type_refs,
                         );
                     }
+                    locals.rollback(mark);
                 }
                 "if" | "when" | "unless" => {
                     comp.add_branch(nesting);
@@ -1439,7 +1538,7 @@ fn walk_expr(
                 }
                 "if-some" | "when-some" => {
                     comp.add_branch(nesting);
-                    let mut inner_locals = locals.clone();
+                    let mark = locals.mark();
                     let empty_tv = BTreeSet::new();
                     if let Some(spec) = items.get(1).and_then(Sexp::as_list) {
                         // Either `(x init)` or `((x init1) (y init2))`
@@ -1457,7 +1556,7 @@ fn walk_expr(
                                         walk_expr(
                                             init,
                                             caller,
-                                            &inner_locals,
+                                            locals,
                                             nesting.saturating_add(1),
                                             loop_depth,
                                             comp,
@@ -1469,7 +1568,7 @@ fn walk_expr(
                                         &pair[0],
                                         caller,
                                         &empty_tv,
-                                        &mut inner_locals,
+                                        &mut |name| locals.insert(name),
                                         type_refs,
                                     );
                                 }
@@ -1485,7 +1584,13 @@ fn walk_expr(
                                 calls,
                                 type_refs,
                             );
-                            bind_let_lhs(&spec[0], caller, &empty_tv, &mut inner_locals, type_refs);
+                            bind_let_lhs(
+                                &spec[0],
+                                caller,
+                                &empty_tv,
+                                &mut |name| locals.insert(name),
+                                type_refs,
+                            );
                         }
                     }
                     if head_lower == "if-some" {
@@ -1493,7 +1598,7 @@ fn walk_expr(
                             walk_expr(
                                 then_e,
                                 caller,
-                                &inner_locals,
+                                locals,
                                 nesting.saturating_add(1),
                                 loop_depth,
                                 comp,
@@ -1501,6 +1606,7 @@ fn walk_expr(
                                 type_refs,
                             );
                         }
+                        locals.rollback(mark);
                         if let Some(else_e) = items.get(3) {
                             walk_expr(
                                 else_e,
@@ -1518,7 +1624,7 @@ fn walk_expr(
                             walk_expr(
                                 body,
                                 caller,
-                                &inner_locals,
+                                locals,
                                 nesting.saturating_add(1),
                                 loop_depth,
                                 comp,
@@ -1526,14 +1632,11 @@ fn walk_expr(
                                 type_refs,
                             );
                         }
+                        locals.rollback(mark);
                     }
                 }
                 "if-match" | "when-match" => {
                     comp.add_branch(nesting);
-                    let mut inner_locals = locals.clone();
-                    if let Some(pat) = items.get(1) {
-                        collect_pattern_binders(pat, caller, &mut inner_locals, type_refs);
-                    }
                     if let Some(scrut) = items.get(2) {
                         walk_expr(
                             scrut,
@@ -1546,12 +1649,16 @@ fn walk_expr(
                             type_refs,
                         );
                     }
+                    let mark = locals.mark();
+                    if let Some(pat) = items.get(1) {
+                        collect_pattern_binders(pat, caller, locals, type_refs);
+                    }
                     if head_lower == "if-match" {
                         if let Some(then_e) = items.get(3) {
                             walk_expr(
                                 then_e,
                                 caller,
-                                &inner_locals,
+                                locals,
                                 nesting.saturating_add(1),
                                 loop_depth,
                                 comp,
@@ -1559,6 +1666,7 @@ fn walk_expr(
                                 type_refs,
                             );
                         }
+                        locals.rollback(mark);
                         if let Some(else_e) = items.get(4) {
                             walk_expr(
                                 else_e,
@@ -1576,7 +1684,7 @@ fn walk_expr(
                             walk_expr(
                                 body,
                                 caller,
-                                &inner_locals,
+                                locals,
                                 nesting.saturating_add(1),
                                 loop_depth,
                                 comp,
@@ -1584,6 +1692,7 @@ fn walk_expr(
                                 type_refs,
                             );
                         }
+                        locals.rollback(mark);
                     }
                 }
                 "cond" => {
@@ -1596,7 +1705,7 @@ fn walk_expr(
                             continue;
                         }
                         let is_catchall = citems[0].as_sym().is_some_and(|s| {
-                            matches!(s.to_ascii_lowercase().as_str(), "t" | "else" | "otherwise")
+                            matches!(ascii_lower_cow(s).as_ref(), "t" | "else" | "otherwise")
                         });
                         if !is_catchall {
                             comp.add_branch(nesting);
@@ -1633,7 +1742,7 @@ fn walk_expr(
                             continue;
                         }
                         let is_else = citems[0].as_sym().is_some_and(|s| {
-                            matches!(s.to_ascii_lowercase().as_str(), "else" | "otherwise" | "t")
+                            matches!(ascii_lower_cow(s).as_ref(), "else" | "otherwise" | "t")
                         });
                         if !is_else {
                             comp.add_branch(nesting);
@@ -1689,8 +1798,8 @@ fn walk_expr(
                             continue;
                         }
                         comp.add_branch(nesting);
-                        let mut arm_locals = locals.clone();
-                        collect_pattern_binders(&aitems[0], caller, &mut arm_locals, type_refs);
+                        let mark = locals.mark();
+                        collect_pattern_binders(&aitems[0], caller, locals, type_refs);
                         let mut idx = 1;
                         if aitems.get(idx).and_then(Sexp::as_sym) == Some(":when") {
                             comp.add_branch(nesting.saturating_add(1));
@@ -1698,7 +1807,7 @@ fn walk_expr(
                                 walk_expr(
                                     guard,
                                     caller,
-                                    &arm_locals,
+                                    locals,
                                     nesting.saturating_add(1),
                                     loop_depth,
                                     comp,
@@ -1712,7 +1821,7 @@ fn walk_expr(
                             walk_expr(
                                 body,
                                 caller,
-                                &arm_locals,
+                                locals,
                                 nesting.saturating_add(1),
                                 loop_depth,
                                 comp,
@@ -1720,6 +1829,7 @@ fn walk_expr(
                                 type_refs,
                             );
                         }
+                        locals.rollback(mark);
                     }
                 }
                 "and" | "or" => {
@@ -1801,7 +1911,7 @@ fn walk_expr(
     }
 }
 
-fn collect_unquote_exprs<'a>(root: &'a Sexp, out: &mut Vec<&'a Sexp>) {
+fn collect_unquote_exprs<'a, 'b>(root: &'a Sexp<'b>, out: &mut Vec<&'a Sexp<'b>>) {
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
         match cur {
@@ -1825,10 +1935,10 @@ fn collect_unquote_exprs<'a>(root: &'a Sexp, out: &mut Vec<&'a Sexp>) {
 }
 
 fn bind_let_lhs(
-    lhs: &Sexp,
-    owner: &NodeKey,
+    lhs: &Sexp<'_>,
+    owner: usize,
     tyvars: &BTreeSet<String>,
-    locals: &mut BTreeSet<String>,
+    on_bind: &mut impl FnMut(String),
     type_refs: &mut Vec<RawTypeRef>,
 ) {
     match lhs {
@@ -1837,11 +1947,11 @@ fn bind_let_lhs(
             is_string: false,
             ..
         } => {
-            locals.insert(text.to_ascii_lowercase());
+            on_bind(text.to_ascii_lowercase());
         }
         Sexp::List { items, .. } => {
             if let Some(name) = items.first().and_then(Sexp::as_sym) {
-                locals.insert(name.to_ascii_lowercase());
+                on_bind(name.to_ascii_lowercase());
             }
             if let Some(ty) = items.get(1) {
                 collect_type_refs(ty, owner, tyvars, type_refs);
@@ -1858,7 +1968,7 @@ fn bind_let_lhs(
 /// Parse a function declaration header `(def <head> <params> [-> Ret] [!caps...] body...)`.
 #[allow(clippy::too_many_arguments)]
 fn parse_fn_decl(
-    items: &[Sexp],
+    items: &[Sexp<'_>],
     start_line: u32,
     end_line: u32,
     is_public: bool,
@@ -1877,7 +1987,7 @@ fn parse_fn_decl(
             text,
             is_string: false,
             ..
-        } => text.clone(),
+        } => text.to_string(),
         Sexp::List { items: hitems, .. } => {
             let Some(fn_name) = hitems.first().and_then(Sexp::as_sym) else {
                 return;
@@ -1945,10 +2055,11 @@ fn parse_fn_decl(
         collect_tokens_from_sexp(it, &mut node.tokens);
     }
 
-    let mut locals: BTreeSet<String> = BTreeSet::new();
+    let owner_id = fp.intern_owner(fn_key.clone());
+    let mut locals = LocalScope::default();
     for (qual, tr_lower) in header_trait_refs {
         fp.raw_type_refs.push(RawTypeRef {
-            owner: fn_key.clone(),
+            owner: owner_id,
             qualifier: qual,
             name_lower: tr_lower,
         });
@@ -1957,7 +2068,7 @@ fn parse_fn_decl(
     // Parameters at items[2]
     extract_params(
         &items[2],
-        &fn_key,
+        owner_id,
         &tyvars,
         &mut locals,
         &mut fp.raw_type_refs,
@@ -1968,7 +2079,7 @@ fn parse_fn_decl(
     while idx < items.len() {
         if items[idx].as_sym() == Some("->") {
             if let Some(ret) = items.get(idx + 1) {
-                collect_type_refs(ret, &fn_key, &tyvars, &mut fp.raw_type_refs);
+                collect_type_refs(ret, owner_id, &tyvars, &mut fp.raw_type_refs);
             }
             idx += 2;
         } else if items[idx]
@@ -1986,8 +2097,8 @@ fn parse_fn_decl(
     for body_expr in &items[idx..] {
         walk_expr(
             body_expr,
-            &fn_key,
-            &locals,
+            owner_id,
+            &mut locals,
             0,
             0,
             &mut comp,
@@ -2016,14 +2127,14 @@ fn parse_fn_decl(
     }
 }
 
-fn head_name_and_tyvars(head: &Sexp) -> Option<(String, BTreeSet<String>)> {
+fn head_name_and_tyvars(head: &Sexp<'_>) -> Option<(String, BTreeSet<String>)> {
     let mut tyvars = BTreeSet::new();
     match head {
         Sexp::Atom {
             text,
             is_string: false,
             ..
-        } => Some((text.clone(), tyvars)),
+        } => Some((text.to_string(), tyvars)),
         Sexp::List { items, .. } => {
             let name = items.first()?.as_sym()?.to_string();
             for item in &items[1..] {
@@ -2040,7 +2151,7 @@ fn head_name_and_tyvars(head: &Sexp) -> Option<(String, BTreeSet<String>)> {
 }
 
 fn parse_struct_decl(
-    items: &[Sexp],
+    items: &[Sexp<'_>],
     start_line: u32,
     rel: &str,
     raw: &mut BTreeMap<NodeKey, RawNode>,
@@ -2054,6 +2165,7 @@ fn parse_struct_decl(
     for it in items.iter().skip(2) {
         collect_tokens_from_sexp(it, &mut node.tokens);
     }
+    let owner_id = fp.intern_owner(key.clone());
     let lower = name.to_ascii_lowercase();
     fp.local_types
         .entry(lower.clone())
@@ -2071,10 +2183,10 @@ fn parse_struct_decl(
                 text,
                 is_string: false,
                 ..
-            } => Some(text.as_str()),
+            } => Some(text.as_ref()),
             Sexp::List { items: fitems, .. } => {
                 if let Some(fty) = fitems.get(1) {
-                    collect_type_refs(fty, &key, &tyvars, &mut fp.raw_type_refs);
+                    collect_type_refs(fty, owner_id, &tyvars, &mut fp.raw_type_refs);
                 }
                 fitems.first().and_then(Sexp::as_sym)
             }
@@ -2082,7 +2194,7 @@ fn parse_struct_decl(
         };
         if let Some(f) = fname {
             if !f.starts_with(':') {
-                let fl = f.to_ascii_lowercase();
+                let fl = ascii_lower_cow(f);
                 fp.helper_to_type
                     .entry(format!("{lower}-{fl}"))
                     .or_insert_with(|| key.clone());
@@ -2095,7 +2207,7 @@ fn parse_struct_decl(
 }
 
 fn parse_data_decl(
-    items: &[Sexp],
+    items: &[Sexp<'_>],
     start_line: u32,
     rel: &str,
     raw: &mut BTreeMap<NodeKey, RawNode>,
@@ -2109,6 +2221,7 @@ fn parse_data_decl(
     for it in items.iter().skip(2) {
         collect_tokens_from_sexp(it, &mut node.tokens);
     }
+    let owner_id = fp.intern_owner(key.clone());
     let lower = name.to_ascii_lowercase();
     fp.local_types
         .entry(lower.clone())
@@ -2145,15 +2258,15 @@ fn parse_data_decl(
                         if let Some(fitems) = field.as_list() {
                             if let Some(fname) = fitems.first().and_then(Sexp::as_sym) {
                                 fp.helper_to_type
-                                    .entry(format!("{vl}-{}", fname.to_ascii_lowercase()))
+                                    .entry(format!("{vl}-{}", ascii_lower_cow(fname)))
                                     .or_insert_with(|| key.clone());
                             }
                             if let Some(fty) = fitems.get(1) {
-                                collect_type_refs(fty, &key, &tyvars, &mut fp.raw_type_refs);
+                                collect_type_refs(fty, owner_id, &tyvars, &mut fp.raw_type_refs);
                             }
                         } else if let Some(fname) = field.as_sym() {
                             fp.helper_to_type
-                                .entry(format!("{vl}-{}", fname.to_ascii_lowercase()))
+                                .entry(format!("{vl}-{}", ascii_lower_cow(fname)))
                                 .or_insert_with(|| key.clone());
                         }
                     }
@@ -2165,7 +2278,7 @@ fn parse_data_decl(
 }
 
 fn parse_type_alias_decl(
-    items: &[Sexp],
+    items: &[Sexp<'_>],
     start_line: u32,
     rel: &str,
     raw: &mut BTreeMap<NodeKey, RawNode>,
@@ -2179,16 +2292,17 @@ fn parse_type_alias_decl(
     for it in items.iter().skip(2) {
         collect_tokens_from_sexp(it, &mut node.tokens);
     }
+    let owner_id = fp.intern_owner(key.clone());
     fp.local_types
         .entry(name.to_ascii_lowercase())
         .or_insert_with(|| key.clone());
     if let Some(target) = items.get(2) {
-        collect_type_refs(target, &key, &tyvars, &mut fp.raw_type_refs);
+        collect_type_refs(target, owner_id, &tyvars, &mut fp.raw_type_refs);
     }
 }
 
 fn parse_newtype_decl(
-    items: &[Sexp],
+    items: &[Sexp<'_>],
     start_line: u32,
     rel: &str,
     raw: &mut BTreeMap<NodeKey, RawNode>,
@@ -2202,18 +2316,19 @@ fn parse_newtype_decl(
     for it in items.iter().skip(2) {
         collect_tokens_from_sexp(it, &mut node.tokens);
     }
+    let owner_id = fp.intern_owner(key.clone());
     let lower = name.to_ascii_lowercase();
     fp.local_types
         .entry(lower.clone())
         .or_insert_with(|| key.clone());
     if let Some(base) = items.get(2) {
-        collect_type_refs(base, &key, &tyvars, &mut fp.raw_type_refs);
+        collect_type_refs(base, owner_id, &tyvars, &mut fp.raw_type_refs);
     }
     let field = items
         .get(3)
         .and_then(Sexp::as_sym)
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_else(|| "val".to_string());
+        .map(ascii_lower_cow)
+        .unwrap_or(Cow::Borrowed("val"));
     fp.helper_to_type
         .entry(format!("make-{lower}"))
         .or_insert_with(|| key.clone());
@@ -2229,7 +2344,7 @@ fn parse_newtype_decl(
 }
 
 fn parse_trait_decl(
-    items: &[Sexp],
+    items: &[Sexp<'_>],
     start_line: u32,
     rel: &str,
     raw: &mut BTreeMap<NodeKey, RawNode>,
@@ -2248,6 +2363,7 @@ fn parse_trait_decl(
     for it in items.iter().skip(2) {
         collect_tokens_from_sexp(it, &mut node.tokens);
     }
+    let trait_owner_id = fp.intern_owner(key.clone());
     fp.local_traits
         .entry(name.to_ascii_lowercase())
         .or_insert_with(|| key.clone());
@@ -2259,7 +2375,7 @@ fn parse_trait_decl(
             if sup.first().and_then(Sexp::as_sym).is_some() {
                 if let Some(s) = sup[0].as_sym() {
                     let (q, l) = split_qualified(s);
-                    fp.raw_trait_supers.push((key.clone(), q, l));
+                    fp.raw_trait_supers.push((trait_owner_id, q, l));
                 }
             } else {
                 for entry in sup {
@@ -2269,7 +2385,7 @@ fn parse_trait_decl(
                         .and_then(Sexp::as_sym)
                     {
                         let (q, l) = split_qualified(s);
-                        fp.raw_trait_supers.push((key.clone(), q, l));
+                        fp.raw_trait_supers.push((trait_owner_id, q, l));
                     }
                 }
             }
@@ -2324,17 +2440,18 @@ fn parse_trait_decl(
                 max_loop_depth: 0,
                 loc,
             };
-            let mut dummy_locals = BTreeSet::new();
+            let fn_owner_id = fp.intern_owner(fn_key.clone());
+            let mut dummy_locals = LocalScope::default();
             extract_params(
                 &mitems[1],
-                &fn_key,
+                fn_owner_id,
                 &tyvars,
                 &mut dummy_locals,
                 &mut fp.raw_type_refs,
             );
             if mitems.get(2).and_then(Sexp::as_sym) == Some("->") {
                 if let Some(ret) = mitems.get(3) {
-                    collect_type_refs(ret, &fn_key, &tyvars, &mut fp.raw_type_refs);
+                    collect_type_refs(ret, fn_owner_id, &tyvars, &mut fp.raw_type_refs);
                 }
             }
             fp.local_fns
@@ -2347,7 +2464,7 @@ fn parse_trait_decl(
 }
 
 fn parse_impl_decl(
-    items: &[Sexp],
+    items: &[Sexp<'_>],
     rel: &str,
     raw: &mut BTreeMap<NodeKey, RawNode>,
     fp: &mut FileParsed,
@@ -2360,7 +2477,7 @@ fn parse_impl_decl(
     let has_param_list = items.get(2).and_then(Sexp::as_list).is_some_and(|l| {
         let head = l.first().and_then(Sexp::as_sym).unwrap_or("");
         !matches!(
-            head.to_ascii_lowercase().as_str(),
+            ascii_lower_cow(head).as_ref(),
             "def" | "def-" | "defun" | "defun-local" | ":type"
         )
     });
@@ -2376,7 +2493,7 @@ fn parse_impl_decl(
             text,
             is_string: false,
             ..
-        } => Some(strip_type_prefix(text)),
+        } => Some(strip_type_prefix(text.as_ref())),
         Sexp::List { items: titems, .. } => {
             titems.first().and_then(Sexp::as_sym).map(strip_type_prefix)
         }
@@ -2409,7 +2526,7 @@ fn parse_impl_decl(
         let Some(mhead) = mitems.first().and_then(Sexp::as_sym) else {
             continue;
         };
-        match mhead.to_ascii_lowercase().as_str() {
+        match ascii_lower_cow(mhead).as_ref() {
             "def" | "defun" => {
                 parse_fn_decl(
                     mitems,
@@ -2439,7 +2556,7 @@ fn parse_impl_decl(
     }
 }
 
-fn parse_import_decl(items: &[Sexp], file_key: &NodeKey, fp: &mut FileParsed) {
+fn parse_import_decl(items: &[Sexp<'_>], file_key: &NodeKey, fp: &mut FileParsed) {
     let Some(mod_name) = items.get(1).and_then(Sexp::as_sym) else {
         return;
     };
@@ -2476,17 +2593,18 @@ fn parse_import_decl(items: &[Sexp], file_key: &NodeKey, fp: &mut FileParsed) {
     if let Some(a) = alias {
         fp.aliases.insert(a, mod_lower.clone());
         if let Some(only_set) = only {
-            fp.unqualified_imports.push((mod_lower, Some(only_set)));
+            fp.unqualified_imports.insert((mod_lower, Some(only_set)));
         }
     } else {
-        fp.unqualified_imports.push((mod_lower, only));
+        fp.unqualified_imports.insert((mod_lower, only));
     }
 }
 
 fn process_forms(
-    forms: &[Sexp],
+    forms: &[Sexp<'_>],
     rel: &str,
     file_key: &NodeKey,
+    file_owner_id: usize,
     raw: &mut BTreeMap<NodeKey, RawNode>,
     fp: &mut FileParsed,
 ) {
@@ -2497,7 +2615,7 @@ fn process_forms(
         let Some(head) = items.first().and_then(Sexp::as_sym) else {
             continue;
         };
-        match head.to_ascii_lowercase().as_str() {
+        match ascii_lower_cow(head).as_ref() {
             "module" => {
                 if let Some(mname) = items.get(1).and_then(Sexp::as_sym) {
                     let mkey: NodeKey = (
@@ -2511,7 +2629,7 @@ fn process_forms(
                         fp.module_name = Some(mname.to_ascii_lowercase());
                         fp.module_key = Some(mkey);
                     }
-                    process_forms(&items[2..], rel, file_key, raw, fp);
+                    process_forms(&items[2..], rel, file_key, file_owner_id, raw, fp);
                 }
             }
             "export" => {
@@ -2579,7 +2697,7 @@ fn process_forms(
                 if let Some(target) = items.get(2).and_then(Sexp::as_sym) {
                     let (qual, lower) = split_qualified(target);
                     fp.raw_calls.push(RawCallSite {
-                        caller: file_key.clone(),
+                        caller: file_owner_id,
                         qualifier: qual,
                         callee_lower: lower,
                     });
@@ -2846,7 +2964,8 @@ pub fn ingest_alien_files(files: &[(String, String)]) -> CodeGraph {
             is_aln.then_some((rel, content.as_str()))
         })
         .collect();
-    sorted_inputs.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted_inputs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    sorted_inputs.dedup_by(|a, b| a.0 == b.0);
 
     let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
     let mut parsed_files: BTreeMap<String, FileParsed> = BTreeMap::new();
@@ -2861,8 +2980,9 @@ pub fn ingest_alien_files(files: &[(String, String)]) -> CodeGraph {
             is_test: is_test_aln_path(&rel),
             ..FileParsed::default()
         };
+        let file_owner_id = fp.intern_owner(file_key.clone());
         let forms = parse_sexps(content);
-        process_forms(&forms, &rel, &file_key, &mut raw, &mut fp);
+        process_forms(&forms, &rel, &file_key, file_owner_id, &mut raw, &mut fp);
         parsed_files.insert(rel, fp);
     }
 
@@ -2893,7 +3013,10 @@ pub fn ingest_alien_files(files: &[(String, String)]) -> CodeGraph {
         }
 
         // 2. Resolve trait `:super` -> `EdgeKind::Inherits`
-        for (child_key, qual, parent_lower) in &fp.raw_trait_supers {
+        for (child_id, qual, parent_lower) in &fp.raw_trait_supers {
+            let Some(child_key) = fp.owners.get(*child_id) else {
+                continue;
+            };
             if let Some(parent_key) = resolve_type_or_trait_in_scope(
                 fp,
                 qual.as_deref(),
@@ -2935,6 +3058,9 @@ pub fn ingest_alien_files(files: &[(String, String)]) -> CodeGraph {
 
         // 4. Resolve type & trait annotation references -> `EdgeKind::Uses`
         for tref in &fp.raw_type_refs {
+            let Some(owner_key) = fp.owners.get(tref.owner) else {
+                continue;
+            };
             if let Some(target_key) = resolve_type_or_trait_in_scope(
                 fp,
                 tref.qualifier.as_deref(),
@@ -2943,16 +3069,19 @@ pub fn ingest_alien_files(files: &[(String, String)]) -> CodeGraph {
                 &index,
                 false,
             ) {
-                if target_key != tref.owner {
-                    extra_edges.push((tref.owner.clone(), EdgeKind::Uses, target_key));
+                if &target_key != owner_key {
+                    extra_edges.push((owner_key.clone(), EdgeKind::Uses, target_key));
                 }
             }
         }
 
         // 5. Resolve function calls & struct/data/newtype helper invocations
         for call in &fp.raw_calls {
+            let Some(caller_key) = fp.owners.get(call.caller) else {
+                continue;
+            };
             let edge_kind_for_caller = |is_type_helper: bool| -> EdgeKind {
-                if is_type_helper || call.caller.1 == NodeKind::File {
+                if is_type_helper || caller_key.1 == NodeKind::File {
                     EdgeKind::Uses
                 } else {
                     EdgeKind::Calls
@@ -2971,7 +3100,7 @@ pub fn ingest_alien_files(files: &[(String, String)]) -> CodeGraph {
                         if let Some(tf) = parsed_files.get(target_rel) {
                             if let Some(callee) = resolve_fn_in_module(tf, &call.callee_lower) {
                                 extra_edges.push((
-                                    call.caller.clone(),
+                                    caller_key.clone(),
                                     edge_kind_for_caller(false),
                                     callee,
                                 ));
@@ -2981,7 +3110,7 @@ pub fn ingest_alien_files(files: &[(String, String)]) -> CodeGraph {
                             if let Some(ty) =
                                 resolve_type_or_helper_in_module(tf, &call.callee_lower)
                             {
-                                extra_edges.push((call.caller.clone(), EdgeKind::Uses, ty));
+                                extra_edges.push((caller_key.clone(), EdgeKind::Uses, ty));
                                 matched = true;
                                 break;
                             }
@@ -2999,12 +3128,12 @@ pub fn ingest_alien_files(files: &[(String, String)]) -> CodeGraph {
             if let Some(cands) = fp.local_fns.get(&call.callee_lower) {
                 let target = cands
                     .iter()
-                    .find(|k| k.3 == call.caller.3)
+                    .find(|k| k.3 == caller_key.3)
                     .or_else(|| cands.iter().find(|k| k.3.is_empty()))
                     .or_else(|| cands.first());
                 if let Some(callee) = target {
                     extra_edges.push((
-                        call.caller.clone(),
+                        caller_key.clone(),
                         edge_kind_for_caller(false),
                         callee.clone(),
                     ));
@@ -3014,15 +3143,20 @@ pub fn ingest_alien_files(files: &[(String, String)]) -> CodeGraph {
 
             // (b) Same file struct/data/newtype constructor/predicate/accessor/updater
             if let Some(ty_key) = fp.helper_to_type.get(&call.callee_lower) {
-                if ty_key != &call.caller {
-                    extra_edges.push((call.caller.clone(), EdgeKind::Uses, ty_key.clone()));
+                if ty_key != caller_key {
+                    extra_edges.push((caller_key.clone(), EdgeKind::Uses, ty_key.clone()));
                 }
                 continue;
             }
 
-            // (c) Explicitly imported unqualified modules
-            let mut imp_hits: Vec<(NodeKey, bool)> = Vec::new();
-            for (mod_lower, only_opt) in &fp.unqualified_imports {
+            // (c) Explicitly imported unqualified modules (deduplicated so repeated imports stay unambiguous)
+            enum ImpHit {
+                None,
+                One(NodeKey, bool),
+                Ambiguous,
+            }
+            let mut imp_hit = ImpHit::None;
+            'imp_search: for (mod_lower, only_opt) in &fp.unqualified_imports {
                 if let Some(only) = only_opt {
                     if !only.contains(&call.callee_lower) {
                         continue;
@@ -3031,24 +3165,39 @@ pub fn ingest_alien_files(files: &[(String, String)]) -> CodeGraph {
                 if let Some(mod_files) = index.resolve_module_files(mod_lower) {
                     for target_rel in mod_files {
                         if let Some(tf) = parsed_files.get(target_rel) {
-                            if let Some(callee) = resolve_fn_in_module(tf, &call.callee_lower) {
-                                imp_hits.push((callee, false));
-                            } else if let Some(ty) =
-                                resolve_type_or_helper_in_module(tf, &call.callee_lower)
+                            let hit = if let Some(callee) =
+                                resolve_fn_in_module(tf, &call.callee_lower)
                             {
-                                imp_hits.push((ty, true));
+                                Some((callee, false))
+                            } else {
+                                resolve_type_or_helper_in_module(tf, &call.callee_lower)
+                                    .map(|ty| (ty, true))
+                            };
+                            if let Some((key, is_helper)) = hit {
+                                match &imp_hit {
+                                    ImpHit::None => imp_hit = ImpHit::One(key, is_helper),
+                                    ImpHit::One(prev_key, prev_helper)
+                                        if prev_key == &key && *prev_helper == is_helper => {}
+                                    _ => {
+                                        imp_hit = ImpHit::Ambiguous;
+                                        break 'imp_search;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            if imp_hits.len() == 1 {
-                let (dst, is_helper) = imp_hits.pop().unwrap();
-                extra_edges.push((call.caller.clone(), edge_kind_for_caller(is_helper), dst));
-                continue;
-            } else if !imp_hits.is_empty() {
-                // Ambiguous across multiple unqualified imports: emit nothing (fail closed).
-                continue;
+            match imp_hit {
+                ImpHit::One(dst, is_helper) => {
+                    extra_edges.push((caller_key.clone(), edge_kind_for_caller(is_helper), dst));
+                    continue;
+                }
+                ImpHit::Ambiguous => {
+                    // Ambiguous across multiple unqualified imports: emit nothing (fail closed).
+                    continue;
+                }
+                ImpHit::None => {}
             }
 
             // (d) Flat same-directory sibling files (only when caller is non-modular)
@@ -3057,7 +3206,7 @@ pub fn ingest_alien_files(files: &[(String, String)]) -> CodeGraph {
                 if let Some(cands) = index.flat_dir_fns.get(&dir_key) {
                     if cands.len() == 1 {
                         extra_edges.push((
-                            call.caller.clone(),
+                            caller_key.clone(),
                             edge_kind_for_caller(false),
                             cands[0].clone(),
                         ));
@@ -3066,7 +3215,7 @@ pub fn ingest_alien_files(files: &[(String, String)]) -> CodeGraph {
                 }
                 if let Some(cands) = index.flat_dir_helpers.get(&dir_key) {
                     if cands.len() == 1 {
-                        extra_edges.push((call.caller.clone(), EdgeKind::Uses, cands[0].clone()));
+                        extra_edges.push((caller_key.clone(), EdgeKind::Uses, cands[0].clone()));
                     }
                 }
             }
@@ -3409,5 +3558,382 @@ mod tests {
         assert_eq!(g_dir.count_kind(NodeKind::File), 1);
         assert!(find_node(&g_dir, NodeKind::Function, "inc").is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn graph_digest(g: &CodeGraph) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        fnv1a_update(&mut h, &(g.node_count() as u64).to_le_bytes());
+        fnv1a_update(&mut h, &(g.edge_count() as u64).to_le_bytes());
+        for id in 0..g.node_count() as u32 {
+            fnv1a_update(&mut h, &[g.kind_of(id) as u8]);
+            fnv1a_update(&mut h, g.path_of(id).as_bytes());
+            fnv1a_update(&mut h, &[0]);
+            fnv1a_update(&mut h, g.name_of(id).as_bytes());
+            fnv1a_update(&mut h, &[0]);
+            fnv1a_update(&mut h, g.scope_of(id).as_bytes());
+            fnv1a_update(&mut h, &[0]);
+            fnv1a_update(&mut h, &g.line_of(id).to_le_bytes());
+            let c = g.complexity_of(id);
+            fnv1a_update(&mut h, &c.cyclomatic.to_le_bytes());
+            fnv1a_update(&mut h, &c.cognitive.to_le_bytes());
+            fnv1a_update(&mut h, &[c.max_loop_depth]);
+            fnv1a_update(&mut h, &c.loc.to_le_bytes());
+            for &(ek, dst) in g.outgoing(id) {
+                fnv1a_update(&mut h, &ek.to_le_bytes());
+                fnv1a_update(&mut h, &dst.to_le_bytes());
+            }
+            for &v in g.embedding_of(id) {
+                fnv1a_update(&mut h, &v.to_bits().to_le_bytes());
+            }
+        }
+        h
+    }
+
+    fn build_synthetic_alien_corpus(
+        num_modules: usize,
+        fns_per_mod: usize,
+    ) -> Vec<(String, String)> {
+        let mut files = Vec::with_capacity(num_modules);
+        for m in 0..num_modules {
+            let mut src = String::with_capacity(fns_per_mod * 600);
+            src.push_str(&format!(";;; Synthetic module mod_{m}\n(module mod_{m}\n"));
+            if m > 0 {
+                src.push_str(&format!("  (import mod_{} :as prev)\n", m - 1));
+            }
+            if m > 1 {
+                src.push_str(&format!("  (import mod_{})\n", m - 2));
+            }
+            src.push_str(&format!("  (export item-{m} fn-{m}-0 fn-{m}-1)\n"));
+            src.push_str(&format!(
+                "  (struct item-{m} (id i64) (val f64) (tag str))\n"
+            ));
+            src.push_str(&format!(
+                "  (data (res-{m} a) (ok-{m} (v a)) (err-{m} (msg str)))\n"
+            ));
+            for f in 0..fns_per_mod {
+                let target_prev = if m > 0 {
+                    format!("(prev/fn-{}-0 x)", m - 1)
+                } else {
+                    "(+ x 1)".to_string()
+                };
+                let target_local = if f > 0 {
+                    format!("(fn-{m}-{} acc)", f - 1)
+                } else {
+                    "(make-item-".to_string() + &format!("{m} x 1.5 \"label-{m}-{f}\")")
+                };
+                src.push_str(&format!(
+                    "  (def fn-{m}-{f} ((x i64) (it item-{m})) -> i64 !io\n\
+                     \x20   (let ((a1 x)\n\
+                     \x20         (a2 \"literal-{m}-{f}-with-content\")\n\
+                     \x20         (a3 (item-{m}-val it)))\n\
+                     \x20     (let* ((b1 (+ a1 1))\n\
+                     \x20            (b2 (+ b1 2))\n\
+                     \x20            (b3 (+ b2 3)))\n\
+                     \x20       (if (> b3 10)\n\
+                     \x20         (let ((acc (+ b1 b2 b3)))\n\
+                     \x20           (match (ok-{m} acc)\n\
+                     \x20             ((ok-{m} v) (+ v (if (> a3 0.0) 1 2)))\n\
+                     \x20             ((err-{m} e) 0)))\n\
+                     \x20         (let ((y {target_prev}))\n\
+                     \x20           (progn (print a2) {target_local} y))))))\n"
+                ));
+            }
+            src.push_str(")\n");
+            files.push((format!("lib/mod_{m}.aln"), src));
+        }
+        files
+    }
+
+    #[test]
+    fn alien_stress_50k_lines_determinism_and_timing() {
+        // 50 modules × 72 fns × 14 lines ≈ 50,797 lines.
+        let files = build_synthetic_alien_corpus(50, 72);
+        let total_lines: usize = files.iter().map(|(_, s)| s.lines().count()).sum();
+        let total_bytes: usize = files.iter().map(|(_, s)| s.len()).sum();
+
+        let mut parse_runs = Vec::with_capacity(3);
+        let mut parsed_forms = 0usize;
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            parsed_forms = 0;
+            for (_, s) in &files {
+                parsed_forms += parse_sexps(s).len();
+            }
+            parse_runs.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        parse_runs.sort_by(f64::total_cmp);
+        let parse_ms = parse_runs[1];
+
+        let mut ingest_runs = Vec::with_capacity(3);
+        let mut g1 = ingest_alien_files(&files);
+        for _ in 0..3 {
+            let t1 = std::time::Instant::now();
+            g1 = ingest_alien_files(&files);
+            ingest_runs.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+        ingest_runs.sort_by(f64::total_cmp);
+        let ingest_ms = ingest_runs[1];
+
+        let mut rev = files.clone();
+        rev.reverse();
+        let g2 = ingest_alien_files(&rev);
+        let d1 = graph_digest(&g1);
+        let d2 = graph_digest(&g2);
+        assert_eq!(g1, g2);
+        assert_eq!(d1, d2);
+        eprintln!(
+            "alien_bench lines={total_lines} bytes={total_bytes} forms={parsed_forms} nodes={} edges={} parse_ms={parse_ms:.2} (runs={parse_runs:.2?}) ingest_ms={ingest_ms:.2} (runs={ingest_runs:.2?}) digest={d1:#018x}",
+            g1.node_count(),
+            g1.edge_count()
+        );
+        assert!(total_lines >= 48_000);
+        assert!(g1.node_count() >= 3_750);
+    }
+
+    #[test]
+    fn handles_nesting_boundaries_unclosed_escapes_nuls_utf8_and_huge_ids() {
+        // 1. Nesting right around and far past MAX_SEXP_DEPTH = 256 (plus quotes, vectors, unclosed).
+        for depth in [255usize, 256, 257, 1_000, 10_000] {
+            let nested = format!(
+                "(def n-{depth} () {}1{})",
+                "(".repeat(depth),
+                ")".repeat(depth)
+            );
+            let forms = parse_sexps(&nested);
+            assert_eq!(forms.len(), 1);
+            let g = ingest_alien_files(&[(format!("n{depth}.aln"), nested)]);
+            assert!(find_node(&g, NodeKind::Function, &format!("n-{depth}")).is_some());
+        }
+        let deep_quotes = format!("{}x", "'".repeat(5_000));
+        let deep_vec = format!("#({}1{})", "(".repeat(5_000), ")".repeat(5_000));
+        let unclosed_deep = format!("{}(def ghost () 1)", "(".repeat(5_000));
+        let _ = parse_sexps(&deep_quotes);
+        assert_eq!(parse_sexps(&deep_vec).len(), 1);
+        let _ = parse_sexps(&unclosed_deep);
+
+        // 2. Unclosed strings, trailing backslashes, escaped quotes, dangling reader quotes, CRLF/FF.
+        let tricky = concat!(
+            "(def esc-ok () \"a\\\\\\\" (def real-fake () 1)\")\r\n",
+            "(def real-after-esc () 1)\x0c\r\n",
+            "(def dangling-q () ' ` , ,@)\n",
+            "(def before-close () ',@)\n",
+            "; comment at eof no newline",
+        );
+        let g_tricky = ingest_alien_files(&[("tricky.aln".to_string(), tricky.to_string())]);
+        assert!(find_node(&g_tricky, NodeKind::Function, "esc-ok").is_some());
+        assert!(find_node(&g_tricky, NodeKind::Function, "real-after-esc").is_some());
+        assert!(find_node(&g_tricky, NodeKind::Function, "real-fake").is_none());
+        assert!(find_node(&g_tricky, NodeKind::Function, "dangling-q").is_some());
+        assert!(find_node(&g_tricky, NodeKind::Function, "before-close").is_some());
+
+        for eof_bad in [
+            "(def a () \"abc\\",
+            "(def a () \"\\",
+            "(def |abc\\",
+            "(def |",
+            "(def a () \"héllo\\🚀",
+            ",@",
+            "'",
+            "`",
+            ",",
+            ";",
+            ";;;",
+            "\"unclosed\n(def inside-str () 1)",
+        ] {
+            let _ = ingest_alien_files(&[("eof.aln".to_string(), eof_bad.to_string())]);
+        }
+
+        // 3. Null bytes in atoms, strings, comments, escaped symbols.
+        let with_nuls = "; \0 comment\n(def nul\0fn () \"a\0b\" |sym\0bar|)\n";
+        let g_nul = ingest_alien_files(&[("nul.aln".to_string(), with_nuls.to_string())]);
+        assert!(find_node(&g_nul, NodeKind::Function, "nul\0fn").is_some());
+
+        // 4. UTF-8 / emoji escaped symbols — zero mojibake, valid char-boundary truncation at 256B.
+        let utf8_sym_src = "(def |café-🚀-日本語| () 1)\n(def |a\\🚀b| () 2)\n(def |x\\ny| () 3)\n";
+        let g_utf8 = ingest_alien_files(&[("utf8.aln".to_string(), utf8_sym_src.to_string())]);
+        assert!(
+            find_node(&g_utf8, NodeKind::Function, "café-🚀-日本語").is_some(),
+            "UTF-8 escaped symbol must not suffer byte-to-Latin1 mojibake"
+        );
+        assert!(find_node(&g_utf8, NodeKind::Function, "a🚀b").is_some());
+
+        let long_mb = format!("|a{}|", "🚀".repeat(100));
+        let long_mb_forms = parse_sexps(&long_mb);
+        let sym = long_mb_forms[0].as_sym().unwrap();
+        assert!(sym.len() <= 256);
+        assert!(sym.starts_with("a🚀"));
+
+        let long_mb_esc = format!("|a\\b{}|", "é".repeat(200));
+        let long_mb_esc_forms = parse_sexps(&long_mb_esc);
+        let sym_esc = long_mb_esc_forms[0].as_sym().unwrap();
+        assert!(sym_esc.len() <= 256);
+        assert!(sym_esc.starts_with("abé"));
+
+        // 5. Huge identifiers (100 KiB) and huge string literals — no panic, no hang.
+        let huge_id = "h".repeat(100_000);
+        let huge_str = "s".repeat(100_000);
+        let huge_src = format!("(struct {huge_id} ({huge_id} i64))\n(def {huge_id}_fn (({huge_id} i64)) \"{huge_str}\")\n");
+        let g_huge = ingest_alien_files(&[("huge.aln".to_string(), huge_src)]);
+        assert_eq!(g_huge.count_kind(NodeKind::File), 1);
+        assert_eq!(g_huge.count_kind(NodeKind::Function), 1);
+        assert_eq!(g_huge.count_kind(NodeKind::Type), 1);
+
+        // 6. Verify string atom payloads allocate zero bytes (Cow::Borrowed("")).
+        let str_forms = parse_sexps("\"hello world\"");
+        assert!(matches!(
+            &str_forms[0],
+            Sexp::Atom {
+                text: Cow::Borrowed(""),
+                is_string: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn deduplicates_duplicate_paths_and_repeated_imports_deterministically() {
+        // Duplicate `(import alpha)` must NOT trigger false ambiguity when calling `inc`.
+        let dup_imports = vec![
+            (
+                "lib/alpha.aln".to_string(),
+                "(module alpha\n  (export inc)\n  (def inc ((x i64)) -> i64 (+ x 1)))\n".to_string(),
+            ),
+            (
+                "app/dup.aln".to_string(),
+                "(module dup\n  (import alpha)\n  (import alpha)\n  (def run ((n i64)) -> i64 (inc n)))\n"
+                    .to_string(),
+            ),
+        ];
+        let g_imp = ingest_alien_files(&dup_imports);
+        let run = find_node(&g_imp, NodeKind::Function, "run").unwrap();
+        let inc = find_node(&g_imp, NodeKind::Function, "inc").unwrap();
+        assert!(
+            has_edge(&g_imp, run, EdgeKind::Calls, inc),
+            "repeated identical imports must remain unambiguous"
+        );
+
+        // Conflicting duplicate file paths must be order-independent and emit ZERO ghost nodes.
+        let v1 = "(module m\n  (def alpha-only () 1))\n".to_string();
+        let v2 = "(module m\n  (def beta-only () 2))\n".to_string();
+        let fwd = vec![
+            ("lib/dup.aln".to_string(), v1.clone()),
+            ("lib\\dup.aln".to_string(), v2.clone()),
+            ("lib/dup.aln".to_string(), v1.clone()),
+        ];
+        let mut rev = fwd.clone();
+        rev.reverse();
+        let g_fwd = ingest_alien_files(&fwd);
+        let g_rev = ingest_alien_files(&rev);
+        assert_eq!(g_fwd, g_rev, "duplicate paths must be order-independent");
+        assert_eq!(g_fwd.count_kind(NodeKind::File), 1);
+        assert_eq!(
+            g_fwd.count_kind(NodeKind::Function),
+            1,
+            "losing duplicate path must not leave ghost nodes in raw graph"
+        );
+        assert!(find_node(&g_fwd, NodeKind::Function, "alpha-only").is_some());
+        assert!(find_node(&g_fwd, NodeKind::Function, "beta-only").is_none());
+
+        // Duplicate defs in one file stay panic-free and deterministic.
+        let dup_defs = vec![(
+            "dup_defs.aln".to_string(),
+            "(def same () 1)\n(def same () (if t 2 3))\n".to_string(),
+        )];
+        let g_dd = ingest_alien_files(&dup_defs);
+        assert_eq!(g_dd.count_kind(NodeKind::Function), 1);
+        assert!(find_node(&g_dd, NodeKind::Function, "same").is_some());
+    }
+
+    #[test]
+    fn unqualified_import_dedupe_and_ambiguity_fail_closed() {
+        let repeated = vec![
+            (
+                "lib_a.aln".to_string(),
+                "(module lib-a)\n(export foo)\n(def foo () 1)\n".to_string(),
+            ),
+            (
+                "main.aln".to_string(),
+                "(module main)\n(import lib-a)\n(import lib-a)\n(import lib-a :only (foo))\n(def run () (foo))\n".to_string(),
+            ),
+        ];
+        let g_rep = ingest_alien_files(&repeated);
+        let run_id = find_node(&g_rep, NodeKind::Function, "run").unwrap();
+        let foo_id = find_node(&g_rep, NodeKind::Function, "foo").unwrap();
+        assert!(
+            has_edge(&g_rep, run_id, EdgeKind::Calls, foo_id),
+            "repeated unqualified import of same target must stay unambiguous"
+        );
+
+        let ambiguous = vec![
+            (
+                "lib_a.aln".to_string(),
+                "(module lib-a)\n(export foo)\n(def foo () 1)\n".to_string(),
+            ),
+            (
+                "lib_b.aln".to_string(),
+                "(module lib-b)\n(export foo)\n(def foo () 2)\n".to_string(),
+            ),
+            (
+                "main.aln".to_string(),
+                "(module main)\n(import lib-a)\n(import lib-b)\n(def run () (foo))\n".to_string(),
+            ),
+        ];
+        let g_amb = ingest_alien_files(&ambiguous);
+        let run_amb = find_node(&g_amb, NodeKind::Function, "run").unwrap();
+        assert!(
+            g_amb
+                .outgoing(run_amb)
+                .iter()
+                .all(|&(k, _)| k != EdgeKind::Calls as u32),
+            "conflicting unqualified imports must fail closed"
+        );
+    }
+
+    #[test]
+    fn prng_fuzz_sweep_zero_panics_and_order_independent() {
+        let tokens = [
+            "(", ")", " ", "\n", "\r\n", ";", ";;cmt\n", "\"", "\\\"", "\\\\", "|", "\\|", "'",
+            "`", ",", ",@", "#(", "module", "import", "export", "def", "def-", "let", "let*",
+            "match", "struct", "data", "trait", "impl", "foo", "bar/baz", ":as", ":only", ":super",
+            "->", "!io", "\0", "é", "🚀",
+        ];
+        for seed_init in [0x9E37_79B9_7F4A_7C15_u64, 0xD1B5_4A32_D192_ED03_u64] {
+            let mut s = seed_init;
+            let mut next = || -> u64 {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s
+            };
+            for case_idx in 0..1_000usize {
+                let n_files = (next() % 3 + 1) as usize;
+                let mut files = Vec::with_capacity(n_files);
+                for fi in 0..n_files {
+                    let len = (next() % 80) as usize;
+                    let mut src = String::with_capacity(len * 4);
+                    for _ in 0..len {
+                        let tok = tokens[(next() as usize) % tokens.len()];
+                        src.push_str(tok);
+                    }
+                    let ext = if next() % 2 == 0 { "aln" } else { "ALN" };
+                    files.push((format!("f{fi}_{}.{ext}", case_idx % 2), src));
+                }
+                let g1 = ingest_alien_files(&files);
+                let mut rev = files;
+                rev.reverse();
+                let g2 = ingest_alien_files(&rev);
+                assert_eq!(
+                    g1, g2,
+                    "seed={seed_init:#x} case={case_idx} non-deterministic"
+                );
+            }
+        }
     }
 }
