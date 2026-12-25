@@ -893,7 +893,7 @@ struct FileParsed {
     /// `alias_lower -> module_name_lower` from `(import mod :as alias)`.
     aliases: BTreeMap<String, String>,
     /// `(module_name_lower, optional :only lowercased symbol filter)`.
-    unqualified_imports: Vec<(String, Option<BTreeSet<String>>)>,
+    unqualified_imports: BTreeSet<(String, Option<BTreeSet<String>>)>,
     /// Exported symbol names if `(export ...)` appeared in `(module ...)`.
     exported_symbols: Option<BTreeSet<String>>,
     /// All functions declared in this file, keyed by lowercased name.
@@ -2593,16 +2593,10 @@ fn parse_import_decl(items: &[Sexp<'_>], file_key: &NodeKey, fp: &mut FileParsed
     if let Some(a) = alias {
         fp.aliases.insert(a, mod_lower.clone());
         if let Some(only_set) = only {
-            let entry = (mod_lower, Some(only_set));
-            if !fp.unqualified_imports.contains(&entry) {
-                fp.unqualified_imports.push(entry);
-            }
+            fp.unqualified_imports.insert((mod_lower, Some(only_set)));
         }
     } else {
-        let entry = (mod_lower, only);
-        if !fp.unqualified_imports.contains(&entry) {
-            fp.unqualified_imports.push(entry);
-        }
+        fp.unqualified_imports.insert((mod_lower, only));
     }
 }
 
@@ -3156,8 +3150,13 @@ pub fn ingest_alien_files(files: &[(String, String)]) -> CodeGraph {
             }
 
             // (c) Explicitly imported unqualified modules (deduplicated so repeated imports stay unambiguous)
-            let mut imp_hits: Vec<(NodeKey, bool)> = Vec::new();
-            for (mod_lower, only_opt) in &fp.unqualified_imports {
+            enum ImpHit {
+                None,
+                One(NodeKey, bool),
+                Ambiguous,
+            }
+            let mut imp_hit = ImpHit::None;
+            'imp_search: for (mod_lower, only_opt) in &fp.unqualified_imports {
                 if let Some(only) = only_opt {
                     if !only.contains(&call.callee_lower) {
                         continue;
@@ -3166,31 +3165,39 @@ pub fn ingest_alien_files(files: &[(String, String)]) -> CodeGraph {
                 if let Some(mod_files) = index.resolve_module_files(mod_lower) {
                     for target_rel in mod_files {
                         if let Some(tf) = parsed_files.get(target_rel) {
-                            if let Some(callee) = resolve_fn_in_module(tf, &call.callee_lower) {
-                                let hit = (callee, false);
-                                if !imp_hits.contains(&hit) {
-                                    imp_hits.push(hit);
-                                }
-                            } else if let Some(ty) =
-                                resolve_type_or_helper_in_module(tf, &call.callee_lower)
+                            let hit = if let Some(callee) =
+                                resolve_fn_in_module(tf, &call.callee_lower)
                             {
-                                let hit = (ty, true);
-                                if !imp_hits.contains(&hit) {
-                                    imp_hits.push(hit);
+                                Some((callee, false))
+                            } else {
+                                resolve_type_or_helper_in_module(tf, &call.callee_lower)
+                                    .map(|ty| (ty, true))
+                            };
+                            if let Some((key, is_helper)) = hit {
+                                match &imp_hit {
+                                    ImpHit::None => imp_hit = ImpHit::One(key, is_helper),
+                                    ImpHit::One(prev_key, prev_helper)
+                                        if prev_key == &key && *prev_helper == is_helper => {}
+                                    _ => {
+                                        imp_hit = ImpHit::Ambiguous;
+                                        break 'imp_search;
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            if imp_hits.len() == 1 {
-                if let Some((dst, is_helper)) = imp_hits.pop() {
+            match imp_hit {
+                ImpHit::One(dst, is_helper) => {
                     extra_edges.push((caller_key.clone(), edge_kind_for_caller(is_helper), dst));
+                    continue;
                 }
-                continue;
-            } else if !imp_hits.is_empty() {
-                // Ambiguous across multiple unqualified imports: emit nothing (fail closed).
-                continue;
+                ImpHit::Ambiguous => {
+                    // Ambiguous across multiple unqualified imports: emit nothing (fail closed).
+                    continue;
+                }
+                ImpHit::None => {}
             }
 
             // (d) Flat same-directory sibling files (only when caller is non-modular)
@@ -3842,6 +3849,51 @@ mod tests {
         let g_dd = ingest_alien_files(&dup_defs);
         assert_eq!(g_dd.count_kind(NodeKind::Function), 1);
         assert!(find_node(&g_dd, NodeKind::Function, "same").is_some());
+    }
+
+    #[test]
+    fn unqualified_import_dedupe_and_ambiguity_fail_closed() {
+        let repeated = vec![
+            (
+                "lib_a.aln".to_string(),
+                "(module lib-a)\n(export foo)\n(def foo () 1)\n".to_string(),
+            ),
+            (
+                "main.aln".to_string(),
+                "(module main)\n(import lib-a)\n(import lib-a)\n(import lib-a :only (foo))\n(def run () (foo))\n".to_string(),
+            ),
+        ];
+        let g_rep = ingest_alien_files(&repeated);
+        let run_id = find_node(&g_rep, NodeKind::Function, "run").unwrap();
+        let foo_id = find_node(&g_rep, NodeKind::Function, "foo").unwrap();
+        assert!(
+            has_edge(&g_rep, run_id, EdgeKind::Calls, foo_id),
+            "repeated unqualified import of same target must stay unambiguous"
+        );
+
+        let ambiguous = vec![
+            (
+                "lib_a.aln".to_string(),
+                "(module lib-a)\n(export foo)\n(def foo () 1)\n".to_string(),
+            ),
+            (
+                "lib_b.aln".to_string(),
+                "(module lib-b)\n(export foo)\n(def foo () 2)\n".to_string(),
+            ),
+            (
+                "main.aln".to_string(),
+                "(module main)\n(import lib-a)\n(import lib-b)\n(def run () (foo))\n".to_string(),
+            ),
+        ];
+        let g_amb = ingest_alien_files(&ambiguous);
+        let run_amb = find_node(&g_amb, NodeKind::Function, "run").unwrap();
+        assert!(
+            g_amb
+                .outgoing(run_amb)
+                .iter()
+                .all(|&(k, _)| k != EdgeKind::Calls as u32),
+            "conflicting unqualified imports must fail closed"
+        );
     }
 
     #[test]
