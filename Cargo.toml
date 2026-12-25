@@ -12,7 +12,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AIKitLLC/rul-sqlite"
 homepage = "https://aikitllc.github.io/rul-sqlite/"
-rust-version = "1.97.0"
+rust-version = "1.98.0"
 
 [workspace.dependencies]
 rul = { git = "https://github.com/rul-lang/rul", rev = "e63c76b5af0c539a3f598c9ca81a812d28ad1fe4" }
