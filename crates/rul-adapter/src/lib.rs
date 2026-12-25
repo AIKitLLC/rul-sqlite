@@ -101,6 +101,9 @@ pub fn group_by_segmented_sorted_f64(
     if keys.is_empty() {
         return Some(SortedGroupBy::default());
     }
+    if max_groups == 0 {
+        return None;
+    }
     if keys.len() >= 2
         && !matches!(
             keys[0].partial_cmp(&keys[1]),
@@ -109,7 +112,7 @@ pub fn group_by_segmented_sorted_f64(
     {
         return None;
     }
-    let cap = max_groups.min(keys.len()).max(1);
+    let cap = max_groups.min(keys.len());
     let mut out_keys = vec![0.0f64; cap];
     let mut out_counts = vec![0i64; cap];
     let mut out_sums = vec![0.0f64; cap];
