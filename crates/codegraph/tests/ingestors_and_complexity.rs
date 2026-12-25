@@ -934,6 +934,69 @@ fn scip_external_symbols_relationships_fallback_attribution_and_determinism() {
     assert!(has_edge(&fwd, "run", EdgeKind::Calls, "callee"));
 }
 
+#[test]
+fn scip_repeated_external_symbol_relationship_does_not_duplicate_tokens() {
+    let s_ext = "scip-rust cargo serde 1.0 `lib.rs`/Serialize#";
+    let s_a = "scip-rust cargo app 1.0 `a.rs`/Alpha#";
+    let s_b = "scip-rust cargo app 1.0 `b.rs`/Beta#";
+
+    let doc_a = enc_doc(
+        "a.rs",
+        &[enc_occ(&[0, 0, 5], s_a, 1, &[])],
+        &[enc_sym(
+            s_a,
+            7,
+            "Alpha",
+            &[],
+            &[enc_rel(s_ext, false, true, false)],
+        )],
+    );
+    let doc_b = enc_doc(
+        "b.rs",
+        &[enc_occ(&[0, 0, 4], s_b, 1, &[])],
+        &[enc_sym(
+            s_b,
+            7,
+            "Beta",
+            &[],
+            &[enc_rel(s_ext, false, true, false)],
+        )],
+    );
+    let ext = enc_sym(s_ext, 7, "Serialize", &["uniquedocmarker"], &[]);
+
+    let g = ingest_scip_bytes(&enc_index(&[doc_a, doc_b], &[ext])).unwrap();
+    assert!(has_edge(&g, "Alpha", EdgeKind::Inherits, "Serialize"));
+    assert!(has_edge(&g, "Beta", EdgeKind::Inherits, "Serialize"));
+    // Verify the external node exists exactly once and its documentation embeds identically
+    // to a single-relationship index (no duplicate node or extra embedding drift).
+    let ext_ids: Vec<u32> = (0..g.node_count() as u32)
+        .filter(|&i| g.name_of(i) == "Serialize")
+        .collect();
+    assert_eq!(ext_ids.len(), 1);
+    let g_one = ingest_scip_bytes(&enc_index(
+        &[enc_doc(
+            "a.rs",
+            &[enc_occ(&[0, 0, 5], s_a, 1, &[])],
+            &[enc_sym(
+                s_a,
+                7,
+                "Alpha",
+                &[],
+                &[enc_rel(s_ext, false, true, false)],
+            )],
+        )],
+        &[enc_sym(s_ext, 7, "Serialize", &["uniquedocmarker"], &[])],
+    ))
+    .unwrap();
+    let ext_one = (0..g_one.node_count() as u32)
+        .find(|&i| g_one.name_of(i) == "Serialize")
+        .unwrap();
+    assert_eq!(
+        g.embeddings.row(ext_ids[0] as usize),
+        g_one.embeddings.row(ext_one as usize)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // ingest_ts.rs (2 tests)
 // ---------------------------------------------------------------------------
