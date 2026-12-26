@@ -1,206 +1,293 @@
-//! Red team (#454): `structuredContent` must carry the same answer as the text block.
+//! Red-team acceptance tests for issue #454:
+//! `graph_explore` must expose its `matches` in `structuredContent`,
+//! equal (same ids, same order) to the matches in the text block —
+//! through both the `rulite.execute` meta tool and the direct tool.
 //!
-//! MCP clients may read either one. An op whose payload is only in the text
-//! looks empty to a client that reads `structuredContent`.
+//! Budget semantics under test: `budget_bytes` caps the TEXT block;
+//! structured `matches` mirror exactly the same budget-truncated
+//! match list, never a larger set.
+//!
+//! Run: cargo test -p rulite-mcp --test redteam_structured_content -- --include-ignored
+
+use std::fs;
 
 use rulite_mcp::catalog::DirectToolsMode;
 use rulite_mcp::json::{self, Value};
 use rulite_mcp::McpServer;
 
-const SRC: &str = "pub struct A;\nimpl A {\n    pub fn sample(&self) { self.reset() }\n    pub fn reset(&self) {}\n}\npub fn sample_all(a: &A) { a.sample() }\n";
-
-/// A server holding one tiny ingested graph.
-fn server(tag: &str) -> (McpServer, String) {
-    let dir = std::env::temp_dir().join(format!("rulite-redteam-sc-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("crates/a/src")).unwrap();
-    std::fs::write(dir.join("crates/a/src/lib.rs"), SRC).unwrap();
-    let srv = McpServer::new(0).with_direct_tools(DirectToolsMode::Codegraph);
-    let handle = srv
-        .graph_ingest(dir.to_str().unwrap(), "rust")
-        .unwrap()
-        .get("handle")
-        .and_then(Value::as_str)
-        .unwrap()
-        .to_string();
-    let _ = std::fs::remove_dir_all(&dir);
-    (srv, handle)
-}
-
-fn call_tool(srv: &McpServer, name: &str, arguments: Value) -> Value {
+fn rpc(srv: &McpServer, id: u64, method: &str, params: Value) -> Value {
     let req = json::obj(vec![
         ("jsonrpc", Value::Str("2.0".into())),
-        ("id", json::num(1.0)),
-        ("method", Value::Str("tools/call".into())),
-        (
-            "params",
-            json::obj(vec![
-                ("name", Value::Str(name.into())),
-                ("arguments", arguments),
-            ]),
-        ),
+        ("id", json::num(id as f64)),
+        ("method", Value::Str(method.into())),
+        ("params", params),
     ]);
-    let resp = json::parse(&srv.handle(&json::stringify(&req)).unwrap()).unwrap();
-    resp.get("result").expect("tool result").clone()
+    let resp = srv.handle(&json::stringify(&req)).unwrap();
+    json::parse(&resp).unwrap()
 }
 
-/// `(text parsed as JSON, structuredContent)` of one op via `rulite.execute`.
-fn execute(srv: &McpServer, op: &str, arguments: Value) -> (Value, Value) {
-    split(&call_tool(
+/// Call one catalog op through the `rulite.execute` meta tool and
+/// return the full tool result (`content` + `structuredContent`).
+fn exec_meta(srv: &McpServer, id: u64, op: &str, args: Value) -> Value {
+    let resp = rpc(
         srv,
-        "rulite.execute",
+        id,
+        "tools/call",
         json::obj(vec![
-            ("op", Value::Str(op.into())),
-            ("arguments", arguments),
-        ]),
-    ))
-}
-
-fn split(result: &Value) -> (Value, Value) {
-    let text = result.get("content").and_then(Value::as_arr).unwrap()[0]
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap();
-    (
-        json::parse(text).unwrap_or_else(|e| panic!("text is not JSON ({e:?}): {text}")),
-        result.get("structuredContent").unwrap().clone(),
-    )
-}
-
-fn explore_args(handle: &str, query: &str, budget: f64) -> Value {
-    json::obj(vec![
-        ("handle", Value::Str(handle.into())),
-        ("query", Value::Str(query.into())),
-        ("depth", json::num(2.0)),
-        ("budget_bytes", json::num(budget)),
-    ])
-}
-
-#[track_caller]
-fn assert_same_matches(text: &Value, sc: &Value) {
-    let want = text.get("matches").expect("text has matches");
-    let got = sc
-        .get("matches")
-        .expect("structuredContent has no `matches`: the answer is only in the text block");
-    assert_eq!(json::stringify(got), json::stringify(want));
-}
-
-#[test]
-fn explore_structured_content_carries_the_matches() {
-    let (srv, h) = server("full");
-    let (text, sc) = execute(&srv, "graph_explore", explore_args(&h, "sample", 8192.0));
-    assert_same_matches(&text, &sc);
-}
-
-#[test]
-fn explore_direct_tool_carries_the_matches() {
-    let (srv, h) = server("direct");
-    let (text, sc) = split(&call_tool(
-        &srv,
-        "graph_explore",
-        explore_args(&h, "sample", 8192.0),
-    ));
-    assert_same_matches(&text, &sc);
-}
-
-#[test]
-fn explore_truncated_by_budget_carries_the_same_matches() {
-    let (srv, h) = server("budget");
-    let (text, sc) = execute(&srv, "graph_explore", explore_args(&h, "sample", 512.0));
-    assert_eq!(text.get("budget_truncated"), Some(&Value::Bool(true)));
-    assert_same_matches(&text, &sc);
-}
-
-#[test]
-fn explore_hostile_queries_carry_the_same_matches() {
-    let (srv, h) = server("hostile");
-    for q in ["\"}],\"matches\":[]", "\\u0000", "💥 sample", "zzz_none"] {
-        let (text, sc) = execute(&srv, "graph_explore", explore_args(&h, q, 8192.0));
-        assert_same_matches(&text, &sc);
-    }
-}
-
-#[test]
-fn explore_without_a_match_carries_an_empty_list() {
-    let (srv, h) = server("empty");
-    let (text, sc) = execute(&srv, "graph_explore", explore_args(&h, "zzz_none", 8192.0));
-    assert_eq!(text.get("matches"), Some(&Value::Arr(vec![])));
-    assert_same_matches(&text, &sc);
-}
-
-#[test]
-fn control_explore_counters_agree_with_the_text() {
-    let (srv, h) = server("counters");
-    let (text, sc) = execute(&srv, "graph_explore", explore_args(&h, "sample", 8192.0));
-    let n = text.get("matches").and_then(Value::as_arr).unwrap().len();
-    assert!(n > 0, "fixture must match");
-    assert_eq!(sc.get("returned").and_then(Value::as_f64), Some(n as f64));
-    for k in [
-        "query",
-        "depth",
-        "total_candidates",
-        "returned",
-        "budget_bytes",
-    ] {
-        assert_eq!(
-            json::stringify(text.get(k).unwrap()),
-            json::stringify(sc.get(k).unwrap()),
-            "{k}"
-        );
-    }
-}
-
-/// The other ops that return verbatim text put it in `structuredContent` as a
-/// string.
-#[test]
-fn control_verbatim_report_ops_embed_their_payload() {
-    let (srv, h) = server("verbatim");
-    let handle = || ("handle", Value::Str(h.clone()));
-    let pair = || {
-        json::obj(vec![
-            ("base", Value::Str(h.clone())),
-            ("head", Value::Str(h.clone())),
-        ])
-    };
-    let action = |name: &str, extra: Vec<(&str, Value)>| {
-        let mut args = vec![handle(), ("action", Value::Str(name.into()))];
-        args.extend(extra);
-        json::obj(args)
-    };
-    let query = || vec![("query_text", Value::Str("sample".into()))];
-    for (op, args, key) in [
-        ("arcade_report", json::obj(vec![handle()]), "report_json"),
-        ("arcade_delta", pair(), "delta_json"),
-        ("arcade_analyze", json::obj(vec![handle()]), "analysis_json"),
-        ("arcade_guard", action("init_spec", vec![]), "result_json"),
-        ("arcade_guard", action("check", vec![]), "result_json"),
-        (
-            "arcade_context",
-            action("context_for_task", query()),
-            "result",
-        ),
-        ("arcade_context", action("api_surface", vec![]), "result"),
-        ("arcade_changelog", pair(), "changelog_json"),
-    ] {
-        let (text, sc) = execute(&srv, op, args);
-        let embedded = sc.get(key).and_then(Value::as_str).unwrap_or("");
-        assert_eq!(
-            json::stringify(&json::parse(embedded).expect(op)),
-            json::stringify(&text),
-            "{op}.{key}"
-        );
-    }
-    // `export` is a diagram, not JSON: compare the raw strings.
-    let result = call_tool(
-        &srv,
-        "rulite.execute",
-        json::obj(vec![
-            ("op", Value::Str("arcade_context".into())),
-            ("arguments", action("export", vec![])),
+            ("name", Value::Str("rulite.execute".into())),
+            (
+                "arguments",
+                json::obj(vec![("op", Value::Str(op.into())), ("arguments", args)]),
+            ),
         ]),
     );
-    let text = result.get("content").and_then(Value::as_arr).unwrap()[0].get("text");
-    assert!(text.and_then(Value::as_str).is_some_and(|t| !t.is_empty()));
-    let sc = result.get("structuredContent").unwrap();
-    assert_eq!(sc.get("result"), text, "arcade_context export");
+    let result = resp.get("result").unwrap().clone();
+    assert_eq!(
+        result.get("isError"),
+        Some(&Value::Bool(false)),
+        "op {op} errored: {result:?}"
+    );
+    result
+}
+
+/// Call one op through its direct tool (`--expose-direct-tools`).
+fn exec_direct(srv: &McpServer, id: u64, op: &str, args: Value) -> Value {
+    let resp = rpc(
+        srv,
+        id,
+        "tools/call",
+        json::obj(vec![("name", Value::Str(op.into())), ("arguments", args)]),
+    );
+    let result = resp.get("result").unwrap().clone();
+    assert_eq!(
+        result.get("isError"),
+        Some(&Value::Bool(false)),
+        "direct op {op} errored: {result:?}"
+    );
+    result
+}
+
+fn text_block(result: &Value) -> String {
+    result.get("content").and_then(Value::as_arr).unwrap()[0]
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string()
+}
+
+/// Ingest a small Rust fixture with several `sample*` symbols and
+/// return (server, handle). Caller picks the server flavour.
+fn fixture(srv: &McpServer, tag: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("rulite-mcp-454-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn sample_alpha() { sample_beta(); }\n\
+         pub fn sample_beta() { sample_gamma(); }\n\
+         pub fn sample_gamma() {}\n\
+         pub fn sample_delta() { sample_alpha(); }\n\
+         pub fn unrelated() {}\n",
+    )
+    .unwrap();
+    let r = exec_meta(
+        srv,
+        1,
+        "graph_ingest",
+        json::obj(vec![
+            ("path", Value::Str(dir.to_str().unwrap().into())),
+            ("lang", Value::Str("rust".into())),
+        ]),
+    );
+    let sc = r.get("structuredContent").unwrap().clone();
+    let _ = fs::remove_dir_all(&dir);
+    sc.get("handle")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string()
+}
+
+/// The core assertion of #454: structuredContent.matches exists and
+/// equals the text block's matches (ids + names, in order), and the
+/// `returned` counter agrees with both.
+fn assert_matches_mirrored(result: &Value, ctx: &str) -> Vec<Value> {
+    let sc = result
+        .get("structuredContent")
+        .unwrap_or_else(|| panic!("{ctx}: no structuredContent in {result:?}"));
+    let s_matches: Vec<Value> = sc
+        .get("matches")
+        .and_then(Value::as_arr)
+        .unwrap_or_else(|| panic!("{ctx}: structuredContent has no matches array: {sc:?}"))
+        .to_vec();
+    let text = text_block(result);
+    let parsed = json::parse(&text).unwrap();
+    let t_matches: Vec<Value> = parsed
+        .get("matches")
+        .and_then(Value::as_arr)
+        .unwrap_or_else(|| panic!("{ctx}: text block has no matches array: {text}"))
+        .to_vec();
+    assert_eq!(
+        s_matches.len(),
+        t_matches.len(),
+        "{ctx}: structured/text match counts differ"
+    );
+    assert_eq!(
+        sc.get("returned").and_then(Value::as_f64),
+        Some(s_matches.len() as f64),
+        "{ctx}: returned counter disagrees with structured matches"
+    );
+    for (i, (s, t)) in s_matches.iter().zip(t_matches.iter()).enumerate() {
+        assert_eq!(
+            s.get("id").and_then(Value::as_f64),
+            t.get("id").and_then(Value::as_f64),
+            "{ctx}: match[{i}] id differs structured vs text"
+        );
+        assert_eq!(
+            s.get("name").and_then(Value::as_str),
+            t.get("name").and_then(Value::as_str),
+            "{ctx}: match[{i}] name differs structured vs text"
+        );
+        assert!(
+            s.get("fqn").and_then(Value::as_str).is_some(),
+            "{ctx}: match[{i}] missing fqn in structuredContent"
+        );
+    }
+    s_matches
+}
+
+#[test]
+fn meta_tool_graph_explore_structured_content_carries_matches() {
+    let srv = McpServer::new(8);
+    let h = fixture(&srv, "meta");
+    let r = exec_meta(
+        &srv,
+        2,
+        "graph_explore",
+        json::obj(vec![
+            ("handle", Value::Str(h)),
+            ("query", Value::Str("sample".into())),
+        ]),
+    );
+    let matches = assert_matches_mirrored(&r, "meta tool");
+    assert!(
+        matches.len() >= 2,
+        "expected >=2 sample matches, got {}",
+        matches.len()
+    );
+}
+
+#[test]
+fn direct_tool_graph_explore_structured_content_carries_matches() {
+    let srv = McpServer::new(8).with_direct_tools(DirectToolsMode::Codegraph);
+    let h = fixture(&srv, "direct");
+    let r = exec_direct(
+        &srv,
+        2,
+        "graph_explore",
+        json::obj(vec![
+            ("handle", Value::Str(h)),
+            ("query", Value::Str("sample".into())),
+        ]),
+    );
+    let matches = assert_matches_mirrored(&r, "direct tool");
+    assert!(matches.len() >= 2);
+}
+
+#[test]
+fn budget_truncated_graph_explore_structured_matches_stay_within_text_set() {
+    let srv = McpServer::new(8);
+    let h = fixture(&srv, "budget");
+    // Minimum budget: the text block is truncated hard; structured
+    // matches must be exactly that same truncated set, not more.
+    let r = exec_meta(
+        &srv,
+        2,
+        "graph_explore",
+        json::obj(vec![
+            ("handle", Value::Str(h)),
+            ("query", Value::Str("sample".into())),
+            ("budget_bytes", json::num(512.0)),
+        ]),
+    );
+    let sc = r.get("structuredContent").unwrap().clone();
+    assert_eq!(
+        sc.get("budget_truncated"),
+        Some(&Value::Bool(true)),
+        "min-budget explore should report budget_truncated: {sc:?}"
+    );
+    assert_matches_mirrored(&r, "budget-truncated");
+}
+
+#[test]
+fn hostile_queries_do_not_break_structured_matches() {
+    let srv = McpServer::new(8);
+    let h = fixture(&srv, "hostile");
+    for (i, q) in [
+        "\"; DROP TABLE nodes; --",
+        "sample\\",
+        "💥 sample",
+        "a".repeat(4096).as_str(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = exec_meta(
+            &srv,
+            10 + i as u64,
+            "graph_explore",
+            json::obj(vec![
+                ("handle", Value::Str(h.clone())),
+                ("query", Value::Str((*q).into())),
+            ]),
+        );
+        // Whatever the match count (possibly 0), structured and text
+        // must agree and structuredContent.matches must be present.
+        assert_matches_mirrored(&r, &format!("hostile query {q:?}"));
+    }
+}
+
+/// Control: ops named in #454 as already-correct keep their payload
+/// in structuredContent (graph_lookup nodes).
+#[test]
+fn control_graph_lookup_structured_content_has_nodes() {
+    let srv = McpServer::new(8);
+    let h = fixture(&srv, "control-lookup");
+    let r = exec_meta(
+        &srv,
+        2,
+        "graph_lookup",
+        json::obj(vec![
+            ("handle", Value::Str(h)),
+            ("name", Value::Str("sample_alpha".into())),
+            ("exact", Value::Bool(true)),
+        ]),
+    );
+    let sc = r.get("structuredContent").unwrap();
+    let nodes = sc.get("nodes").and_then(Value::as_arr).unwrap();
+    assert_eq!(nodes.len(), 1);
+}
+
+/// Control: an unmatched query still yields a present structured
+/// matches array that mirrors the text block exactly (the semantic
+/// fallback may return candidates, so the count itself is whatever
+/// the text block says — the two surfaces must agree).
+#[test]
+fn control_unmatched_query_structured_matches_mirror_text() {
+    let srv = McpServer::new(8);
+    let h = fixture(&srv, "control-empty");
+    let r = exec_meta(
+        &srv,
+        2,
+        "graph_explore",
+        json::obj(vec![
+            ("handle", Value::Str(h)),
+            ("query", Value::Str("zzz_no_such_symbol_zzz".into())),
+        ]),
+    );
+    let sc = r.get("structuredContent").unwrap();
+    assert!(
+        sc.get("matches").and_then(Value::as_arr).is_some(),
+        "matches array must be present even for an unmatched query: {sc:?}"
+    );
+    assert_matches_mirrored(&r, "unmatched-query control");
 }

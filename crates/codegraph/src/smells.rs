@@ -17,10 +17,12 @@ use crate::recover::Architecture;
 use crate::{tokenize, CodeGraph, NodeKind};
 
 pub use crate::error_hygiene::{
-    rule_catalog, scan_dir_error_hygiene, scan_files_error_hygiene, scan_files_with_config,
-    scan_source_error_hygiene, scan_source_with_config, GateBypass, HygieneFinding, HygieneReport,
-    HygieneRuleKind, RuleCategory, RuleDescriptor, StaticCheckConfig,
+    rule_catalog, scan_dir_error_hygiene, scan_dir_with_config, scan_files_error_hygiene,
+    scan_files_with_config, scan_source_error_hygiene, scan_source_with_config, GateBypass,
+    HygieneFinding, HygieneReport, HygieneRuleKind, RuleCategory, RuleDescriptor,
+    StaticCheckConfig,
 };
+pub use crate::perf_rules::{attach_graph_context, scan_source_perf, sort_perf_findings_by_impact};
 
 /// ARCADE architectural smell categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
