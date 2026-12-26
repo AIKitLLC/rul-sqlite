@@ -110,6 +110,12 @@ const RULE_CATALOG: &[RuleDescriptor] = &[
         summary: "Cyclomatic complexity & structural hotspot indicators",
     },
     RuleDescriptor {
+        id: "quadratic-accumulator",
+        category: RuleCategory::Perf,
+        active: true,
+        summary: "Quadratic list append, string concat, suffix slice, or linear scan inside recursion/loop",
+    },
+    RuleDescriptor {
         id: "silent-error-swallow",
         category: RuleCategory::ErrorHygiene,
         active: true,
@@ -166,11 +172,12 @@ impl StaticCheckConfig {
     }
 }
 
-/// Rule kind reported by [`scan_source_error_hygiene`].
+/// Rule kind reported by [`scan_source_error_hygiene`] and [`scan_source_with_config`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HygieneRuleKind {
     SilentErrorSwallow,
     UnverifiedGateBypass,
+    QuadraticAccumulator,
 }
 
 impl HygieneRuleKind {
@@ -178,6 +185,7 @@ impl HygieneRuleKind {
         match self {
             HygieneRuleKind::SilentErrorSwallow => "silent-error-swallow",
             HygieneRuleKind::UnverifiedGateBypass => "unverified-gate-bypass",
+            HygieneRuleKind::QuadraticAccumulator => "quadratic-accumulator",
         }
     }
 
@@ -186,6 +194,7 @@ impl HygieneRuleKind {
             HygieneRuleKind::SilentErrorSwallow | HygieneRuleKind::UnverifiedGateBypass => {
                 RuleCategory::ErrorHygiene
             }
+            HygieneRuleKind::QuadraticAccumulator => RuleCategory::Perf,
         }
     }
 }
@@ -200,7 +209,7 @@ pub struct GateBypass {
     pub scope: String,
 }
 
-/// One hygiene violation emitted by [`scan_source_error_hygiene`].
+/// One finding emitted by [`scan_source_error_hygiene`] or [`scan_source_with_config`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HygieneFinding {
     pub rule: HygieneRuleKind,
@@ -208,9 +217,37 @@ pub struct HygieneFinding {
     pub line: usize,
     pub snippet: String,
     pub message: String,
+    /// Enclosing function name for AST-backed findings (e.g. [`HygieneRuleKind::QuadraticAccumulator`]).
+    pub enclosing_fn: Option<String>,
+    /// Syntactic constant cap guard hint when present (absence means locally unbounded).
+    pub bound_hint: Option<String>,
+    /// Unique incoming call edges attached via [`crate::perf_rules::attach_graph_context`].
+    pub fan_in: Option<usize>,
+    /// Sorted unique caller file paths attached via [`crate::perf_rules::attach_graph_context`].
+    pub caller_files: Vec<String>,
 }
 
 impl HygieneFinding {
+    pub(crate) fn error_hygiene(
+        rule: HygieneRuleKind,
+        path: &str,
+        line: usize,
+        snippet: &str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            rule,
+            path: path.to_string(),
+            line,
+            snippet: snippet.to_string(),
+            message: message.into(),
+            enclosing_fn: None,
+            bound_hint: None,
+            fan_in: None,
+            caller_files: Vec::new(),
+        }
+    }
+
     pub fn category(&self) -> RuleCategory {
         self.rule.category()
     }
@@ -247,6 +284,7 @@ enum Lang {
     Python,
     Rust,
     CiShell,
+    Alien,
     Other,
 }
 
@@ -262,6 +300,7 @@ fn lang_of_path(path: &str) -> Lang {
         "py" => Lang::Python,
         "rs" => Lang::Rust,
         "yml" | "yaml" | "sh" | "bash" => Lang::CiShell,
+        "aln" => Lang::Alien,
         _ => Lang::Other,
     }
 }
@@ -675,23 +714,23 @@ fn check_brace_catch(
         if let Some(pos) = trimmed.find("@ts-ignore") {
             let after = trimmed[pos + "@ts-ignore".len()..].trim();
             if after.is_empty() && bypass.is_none() {
-                report.findings.push(HygieneFinding {
-                    rule: HygieneRuleKind::UnverifiedGateBypass,
-                    path: rel_path.to_string(),
-                    line: line_no,
-                    snippet: trimmed.to_string(),
-                    message: "bare @ts-ignore without reason or GATE-BYPASS marker".to_string(),
-                });
+                report.findings.push(HygieneFinding::error_hygiene(
+                    HygieneRuleKind::UnverifiedGateBypass,
+                    rel_path,
+                    line_no,
+                    trimmed,
+                    "bare @ts-ignore without reason or GATE-BYPASS marker",
+                ));
             }
         }
         if trimmed.contains("@ts-nocheck") && bypass.is_none() {
-            report.findings.push(HygieneFinding {
-                rule: HygieneRuleKind::UnverifiedGateBypass,
-                path: rel_path.to_string(),
-                line: line_no,
-                snippet: trimmed.to_string(),
-                message: "@ts-nocheck requires a structured GATE-BYPASS marker".to_string(),
-            });
+            report.findings.push(HygieneFinding::error_hygiene(
+                HygieneRuleKind::UnverifiedGateBypass,
+                rel_path,
+                line_no,
+                trimmed,
+                "@ts-nocheck requires a structured GATE-BYPASS marker",
+            ));
         }
         return;
     }
@@ -705,15 +744,13 @@ fn check_brace_catch(
         if let Some(close_abs) = find_matching_paren(src, abs_after) {
             let arg = &src[abs_after..close_abs];
             if is_silent_promise_catch_arg(arg) && bypass.is_none() {
-                report.findings.push(HygieneFinding {
-                    rule: HygieneRuleKind::SilentErrorSwallow,
-                    path: rel_path.to_string(),
-                    line: line_no,
-                    snippet: trimmed.to_string(),
-                    message:
-                        "silent .catch(...) handler swallows promise rejection without logging or rethrowing"
-                            .to_string(),
-                });
+                report.findings.push(HygieneFinding::error_hygiene(
+                    HygieneRuleKind::SilentErrorSwallow,
+                    rel_path,
+                    line_no,
+                    trimmed,
+                    "silent .catch(...) handler swallows promise rejection without logging or rethrowing",
+                ));
             }
             if close_abs >= line_end {
                 break;
@@ -744,14 +781,13 @@ fn check_brace_catch(
             continue;
         }
         if silent_brace_body_after(src, abs_after_catch + open_rel).is_some() && bypass.is_none() {
-            report.findings.push(HygieneFinding {
-                rule: HygieneRuleKind::SilentErrorSwallow,
-                path: rel_path.to_string(),
-                line: line_no,
-                snippet: trimmed.to_string(),
-                message: "silent catch block swallows errors without logging or rethrowing"
-                    .to_string(),
-            });
+            report.findings.push(HygieneFinding::error_hygiene(
+                HygieneRuleKind::SilentErrorSwallow,
+                rel_path,
+                line_no,
+                trimmed,
+                "silent catch block swallows errors without logging or rethrowing",
+            ));
         }
     }
 }
@@ -771,15 +807,13 @@ fn check_rust_err_arm(
     }
     // Flag bare `#[ignore]`, `#[ignore()]`, or empty-reason `#[ignore = ""]` without GATE-BYPASS.
     if is_unreasoned_rust_ignore(trimmed) && bypass.is_none() {
-        report.findings.push(HygieneFinding {
-            rule: HygieneRuleKind::UnverifiedGateBypass,
-            path: rel_path.to_string(),
-            line: line_no,
-            snippet: trimmed.to_string(),
-            message:
-                "bare #[ignore] bypasses test gate; add #[ignore = \"reason\"] or a structured GATE-BYPASS marker"
-                    .to_string(),
-        });
+        report.findings.push(HygieneFinding::error_hygiene(
+            HygieneRuleKind::UnverifiedGateBypass,
+            rel_path,
+            line_no,
+            trimmed,
+            "bare #[ignore] bypasses test gate; add #[ignore = \"reason\"] or a structured GATE-BYPASS marker",
+        ));
     }
     let Some(err_pos) = line.find("Err(") else {
         return;
@@ -812,15 +846,13 @@ fn check_rust_err_arm(
         is_trivial_silent_stmt(core)
     };
     if silent && bypass.is_none() {
-        report.findings.push(HygieneFinding {
-            rule: HygieneRuleKind::SilentErrorSwallow,
-            path: rel_path.to_string(),
-            line: line_no,
-            snippet: trimmed.to_string(),
-            message:
-                "discarded Err(...) arm silently swallows error without logging or propagation"
-                    .to_string(),
-        });
+        report.findings.push(HygieneFinding::error_hygiene(
+            HygieneRuleKind::SilentErrorSwallow,
+            rel_path,
+            line_no,
+            trimmed,
+            "discarded Err(...) arm silently swallows error without logging or propagation",
+        ));
     }
 }
 
@@ -865,13 +897,13 @@ fn check_python_except(
         let inline = strip_comments_and_ws(&trimmed[colon_pos + 1..], true);
         if !inline.is_empty() {
             if is_trivial_silent_stmt(&inline) && bypass.is_none() {
-                report.findings.push(HygieneFinding {
-                    rule: HygieneRuleKind::SilentErrorSwallow,
-                    path: rel_path.to_string(),
-                    line: idx + 1,
-                    snippet: trimmed.to_string(),
-                    message: "broad except clause silently swallows errors".to_string(),
-                });
+                report.findings.push(HygieneFinding::error_hygiene(
+                    HygieneRuleKind::SilentErrorSwallow,
+                    rel_path,
+                    idx + 1,
+                    trimmed,
+                    "broad except clause silently swallows errors",
+                ));
             }
             return;
         }
@@ -890,14 +922,13 @@ fn check_python_except(
         stmts.push(strip_comments_and_ws(ct, true));
     }
     if !stmts.is_empty() && stmts.iter().all(|s| is_trivial_silent_stmt(s)) && bypass.is_none() {
-        report.findings.push(HygieneFinding {
-            rule: HygieneRuleKind::SilentErrorSwallow,
-            path: rel_path.to_string(),
-            line: idx + 1,
-            snippet: trimmed.to_string(),
-            message: "broad except clause silently swallows errors without logging or re-raising"
-                .to_string(),
-        });
+        report.findings.push(HygieneFinding::error_hygiene(
+            HygieneRuleKind::SilentErrorSwallow,
+            rel_path,
+            idx + 1,
+            trimmed,
+            "broad except clause silently swallows errors without logging or re-raising",
+        ));
     }
 }
 
@@ -914,22 +945,22 @@ fn check_ci_shell_bypass(
     }
     let code_only = trimmed.split('#').next().unwrap_or("");
     if code_only.contains("continue-on-error: true") && bypass.is_none() {
-        report.findings.push(HygieneFinding {
-            rule: HygieneRuleKind::UnverifiedGateBypass,
-            path: rel_path.to_string(),
-            line: line_no,
-            snippet: trimmed.to_string(),
-            message: "continue-on-error: true requires a structured GATE-BYPASS marker".to_string(),
-        });
+        report.findings.push(HygieneFinding::error_hygiene(
+            HygieneRuleKind::UnverifiedGateBypass,
+            rel_path,
+            line_no,
+            trimmed,
+            "continue-on-error: true requires a structured GATE-BYPASS marker",
+        ));
     }
     if code_only.contains("--no-verify") && bypass.is_none() {
-        report.findings.push(HygieneFinding {
-            rule: HygieneRuleKind::UnverifiedGateBypass,
-            path: rel_path.to_string(),
-            line: line_no,
-            snippet: trimmed.to_string(),
-            message: "--no-verify bypass requires a structured GATE-BYPASS marker".to_string(),
-        });
+        report.findings.push(HygieneFinding::error_hygiene(
+            HygieneRuleKind::UnverifiedGateBypass,
+            rel_path,
+            line_no,
+            trimmed,
+            "--no-verify bypass requires a structured GATE-BYPASS marker",
+        ));
     }
 }
 
@@ -938,6 +969,9 @@ fn check_ci_shell_bypass(
 pub fn scan_source_error_hygiene(rel_path: &str, src: &str) -> HygieneReport {
     let mut report = HygieneReport::default();
     let lang = lang_of_path(rel_path);
+    if lang == Lang::Alien {
+        return report;
+    }
     let lines: Vec<&str> = src.lines().collect();
     let mut line_starts: Vec<usize> = Vec::with_capacity(lines.len());
     let mut offset = 0usize;
@@ -963,13 +997,13 @@ pub fn scan_source_error_hygiene(rel_path: &str, src: &str) -> HygieneReport {
                     current_bypass = Some(b);
                 }
                 Err(msg) => {
-                    report.findings.push(HygieneFinding {
-                        rule: HygieneRuleKind::UnverifiedGateBypass,
-                        path: rel_path.to_string(),
-                        line: line_no,
-                        snippet: line.trim().to_string(),
-                        message: msg,
-                    });
+                    report.findings.push(HygieneFinding::error_hygiene(
+                        HygieneRuleKind::UnverifiedGateBypass,
+                        rel_path,
+                        line_no,
+                        line.trim(),
+                        msg,
+                    ));
                 }
             }
         }
@@ -997,7 +1031,7 @@ pub fn scan_source_error_hygiene(rel_path: &str, src: &str) -> HygieneReport {
             Lang::CiShell => {
                 check_ci_shell_bypass(rel_path, line_no, line, active_bypass, &mut report);
             }
-            Lang::Other => {}
+            Lang::Alien | Lang::Other => {}
         }
         // A standalone comment carrying a valid GATE-BYPASS applies to the next line.
         let trimmed = line.trim();
@@ -1020,10 +1054,17 @@ pub fn scan_source_with_config(
     src: &str,
     config: &StaticCheckConfig,
 ) -> HygieneReport {
-    if !config.is_enabled(RuleCategory::ErrorHygiene) {
-        return HygieneReport::default();
+    let mut report = if config.is_enabled(RuleCategory::ErrorHygiene) {
+        scan_source_error_hygiene(rel_path, src)
+    } else {
+        HygieneReport::default()
+    };
+    if config.is_enabled(RuleCategory::Perf) {
+        report
+            .findings
+            .extend(crate::perf_rules::scan_source_perf(rel_path, src));
     }
-    scan_source_error_hygiene(rel_path, src)
+    report
 }
 
 /// Scans an in-memory set of `(rel_path, source)` pairs using [`StaticCheckConfig`].
@@ -1036,6 +1077,17 @@ pub fn scan_files_with_config(
         out.merge(scan_source_with_config(path, src, config));
     }
     out
+}
+
+/// Recursively scans a directory tree using [`StaticCheckConfig`].
+pub fn scan_dir_with_config(
+    root: &Path,
+    config: &StaticCheckConfig,
+) -> std::io::Result<HygieneReport> {
+    let mut files = Vec::new();
+    collect_files(root, root, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(scan_files_with_config(&files, config))
 }
 
 /// Scans an in-memory set of `(rel_path, source)` pairs deterministically.
