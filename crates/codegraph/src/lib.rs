@@ -654,6 +654,13 @@ pub(crate) struct ResolvedCall {
     /// True for non-`self` receiver calls (`other.method()`, `self.field.method()`): forbid
     /// bare-name cross-type same-file fallback and spurious self-recursion edges (#314 Phase 3).
     pub(crate) is_other_receiver: bool,
+    /// True for `super.m()` / `super().m()` / `parent::m()` calls: resolve only via the
+    /// inherited-ancestor path; with no ancestor in the graph, emit no edge (#453).
+    pub(crate) is_super_call: bool,
+    /// True for bare calls in languages with no implicit receiver (Rust, Python, Go,
+    /// TypeScript/JavaScript, PHP): a bare `name(..)` inside a method can never be a
+    /// method of the caller's own type, so same-scope/self fallbacks are forbidden (#452).
+    pub(crate) no_implicit_receiver: bool,
 }
 
 #[inline]
@@ -981,6 +988,8 @@ pub(crate) fn assemble_graph(
                     same_file_only: false,
                     same_scope_only: false,
                     is_other_receiver: false,
+                    is_super_call: false,
+                    no_implicit_receiver: false,
                 },
             )
         })
@@ -1447,7 +1456,11 @@ pub(crate) fn assemble_graph_from_parts(
             //      jump across distinct same-file types or self-loop onto the caller.
             //    - Bare calls prefer exact scope, then same base scope, then inherited
             //      ancestor scope, then unscoped free fns.
-            let same_file_hit = if call.same_scope_only {
+            let same_file_hit = if call.same_scope_only && call.is_super_call {
+                // #453: `super.m()` resolves only to an inherited ancestor method;
+                // never to the caller's own type (that would be a fake self-loop).
+                find_inherited_same_scope(fns, src, caller)
+            } else if call.same_scope_only {
                 fns.iter()
                     .copied()
                     .find(|&c| {
@@ -1458,6 +1471,12 @@ pub(crate) fn assemble_graph_from_parts(
                     .or_else(|| find_inherited_same_scope(fns, src, caller))
             } else if call.is_other_receiver {
                 None
+            } else if call.no_implicit_receiver {
+                // #452: a bare call in Rust/Python/Go/TS/PHP can only be a free
+                // function — never a method of the caller's own type.
+                fns.iter().copied().find(|&c| {
+                    c != src && keys[c as usize].0 == src_path && keys[c as usize].3.is_empty()
+                })
             } else {
                 fns.iter()
                     .copied()
@@ -1483,9 +1502,17 @@ pub(crate) fn assemble_graph_from_parts(
                         })
                     })
             };
-            if let Some(c) = same_file_hit {
+            if call.is_super_call {
+                // #453: no ancestor found -> no edge at all; do not fall through
+                // to self/imported/global fallbacks.
+                same_file_hit
+            } else if let Some(c) = same_file_hit {
                 Some(c)
-            } else if !call.is_other_receiver && call.name == caller.2 && fns.contains(&src) {
+            } else if !call.is_other_receiver
+                && call.name == caller.2
+                && fns.contains(&src)
+                && (!call.no_implicit_receiver || caller.3.is_empty())
+            {
                 Some(src)
             } else if call.is_other_receiver && !caller.3.is_empty() && imp_files.is_none() {
                 None
@@ -1496,6 +1523,7 @@ pub(crate) fn assemble_graph_from_parts(
                 let scoped = imp_scopes.and_then(|scopes| {
                     let mut it = fns.iter().copied().filter(|&c| {
                         is_legal(c)
+                            && (!call.no_implicit_receiver || keys[c as usize].3.is_empty())
                             && files_set.contains(keys[c as usize].0.as_str())
                             && scopes.contains(keys[c as usize].3.as_str())
                     });
@@ -1504,7 +1532,9 @@ pub(crate) fn assemble_graph_from_parts(
                 });
                 scoped.or_else(|| {
                     let mut imp_iter = fns.iter().copied().filter(|&c| {
-                        is_legal(c) && files_set.contains(keys[c as usize].0.as_str())
+                        is_legal(c)
+                            && (!call.no_implicit_receiver || keys[c as usize].3.is_empty())
+                            && files_set.contains(keys[c as usize].0.as_str())
                     });
                     let first = imp_iter.next()?;
                     imp_iter.next().is_none().then_some(first)
@@ -1536,6 +1566,9 @@ pub(crate) fn assemble_graph_from_parts(
                 };
                 let is_legal_fallback = |c: u32| -> bool {
                     if !is_legal(c) {
+                        return false;
+                    }
+                    if call.no_implicit_receiver && !keys[c as usize].3.is_empty() {
                         return false;
                     }
                     if call.is_other_receiver {

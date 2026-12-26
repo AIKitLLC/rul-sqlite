@@ -276,6 +276,8 @@ fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<Resolved
                             same_file_only: false,
                             same_scope_only: true,
                             is_other_receiver: false,
+                            is_super_call: recv == "super",
+                            no_implicit_receiver: false,
                         }
                     } else if !chained {
                         let qualifier = field_types.get(recv).cloned().or_else(|| {
@@ -290,6 +292,8 @@ fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<Resolved
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
+                            is_super_call: false,
+                            no_implicit_receiver: false,
                         }
                     } else {
                         ResolvedCall {
@@ -298,6 +302,8 @@ fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<Resolved
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
+                            is_super_call: false,
+                            no_implicit_receiver: false,
                         }
                     }
                 } else {
@@ -307,6 +313,8 @@ fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<Resolved
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: false,
+                        is_super_call: false,
+                        no_implicit_receiver: false,
                     }
                 };
                 out.push(call);

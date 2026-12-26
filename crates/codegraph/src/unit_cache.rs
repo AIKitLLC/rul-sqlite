@@ -106,7 +106,9 @@ impl Enc {
         self.opt_str(c.qualifier.as_deref());
         let flags = u8::from(c.same_file_only)
             | (u8::from(c.same_scope_only) << 1)
-            | (u8::from(c.is_other_receiver) << 2);
+            | (u8::from(c.is_other_receiver) << 2)
+            | (u8::from(c.is_super_call) << 3)
+            | (u8::from(c.no_implicit_receiver) << 4);
         self.u8(flags);
     }
 }
@@ -206,7 +208,7 @@ impl<'a> Dec<'a> {
         let name = self.str()?;
         let qualifier = self.opt_str()?;
         let flags = self.u8()?;
-        if flags & !0b111 != 0 {
+        if flags & !0b11111 != 0 {
             return None;
         }
         Some(ResolvedCall {
@@ -215,6 +217,8 @@ impl<'a> Dec<'a> {
             same_file_only: (flags & 1) != 0,
             same_scope_only: (flags & 2) != 0,
             is_other_receiver: (flags & 4) != 0,
+            is_super_call: (flags & 8) != 0,
+            no_implicit_receiver: (flags & 16) != 0,
         })
     }
 }
