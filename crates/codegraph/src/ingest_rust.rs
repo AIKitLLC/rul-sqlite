@@ -1155,6 +1155,8 @@ fn extract_rust_calls(line: &str) -> Vec<(Option<String>, ResolvedCall)> {
                         same_file_only: is_self && RUST_STDLIB_METHODS.contains(&word),
                         same_scope_only: is_self,
                         is_other_receiver: !is_self,
+                        is_super_call: false,
+                        no_implicit_receiver: false,
                     },
                 ));
             } else if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
@@ -1212,10 +1214,12 @@ fn extract_rust_calls(line: &str) -> Vec<(Option<String>, ResolvedCall)> {
                         same_file_only,
                         same_scope_only: same_file_only,
                         is_other_receiver: false,
+                        is_super_call: false,
+                        no_implicit_receiver: false,
                     },
                 ));
             } else {
-                // Bare function call `foo(...)`.
+                // Bare function call `foo(...)` — no implicit receiver in Rust (#452):
                 if word.chars().next().is_some_and(|c| c.is_uppercase()) {
                     // Tuple struct / enum variant constructor like `Foo(x)` — not a function call.
                     continue;
@@ -1228,6 +1232,8 @@ fn extract_rust_calls(line: &str) -> Vec<(Option<String>, ResolvedCall)> {
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: false,
+                        is_super_call: false,
+                        no_implicit_receiver: true,
                     },
                 ));
             }

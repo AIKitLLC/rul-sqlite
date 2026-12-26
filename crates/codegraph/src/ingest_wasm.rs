@@ -651,6 +651,8 @@ fn parse_wat_file(
                     same_file_only: true,
                     same_scope_only: false,
                     is_other_receiver: false,
+                    is_super_call: false,
+                    no_implicit_receiver: false,
                 },
             ));
         }

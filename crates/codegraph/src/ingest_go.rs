@@ -235,6 +235,8 @@ fn go_calls(line: &str, recv_var: &str, imported_pkgs: &BTreeSet<String>) -> Vec
                             same_file_only: false,
                             same_scope_only: true,
                             is_other_receiver: false,
+                            is_super_call: false,
+                            no_implicit_receiver: false,
                         }
                     } else if !chained
                         && (imported_pkgs.contains(recv)
@@ -246,6 +248,8 @@ fn go_calls(line: &str, recv_var: &str, imported_pkgs: &BTreeSet<String>) -> Vec
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
+                            is_super_call: false,
+                            no_implicit_receiver: false,
                         }
                     } else {
                         ResolvedCall {
@@ -254,6 +258,8 @@ fn go_calls(line: &str, recv_var: &str, imported_pkgs: &BTreeSet<String>) -> Vec
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
+                            is_super_call: false,
+                            no_implicit_receiver: false,
                         }
                     }
                 } else {
@@ -263,6 +269,8 @@ fn go_calls(line: &str, recv_var: &str, imported_pkgs: &BTreeSet<String>) -> Vec
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: false,
+                        is_super_call: false,
+                        no_implicit_receiver: true,
                     }
                 };
                 out.push(call);
