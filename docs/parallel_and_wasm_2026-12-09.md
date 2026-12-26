@@ -1,5 +1,16 @@
 # Parallel scaling + WASM spike — 2026-12-09
 
+> **STALE — flagged 2026-12-26 (Refs #65).** Every number in this
+> document is a 2026-12-09 run. It predates F2/F9, the plan-cache work
+> (#45) and all later phases, so **no cell below may be quoted as
+> current performance**. The full parallel/WASM matrix re-run required
+> by #65 has not happened yet; until it does, these cells are flagged
+> stale rather than silently kept as current, per the #65 acceptance
+> criteria. For current native Q1/Q2/Q5 evidence use the latest
+> `docs/bench_compare_*.md` run (2026-12-25 at the time of this flag);
+> there is no current WASM-matrix evidence — that is exactly the gap
+> #65 tracks.
+
 For the later pkg-node cross-runtime test, see [Node, Deno and Bun](issue_checks.md).
 
 Two questions from Tony: (1) has the parallel path of this SQLite rewrite
