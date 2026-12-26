@@ -50,6 +50,7 @@ pub mod catalog;
 pub mod channels;
 pub mod json;
 pub mod packs;
+mod recovery;
 pub mod sha256;
 
 /// Short Git SHA embedded at build time (or `"unknown"` outside a git checkout).
@@ -200,6 +201,13 @@ impl McpServer {
             }
             packs::run_dyn_op(&self.packs, &op, args)
         })())
+    }
+
+    /// True when a loaded pack serves an operation with this name.
+    pub(crate) fn has_dyn_op(&self, op_name: &str) -> bool {
+        packs::dyn_ops(&self.packs)
+            .iter()
+            .any(|op| op.name == op_name)
     }
 
     fn epoch_fields(&self) -> Vec<(&'static str, Value)> {
@@ -576,7 +584,10 @@ impl McpServer {
                 catalog::execute(self, op, op_args)
             })(),
             other if self.direct_tools.allows_direct(other) => catalog::execute(self, other, args),
-            other => return Err((-32602.0, format!("unknown tool: {other}"))),
+            other => {
+                let hint = recovery::unknown_tool_hint(other);
+                return Err((-32602.0, format!("unknown tool: {other}{hint}")));
+            }
         };
         Ok(match out {
             Ok(catalog::Dispatch::Payload(v)) => json::obj(vec![
@@ -603,7 +614,7 @@ impl McpServer {
                 ("structuredContent", structured),
                 ("isError", Value::Bool(false)),
             ]),
-            Err(msg) => wrap_tool_error(msg),
+            Err(msg) => wrap_tool_error(msg, || recovery::diagnose(self, name, args)),
         })
     }
     fn tool_defs(&self) -> Vec<Value> {
@@ -688,26 +699,33 @@ pub fn tool_read_only_hint(tool_name: &str) -> bool {
 
 /// The MCP tool-error envelope: the message as text content with
 /// `isError: true` (a tool failure, not a protocol error).
-fn wrap_tool_error(msg: String) -> Value {
-    let code = msg
+///
+/// A message that carries its own code is already precise. Any other one asks
+/// `diagnose` for the code and for what the caller should do next.
+fn wrap_tool_error(msg: String, diagnose: impl FnOnce() -> Option<recovery::Recovery>) -> Value {
+    let own_code = msg
         .strip_prefix('[')
         .and_then(|m| m.split_once(']'))
         .map(|pair| pair.0)
-        .filter(|code| catalog_entry(code).is_some())
-        .unwrap_or("RUL-H010");
+        .filter(|code| catalog_entry(code).is_some());
+    let recovery = if own_code.is_none() { diagnose() } else { None };
+    let code = own_code.unwrap_or(recovery.as_ref().map_or("RUL-H010", |r| r.code));
+    let mut structured = vec![
+        ("code", Value::Str(code.into())),
+        ("message", Value::Str(msg.clone())),
+    ];
+    let mut text = msg.clone();
+    if let Some(recovery) = &recovery {
+        structured.push(("recovery", recovery.to_json()));
+        text.push_str(&recovery.to_text());
+    }
     json::obj(vec![
-        (
-            "structuredContent",
-            json::obj(vec![
-                ("code", Value::Str(code.into())),
-                ("message", Value::Str(msg.clone())),
-            ]),
-        ),
+        ("structuredContent", json::obj(structured)),
         (
             "content",
             Value::Arr(vec![json::obj(vec![
                 ("type", Value::Str("text".into())),
-                ("text", Value::Str(msg)),
+                ("text", Value::Str(text)),
             ])]),
         ),
         ("isError", Value::Bool(true)),

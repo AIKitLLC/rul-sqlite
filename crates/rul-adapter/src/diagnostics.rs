@@ -42,7 +42,7 @@ fn catalog_covers_pinned_rul_and_host() {
         .chain([90, 93])
         .map(|n| format!("RUL-E{n:03}"))
         .chain((1..=18).map(|n| format!("RUL-R{n:03}")))
-        .chain((1..=12).map(|n| format!("RUL-H{n:03}")))
+        .chain((1..=15).map(|n| format!("RUL-H{n:03}")))
         .collect();
     let mut seen = BTreeSet::new();
     for line in ERROR_CATALOG.lines() {
