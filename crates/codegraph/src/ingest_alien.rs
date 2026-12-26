@@ -48,7 +48,7 @@ const SKIP_DIRS: &[&str] = &[
 ];
 
 /// Hard nesting limit for iterative S-expression parsing (bounds AST drop depth to 256).
-const MAX_SEXP_DEPTH: usize = 256;
+pub(crate) const MAX_SEXP_DEPTH: usize = 256;
 
 /// Collect `.aln` files under `root` in deterministic sorted order.
 pub(crate) fn collect_alien_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
@@ -68,7 +68,7 @@ pub(crate) fn collect_alien_files(root: &Path) -> std::io::Result<Vec<PathBuf>> 
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-enum Sexp<'a> {
+pub(crate) enum Sexp<'a> {
     Atom {
         text: Cow<'a, str>,
         line: u32,
@@ -95,7 +95,7 @@ enum Sexp<'a> {
 }
 
 impl<'a> Sexp<'a> {
-    fn start_line(&self) -> u32 {
+    pub(crate) fn start_line(&self) -> u32 {
         match self {
             Sexp::Atom { line, .. } => *line,
             Sexp::List { start_line, .. }
@@ -105,7 +105,7 @@ impl<'a> Sexp<'a> {
         }
     }
 
-    fn end_line(&self) -> u32 {
+    pub(crate) fn end_line(&self) -> u32 {
         match self {
             Sexp::Atom { line, .. } => *line,
             Sexp::List { end_line, .. }
@@ -115,7 +115,7 @@ impl<'a> Sexp<'a> {
         }
     }
 
-    fn as_sym(&self) -> Option<&str> {
+    pub(crate) fn as_sym(&self) -> Option<&str> {
         match self {
             Sexp::Atom {
                 text,
@@ -126,7 +126,7 @@ impl<'a> Sexp<'a> {
         }
     }
 
-    fn as_list(&self) -> Option<&[Sexp<'a>]> {
+    pub(crate) fn as_list(&self) -> Option<&[Sexp<'a>]> {
         match self {
             Sexp::List { items, .. } => Some(items.as_slice()),
             _ => None,
@@ -352,7 +352,7 @@ fn is_atom_delim(b: u8) -> bool {
 
 /// Iteratively parse Alien S-expressions with exact 1-based line tracking and
 /// `MAX_SEXP_DEPTH` protection against adversarial nesting.
-fn parse_sexps(src: &str) -> Vec<Sexp<'_>> {
+pub(crate) fn parse_sexps(src: &str) -> Vec<Sexp<'_>> {
     let bytes = src.as_bytes();
     let mut pos: usize = 0;
     let mut line: u32 = 1;
@@ -792,7 +792,7 @@ fn is_numeric_atom(s: &str) -> bool {
     false
 }
 
-fn ascii_lower_cow(s: &str) -> Cow<'_, str> {
+pub(crate) fn ascii_lower_cow(s: &str) -> Cow<'_, str> {
     if s.bytes().any(|b| b.is_ascii_uppercase()) {
         Cow::Owned(s.to_ascii_lowercase())
     } else {
@@ -838,12 +838,12 @@ fn dir_of_path(rel: &str) -> String {
     }
 }
 
-fn is_capability_or_arrow_token(s: &str) -> bool {
+pub(crate) fn is_capability_or_arrow_token(s: &str) -> bool {
     s == "->" || s.starts_with('!') || s.starts_with(':')
 }
 
 /// Check if an S-expression is a capability list such as `(!io !fs)`.
-fn is_capability_list(sexp: &Sexp) -> bool {
+pub(crate) fn is_capability_list(sexp: &Sexp) -> bool {
     let Some(items) = sexp.as_list() else {
         return false;
     };
@@ -924,17 +924,17 @@ impl FileParsed {
 }
 
 #[derive(Default)]
-struct LocalScope {
+pub(crate) struct LocalScope {
     counts: BTreeMap<String, usize>,
     trail: Vec<String>,
 }
 
 impl LocalScope {
-    fn mark(&self) -> usize {
+    pub(crate) fn mark(&self) -> usize {
         self.trail.len()
     }
 
-    fn insert(&mut self, name: String) {
+    pub(crate) fn insert(&mut self, name: String) {
         if let Some(cnt) = self.counts.get_mut(&name) {
             *cnt += 1;
         } else {
@@ -943,11 +943,15 @@ impl LocalScope {
         self.trail.push(name);
     }
 
-    fn contains(&self, name: &str) -> bool {
+    pub(crate) fn contains(&self, name: &str) -> bool {
         self.counts.contains_key(name)
     }
 
-    fn rollback(&mut self, mark: usize) {
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.counts.keys()
+    }
+
+    pub(crate) fn rollback(&mut self, mark: usize) {
         while self.trail.len() > mark {
             if let Some(name) = self.trail.pop() {
                 if let Some(cnt) = self.counts.get_mut(&name) {
@@ -963,18 +967,22 @@ impl LocalScope {
 }
 
 #[derive(Default)]
-struct ComplexityAcc {
+struct ComplexityAcc<'a> {
     cyclomatic: u16,
     cognitive: u16,
     max_loop_depth: u8,
+    /// Lowercased enclosing function name for direct self-recursion detection
+    /// (Phase 1: direct unshadowed recursion only; mutual recursion is a follow-up).
+    self_fn: Option<&'a str>,
 }
 
-impl ComplexityAcc {
-    fn new() -> Self {
+impl<'a> ComplexityAcc<'a> {
+    fn new(self_fn: Option<&'a str>) -> Self {
         Self {
             cyclomatic: 1,
             cognitive: 0,
             max_loop_depth: 0,
+            self_fn,
         }
     }
 
@@ -991,6 +999,14 @@ impl ComplexityAcc {
     fn add_loop(&mut self, nesting: u16, loop_depth: u8) {
         self.cyclomatic = self.cyclomatic.saturating_add(1);
         self.cognitive = self.cognitive.saturating_add(1 + nesting);
+        if loop_depth > self.max_loop_depth {
+            self.max_loop_depth = loop_depth;
+        }
+    }
+
+    /// Record direct self-recursion at `loop_depth` (`enclosing_loop_depth + 1`)
+    /// without double-counting sibling recursive arms as nested loops.
+    fn add_self_recursion(&mut self, loop_depth: u8) {
         if loop_depth > self.max_loop_depth {
             self.max_loop_depth = loop_depth;
         }
@@ -1022,7 +1038,7 @@ fn split_qualified(sym: &str) -> (Option<String>, String) {
     (None, sym.to_ascii_lowercase())
 }
 
-fn split_qualified_cow(sym: &str) -> (Option<Cow<'_, str>>, Cow<'_, str>) {
+pub(crate) fn split_qualified_cow(sym: &str) -> (Option<Cow<'_, str>>, Cow<'_, str>) {
     if let Some((qual, rest)) = sym.rsplit_once('/') {
         if !qual.is_empty() && !rest.is_empty() {
             return (Some(ascii_lower_cow(qual)), ascii_lower_cow(rest));
@@ -1143,6 +1159,40 @@ fn collect_type_refs(
 
 /// Extract parameter binder names (into `locals`) and type refs (into `type_refs`)
 /// from an Alien parameter list `((x i64) (y (Option str)) &rest args)`.
+/// Extract lowercased parameter binder names (into `locals`) without
+/// collecting type references (used by `perf_rules`).
+pub(crate) fn extract_param_names(param_list: &Sexp<'_>, locals: &mut LocalScope) {
+    let Some(items) = param_list.as_list() else {
+        if let Some(sym) = param_list.as_sym() {
+            if !sym.starts_with('&') && sym != "." {
+                locals.insert(sym.to_ascii_lowercase());
+            }
+        }
+        return;
+    };
+    for p in items {
+        match p {
+            Sexp::Atom {
+                text,
+                is_string: false,
+                ..
+            } => {
+                if !text.starts_with('&') && text.as_ref() != "." {
+                    locals.insert(text.to_ascii_lowercase());
+                }
+            }
+            Sexp::List { items: pitems, .. } => {
+                if let Some(pname) = pitems.first().and_then(Sexp::as_sym) {
+                    if !pname.starts_with('&') && pname != "." {
+                        locals.insert(pname.to_ascii_lowercase());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn extract_params(
     param_list: &Sexp<'_>,
     owner: usize,
@@ -1289,17 +1339,26 @@ fn record_call_symbol(
     sym: &str,
     caller: usize,
     locals: &LocalScope,
+    loop_depth: u8,
+    comp: &mut ComplexityAcc<'_>,
     out_calls: &mut Vec<RawCallSite>,
 ) {
     if !is_callable_prefix(sym) {
         return;
     }
     let (qualifier, callee_lower) = split_qualified_cow(sym);
-    if qualifier.is_none()
-        && (locals.contains(callee_lower.as_ref())
-            || is_alien_special_or_builtin(callee_lower.as_ref()))
-    {
-        return;
+    if qualifier.is_none() {
+        if locals.contains(callee_lower.as_ref()) {
+            return;
+        }
+        // Phase 1: direct unshadowed self-recursion counts as `enclosing_loop_depth + 1`
+        // without double-counting sibling arms. Mutual recursion is deferred to an SCC pass.
+        if comp.self_fn == Some(callee_lower.as_ref()) {
+            comp.add_self_recursion(loop_depth.saturating_add(1));
+        }
+        if is_alien_special_or_builtin(callee_lower.as_ref()) {
+            return;
+        }
     }
     out_calls.push(RawCallSite {
         caller,
@@ -1336,6 +1395,10 @@ fn collect_tokens_from_sexp(sexp: &Sexp<'_>, tokens: &mut Vec<String>) {
 
 /// Walk an Alien expression AST (bounded by `MAX_SEXP_DEPTH`) extracting calls,
 /// type references, and exact `FnComplexity` metrics.
+///
+/// Unshadowed direct self-recursive calls (via `comp.self_fn`) raise
+/// `max_loop_depth` to `enclosing_loop_depth + 1` without double-counting
+/// sibling recursive arms. Mutual recursion is out of scope in Phase 1.
 #[allow(clippy::too_many_arguments)]
 fn walk_expr(
     sexp: &Sexp<'_>,
@@ -1343,7 +1406,7 @@ fn walk_expr(
     locals: &mut LocalScope,
     nesting: u16,
     loop_depth: u8,
-    comp: &mut ComplexityAcc,
+    comp: &mut ComplexityAcc<'_>,
     calls: &mut Vec<RawCallSite>,
     type_refs: &mut Vec<RawTypeRef>,
 ) {
@@ -1867,7 +1930,7 @@ fn walk_expr(
                     }
                     for step in items.iter().skip(2) {
                         if let Some(sym) = step.as_sym() {
-                            record_call_symbol(sym, caller, locals, calls);
+                            record_call_symbol(sym, caller, locals, loop_depth, comp, calls);
                         } else {
                             walk_expr(
                                 step, caller, locals, nesting, loop_depth, comp, calls, type_refs,
@@ -1890,7 +1953,7 @@ fn walk_expr(
                 "funcall" | "apply" | "spawn" | "pmap" | "pmap-vec" | "pfold" => {
                     // If first arg is a bare function symbol, record direct call reference.
                     if let Some(fn_sym) = items.get(1).and_then(Sexp::as_sym) {
-                        record_call_symbol(fn_sym, caller, locals, calls);
+                        record_call_symbol(fn_sym, caller, locals, loop_depth, comp, calls);
                     }
                     for sub in &items[1..] {
                         walk_expr(
@@ -1899,7 +1962,7 @@ fn walk_expr(
                     }
                 }
                 _ => {
-                    record_call_symbol(head, caller, locals, calls);
+                    record_call_symbol(head, caller, locals, loop_depth, comp, calls);
                     for arg in &items[1..] {
                         walk_expr(
                             arg, caller, locals, nesting, loop_depth, comp, calls, type_refs,
@@ -1911,7 +1974,7 @@ fn walk_expr(
     }
 }
 
-fn collect_unquote_exprs<'a, 'b>(root: &'a Sexp<'b>, out: &mut Vec<&'a Sexp<'b>>) {
+pub(crate) fn collect_unquote_exprs<'a, 'b>(root: &'a Sexp<'b>, out: &mut Vec<&'a Sexp<'b>>) {
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
         match cur {
@@ -1931,6 +1994,26 @@ fn collect_unquote_exprs<'a, 'b>(root: &'a Sexp<'b>, out: &mut Vec<&'a Sexp<'b>>
             Sexp::Quoted { inner, .. } => stack.push(inner),
             _ => {}
         }
+    }
+}
+
+/// Extract the lowercased binder name from a `let` / `bind` LHS without
+/// collecting type references (used by `perf_rules`).
+pub(crate) fn bind_let_lhs_name(lhs: &Sexp<'_>, on_bind: &mut impl FnMut(String)) {
+    match lhs {
+        Sexp::Atom {
+            text,
+            is_string: false,
+            ..
+        } => {
+            on_bind(text.to_ascii_lowercase());
+        }
+        Sexp::List { items, .. } => {
+            if let Some(name) = items.first().and_then(Sexp::as_sym) {
+                on_bind(name.to_ascii_lowercase());
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1966,12 +2049,16 @@ fn bind_let_lhs(
 // ---------------------------------------------------------------------------
 
 /// Parse a function declaration header `(def <head> <params> [-> Ret] [!caps...] body...)`.
+///
+/// When `track_self_rec` is `true` (`def`/`def-`/`defun`/`defun-local`), direct
+/// unshadowed self-recursive calls count toward `max_loop_depth` (`enclosing + 1`).
 #[allow(clippy::too_many_arguments)]
 fn parse_fn_decl(
     items: &[Sexp<'_>],
     start_line: u32,
     end_line: u32,
     is_public: bool,
+    track_self_rec: bool,
     scope: &str,
     rel: &str,
     raw: &mut BTreeMap<NodeKey, RawNode>,
@@ -2093,7 +2180,8 @@ fn parse_fn_decl(
         }
     }
 
-    let mut comp = ComplexityAcc::new();
+    let lower = name.to_ascii_lowercase();
+    let mut comp = ComplexityAcc::new(track_self_rec.then_some(lower.as_str()));
     for body_expr in &items[idx..] {
         walk_expr(
             body_expr,
@@ -2117,7 +2205,6 @@ fn parse_fn_decl(
         };
     }
 
-    let lower = name.to_ascii_lowercase();
     fp.local_fns
         .entry(lower.clone())
         .or_default()
@@ -2413,6 +2500,7 @@ fn parse_trait_decl(
                 member.start_line(),
                 member.end_line(),
                 true,
+                true,
                 &name,
                 rel,
                 raw,
@@ -2533,6 +2621,7 @@ fn parse_impl_decl(
                     member.start_line(),
                     member.end_line(),
                     true,
+                    true,
                     &impl_scope,
                     rel,
                     raw,
@@ -2545,6 +2634,7 @@ fn parse_impl_decl(
                     member.start_line(),
                     member.end_line(),
                     false,
+                    true,
                     &impl_scope,
                     rel,
                     raw,
@@ -2641,11 +2731,23 @@ fn process_forms(
                 }
             }
             "import" => parse_import_decl(items, file_key, fp),
-            "def" | "defun" | "defmacro" => parse_fn_decl(
+            "def" | "defun" => parse_fn_decl(
                 items,
                 form.start_line(),
                 form.end_line(),
                 true,
+                true,
+                "",
+                rel,
+                raw,
+                fp,
+            ),
+            "defmacro" => parse_fn_decl(
+                items,
+                form.start_line(),
+                form.end_line(),
+                true,
+                false,
                 "",
                 rel,
                 raw,
@@ -2656,6 +2758,7 @@ fn process_forms(
                 form.start_line(),
                 form.end_line(),
                 false,
+                true,
                 "",
                 rel,
                 raw,
