@@ -2649,9 +2649,9 @@ fn check_fks(post: &BTreeMap<u64, Arc<TableData>>) -> Result<()> {
                     fk.column, t.id
                 ))
             })?;
-            if matches!(src_def.kind, ColKind::Vector(_)) {
+            if src_def.kind != ColKind::F64 {
                 return Err(StoreError::Schema(format!(
-                    "FK column {} on table {} cannot be a vector column",
+                    "FK column {} on table {} must be an f64 column",
                     fk.column, t.id
                 )));
             }
@@ -2661,9 +2661,9 @@ fn check_fks(post: &BTreeMap<u64, Arc<TableData>>) -> Result<()> {
                     fk.ref_column, fk.ref_table
                 ))
             })?;
-            if matches!(ref_def.kind, ColKind::Vector(_)) {
+            if ref_def.kind != ColKind::F64 {
                 return Err(StoreError::Schema(format!(
-                    "FK ref_column {} on table {} cannot be a vector column",
+                    "FK ref_column {} on table {} must be an f64 column",
                     fk.ref_column, fk.ref_table
                 )));
             }
