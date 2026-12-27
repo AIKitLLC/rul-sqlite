@@ -8,6 +8,8 @@
 [![Open in Magnet Player](https://aikitllc.github.io/rul-sqlite/magnet/badge-flywire.svg)](https://aikitllc.github.io/rul-sqlite/magnet/?dataset=flywire)
 [![Change Atlas](https://github-atlas.com/badge/AIKitLLC/rul-sqlite.svg?style=freshness)](https://github-atlas.com/AIKitLLC/rul-sqlite?utm_source=github)
 
+> **Onboard via your AI agent:** Feed [`https://github-atlas.com/onboard.md`](https://github-atlas.com/onboard.md) into Claude Code, Codex, Cursor, or ChatGPT (or open [`rul-sqlite` on Change Atlas](https://github-atlas.com/AIKitLLC/rul-sqlite?utm_source=github)) — it routes you to the right graph, benchmark, or MCP tool.
+
 A minimal, columnar, SQLite-*inspired* query engine built **on top of the real
 [rul](https://github.com/rul-lang/rul) binary language** (official upstream
 `rul-lang/rul`, pinned at v1.3.3 commit `e63c76b5af0c539a3f598c9ca81a812d28ad1fe4`),
