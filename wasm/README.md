@@ -95,7 +95,7 @@ bit-exact `f64` rerank distances and `(distance, row)` ascending tie-break.
 
 `wasm/package.json` defines conditional `exports` (`workerd`, `browser`, `node`,
 `default`) and TypeScript declarations (`types/index.d.ts`, `types/vec.d.ts`) for
-**`@aikitllc/rul-sqlite-wasm@0.4.0`** (published on npm):
+**`@aikitllc/rul-sqlite-wasm@0.5.0`** (published on npm):
 
 ```sh
 npm install @aikitllc/rul-sqlite-wasm
