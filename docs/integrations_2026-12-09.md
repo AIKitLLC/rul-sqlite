@@ -147,8 +147,8 @@ with **`rul-sqlite-wasm 0.5.0`**, **`wasm-bindgen 0.2.130`**
 - Core web binary (`pkg-web/rul_sqlite_wasm_bg.wasm`): **381,390 B raw /
   127,698 B gzip-9** (passes `wasm/check_size.py`: 419,000 / 133,000 max).
 - `wrangler deploy --dry-run`: **393.24 KiB raw / 131.27 KiB gzip** total
-  upload (down from 408.92 KiB / 130.19 KiB gzip on 2026-12-09 with
-  wrangler 4.172.1).
+  upload (vs 408.92 KiB raw / 130.19 KiB gzip on 2026-12-09 with
+  wrangler 4.172.1: raw `-15.68 KiB`, gzip `+1.08 KiB`).
 - `wrangler dev --local` (local `workerd`) served all routes on the 100k
   deterministic LCG demo table with **exact equality** vs a Node JS
   reference: `GET /` (`rows: 100000`, `sumAmount: 500595222`,

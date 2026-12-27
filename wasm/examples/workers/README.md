@@ -30,8 +30,8 @@ Notes:
   - Core web module (`pkg-web/rul_sqlite_wasm_bg.wasm`): **381,390 B raw /
     127,698 B gzip-9** (passes `wasm/check_size.py` 419,000 / 133,000 budget).
   - `wrangler deploy --dry-run` bundles cleanly: **393.24 KiB raw /
-    131.27 KiB gzip** total upload (down from 408.92 KiB / 130.19 KiB gzip
-    on 2026-12-09 with wrangler 4.172.1).
+    131.27 KiB gzip** total upload (vs 408.92 KiB raw / 130.19 KiB gzip
+    on 2026-12-09 with wrangler 4.172.1: raw `-15.68 KiB`, gzip `+1.08 KiB`).
   - `wrangler dev --local` (local workerd) served all routes with exact
     equality vs a Node JS reference running the same 100k LCG generator:
     - `GET /` → `rows: 100000`, `sumAmount: 500595222`,

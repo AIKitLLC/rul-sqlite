@@ -178,10 +178,13 @@ recovers.
   ("__wbindgen_start is not a function") because the wasm's shim
   imports cannot be resolved in the bundled layout. `pkg-bundler/` is
   still produced for toolchains that handle it.
-- Verified 2026-12-09: `wrangler deploy --dry-run` bundles cleanly,
-  and `wrangler dev` (local workerd) served all example routes with
-  correct results. **Not verified: a real deploy** — no Cloudflare
-  account access is authorised for this repo's automation.
+- Verified 2026-12-27 (Apple M1 Max, `rul-sqlite-wasm 0.5.0`,
+  `wasm-bindgen 0.2.130`, `wrangler 4.170.0`, `main` @ `d1a1b47`):
+  `wrangler deploy --dry-run` bundles cleanly (393.24 KiB raw /
+  131.27 KiB gzip), and `wrangler dev --local` (local workerd) served
+  all example routes with exact equality vs a JS reference; see
+  `examples/workers/README.md`. **Not verified: a real deploy** — no
+  Cloudflare account access is authorised for this repo's automation.
 
 **Browser (web target)**
 - Runs on the main thread or in a Web Worker; no threads/SAB are used,
