@@ -602,7 +602,7 @@ fn build_graph_from_indices<'a>(
             let line_1 = start_0.saturating_add(1);
             let enc_end = occ.enclosing_range.end_line_0();
 
-            let (id, _) = intern_node(&mut node_keys, &mut node_data, &mut key_to_id, key);
+            let (id, is_new) = intern_node(&mut node_keys, &mut node_data, &mut key_to_id, key);
             let entry = &mut node_data[id as usize];
             if entry.line == 0 {
                 entry.line = line_1;
@@ -612,10 +612,12 @@ fn build_graph_from_indices<'a>(
                     entry.complexity = complexity_for_source_span(&rel, src, start_0, enc_end);
                 }
             }
-            entry.tokens.extend(tokenize(&node_keys[id as usize].2));
-            if let Some(i) = info {
-                for d in &i.documentation {
-                    entry.tokens.extend(tokenize(d));
+            if is_new {
+                entry.tokens.extend(tokenize(&node_keys[id as usize].2));
+                if let Some(i) = info {
+                    for d in &i.documentation {
+                        entry.tokens.extend(tokenize(d));
+                    }
                 }
             }
 

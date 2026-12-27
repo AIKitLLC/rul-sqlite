@@ -997,6 +997,38 @@ fn scip_repeated_external_symbol_relationship_does_not_duplicate_tokens() {
     );
 }
 
+#[test]
+fn scip_repeated_definition_occurrence_does_not_duplicate_tokens() {
+    let s_fn = "scip-rust cargo app 1.0 `lib.rs`/handler().";
+    let doc_dup = enc_doc(
+        "lib.rs",
+        &[
+            enc_occ(&[0, 0, 7], s_fn, 1, &[]),
+            enc_occ(&[5, 0, 7], s_fn, 1, &[]),
+        ],
+        &[enc_sym(s_fn, 17, "handler", &["pass1uniquedoc"], &[])],
+    );
+    let doc_one = enc_doc(
+        "lib.rs",
+        &[enc_occ(&[0, 0, 7], s_fn, 1, &[])],
+        &[enc_sym(s_fn, 17, "handler", &["pass1uniquedoc"], &[])],
+    );
+
+    let g_dup = ingest_scip_bytes(&enc_index(&[doc_dup], &[])).unwrap();
+    let g_one = ingest_scip_bytes(&enc_index(&[doc_one], &[])).unwrap();
+    let dup_ids: Vec<u32> = (0..g_dup.node_count() as u32)
+        .filter(|&i| g_dup.name_of(i) == "handler")
+        .collect();
+    assert_eq!(dup_ids.len(), 1);
+    let one_id = (0..g_one.node_count() as u32)
+        .find(|&i| g_one.name_of(i) == "handler")
+        .unwrap();
+    assert_eq!(
+        g_dup.embeddings.row(dup_ids[0] as usize),
+        g_one.embeddings.row(one_id as usize)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // ingest_ts.rs (2 tests)
 // ---------------------------------------------------------------------------
