@@ -10,91 +10,87 @@ fn join(mut a: Groups, b: Groups) -> Groups {
 }
 
 // Keep the hot loop independent of the scoped-thread machinery.
-// Unroll 4-way with four independent integer count tables to break store-to-load
-// forwarding stalls on skewed/repeated keys, while updating `sums` in strict
-// row order so non-integer floating-point results remain bit-identical (#271).
+// Unroll 4-way with four independent `u32` count tables (safe because leaves
+// have `n <= BLOCK = 65_536`, halving stack footprint to 256 B vs 512 B) to
+// break store-to-load forwarding stalls on skewed/repeated keys, while updating
+// `sums` in strict row order so non-integer floating-point results remain
+// bit-identical (#271).
 #[inline(never)]
 fn scan<K: Copy + Into<u32>>(keys: &[K], values: &[f64]) -> Groups {
-    let mut c0 = [0i64; 16];
-    let mut c1 = [0i64; 16];
-    let mut c2 = [0i64; 16];
-    let mut c3 = [0i64; 16];
+    let mut c0 = [0u32; 16];
+    let mut c1 = [0u32; 16];
+    let mut c2 = [0u32; 16];
+    let mut c3 = [0u32; 16];
     let mut sums = [0.; 16];
     let n = values.len();
+    debug_assert!(n <= BLOCK);
     let keys = &keys[..n];
-    let chunks = n / 4;
-    for i in 0..chunks {
-        let base = i * 4;
-        let k0 = keys[base].into() as usize;
-        let k1 = keys[base + 1].into() as usize;
-        let k2 = keys[base + 2].into() as usize;
-        let k3 = keys[base + 3].into() as usize;
-        let v0 = values[base];
-        let v1 = values[base + 1];
-        let v2 = values[base + 2];
-        let v3 = values[base + 3];
+    let (key_chunks, key_rem) = keys.as_chunks::<4>();
+    let (val_chunks, val_rem) = values.as_chunks::<4>();
+    for (kc, vc) in key_chunks.iter().zip(val_chunks.iter()) {
+        let k0 = kc[0].into() as usize;
+        let k1 = kc[1].into() as usize;
+        let k2 = kc[2].into() as usize;
+        let k3 = kc[3].into() as usize;
         c0[k0] += 1;
         c1[k1] += 1;
         c2[k2] += 1;
         c3[k3] += 1;
-        sums[k0] += v0;
-        sums[k1] += v1;
-        sums[k2] += v2;
-        sums[k3] += v3;
+        sums[k0] += vc[0];
+        sums[k1] += vc[1];
+        sums[k2] += vc[2];
+        sums[k3] += vc[3];
     }
-    for i in (chunks * 4)..n {
-        let k = keys[i].into() as usize;
+    for (&key, &val) in key_rem.iter().zip(val_rem.iter()) {
+        let k = key.into() as usize;
         c0[k] += 1;
-        sums[k] += values[i];
+        sums[k] += val;
     }
     let mut counts = [0i64; 16];
     for g in 0..16 {
-        counts[g] = c0[g] + c1[g] + c2[g] + c3[g];
+        counts[g] = c0[g] as i64 + c1[g] as i64 + c2[g] as i64 + c3[g] as i64;
     }
     (counts, sums)
 }
 
 #[inline(never)]
 fn scan_i32(keys: &[i32], values: &[f64]) -> Groups {
-    let mut c0 = [0i64; 16];
-    let mut c1 = [0i64; 16];
-    let mut c2 = [0i64; 16];
-    let mut c3 = [0i64; 16];
+    let mut c0 = [0u32; 16];
+    let mut c1 = [0u32; 16];
+    let mut c2 = [0u32; 16];
+    let mut c3 = [0u32; 16];
     let mut sums = [0.; 16];
     let n = values.len();
+    debug_assert!(n <= BLOCK);
     let keys = &keys[..n];
     let check = |k: i32| -> usize {
         assert!((0..16).contains(&k), "category key {k} out of range 0..16");
         k as usize
     };
-    let chunks = n / 4;
-    for i in 0..chunks {
-        let base = i * 4;
-        let k0 = check(keys[base]);
-        let k1 = check(keys[base + 1]);
-        let k2 = check(keys[base + 2]);
-        let k3 = check(keys[base + 3]);
-        let v0 = values[base];
-        let v1 = values[base + 1];
-        let v2 = values[base + 2];
-        let v3 = values[base + 3];
+    let (key_chunks, key_rem) = keys.as_chunks::<4>();
+    let (val_chunks, val_rem) = values.as_chunks::<4>();
+    for (kc, vc) in key_chunks.iter().zip(val_chunks.iter()) {
+        let k0 = check(kc[0]);
+        let k1 = check(kc[1]);
+        let k2 = check(kc[2]);
+        let k3 = check(kc[3]);
         c0[k0] += 1;
         c1[k1] += 1;
         c2[k2] += 1;
         c3[k3] += 1;
-        sums[k0] += v0;
-        sums[k1] += v1;
-        sums[k2] += v2;
-        sums[k3] += v3;
+        sums[k0] += vc[0];
+        sums[k1] += vc[1];
+        sums[k2] += vc[2];
+        sums[k3] += vc[3];
     }
-    for i in (chunks * 4)..n {
-        let k = check(keys[i]);
+    for (&key, &val) in key_rem.iter().zip(val_rem.iter()) {
+        let k = check(key);
         c0[k] += 1;
-        sums[k] += values[i];
+        sums[k] += val;
     }
     let mut counts = [0i64; 16];
     for g in 0..16 {
-        counts[g] = c0[g] + c1[g] + c2[g] + c3[g];
+        counts[g] = c0[g] as i64 + c1[g] as i64 + c2[g] as i64 + c3[g] as i64;
     }
     (counts, sums)
 }
