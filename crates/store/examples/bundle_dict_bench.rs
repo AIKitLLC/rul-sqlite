@@ -616,7 +616,7 @@ fn bench_bloom_comparison() {
         }
         let legacy_ins_ns = t0.elapsed().as_nanos() as f64 / n as f64;
 
-        // Build SplitBlockBloom
+        // Build SplitBlockBloom (RULP2 legacy FNV-1a+SplitMix64 compat)
         let t1 = Instant::now();
         let mut sbbf = SplitBlockBloom::for_items(n);
         for k in &present {
@@ -624,12 +624,22 @@ fn bench_bloom_comparison() {
         }
         let sbbf_ins_ns = t1.elapsed().as_nanos() as f64 / n as f64;
 
+        // Build SplitBlockBloom (RULP3 fast word-mixing hash)
+        let t2 = Instant::now();
+        let mut sbbf_v3 = SplitBlockBloom::for_items(n);
+        for k in &present {
+            sbbf_v3.insert_bytes_v3(k);
+        }
+        let sbbf_v3_ins_ns = t2.elapsed().as_nanos() as f64 / n as f64;
+
         // Verify 0 false negatives & compute empirical FPR on disjoint absent set.
         let mut leg_fps = 0usize;
         let mut sbbf_fps = 0usize;
+        let mut sbbf_v3_fps = 0usize;
         for k in &present {
             assert!(legacy.may_contain(k), "legacy false negative");
             assert!(sbbf.may_contain_bytes(k), "sbbf false negative");
+            assert!(sbbf_v3.may_contain_bytes_v3(k), "sbbf_v3 false negative");
         }
         for k in &absent {
             if legacy.may_contain(k) {
@@ -638,6 +648,9 @@ fn bench_bloom_comparison() {
             if sbbf.may_contain_bytes(k) {
                 sbbf_fps += 1;
             }
+            if sbbf_v3.may_contain_bytes_v3(k) {
+                sbbf_v3_fps += 1;
+            }
         }
 
         // Warmup
@@ -645,6 +658,7 @@ fn bench_bloom_comparison() {
         for k in &absent {
             sink += usize::from(black_box(legacy.may_contain(k)));
             sink += usize::from(black_box(sbbf.may_contain_bytes(k)));
+            sink += usize::from(black_box(sbbf_v3.may_contain_bytes_v3(k)));
         }
         black_box(sink);
 
@@ -652,6 +666,8 @@ fn bench_bloom_comparison() {
         let mut leg_pos_ns = Vec::with_capacity(rounds);
         let mut sbbf_neg_ns = Vec::with_capacity(rounds);
         let mut sbbf_pos_ns = Vec::with_capacity(rounds);
+        let mut sbbf_v3_neg_ns = Vec::with_capacity(rounds);
+        let mut sbbf_v3_pos_ns = Vec::with_capacity(rounds);
         let mut sbbf_h_neg_ns = Vec::with_capacity(rounds);
         let mut sbbf_h_pos_ns = Vec::with_capacity(rounds);
 
@@ -690,6 +706,22 @@ fn bench_bloom_comparison() {
 
             let t = Instant::now();
             let mut hits = 0usize;
+            for k in &absent {
+                hits += usize::from(sbbf_v3.may_contain_bytes_v3(black_box(k)));
+            }
+            black_box(hits);
+            sbbf_v3_neg_ns.push(t.elapsed().as_nanos() as f64 / absent.len() as f64);
+
+            let t = Instant::now();
+            let mut hits = 0usize;
+            for k in &present {
+                hits += usize::from(sbbf_v3.may_contain_bytes_v3(black_box(k)));
+            }
+            black_box(hits);
+            sbbf_v3_pos_ns.push(t.elapsed().as_nanos() as f64 / present.len() as f64);
+
+            let t = Instant::now();
+            let mut hits = 0usize;
             for &h in &absent_hashes {
                 hits += usize::from(sbbf.may_contain_hash(black_box(h)));
             }
@@ -709,6 +741,7 @@ fn bench_bloom_comparison() {
         let sbbf_bpi = (sbbf.byte_len() * 8) as f64 / n as f64;
         let leg_fpr = (leg_fps as f64 / absent.len() as f64) * 100.0;
         let sbbf_fpr = (sbbf_fps as f64 / absent.len() as f64) * 100.0;
+        let sbbf_v3_fpr = (sbbf_v3_fps as f64 / absent.len() as f64) * 100.0;
 
         println!(
             "bloom_n={n} legacy_BundleBloom: bytes={} ({:.2} b/item, k={}) fpr={:.3}% ({}/{}) insert={:.1}ns/op probe_neg={:.1}ns/op probe_pos={:.1}ns/op",
@@ -735,6 +768,18 @@ fn bench_bloom_comparison() {
             median(sbbf_pos_ns),
             median(sbbf_h_neg_ns),
             median(sbbf_h_pos_ns),
+        );
+        println!(
+            "bloom_n={n} sbbf_v3_SplitBlockBloom: bytes={} ({:.2} b/item, blocks={}) fpr={:.3}% ({}/{}) insert={:.1}ns/op probe_neg={:.1}ns/op probe_pos={:.1}ns/op",
+            sbbf_v3.byte_len(),
+            sbbf_bpi,
+            sbbf_v3.block_count(),
+            sbbf_v3_fpr,
+            sbbf_v3_fps,
+            absent.len(),
+            sbbf_v3_ins_ns,
+            median(sbbf_v3_neg_ns),
+            median(sbbf_v3_pos_ns),
         );
     }
 }
