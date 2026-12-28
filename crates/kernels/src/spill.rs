@@ -35,7 +35,6 @@
 //!   exceeds [`MAX_RECURSION_DEPTH`], the kernel fails cleanly with
 //!   [`SpillError`] instead of looping or silently OOMing.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -44,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{canon_bits, CanonBuildHasher};
+use crate::canon_bits;
 
 /// Default working memory budget: 64 MiB.
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
@@ -60,16 +59,28 @@ const AGG_RECORD_BYTES: usize = 24;
 /// `(key_bits: u64, row_idx: u32)` in little-endian.
 const JOIN_RECORD_BYTES: usize = 12;
 
-/// Conservative per-entry byte estimate for `HashMap<u64, (i64, f64), CanonBuildHasher>`.
-/// Covers hashbrown `(u64, (i64, f64))` = 24 B + 1 ctrl byte + ~7/8 load factor
-/// + power-of-two capacity rounding.
-const AGG_MAP_ENTRY_BYTES: usize = 48;
-/// Conservative per-distinct-key overhead for `HashMap<u64, Vec<u32>, CanonBuildHasher>`.
-/// Covers `u64` (8 B) + `Vec<u32>` header (24 B) + 1 ctrl byte + load factor/rounding.
-const JOIN_MAP_KEY_BYTES: usize = 48;
+/// Minimum flat `AggTable` capacity (2 slots * 24 B = 48 B, holds 1 key at 75% load).
+const AGG_MIN_TABLE_SLOTS: usize = 2;
+/// Cap initial partition `AggTable` pre-allocation so duplicate-heavy partitions
+/// under huge budgets do not eagerly allocate tens of MiB (still grows on demand).
+const AGG_INIT_PART_SLOTS_CAP: usize = 65_536;
+/// Minimum flat `JoinBuildTable` capacity (2 slots * 16 B = 32 B, holds 1 key at 75% load).
+const JOIN_MIN_TABLE_SLOTS: usize = 2;
+/// Minimum accepted join memory budget matching the public contract (64 B).
+const JOIN_MIN_ENTRY_BYTES: usize = 64;
+/// Cap initial partition `JoinBuildTable` pre-allocation similarly.
+const JOIN_INIT_PART_SLOTS_CAP: usize = 65_536;
+/// Sentinel indicating an unoccupied slot in `JoinBuildTable::slots`.
+const JOIN_SLOT_EMPTY: u32 = u32::MAX;
+/// Sentinel indicating an occupied slot with no overflow duplicate chain.
+const JOIN_DUP_NONE: u32 = u32::MAX - 1;
+/// Maximum read buffer size for chunked partition scans.
+const MAX_READ_BUF_BYTES: usize = 256 * 1024;
 /// Threshold above which partition files are opened on demand during flush to
 /// avoid hitting low process `ulimit -n` file descriptor limits.
 const MAX_CACHED_OPEN_FILES: usize = 64;
+/// Base-case cutoff for in-place American Flag MSB radix sort.
+const RADIX_SORT_SMALL_LEN: usize = 256;
 
 /// Configuration for external disk-spilling HashAgg and Grace Hash Join kernels.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,14 +270,53 @@ fn hash_key_for_depth(bits: u64, depth: usize) -> u64 {
     z ^ (z >> 31)
 }
 
-#[inline]
-fn estimate_agg_map_bytes(entry_count: usize) -> usize {
-    entry_count.saturating_mul(AGG_MAP_ENTRY_BYTES)
+/// Helper avoiding integer division on power-of-two partition counts.
+#[derive(Clone, Copy)]
+struct Partitioner {
+    count: usize,
+    mask: usize,
+    is_pow2: bool,
+}
+
+impl Partitioner {
+    #[inline]
+    fn new(count: usize) -> Self {
+        Self {
+            count,
+            mask: count.wrapping_sub(1),
+            is_pow2: count.is_power_of_two(),
+        }
+    }
+
+    #[inline]
+    fn bucket(self, hash: u64) -> usize {
+        if self.is_pow2 {
+            (hash as usize) & self.mask
+        } else {
+            (hash as usize) % self.count
+        }
+    }
 }
 
 #[inline]
-fn estimate_agg_map_limit(budget_bytes: usize) -> usize {
-    budget_bytes / AGG_MAP_ENTRY_BYTES
+fn max_pow2_slots(budget_bytes: usize, slot_bytes: usize, min_slots: usize) -> usize {
+    let raw = budget_bytes / slot_bytes;
+    if raw < min_slots {
+        return 0;
+    }
+    let shift = usize::BITS - 1 - raw.leading_zeros();
+    1usize << shift
+}
+
+#[inline]
+fn desired_pow2_slots(records: usize, max_slots: usize, min_slots: usize) -> usize {
+    // Target <= 75% load factor: cap >= ceil(records * 4 / 3).
+    let needed = records.saturating_mul(4).div_ceil(3).max(min_slots);
+    if needed >= max_slots {
+        max_slots
+    } else {
+        needed.next_power_of_two().min(max_slots)
+    }
 }
 
 #[inline]
@@ -276,8 +326,8 @@ fn choose_num_partitions(max_partitions: usize, budget_bytes: usize, record_byte
 }
 
 #[inline]
-fn read_buf_bytes(budget_bytes: usize) -> usize {
-    (budget_bytes / 8).clamp(record_floor(AGG_RECORD_BYTES), 64 * 1024)
+fn read_buf_bytes(budget_bytes: usize, record_bytes: usize) -> usize {
+    (budget_bytes / 8).clamp(record_floor(record_bytes), MAX_READ_BUF_BYTES)
 }
 
 #[inline]
@@ -292,34 +342,559 @@ struct PartitionFile {
     records: usize,
 }
 
-/// Writer that routes fixed-size binary records across `num_partitions` files
-/// while enforcing a global `buffer_budget_bytes` cap across all partitions.
+/// Flat open-addressed aggregation table (`count == 0` denotes an empty slot).
 ///
-/// Uses a single shared serialization scratch buffer instead of one `BufWriter`
-/// per partition so hidden heap overhead stays tiny even under 4 KiB budgets.
-struct PartitionWriter<R> {
+/// Uses a single contiguous `Vec<AggSlot>` (24 B/slot, no padding, 0 `unsafe`),
+/// 75% max load factor, and depth-salted SplitMix64 hashing so depth-`d` tables
+/// never correlate with depth-`(d - 1)` partition buckets.
+#[derive(Clone, Copy)]
+struct AggSlot {
+    key: u64,
+    count: i64,
+    sum: f64,
+}
+
+impl AggSlot {
+    const EMPTY: Self = Self {
+        key: 0,
+        count: 0,
+        sum: 0.0,
+    };
+}
+
+struct AggTable {
+    slots: Vec<AggSlot>,
+    len: usize,
+    max_load: usize,
+    depth: usize,
+}
+
+impl AggTable {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+            max_load: 0,
+            depth: 0,
+        }
+    }
+
+    fn reset(&mut self, initial_slots: usize, depth: usize) {
+        self.depth = depth;
+        self.len = 0;
+        if self.slots.len() != initial_slots {
+            self.slots.clear();
+            self.slots.resize(initial_slots, AggSlot::EMPTY);
+        } else {
+            self.slots.fill(AggSlot::EMPTY);
+        }
+        self.max_load = (initial_slots * 3) / 4;
+    }
+
+    fn release(&mut self) {
+        self.slots = Vec::new();
+        self.len = 0;
+        self.max_load = 0;
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn estimated_bytes(&self) -> usize {
+        self.slots.len().saturating_mul(size_of::<AggSlot>())
+    }
+
+    fn try_grow(&mut self, budget_bytes: usize) -> bool {
+        let old_cap = self.slots.len();
+        let Some(next_cap) = old_cap.checked_mul(2) else {
+            return false;
+        };
+        let Some(next_bytes) = next_cap.checked_mul(size_of::<AggSlot>()) else {
+            return false;
+        };
+        if next_bytes > budget_bytes {
+            return false;
+        }
+        let mut new_slots = vec![AggSlot::EMPTY; next_cap];
+        let mask = next_cap - 1;
+        let depth = self.depth;
+        for slot in self.slots.drain(..) {
+            if slot.count == 0 {
+                continue;
+            }
+            let mut idx = (hash_key_for_depth(slot.key, depth) as usize) & mask;
+            while new_slots[idx].count != 0 {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = slot;
+        }
+        self.slots = new_slots;
+        self.max_load = (next_cap * 3) / 4;
+        true
+    }
+
+    /// Inserts or merges `(key, count, sum)` (requires `count >= 1`).
+    /// Returns `false` if inserting a new distinct key would exceed `budget_bytes`.
+    #[inline]
+    fn insert_or_add(&mut self, key: u64, count: i64, sum: f64, budget_bytes: usize) -> bool {
+        let mut mask = self.slots.len() - 1;
+        let mut idx = (hash_key_for_depth(key, self.depth) as usize) & mask;
+        loop {
+            let slot = &mut self.slots[idx];
+            if slot.count == 0 {
+                if self.len >= self.max_load {
+                    if !self.try_grow(budget_bytes) {
+                        return false;
+                    }
+                    // Re-probe in the grown table.
+                    mask = self.slots.len() - 1;
+                    idx = (hash_key_for_depth(key, self.depth) as usize) & mask;
+                    while self.slots[idx].count != 0 {
+                        idx = (idx + 1) & mask;
+                    }
+                }
+                self.slots[idx] = AggSlot { key, count, sum };
+                self.len += 1;
+                return true;
+            }
+            if slot.key == key {
+                slot.count += count;
+                slot.sum += sum;
+                return true;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn drain_into_writer(
+        &mut self,
+        writer: &mut PartitionWriter,
+        part: Partitioner,
+        depth: usize,
+    ) -> Result<(), SpillError> {
+        for slot in self.slots.drain(..) {
+            if slot.count != 0 {
+                let p = part.bucket(hash_key_for_depth(slot.key, depth));
+                writer.push_agg(p, slot.key, slot.count, slot.sum)?;
+            }
+        }
+        self.len = 0;
+        self.max_load = 0;
+        Ok(())
+    }
+
+    fn emit_into<T>(&self, out: &mut Vec<T>, to_row: fn(u64, i64, f64) -> T) {
+        for slot in &self.slots {
+            if slot.count != 0 {
+                out.push(to_row(slot.key, slot.count, slot.sum));
+            }
+        }
+    }
+}
+
+/// Flat open-addressed Grace Hash Join build table with zero per-key heap
+/// allocations for unique keys and contiguous 4 B/row storage for duplicates.
+///
+/// The first row for each distinct key lives inline in `slots` (16 B/slot,
+/// 1 cache miss on lookup for unique keys). Only keys with >= 2 rows allocate
+/// a contiguous `Vec<u32>` inside `dup_lists` (4 B/row, no linked-list chasing).
+#[derive(Clone, Copy)]
+struct JoinSlot {
+    key: u64,
+    row: u32,
+    next: u32,
+}
+
+impl JoinSlot {
+    const EMPTY: Self = Self {
+        key: 0,
+        row: 0,
+        next: JOIN_SLOT_EMPTY,
+    };
+}
+
+struct JoinBuildTable {
+    slots: Vec<JoinSlot>,
+    dup_lists: Vec<Vec<u32>>,
+    dup_bytes: usize,
+    len: usize,
+    max_load: usize,
+    depth: usize,
+}
+
+enum DupCap {
+    Failed,
+    Unchanged,
+    Rehashed,
+}
+
+impl JoinBuildTable {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            dup_lists: Vec::new(),
+            dup_bytes: 0,
+            len: 0,
+            max_load: 0,
+            depth: 0,
+        }
+    }
+
+    fn reset(&mut self, initial_slots: usize, depth: usize, _budget_bytes: usize) {
+        self.depth = depth;
+        self.len = 0;
+        if self.dup_lists.capacity() > 0 {
+            self.dup_lists = Vec::new();
+        }
+        self.dup_bytes = 0;
+        if self.slots.len() != initial_slots {
+            self.slots.clear();
+            self.slots.resize(initial_slots, JoinSlot::EMPTY);
+        } else {
+            self.slots.fill(JoinSlot::EMPTY);
+        }
+        self.max_load = (initial_slots * 3) / 4;
+    }
+
+    fn release(&mut self) {
+        self.slots = Vec::new();
+        self.dup_lists = Vec::new();
+        self.dup_bytes = 0;
+        self.len = 0;
+        self.max_load = 0;
+    }
+
+    #[inline]
+    fn dup_overhead_bytes(&self) -> usize {
+        self.dup_lists
+            .capacity()
+            .saturating_mul(size_of::<Vec<u32>>())
+            .saturating_add(self.dup_bytes)
+    }
+
+    #[inline]
+    fn estimated_bytes(&self) -> usize {
+        self.slots
+            .len()
+            .saturating_mul(size_of::<JoinSlot>())
+            .saturating_add(self.dup_overhead_bytes())
+    }
+
+    fn rehash_slots(&mut self, next_cap: usize) {
+        let mut new_slots = vec![JoinSlot::EMPTY; next_cap];
+        let mask = next_cap - 1;
+        let depth = self.depth;
+        for slot in self.slots.drain(..) {
+            if slot.next == JOIN_SLOT_EMPTY {
+                continue;
+            }
+            let mut idx = (hash_key_for_depth(slot.key, depth) as usize) & mask;
+            while new_slots[idx].next != JOIN_SLOT_EMPTY {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = slot;
+        }
+        self.slots = new_slots;
+        self.max_load = (next_cap * 3) / 4;
+    }
+
+    fn try_grow_slots(&mut self, budget_bytes: usize) -> bool {
+        let old_cap = self.slots.len();
+        let Some(next_cap) = old_cap.checked_mul(2) else {
+            return false;
+        };
+        let dup_total = self.dup_overhead_bytes();
+        let Some(next_slot_bytes) = next_cap.checked_mul(size_of::<JoinSlot>()) else {
+            return false;
+        };
+        if next_slot_bytes.saturating_add(dup_total) > budget_bytes {
+            return false;
+        }
+        self.rehash_slots(next_cap);
+        true
+    }
+
+    /// Ensures `extra_bytes` fit within `budget_bytes`, shrinking over-provisioned
+    /// empty hash slots first on duplicate-heavy partitions.
+    fn ensure_dup_budget(&mut self, extra_bytes: usize, budget_bytes: usize) -> DupCap {
+        if self.estimated_bytes().saturating_add(extra_bytes) <= budget_bytes {
+            return DupCap::Unchanged;
+        }
+        let min_cap = desired_pow2_slots(self.len, self.slots.len(), JOIN_MIN_TABLE_SLOTS);
+        if min_cap < self.slots.len() {
+            self.rehash_slots(min_cap);
+            if self.estimated_bytes().saturating_add(extra_bytes) <= budget_bytes {
+                return DupCap::Rehashed;
+            }
+        }
+        DupCap::Failed
+    }
+
+    #[inline]
+    fn re_find_occupied(&self, key: u64) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash_key_for_depth(key, self.depth) as usize) & mask;
+        while self.slots[idx].next == JOIN_SLOT_EMPTY || self.slots[idx].key != key {
+            idx = (idx + 1) & mask;
+        }
+        idx
+    }
+
+    #[inline]
+    fn try_insert(&mut self, key: u64, row: u32, budget_bytes: usize) -> bool {
+        let mut mask = self.slots.len() - 1;
+        let mut idx = (hash_key_for_depth(key, self.depth) as usize) & mask;
+        loop {
+            let next_tag = self.slots[idx].next;
+            if next_tag == JOIN_SLOT_EMPTY {
+                if self.len >= self.max_load {
+                    if !self.try_grow_slots(budget_bytes) {
+                        return false;
+                    }
+                    mask = self.slots.len() - 1;
+                    idx = (hash_key_for_depth(key, self.depth) as usize) & mask;
+                    while self.slots[idx].next != JOIN_SLOT_EMPTY {
+                        idx = (idx + 1) & mask;
+                    }
+                }
+                self.slots[idx] = JoinSlot {
+                    key,
+                    row,
+                    next: JOIN_DUP_NONE,
+                };
+                self.len += 1;
+                return true;
+            }
+            if self.slots[idx].key == key {
+                if next_tag == JOIN_DUP_NONE {
+                    if self.dup_lists.len() >= JOIN_DUP_NONE as usize {
+                        return false;
+                    }
+                    let extra_header = if self.dup_lists.len() == self.dup_lists.capacity() {
+                        let old_cap = self.dup_lists.capacity();
+                        let next_cap = if old_cap == 0 {
+                            1
+                        } else {
+                            old_cap.saturating_mul(2)
+                        };
+                        next_cap
+                            .saturating_sub(old_cap)
+                            .saturating_mul(size_of::<Vec<u32>>())
+                    } else {
+                        0
+                    };
+                    let init_list_cap = 4usize;
+                    let extra_bytes = extra_header.saturating_add(init_list_cap * size_of::<u32>());
+                    match self.ensure_dup_budget(extra_bytes, budget_bytes) {
+                        DupCap::Failed => return false,
+                        DupCap::Unchanged => {}
+                        DupCap::Rehashed => idx = self.re_find_occupied(key),
+                    }
+                    if self.dup_lists.len() == self.dup_lists.capacity() {
+                        let old_cap = self.dup_lists.capacity();
+                        let next_cap = if old_cap == 0 {
+                            1
+                        } else {
+                            old_cap.saturating_mul(2)
+                        };
+                        self.dup_lists.reserve_exact(next_cap - old_cap);
+                    }
+                    let mut list = Vec::with_capacity(init_list_cap);
+                    list.push(row);
+                    let list_idx = self.dup_lists.len() as u32;
+                    self.dup_bytes = self
+                        .dup_bytes
+                        .saturating_add(list.capacity().saturating_mul(size_of::<u32>()));
+                    self.dup_lists.push(list);
+                    self.slots[idx].next = list_idx;
+                    return true;
+                }
+
+                let list_idx = next_tag as usize;
+                let (len, old_cap) = {
+                    let list = &self.dup_lists[list_idx];
+                    (list.len(), list.capacity())
+                };
+                if len == old_cap {
+                    let next_cap = if old_cap == 0 {
+                        4
+                    } else {
+                        old_cap.saturating_mul(2)
+                    };
+                    let delta_bytes = next_cap
+                        .saturating_sub(old_cap)
+                        .saturating_mul(size_of::<u32>());
+                    if matches!(
+                        self.ensure_dup_budget(delta_bytes, budget_bytes),
+                        DupCap::Failed
+                    ) {
+                        return false;
+                    }
+                    let list = &mut self.dup_lists[list_idx];
+                    list.reserve_exact(next_cap - old_cap);
+                    self.dup_bytes = self.dup_bytes.saturating_add(
+                        list.capacity()
+                            .saturating_sub(old_cap)
+                            .saturating_mul(size_of::<u32>()),
+                    );
+                }
+                self.dup_lists[list_idx].push(row);
+                return true;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn probe_emit(&self, key: u64, probe_row: u32, build_on_left: bool, out: &mut Vec<(u32, u32)>) {
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash_key_for_depth(key, self.depth) as usize) & mask;
+        loop {
+            let slot = &self.slots[idx];
+            if slot.next == JOIN_SLOT_EMPTY {
+                return;
+            }
+            if slot.key == key {
+                if build_on_left {
+                    out.push((slot.row, probe_row));
+                } else {
+                    out.push((probe_row, slot.row));
+                }
+                if slot.next != JOIN_DUP_NONE {
+                    for &build_row in &self.dup_lists[slot.next as usize] {
+                        if build_on_left {
+                            out.push((build_row, probe_row));
+                        } else {
+                            out.push((probe_row, build_row));
+                        }
+                    }
+                }
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+/// Bijective mapping from IEEE 754 `f64` bits to ascending `u64` matching `f64::total_cmp`.
+#[inline]
+fn f64_total_cmp_key(bits: u64) -> u64 {
+    let mask = ((bits as i64) >> 63) as u64 | (1u64 << 63);
+    bits ^ mask
+}
+
+#[inline]
+fn i64_sort_key(k: i64) -> u64 {
+    (k as u64) ^ (1u64 << 63)
+}
+
+#[inline]
+fn pair_sort_key(p: &(u32, u32)) -> u64 {
+    ((p.0 as u64) << 32) | (p.1 as u64)
+}
+
+/// In-place American Flag MSB radix sort using a bijective `u64` sort key.
+///
+/// Uses only stack-allocated histogram arrays (max 8 recursion levels), zero
+/// heap allocations, and zero `unsafe`, guaranteeing deterministic total order
+/// in `O(N)` expected time and `O(8 * N)` worst case.
+fn radix_sort_u64_inplace<T>(slice: &mut [T], key_of: fn(&T) -> u64) {
+    if slice.len() <= RADIX_SORT_SMALL_LEN {
+        slice.sort_unstable_by_key(key_of);
+        return;
+    }
+    radix_sort_byte(slice, 56, key_of);
+}
+
+fn radix_sort_byte<T>(slice: &mut [T], shift: u32, key_of: fn(&T) -> u64) {
+    if slice.len() <= RADIX_SORT_SMALL_LEN {
+        slice.sort_unstable_by_key(key_of);
+        return;
+    }
+
+    let mut counts = [0usize; 256];
+    let first_b = ((key_of(&slice[0]) >> shift) & 0xFF) as usize;
+    let mut all_same = true;
+    for item in slice.iter() {
+        let b = ((key_of(item) >> shift) & 0xFF) as usize;
+        counts[b] += 1;
+        all_same &= b == first_b;
+    }
+
+    if all_same {
+        if shift >= 8 {
+            radix_sort_byte(slice, shift - 8, key_of);
+        }
+        return;
+    }
+
+    let mut starts = [0usize; 256];
+    let mut next = [0usize; 256];
+    let mut ends = [0usize; 256];
+    let mut offset = 0usize;
+    for b in 0..256 {
+        starts[b] = offset;
+        next[b] = offset;
+        offset += counts[b];
+        ends[b] = offset;
+    }
+
+    for b in 0..256 {
+        while next[b] < ends[b] {
+            let cur = next[b];
+            let target_b = ((key_of(&slice[cur]) >> shift) & 0xFF) as usize;
+            if target_b == b {
+                next[b] += 1;
+            } else {
+                let dst = next[target_b];
+                slice.swap(cur, dst);
+                next[target_b] += 1;
+            }
+        }
+    }
+
+    if shift >= 8 {
+        let next_shift = shift - 8;
+        for b in 0..256 {
+            let s = starts[b];
+            let e = ends[b];
+            if e - s > 1 {
+                radix_sort_byte(&mut slice[s..e], next_shift, key_of);
+            }
+        }
+    }
+}
+
+/// Writer that routes packed fixed-size binary records across `num_partitions`
+/// files while enforcing a global `buffer_budget_bytes` cap.
+///
+/// Stores encoded bytes directly per partition (zero intermediate `scratch` copy,
+/// zero indirect encode call, zero struct padding on 12-byte join records) and
+/// flushes the largest buffered partition when full to double average write size
+/// and avoid tiny flushes on skewed inputs.
+struct PartitionWriter {
     dir: PathBuf,
     prefix: String,
     num_partitions: usize,
     buffer_budget_bytes: usize,
     record_bytes: usize,
     buffered_bytes: usize,
-    buffers: Vec<Vec<R>>,
+    buffers: Vec<Vec<u8>>,
     files: Vec<Option<File>>,
     counts: Vec<usize>,
-    scratch: Vec<u8>,
     cache_files: bool,
-    encode: fn(R, &mut Vec<u8>),
 }
 
-impl<R: Copy> PartitionWriter<R> {
+impl PartitionWriter {
     fn new(
         dir: &Path,
         prefix: String,
         num_partitions: usize,
         buffer_budget_bytes: usize,
         record_bytes: usize,
-        encode: fn(R, &mut Vec<u8>),
     ) -> Self {
         let cache_files = num_partitions <= MAX_CACHED_OPEN_FILES;
         Self {
@@ -332,9 +907,7 @@ impl<R: Copy> PartitionWriter<R> {
             buffers: (0..num_partitions).map(|_| Vec::new()).collect(),
             files: (0..num_partitions).map(|_| None).collect(),
             counts: vec![0; num_partitions],
-            scratch: Vec::new(),
             cache_files,
-            encode,
         }
     }
 
@@ -343,18 +916,57 @@ impl<R: Copy> PartitionWriter<R> {
     }
 
     #[inline]
-    fn push(&mut self, part_idx: usize, record: R) -> Result<(), SpillError> {
-        if self.buffered_bytes.saturating_add(self.record_bytes) > self.buffer_budget_bytes {
-            self.flush_largest_or_all()?;
+    fn push_agg(
+        &mut self,
+        part_idx: usize,
+        key: u64,
+        count: i64,
+        sum: f64,
+    ) -> Result<(), SpillError> {
+        if self.buffered_bytes.saturating_add(AGG_RECORD_BYTES) > self.buffer_budget_bytes {
+            self.flush_largest()?;
         }
-        self.buffers[part_idx].push(record);
-        self.buffered_bytes = self.buffered_bytes.saturating_add(self.record_bytes);
+        let mut rec = [0u8; AGG_RECORD_BYTES];
+        rec[0..8].copy_from_slice(&key.to_le_bytes());
+        rec[8..16].copy_from_slice(&count.to_le_bytes());
+        rec[16..24].copy_from_slice(&sum.to_le_bytes());
+        self.buffers[part_idx].extend_from_slice(&rec);
+        self.counts[part_idx] += 1;
+        self.buffered_bytes = self.buffered_bytes.saturating_add(AGG_RECORD_BYTES);
         Ok(())
     }
 
-    fn flush_largest_or_all(&mut self) -> Result<(), SpillError> {
-        // Flushing all non-empty partitions clears buffered_bytes back to 0 in
-        // one pass and minimizes re-triggering under tight memory budgets.
+    #[inline]
+    fn push_join(&mut self, part_idx: usize, key: u64, row: u32) -> Result<(), SpillError> {
+        if self.buffered_bytes.saturating_add(JOIN_RECORD_BYTES) > self.buffer_budget_bytes {
+            self.flush_largest()?;
+        }
+        let mut rec = [0u8; JOIN_RECORD_BYTES];
+        rec[0..8].copy_from_slice(&key.to_le_bytes());
+        rec[8..12].copy_from_slice(&row.to_le_bytes());
+        self.buffers[part_idx].extend_from_slice(&rec);
+        self.counts[part_idx] += 1;
+        self.buffered_bytes = self.buffered_bytes.saturating_add(JOIN_RECORD_BYTES);
+        Ok(())
+    }
+
+    fn flush_largest(&mut self) -> Result<(), SpillError> {
+        let mut best_p = 0usize;
+        let mut best_len = 0usize;
+        for (p, buf) in self.buffers.iter().enumerate() {
+            if buf.len() > best_len {
+                best_len = buf.len();
+                best_p = p;
+            }
+        }
+        if best_len > 0 {
+            self.flush_partition(best_p)?;
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(best_len);
+        }
+        Ok(())
+    }
+
+    fn flush_all(&mut self) -> Result<(), SpillError> {
         for p in 0..self.num_partitions {
             if !self.buffers[p].is_empty() {
                 self.flush_partition(p)?;
@@ -365,34 +977,24 @@ impl<R: Copy> PartitionWriter<R> {
     }
 
     fn flush_partition(&mut self, p: usize) -> Result<(), SpillError> {
-        if self.buffers[p].is_empty() {
+        let buf = &mut self.buffers[p];
+        if buf.is_empty() {
             return Ok(());
-        }
-        let path = self.partition_path(p);
-        let n = self.buffers[p].len();
-        self.scratch.clear();
-        let needed = n.saturating_mul(self.record_bytes);
-        if self.scratch.capacity() < needed {
-            let extra = needed - self.scratch.capacity();
-            self.scratch.reserve(extra);
-        }
-        for &rec in &self.buffers[p] {
-            (self.encode)(rec, &mut self.scratch);
         }
         if self.cache_files {
             if self.files[p].is_none() {
+                let path = self.dir.join(format!("{}-p{p}.bin", self.prefix));
                 let file = OpenOptions::new().create(true).append(true).open(&path)?;
                 self.files[p] = Some(file);
             }
             if let Some(file) = self.files[p].as_mut() {
-                file.write_all(&self.scratch)?;
+                file.write_all(buf)?;
             }
         } else {
+            let path = self.dir.join(format!("{}-p{p}.bin", self.prefix));
             let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-            file.write_all(&self.scratch)?;
+            file.write_all(buf)?;
         }
-        self.counts[p] += n;
-        let buf = &mut self.buffers[p];
         buf.clear();
         // Release per-partition Vec backing allocation if budget is tight.
         if self.buffer_budget_bytes <= 64 * 1024 {
@@ -402,11 +1004,12 @@ impl<R: Copy> PartitionWriter<R> {
     }
 
     fn finish(mut self) -> Result<Vec<Option<PartitionFile>>, SpillError> {
-        self.flush_largest_or_all()?;
+        self.flush_all()?;
         // Explicitly flush and drop all open handles before readers open them.
         for mut file in self.files.drain(..).flatten() {
             file.flush()?;
         }
+        debug_assert!(self.record_bytes > 0);
         let mut out = Vec::with_capacity(self.num_partitions);
         for p in 0..self.num_partitions {
             let count = self.counts[p];
@@ -423,47 +1026,47 @@ impl<R: Copy> PartitionWriter<R> {
     }
 }
 
-/// Chunked reader for fixed-size binary records from a partition file.
-struct PartitionReader {
+/// Chunked reader returning exact multiples of `record_bytes`, reusing a
+/// caller-owned byte buffer across sequential partition scans.
+struct PartitionReader<'a> {
     file: File,
     record_bytes: usize,
-    buf: Vec<u8>,
+    buf: &'a mut Vec<u8>,
     pos: usize,
     filled: usize,
     eof: bool,
 }
 
-impl PartitionReader {
-    fn open(path: &Path, record_bytes: usize, budget_bytes: usize) -> Result<Self, SpillError> {
+impl<'a> PartitionReader<'a> {
+    fn open(
+        path: &Path,
+        record_bytes: usize,
+        budget_bytes: usize,
+        buf: &'a mut Vec<u8>,
+    ) -> Result<Self, SpillError> {
         let file = File::open(path)?;
-        let raw_cap = read_buf_bytes(budget_bytes).max(record_bytes);
+        let raw_cap = read_buf_bytes(budget_bytes, record_bytes).max(record_bytes);
         let cap = (raw_cap / record_bytes).max(1) * record_bytes;
+        if buf.len() != cap {
+            buf.clear();
+            buf.resize(cap, 0u8);
+        }
         Ok(Self {
             file,
             record_bytes,
-            buf: vec![0u8; cap],
+            buf,
             pos: 0,
             filled: 0,
             eof: false,
         })
     }
 
-    fn next_record_bytes(&mut self) -> Result<Option<&[u8]>, SpillError> {
-        if self.pos + self.record_bytes <= self.filled {
-            let start = self.pos;
-            self.pos += self.record_bytes;
-            return Ok(Some(&self.buf[start..start + self.record_bytes]));
-        }
+    /// Reads the next contiguous batch of complete records (empty slice at EOF).
+    fn next_chunk(&mut self) -> Result<&[u8], SpillError> {
         if self.eof {
-            if self.pos == self.filled {
-                return Ok(None);
-            }
-            return Err(SpillError::InvalidSpillFile {
-                reason: "truncated trailing record bytes",
-            });
+            return Ok(&[]);
         }
-
-        // Preserve any partial record tail at the front of the buffer.
+        // Preserve any partial record tail (< record_bytes) at the front.
         let remaining = self.filled - self.pos;
         if remaining > 0 {
             self.buf.copy_within(self.pos..self.filled, 0);
@@ -471,7 +1074,7 @@ impl PartitionReader {
         self.pos = 0;
         self.filled = remaining;
 
-        while self.filled < self.record_bytes {
+        while self.filled < self.buf.len() {
             let read = self.file.read(&mut self.buf[self.filled..])?;
             if read == 0 {
                 self.eof = true;
@@ -481,28 +1084,22 @@ impl PartitionReader {
         }
 
         if self.filled == 0 {
-            return Ok(None);
+            return Ok(&[]);
         }
-        if self.filled < self.record_bytes {
+        let usable = (self.filled / self.record_bytes) * self.record_bytes;
+        if usable == 0 || (self.eof && usable != self.filled) {
             return Err(SpillError::InvalidSpillFile {
                 reason: "truncated trailing record bytes",
             });
         }
 
-        self.pos = self.record_bytes;
-        Ok(Some(&self.buf[..self.record_bytes]))
+        self.pos = usable;
+        Ok(&self.buf[..usable])
     }
 }
 
 #[inline]
-fn encode_agg_record(rec: (u64, i64, f64), out: &mut Vec<u8>) {
-    out.extend_from_slice(&rec.0.to_le_bytes());
-    out.extend_from_slice(&rec.1.to_le_bytes());
-    out.extend_from_slice(&rec.2.to_le_bytes());
-}
-
-#[inline]
-fn decode_agg_record(bytes: &[u8]) -> (u64, i64, f64) {
+fn decode_agg_record(bytes: &[u8; AGG_RECORD_BYTES]) -> (u64, i64, f64) {
     let key = u64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ]);
@@ -516,13 +1113,7 @@ fn decode_agg_record(bytes: &[u8]) -> (u64, i64, f64) {
 }
 
 #[inline]
-fn encode_join_record(rec: (u64, u32), out: &mut Vec<u8>) {
-    out.extend_from_slice(&rec.0.to_le_bytes());
-    out.extend_from_slice(&rec.1.to_le_bytes());
-}
-
-#[inline]
-fn decode_join_record(bytes: &[u8]) -> (u64, u32) {
+fn decode_join_record(bytes: &[u8; JOIN_RECORD_BYTES]) -> (u64, u32) {
     let key = u64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ]);
@@ -530,48 +1121,50 @@ fn decode_join_record(bytes: &[u8]) -> (u64, u32) {
     (key, row)
 }
 
-fn spill_group_by_bits_core(
+fn spill_group_by_bits_core<T>(
     len: usize,
     key_at: impl Fn(usize) -> u64,
     value_at: impl Fn(usize) -> f64,
+    to_row: fn(u64, i64, f64) -> T,
     config: SpillConfig,
-) -> Result<Vec<(u64, i64, f64)>, SpillError> {
+) -> Result<Vec<T>, SpillError> {
     validate_config(&config)?;
     if len == 0 {
         return Ok(Vec::new());
     }
 
-    let max_entries = estimate_agg_map_limit(config.memory_limit_bytes);
-    if max_entries == 0 {
+    let max_slots = max_pow2_slots(
+        config.memory_limit_bytes,
+        size_of::<AggSlot>(),
+        AGG_MIN_TABLE_SLOTS,
+    );
+    if max_slots == 0 {
         return Err(SpillError::MemoryBudgetExceeded {
             depth: 0,
-            partition_bytes: AGG_MAP_ENTRY_BYTES,
+            partition_bytes: AGG_MIN_TABLE_SLOTS * size_of::<AggSlot>(),
             memory_limit_bytes: config.memory_limit_bytes,
         });
     }
 
-    let mut map: HashMap<u64, (i64, f64), CanonBuildHasher> =
-        HashMap::with_hasher(CanonBuildHasher);
+    let init_slots = desired_pow2_slots(len.min(64), max_slots, AGG_MIN_TABLE_SLOTS);
+    let mut table = AggTable::new();
+    table.reset(init_slots, 0);
     let mut spill_idx: Option<usize> = None;
 
     for i in 0..len {
         let bits = key_at(i);
         let v = value_at(i);
-        if let Some(entry) = map.get_mut(&bits) {
-            entry.0 += 1;
-            entry.1 += v;
-        } else {
-            if map.len() >= max_entries {
-                spill_idx = Some(i);
-                break;
-            }
-            map.insert(bits, (1, v));
+        if !table.insert_or_add(bits, 1, v, config.memory_limit_bytes) {
+            spill_idx = Some(i);
+            break;
         }
     }
 
     // Fast path: everything fit in memory with zero disk I/O.
     let Some(resume_idx) = spill_idx else {
-        return Ok(map.into_iter().map(|(k, (c, s))| (k, c, s)).collect());
+        let mut out = Vec::with_capacity(table.len());
+        table.emit_into(&mut out, to_row);
+        return Ok(out);
     };
 
     let temp_dir = TempSpillDir::create(config.spill_dir.as_deref())?;
@@ -580,6 +1173,7 @@ fn spill_group_by_bits_core(
         config.memory_limit_bytes,
         AGG_RECORD_BYTES,
     );
+    let part = Partitioner::new(num_partitions);
     let mut next_id = 0u64;
 
     // Drain the already-aggregated prefix while keeping combined memory bounded.
@@ -589,78 +1183,115 @@ fn spill_group_by_bits_core(
         num_partitions,
         (config.memory_limit_bytes / 4).max(AGG_RECORD_BYTES),
         AGG_RECORD_BYTES,
-        encode_agg_record,
     );
     next_id += 1;
 
-    for (bits, (cnt, sum)) in map.drain() {
-        let p = (hash_key_for_depth(bits, 0) as usize) % num_partitions;
-        writer.push(p, (bits, cnt, sum))?;
-    }
-    drop(map);
+    table.drain_into_writer(&mut writer, part, 0)?;
+    table.release();
 
-    // With the initial HashMap dropped, give the writer the full budget.
+    // With the initial AggTable released, give the writer the full budget.
     writer.buffer_budget_bytes = config.memory_limit_bytes.max(AGG_RECORD_BYTES);
     for i in resume_idx..len {
         let bits = key_at(i);
         let v = value_at(i);
-        let p = (hash_key_for_depth(bits, 0) as usize) % num_partitions;
-        writer.push(p, (bits, 1, v))?;
+        let p = part.bucket(hash_key_for_depth(bits, 0));
+        writer.push_agg(p, bits, 1, v)?;
     }
     let partitions = writer.finish()?;
+    let non_empty: Vec<PartitionFile> = partitions.into_iter().flatten().collect();
+    let mut remaining_rows: usize = non_empty.iter().map(|p| p.records).sum();
 
     let mut out = Vec::new();
-    for part in partitions.into_iter().flatten() {
-        aggregate_agg_partition(&temp_dir, part, 1, &config, &mut next_id, &mut out)?;
+    let mut reader_buf = Vec::new();
+    for part_file in non_empty {
+        aggregate_agg_partition(
+            &temp_dir,
+            part_file,
+            1,
+            &config,
+            max_slots,
+            &mut next_id,
+            &mut table,
+            &mut reader_buf,
+            &mut remaining_rows,
+            to_row,
+            &mut out,
+        )?;
     }
     // TempSpillDir drops here on both Ok and Err, cleaning up all spill files.
     Ok(out)
 }
 
-fn aggregate_agg_partition(
+#[allow(clippy::too_many_arguments)]
+fn aggregate_agg_partition<T>(
     temp_dir: &TempSpillDir,
     part: PartitionFile,
     depth: usize,
     config: &SpillConfig,
+    max_slots: usize,
     next_id: &mut u64,
-    out: &mut Vec<(u64, i64, f64)>,
+    table: &mut AggTable,
+    reader_buf: &mut Vec<u8>,
+    remaining_rows: &mut usize,
+    to_row: fn(u64, i64, f64) -> T,
+    out: &mut Vec<T>,
 ) -> Result<(), SpillError> {
-    let max_entries = estimate_agg_map_limit(config.memory_limit_bytes);
-    if max_entries == 0 {
+    if max_slots == 0 {
         return Err(SpillError::MemoryBudgetExceeded {
             depth,
-            partition_bytes: AGG_MAP_ENTRY_BYTES,
+            partition_bytes: AGG_MIN_TABLE_SLOTS * size_of::<AggSlot>(),
             memory_limit_bytes: config.memory_limit_bytes,
         });
     }
 
-    let mut reader =
-        PartitionReader::open(&part.path, AGG_RECORD_BYTES, config.memory_limit_bytes)?;
-    let mut map: HashMap<u64, (i64, f64), CanonBuildHasher> =
-        HashMap::with_hasher(CanonBuildHasher);
-    let mut overflow_record: Option<(u64, i64, f64)> = None;
+    let init_cap = if config.memory_limit_bytes > 2 * 1024 * 1024 {
+        max_slots.min(AGG_INIT_PART_SLOTS_CAP)
+    } else {
+        max_slots
+    };
+    let init_slots = desired_pow2_slots(part.records, init_cap, AGG_MIN_TABLE_SLOTS);
+    table.reset(init_slots, depth);
 
-    while let Some(bytes) = reader.next_record_bytes()? {
-        let (bits, cnt, sum) = decode_agg_record(bytes);
-        if let Some(entry) = map.get_mut(&bits) {
-            entry.0 += cnt;
-            entry.1 += sum;
-        } else {
-            if map.len() >= max_entries {
-                overflow_record = Some((bits, cnt, sum));
+    let mut reader = PartitionReader::open(
+        &part.path,
+        AGG_RECORD_BYTES,
+        config.memory_limit_bytes,
+        reader_buf,
+    )?;
+    let mut overflow: Option<((u64, i64, f64), Vec<u8>)> = None;
+
+    loop {
+        let chunk = reader.next_chunk()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let mut offset = 0usize;
+        for rec_bytes in chunk.as_chunks::<AGG_RECORD_BYTES>().0 {
+            let (bits, cnt, sum) = decode_agg_record(rec_bytes);
+            if !table.insert_or_add(bits, cnt, sum, config.memory_limit_bytes) {
+                let tail_start = offset + AGG_RECORD_BYTES;
+                overflow = Some(((bits, cnt, sum), chunk[tail_start..].to_vec()));
                 break;
             }
-            map.insert(bits, (cnt, sum));
+            offset += AGG_RECORD_BYTES;
+        }
+        if overflow.is_some() {
+            break;
         }
     }
 
-    let Some(first_overflow) = overflow_record else {
+    let Some((first_overflow, chunk_tail)) = overflow else {
         drop(reader);
         let _ = fs::remove_file(&part.path);
-        out.reserve(map.len());
-        for (bits, (cnt, sum)) in map {
-            out.push((bits, cnt, sum));
+        *remaining_rows = remaining_rows.saturating_sub(part.records);
+        let need = table.len();
+        if out.capacity() - out.len() < need {
+            let upper = need.saturating_add(*remaining_rows);
+            let doubled = out.capacity().saturating_mul(2).saturating_sub(out.len());
+            let grow_by = doubled.max(need).min(upper);
+            out.reserve_exact(grow_by);
         }
+        table.emit_into(out, to_row);
         return Ok(());
     };
 
@@ -668,7 +1299,7 @@ fn aggregate_agg_partition(
     let est_partition_bytes = part
         .records
         .saturating_mul(AGG_RECORD_BYTES)
-        .max(estimate_agg_map_bytes(map.len().saturating_add(1)));
+        .max(table.estimated_bytes().saturating_add(size_of::<AggSlot>()));
 
     if depth >= MAX_RECURSION_DEPTH {
         return Err(SpillError::MaxRecursionDepthExceeded {
@@ -684,6 +1315,7 @@ fn aggregate_agg_partition(
         config.memory_limit_bytes,
         AGG_RECORD_BYTES,
     );
+    let partitioner = Partitioner::new(num_partitions);
     let prefix = format!("agg-d{depth}-s{}", *next_id);
     *next_id += 1;
     let mut writer = PartitionWriter::new(
@@ -692,35 +1324,54 @@ fn aggregate_agg_partition(
         num_partitions,
         (config.memory_limit_bytes / 4).max(AGG_RECORD_BYTES),
         AGG_RECORD_BYTES,
-        encode_agg_record,
     );
 
-    // Emit partial aggregates gathered before overflow, then stream the rest.
-    for (bits, (cnt, sum)) in map.drain() {
-        let p = (hash_key_for_depth(bits, depth) as usize) % num_partitions;
-        writer.push(p, (bits, cnt, sum))?;
-    }
-    drop(map);
+    // Emit partial aggregates gathered before overflow, release table, then stream the rest.
+    table.drain_into_writer(&mut writer, partitioner, depth)?;
+    table.release();
     writer.buffer_budget_bytes = config.memory_limit_bytes.max(AGG_RECORD_BYTES);
 
-    let p = (hash_key_for_depth(first_overflow.0, depth) as usize) % num_partitions;
-    writer.push(p, first_overflow)?;
-    while let Some(bytes) = reader.next_record_bytes()? {
-        let rec = decode_agg_record(bytes);
-        let p = (hash_key_for_depth(rec.0, depth) as usize) % num_partitions;
-        writer.push(p, rec)?;
+    let p = partitioner.bucket(hash_key_for_depth(first_overflow.0, depth));
+    writer.push_agg(p, first_overflow.0, first_overflow.1, first_overflow.2)?;
+    for rec_bytes in chunk_tail.as_chunks::<AGG_RECORD_BYTES>().0 {
+        let (bits, cnt, sum) = decode_agg_record(rec_bytes);
+        let p = partitioner.bucket(hash_key_for_depth(bits, depth));
+        writer.push_agg(p, bits, cnt, sum)?;
+    }
+    loop {
+        let chunk = reader.next_chunk()?;
+        if chunk.is_empty() {
+            break;
+        }
+        for rec_bytes in chunk.as_chunks::<AGG_RECORD_BYTES>().0 {
+            let (bits, cnt, sum) = decode_agg_record(rec_bytes);
+            let p = partitioner.bucket(hash_key_for_depth(bits, depth));
+            writer.push_agg(p, bits, cnt, sum)?;
+        }
     }
     drop(reader);
     let _ = fs::remove_file(&part.path);
 
     let sub_parts = writer.finish()?;
     let non_empty: Vec<PartitionFile> = sub_parts.into_iter().flatten().collect();
-    // Since `max_entries >= 1`, overflow guarantees at least two distinct keys.
-    // A single non-empty bucket here is therefore a depth-local hash collision
-    // rather than single-key skew; recurse so `depth + 1` re-salts until split
-    // or `MAX_RECURSION_DEPTH` terminates cleanly.
+    // Since `max_slots >= 2` (`max_load >= 1`), overflow guarantees at least two
+    // distinct keys. A single non-empty bucket here is therefore a depth-local
+    // hash collision rather than single-key skew; recurse so `depth + 1` re-salts
+    // until split or `MAX_RECURSION_DEPTH` terminates cleanly.
     for sub in non_empty {
-        aggregate_agg_partition(temp_dir, sub, depth + 1, config, next_id, out)?;
+        aggregate_agg_partition(
+            temp_dir,
+            sub,
+            depth + 1,
+            config,
+            max_slots,
+            next_id,
+            table,
+            reader_buf,
+            remaining_rows,
+            to_row,
+            out,
+        )?;
     }
     Ok(())
 }
@@ -747,12 +1398,14 @@ pub fn spill_group_by_sum_count(
             got: values.len(),
         });
     }
-    let raw = spill_group_by_bits_core(keys.len(), |i| canon_bits(keys[i]), |i| values[i], config)?;
-    let mut rows: Vec<(f64, i64, f64)> = raw
-        .into_iter()
-        .map(|(bits, cnt, sum)| (f64::from_bits(bits), cnt, sum))
-        .collect();
-    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut rows = spill_group_by_bits_core(
+        keys.len(),
+        |i| canon_bits(keys[i]),
+        |i| values[i],
+        |bits, cnt, sum| (f64::from_bits(bits), cnt, sum),
+        config,
+    )?;
+    radix_sort_u64_inplace(&mut rows, |r| f64_total_cmp_key(r.0.to_bits()));
     Ok(rows)
 }
 
@@ -772,66 +1425,15 @@ pub fn spill_group_by_i64_sum_count(
             got: values.len(),
         });
     }
-    let raw = spill_group_by_bits_core(keys.len(), |i| keys[i] as u64, |i| values[i], config)?;
-    let mut rows: Vec<(i64, i64, f64)> = raw
-        .into_iter()
-        .map(|(bits, cnt, sum)| (bits as i64, cnt, sum))
-        .collect();
-    rows.sort_unstable_by_key(|r| r.0);
+    let mut rows = spill_group_by_bits_core(
+        keys.len(),
+        |i| keys[i] as u64,
+        |i| values[i],
+        |bits, cnt, sum| (bits as i64, cnt, sum),
+        config,
+    )?;
+    radix_sort_u64_inplace(&mut rows, |r| i64_sort_key(r.0));
     Ok(rows)
-}
-
-/// Inserts `(key_bits, row_idx)` into a Grace Hash Join build table while
-/// enforcing `budget_bytes`. Returns `Ok(true)` if inserted within budget, or
-/// `Ok(false)` if inserting would exceed `budget_bytes`.
-#[inline]
-fn try_insert_join_build(
-    table: &mut HashMap<u64, Vec<u32>, CanonBuildHasher>,
-    estimated_bytes: &mut usize,
-    key_bits: u64,
-    row_idx: u32,
-    budget_bytes: usize,
-) -> bool {
-    if let Some(rows) = table.get_mut(&key_bits) {
-        let old_cap = rows.capacity();
-        if rows.len() == old_cap {
-            let next_cap = if old_cap == 0 {
-                4
-            } else {
-                old_cap.saturating_mul(2)
-            };
-            let delta = next_cap
-                .saturating_sub(old_cap)
-                .saturating_mul(size_of::<u32>());
-            let new_est = estimated_bytes.saturating_add(delta);
-            if new_est > budget_bytes {
-                return false;
-            }
-            rows.reserve(next_cap - old_cap);
-            *estimated_bytes = estimated_bytes.saturating_add(
-                rows.capacity()
-                    .saturating_sub(old_cap)
-                    .saturating_mul(size_of::<u32>()),
-            );
-        }
-        rows.push(row_idx);
-        true
-    } else {
-        let initial_vec_bytes = 4 * size_of::<u32>();
-        let new_est = estimated_bytes
-            .saturating_add(JOIN_MAP_KEY_BYTES)
-            .saturating_add(initial_vec_bytes);
-        if new_est > budget_bytes {
-            return false;
-        }
-        let mut rows = Vec::with_capacity(4);
-        rows.push(row_idx);
-        table.insert(key_bits, rows);
-        *estimated_bytes = estimated_bytes
-            .saturating_add(JOIN_MAP_KEY_BYTES)
-            .saturating_add(4 * size_of::<u32>());
-        true
-    }
 }
 
 /// External disk-spilling Grace Hash Join returning joined `(left_row, right_row)`
@@ -870,16 +1472,21 @@ pub fn spill_hash_join_pairs(
         return Ok(Vec::new());
     }
 
-    let min_entry_bytes = JOIN_MAP_KEY_BYTES + 4 * size_of::<u32>();
-    if config.memory_limit_bytes < min_entry_bytes {
+    if config.memory_limit_bytes < JOIN_MIN_ENTRY_BYTES {
         return Err(SpillError::MemoryBudgetExceeded {
             depth: 0,
-            partition_bytes: min_entry_bytes,
+            partition_bytes: JOIN_MIN_ENTRY_BYTES,
             memory_limit_bytes: config.memory_limit_bytes,
         });
     }
+    let max_slots = max_pow2_slots(
+        config.memory_limit_bytes,
+        size_of::<JoinSlot>(),
+        JOIN_MIN_TABLE_SLOTS,
+    );
 
-    // Fast path: try building on the smaller side entirely in memory.
+    // Fast path: try building on the smaller side entirely in memory, unless
+    // even the dense duplicate array floor (4 B/row) exceeds the budget.
     let build_on_left = left_keys.len() <= right_keys.len();
     let (build_keys, probe_keys) = if build_on_left {
         (left_keys, right_keys)
@@ -887,43 +1494,32 @@ pub fn spill_hash_join_pairs(
         (right_keys, left_keys)
     };
 
-    let mut table: HashMap<u64, Vec<u32>, CanonBuildHasher> =
-        HashMap::with_hasher(CanonBuildHasher);
-    let mut estimated_bytes = 0usize;
-    let mut fit_in_memory = true;
-
-    for (row, &k) in build_keys.iter().enumerate() {
-        if !try_insert_join_build(
-            &mut table,
-            &mut estimated_bytes,
-            canon_bits(k),
-            row as u32,
-            config.memory_limit_bytes,
-        ) {
-            fit_in_memory = false;
-            break;
-        }
-    }
-
-    if fit_in_memory {
-        let mut out = Vec::new();
-        for (probe_row, &k) in probe_keys.iter().enumerate() {
-            if let Some(build_rows) = table.get(&canon_bits(k)) {
-                for &build_row in build_rows {
-                    if build_on_left {
-                        out.push((build_row, probe_row as u32));
-                    } else {
-                        out.push((probe_row as u32, build_row));
-                    }
-                }
+    let mut table = JoinBuildTable::new();
+    let min_possible_bytes = build_keys.len().saturating_mul(size_of::<u32>());
+    if min_possible_bytes <= config.memory_limit_bytes {
+        let init_slots =
+            desired_pow2_slots(build_keys.len().min(64), max_slots, JOIN_MIN_TABLE_SLOTS);
+        table.reset(init_slots, 0, config.memory_limit_bytes);
+        let mut fit_in_memory = true;
+        for (row, &k) in build_keys.iter().enumerate() {
+            if !table.try_insert(canon_bits(k), row as u32, config.memory_limit_bytes) {
+                fit_in_memory = false;
+                break;
             }
         }
-        out.sort_unstable();
-        return Ok(out);
-    }
 
-    // Release partial table before allocating spill buffers.
-    drop(table);
+        if fit_in_memory {
+            let mut out = Vec::new();
+            for (probe_row, &k) in probe_keys.iter().enumerate() {
+                table.probe_emit(canon_bits(k), probe_row as u32, build_on_left, &mut out);
+            }
+            radix_sort_u64_inplace(&mut out, pair_sort_key);
+            return Ok(out);
+        }
+
+        // Release partial table before allocating spill buffers.
+        table.release();
+    }
 
     let temp_dir = TempSpillDir::create(config.spill_dir.as_deref())?;
     let num_partitions = choose_num_partitions(
@@ -931,6 +1527,7 @@ pub fn spill_hash_join_pairs(
         config.memory_limit_bytes,
         JOIN_RECORD_BYTES,
     );
+    let partitioner = Partitioner::new(num_partitions);
     let mut next_id = 0u64;
 
     let left_prefix = format!("join-l-d0-s{next_id}");
@@ -941,12 +1538,11 @@ pub fn spill_hash_join_pairs(
         num_partitions,
         config.memory_limit_bytes,
         JOIN_RECORD_BYTES,
-        encode_join_record,
     );
     for (row, &k) in left_keys.iter().enumerate() {
         let bits = canon_bits(k);
-        let p = (hash_key_for_depth(bits, 0) as usize) % num_partitions;
-        left_writer.push(p, (bits, row as u32))?;
+        let p = partitioner.bucket(hash_key_for_depth(bits, 0));
+        left_writer.push_join(p, bits, row as u32)?;
     }
     let left_parts = left_writer.finish()?;
 
@@ -958,16 +1554,16 @@ pub fn spill_hash_join_pairs(
         num_partitions,
         config.memory_limit_bytes,
         JOIN_RECORD_BYTES,
-        encode_join_record,
     );
     for (row, &k) in right_keys.iter().enumerate() {
         let bits = canon_bits(k);
-        let p = (hash_key_for_depth(bits, 0) as usize) % num_partitions;
-        right_writer.push(p, (bits, row as u32))?;
+        let p = partitioner.bucket(hash_key_for_depth(bits, 0));
+        right_writer.push_join(p, bits, row as u32)?;
     }
     let right_parts = right_writer.finish()?;
 
     let mut out = Vec::new();
+    let mut reader_buf = Vec::new();
     for (lp, rp) in left_parts.into_iter().zip(right_parts) {
         match (lp, rp) {
             (Some(left_part), Some(right_part)) => {
@@ -977,7 +1573,10 @@ pub fn spill_hash_join_pairs(
                     right_part,
                     1,
                     &config,
+                    max_slots,
                     &mut next_id,
+                    &mut table,
+                    &mut reader_buf,
                     &mut out,
                 )?;
             }
@@ -991,18 +1590,22 @@ pub fn spill_hash_join_pairs(
         }
     }
 
-    out.sort_unstable();
+    radix_sort_u64_inplace(&mut out, pair_sort_key);
     // TempSpillDir drops here on both Ok and Err, cleaning up all spill files.
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn join_partition_pair(
     temp_dir: &TempSpillDir,
     left_part: PartitionFile,
     right_part: PartitionFile,
     depth: usize,
     config: &SpillConfig,
+    max_slots: usize,
     next_id: &mut u64,
+    table: &mut JoinBuildTable,
+    reader_buf: &mut Vec<u8>,
     out: &mut Vec<(u32, u32)>,
 ) -> Result<(), SpillError> {
     let build_on_left = left_part.records <= right_part.records;
@@ -1012,26 +1615,37 @@ fn join_partition_pair(
         (&right_part, &left_part)
     };
 
+    // Leave headroom for duplicate chains on skewed partitions instead of
+    // spending the entire budget on empty hash slots upfront.
+    let half_max = (max_slots / 2).max(JOIN_MIN_TABLE_SLOTS);
+    let init_cap = if config.memory_limit_bytes > 2 * 1024 * 1024 {
+        half_max.min(JOIN_INIT_PART_SLOTS_CAP)
+    } else {
+        half_max
+    };
+    let init_slots = desired_pow2_slots(build_part.records, init_cap, JOIN_MIN_TABLE_SLOTS);
+    table.reset(init_slots, depth, config.memory_limit_bytes);
+
     let mut build_reader = PartitionReader::open(
         &build_part.path,
         JOIN_RECORD_BYTES,
         config.memory_limit_bytes,
+        reader_buf,
     )?;
-    let mut table: HashMap<u64, Vec<u32>, CanonBuildHasher> =
-        HashMap::with_hasher(CanonBuildHasher);
-    let mut estimated_bytes = 0usize;
     let mut fit_in_memory = true;
-
-    while let Some(bytes) = build_reader.next_record_bytes()? {
-        let (bits, row) = decode_join_record(bytes);
-        if !try_insert_join_build(
-            &mut table,
-            &mut estimated_bytes,
-            bits,
-            row,
-            config.memory_limit_bytes,
-        ) {
-            fit_in_memory = false;
+    loop {
+        let chunk = build_reader.next_chunk()?;
+        if chunk.is_empty() {
+            break;
+        }
+        for rec_bytes in chunk.as_chunks::<JOIN_RECORD_BYTES>().0 {
+            let (bits, row) = decode_join_record(rec_bytes);
+            if !table.try_insert(bits, row, config.memory_limit_bytes) {
+                fit_in_memory = false;
+                break;
+            }
+        }
+        if !fit_in_memory {
             break;
         }
     }
@@ -1042,17 +1656,16 @@ fn join_partition_pair(
             &probe_part.path,
             JOIN_RECORD_BYTES,
             config.memory_limit_bytes,
+            reader_buf,
         )?;
-        while let Some(bytes) = probe_reader.next_record_bytes()? {
-            let (bits, probe_row) = decode_join_record(bytes);
-            if let Some(build_rows) = table.get(&bits) {
-                for &build_row in build_rows {
-                    if build_on_left {
-                        out.push((build_row, probe_row));
-                    } else {
-                        out.push((probe_row, build_row));
-                    }
-                }
+        loop {
+            let chunk = probe_reader.next_chunk()?;
+            if chunk.is_empty() {
+                break;
+            }
+            for rec_bytes in chunk.as_chunks::<JOIN_RECORD_BYTES>().0 {
+                let (bits, probe_row) = decode_join_record(rec_bytes);
+                table.probe_emit(bits, probe_row, build_on_left, out);
             }
         }
         drop(probe_reader);
@@ -1061,9 +1674,11 @@ fn join_partition_pair(
         return Ok(());
     }
 
-    drop(table);
+    let est_build_bytes = table
+        .estimated_bytes()
+        .max(build_part.records.saturating_mul(JOIN_RECORD_BYTES));
+    table.release();
 
-    let est_build_bytes = estimated_bytes.max(build_part.records.saturating_mul(JOIN_RECORD_BYTES));
     if depth >= MAX_RECURSION_DEPTH {
         return Err(SpillError::MaxRecursionDepthExceeded {
             depth,
@@ -1078,24 +1693,27 @@ fn join_partition_pair(
         config.memory_limit_bytes,
         JOIN_RECORD_BYTES,
     );
+    let partitioner = Partitioner::new(num_partitions);
 
     let (left_sub, left_has_multi_keys) = repartition_join_file(
         temp_dir,
         &left_part,
         "l",
         depth,
-        num_partitions,
+        partitioner,
         config.memory_limit_bytes,
         next_id,
+        reader_buf,
     )?;
     let (right_sub, right_has_multi_keys) = repartition_join_file(
         temp_dir,
         &right_part,
         "r",
         depth,
-        num_partitions,
+        partitioner,
         config.memory_limit_bytes,
         next_id,
+        reader_buf,
     )?;
 
     let _ = fs::remove_file(&left_part.path);
@@ -1127,7 +1745,18 @@ fn join_partition_pair(
     for (lp, rp) in left_sub.into_iter().zip(right_sub) {
         match (lp, rp) {
             (Some(l_child), Some(r_child)) => {
-                join_partition_pair(temp_dir, l_child, r_child, depth + 1, config, next_id, out)?;
+                join_partition_pair(
+                    temp_dir,
+                    l_child,
+                    r_child,
+                    depth + 1,
+                    config,
+                    max_slots,
+                    next_id,
+                    table,
+                    reader_buf,
+                    out,
+                )?;
             }
             (Some(l_child), None) => {
                 let _ = fs::remove_file(&l_child.path);
@@ -1141,37 +1770,45 @@ fn join_partition_pair(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn repartition_join_file(
     temp_dir: &TempSpillDir,
     part: &PartitionFile,
     side_tag: &'static str,
     depth: usize,
-    num_partitions: usize,
+    partitioner: Partitioner,
     budget_bytes: usize,
     next_id: &mut u64,
+    reader_buf: &mut Vec<u8>,
 ) -> Result<(Vec<Option<PartitionFile>>, bool), SpillError> {
     let prefix = format!("join-{side_tag}-d{depth}-s{}", *next_id);
     *next_id += 1;
     let mut writer = PartitionWriter::new(
         temp_dir.path(),
         prefix,
-        num_partitions,
+        partitioner.count,
         budget_bytes,
         JOIN_RECORD_BYTES,
-        encode_join_record,
     );
-    let mut reader = PartitionReader::open(&part.path, JOIN_RECORD_BYTES, budget_bytes)?;
+    let mut reader =
+        PartitionReader::open(&part.path, JOIN_RECORD_BYTES, budget_bytes, reader_buf)?;
     let mut first_key: Option<u64> = None;
     let mut has_multiple_keys = false;
-    while let Some(bytes) = reader.next_record_bytes()? {
-        let (bits, row) = decode_join_record(bytes);
-        match first_key {
-            None => first_key = Some(bits),
-            Some(first) if bits != first => has_multiple_keys = true,
-            Some(_) => {}
+    loop {
+        let chunk = reader.next_chunk()?;
+        if chunk.is_empty() {
+            break;
         }
-        let p = (hash_key_for_depth(bits, depth) as usize) % num_partitions;
-        writer.push(p, (bits, row))?;
+        for rec_bytes in chunk.as_chunks::<JOIN_RECORD_BYTES>().0 {
+            let (bits, row) = decode_join_record(rec_bytes);
+            match first_key {
+                None => first_key = Some(bits),
+                Some(first) if bits != first => has_multiple_keys = true,
+                Some(_) => {}
+            }
+            let p = partitioner.bucket(hash_key_for_depth(bits, depth));
+            writer.push_join(p, bits, row)?;
+        }
     }
     Ok((writer.finish()?, has_multiple_keys))
 }
@@ -1180,6 +1817,7 @@ fn repartition_join_file(
 mod tests {
     use super::*;
     use crate::hash_join_pairs;
+    use std::collections::HashMap;
 
     fn ref_group_by_f64(keys: &[f64], values: &[f64]) -> Vec<(f64, i64, f64)> {
         let mut map: HashMap<u64, (i64, f64)> = HashMap::new();
@@ -1533,7 +2171,7 @@ mod tests {
         assert_agg_bits_eq(&got_agg, &ref_group_by_f64(&keys, &vals));
         assert_dir_empty(parent.path());
 
-        // 1-entry join budget (64 B) also re-salts past depths 0..=4 and joins cleanly.
+        // 1-entry join budget (64 B contract floor) also re-salts cleanly.
         let got_join = spill_hash_join_pairs(
             &keys,
             &[f64::from_bits(b), f64::from_bits(a)],
@@ -1583,5 +2221,29 @@ mod tests {
             !err_path.exists(),
             "temp spill dir must be deleted on error path drop"
         );
+    }
+
+    #[test]
+    fn join_build_table_reset_releases_dup_lists_capacity() {
+        let budget = 256usize;
+        let mut table = JoinBuildTable::new();
+        table.reset(2, 0, budget);
+        // Partition 1: 3 distinct keys, each duplicated so outer dup_lists allocates.
+        for k in 0..3u64 {
+            assert!(table.try_insert(k, k as u32, budget));
+            assert!(table.try_insert(k, (k + 10) as u32, budget));
+        }
+        assert!(table.dup_lists.capacity() > 0);
+
+        // Partition 2: reset must drop dup_lists backing vec so all-unique keys
+        // can use the full 256 B slot budget (16 slots * 16 B = 256 B).
+        table.reset(2, 1, budget);
+        assert_eq!(table.dup_overhead_bytes(), 0);
+        for k in 0..12u64 {
+            assert!(
+                table.try_insert(k, k as u32, budget),
+                "unique key {k} falsely failed budget after reset"
+            );
+        }
     }
 }
