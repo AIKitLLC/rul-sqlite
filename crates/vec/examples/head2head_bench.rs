@@ -183,15 +183,15 @@ fn main() {
         let store_dir = out_dir.join(format!("rulite_store_{metric_name}"));
         let _ = std::fs::remove_dir_all(&store_dir);
 
-        // 1. Ingest + flush into native rulite-store
+        // 1. Ingest + flush into native rulite-store (contiguous batch API)
+        let ids: Vec<u64> = (0..N as u64).collect();
+        let segments: Vec<f64> = (0..N).map(|r| (r % 8) as f64).collect();
         let t_build = Instant::now();
         let mut store = VecStore::open(&store_dir).unwrap();
         let c = store
             .create_collection("emb", DIM, metric, &["segment"])
             .unwrap();
-        for r in 0..N {
-            c.insert(r as u64, col.row(r), &[(r % 8) as f64]).unwrap();
-        }
+        c.insert_batch(&ids, col.as_slice(), &[&segments]).unwrap();
         c.flush().unwrap();
         let ingest_s = t_build.elapsed().as_secs_f64();
 
