@@ -3,6 +3,23 @@
 All notable changes to `rul-sqlite` (`rulite`) are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-28
+
+### Added
+- **Flat Open-Addressed Spill Tables & In-Place MSB Radix Sort (#463):** Replaced `HashMap` with flat open-addressed `AggTable` (24 B/slot, depth-salted SplitMix64) and `JoinBuildTable` (16 B/slot inline + lazy `dup_lists`, `reset()` releases backing capacity to prevent cross-partition budget poisoning), direct emit, in-place American Flag MSB radix sort, and packed byte-buffer I/O (`0 unsafe`, `0` new deps) plus standalone `crates/kernels/tests/redteam_spill.rs` (7/7). On 1M-row Apple M1 Max (`load avg 111–140` caveat): `agg-inmem` `1.28–1.33×`, `agg-spill-4m` `2.46–3.73×` (`-10.2 MiB` RSS), `agg-spill-1m` `1.69–2.39×` (`-13.4 MiB` RSS), `join-inmem` `1.77–1.78×`, `join-spill-1m` `3.06–5.23×` (`-2.8 MiB` RSS); `join-spill-4m` `1.75–1.97×` (`+3.1–4.8 MiB` RSS).
+- **`RULP3` Fast `SplitBlockBloom`, 4-Way Safe `CRC32C` & Streaming Bundle Pack (#464):** Kept `RULP2` (`splitmix64(fnv1a_64)`) 100% compatible with `v0.5.0` (branchless `may_contain_hash` still cuts `100k` neg probe `156.1 → 25.6–57.0 ns`), added opt-in `RULP3` (`sbbf_hash_bytes` 128-bit `mum_xor`, `2.6–3.5 ns` @ `100k`, `1.062%` FPR vs Parquet Poisson mean `1.0192%`), 4-way slice-by-8 Castagnoli `crc32c_bytes` (`0 unsafe`, `4.9–5.9 GiB/s`, `4.4×–9.4×`), streaming two-pass `pack_store_dir_inner` (`TempFileGuard` + zero-alloc streaming SHA-256), and `crates/store/tests/redteam_bloom_bundle.rs` (7/7).
+- **Atomic `Collection::insert_batch`, `UnitCos` HNSW Pool & Zero-Alloc Pre-Sorted `quant` (#465):** Added `Collection::insert_batch` (single-pass validation, atomic rollback, single locked append), `BuildData::UnitCos` + L1D `BuildVisitedBitset` + persistent `Barrier` worker pool (`1T == 4T == 8T` bit-exact, `RULH1` layout unchanged), zero-alloc inline filter path in `quant.rs` for strictly ascending slices, and `redteam_hnsw_quant.rs` (3/3) + `redteam_vec_batch.rs` (3/3).
+- **Parallel Branchless `Q2 AmountGt::prepare` & `u32` Group Lanes (#466):** Added NEON `2d` branchless `inspect_tile` + exact fallback, work-stealing `inspect_workers` (auto-enabled `>= 4M` rows), and `AmountGt::{prepare_workers, with_threshold, max_int}` (`100M / 10T prepare_ms`: `495.87 → 36.07–83.06 ms`, `-2.61B` retired instructions, bit-exact `1T == 10T`; standalone pure-inspect microbench `8.37 ms` min / `10.67 ms` med), narrowed per-lane counts to `[u32; 16]` in `groups.rs`, and added `redteam_q2_prepare.rs` (5/5).
+- **16-PR Hardening & Feature-Gate Wave (#431, #432, #434, #435, #438–#441, #444–#451):** Added optional `arrow-parquet` (`#431`) and `ts-ast` (`#434`) Cargo feature gates, spill collision re-salting (`#432`), zero-copy SCIP wire decoder & external-symbol dedupe (`#435`), canonical frame `try_encode` & layout/arena optimizations (`#438`), manifest/bundle/cvec hardening + FK `ref_table`/`ref_column` check (`#439`), `vec` corrupt-dict/`k=0` guards + pairwise bottom-up `TagPostingIndex` union + symmetric tombstone filtering (`#440`), Alien hardening + 3-state `ImpHit` & `BTreeSet` import dedupe (`#441`), `rul-adapter`/`sql`/`engine`/`columns`/`kernels`/`index`/`test-xray`/`mcp` hardening + adversarial suites (`#444`–`#451`), and Alien self-recursion / `QuadraticAccumulator` perf rules (`#456`).
+- **Release & CI Improvements (#428, #430, #437, #442):** Bumped workspace MSRV to `1.98.0` (`#428`), hardened `proofs/lean4/check.sh` & adversarial spill tests (`#430`), made `macos-15` release/wheel jobs non-blocking (`#437`), and wired `CARGO_REGISTRY_TOKEN` from `crates-io-auth-action` output (`#442`).
+
+### Fixed
+- **Foreign-Key `ref_column` & SCIP Pass 1 Tokenization (#459, #460):** Aligned `check_fks` with `parse_manifest` to require `ColKind::F64` on `fk.ref_column` (`#459`), and gated SCIP Pass 1 definition token appends on `is_new` with a colliding-symbol regression test (`#460`).
+- **Codegraph Call/Super Resolution & MCP `graph_explore` (#455, #457):** `graph_explore` `structuredContent` now carries `matches` (`#454`/`#455`), bare calls never resolve to own-type methods (`#452`), and `super`/`parent` calls never self-loop (`#453`/`#457`).
+
+### Docs
+- Refreshed Cloudflare Workers local-`workerd` verification for `v0.5.0` (`#80`/`#461`, `wrangler 4.170.0`, no live deploy), flagged the `2026-12-09` parallel/WASM matrix as stale pending `#65` (`#458`), and added the 2-line `onboard.md` pointer in `README.md` (`#462`).
+
 ## [0.5.0] - 2026-12-25
 
 ### Added
