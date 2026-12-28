@@ -246,6 +246,11 @@ pub(crate) fn quant_level(v: f64, lo: f64, inv_span: f64, max_level: f64) -> u8 
     (t * max_level + 0.5) as u8
 }
 
+#[inline]
+fn is_strictly_ascending(rows: &[u32]) -> bool {
+    rows.windows(2).all(|w| w[0] < w[1])
+}
+
 /// Split-Half Direct-SIMD 4-bit Scalar Quantized index (`ceil(dim/2)` bytes/vec).
 /// Zero `unsafe`, 100% deterministic, parallel build & parallel search.
 #[derive(Clone, Debug, PartialEq)]
@@ -629,10 +634,14 @@ impl Sq4Index {
                 if rows.is_empty() {
                     return Ok(Vec::new());
                 }
-                let mut dedup = rows.clone();
-                dedup.sort_unstable();
-                dedup.dedup();
-                self.search_core(col, &q.query, q.k, rerank_k, Some(&dedup), RowFilter::All)
+                if is_strictly_ascending(rows) {
+                    self.search_core(col, &q.query, q.k, rerank_k, Some(rows), RowFilter::All)
+                } else {
+                    let mut dedup = rows.clone();
+                    dedup.sort_unstable();
+                    dedup.dedup();
+                    self.search_core(col, &q.query, q.k, rerank_k, Some(&dedup), RowFilter::All)
+                }
             }
         }
     }
@@ -780,19 +789,20 @@ pub(crate) fn scan_sq4_candidates_slice(
         if rows_raw.is_empty() {
             return Vec::new();
         }
-        let owned_filtered: Option<Vec<u32>> =
-            if matches!(filter, RowFilter::All) && rows_raw.windows(2).all(|w| w[0] < w[1]) {
-                None
-            } else {
-                let mut v: Vec<u32> = rows_raw
-                    .iter()
-                    .copied()
-                    .filter(|&r| filter.allows(r))
-                    .collect();
-                v.sort_unstable();
-                v.dedup();
-                Some(v)
-            };
+        let is_sorted_unique = is_strictly_ascending(rows_raw);
+        let owned_filtered: Option<Vec<u32>> = if is_sorted_unique {
+            None
+        } else {
+            let mut v: Vec<u32> = rows_raw
+                .iter()
+                .copied()
+                .filter(|&r| filter.allows(r))
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            Some(v)
+        };
+        let apply_filter = is_sorted_unique && !matches!(filter, RowFilter::All);
         let rows = owned_filtered.as_deref().unwrap_or(rows_raw);
         if rows.is_empty() {
             return Vec::new();
@@ -808,6 +818,8 @@ pub(crate) fn scan_sq4_candidates_slice(
                 q_hi,
                 r_k,
                 rows,
+                apply_filter,
+                filter,
             );
         }
         let chunk = rows.len().div_ceil(threads).clamp(512, 4_096);
@@ -828,19 +840,40 @@ pub(crate) fn scan_sq4_candidates_slice(
                         }
                         let lo = ci * chunk;
                         let hi = (lo + chunk).min(rows.len());
-                        for &r in &rows[lo..hi] {
-                            let d = sq4_row_dist(
-                                codes,
-                                zero_norm_bits,
-                                is_cos,
-                                zero_qdist,
-                                half,
-                                r as usize,
-                                q_lo,
-                                q_hi,
-                            );
-                            if d <= cutoff {
-                                push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+                        if apply_filter {
+                            for &r in &rows[lo..hi] {
+                                if !filter.allows(r) {
+                                    continue;
+                                }
+                                let d = sq4_row_dist(
+                                    codes,
+                                    zero_norm_bits,
+                                    is_cos,
+                                    zero_qdist,
+                                    half,
+                                    r as usize,
+                                    q_lo,
+                                    q_hi,
+                                );
+                                if d <= cutoff {
+                                    push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+                                }
+                            }
+                        } else {
+                            for &r in &rows[lo..hi] {
+                                let d = sq4_row_dist(
+                                    codes,
+                                    zero_norm_bits,
+                                    is_cos,
+                                    zero_qdist,
+                                    half,
+                                    r as usize,
+                                    q_lo,
+                                    q_hi,
+                                );
+                                if d <= cutoff {
+                                    push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+                                }
                             }
                         }
                     }
@@ -1144,22 +1177,45 @@ fn scan_sq4_rows(
     q_hi: &[u8],
     r_k: usize,
     rows: &[u32],
+    apply_filter: bool,
+    filter: RowFilter<'_>,
 ) -> Vec<u32> {
     let mut heap: BinaryHeap<QCand> = BinaryHeap::with_capacity(r_k + 1);
     let mut cutoff = u64::MAX;
-    for &r in rows {
-        let d = sq4_row_dist(
-            codes,
-            zbits_slice(zero_norm_bits),
-            is_cos,
-            zero_qdist,
-            half,
-            r as usize,
-            q_lo,
-            q_hi,
-        );
-        if d <= cutoff {
-            push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+    if apply_filter {
+        for &r in rows {
+            if !filter.allows(r) {
+                continue;
+            }
+            let d = sq4_row_dist(
+                codes,
+                zbits_slice(zero_norm_bits),
+                is_cos,
+                zero_qdist,
+                half,
+                r as usize,
+                q_lo,
+                q_hi,
+            );
+            if d <= cutoff {
+                push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+            }
+        }
+    } else {
+        for &r in rows {
+            let d = sq4_row_dist(
+                codes,
+                zbits_slice(zero_norm_bits),
+                is_cos,
+                zero_qdist,
+                half,
+                r as usize,
+                q_lo,
+                q_hi,
+            );
+            if d <= cutoff {
+                push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+            }
         }
     }
     heap.into_iter().map(|c| c.row).collect()
@@ -1521,10 +1577,14 @@ impl Sq8Index {
                 if rows.is_empty() {
                     return Ok(Vec::new());
                 }
-                let mut dedup = rows.clone();
-                dedup.sort_unstable();
-                dedup.dedup();
-                self.search_core(col, &q.query, q.k, rerank_k, Some(&dedup), RowFilter::All)
+                if is_strictly_ascending(rows) {
+                    self.search_core(col, &q.query, q.k, rerank_k, Some(rows), RowFilter::All)
+                } else {
+                    let mut dedup = rows.clone();
+                    dedup.sort_unstable();
+                    dedup.dedup();
+                    self.search_core(col, &q.query, q.k, rerank_k, Some(&dedup), RowFilter::All)
+                }
             }
         }
     }
@@ -1665,19 +1725,20 @@ pub(crate) fn scan_sq8_candidates_slice(
         if rows_raw.is_empty() {
             return Vec::new();
         }
-        let owned_filtered: Option<Vec<u32>> =
-            if matches!(filter, RowFilter::All) && rows_raw.windows(2).all(|w| w[0] < w[1]) {
-                None
-            } else {
-                let mut v: Vec<u32> = rows_raw
-                    .iter()
-                    .copied()
-                    .filter(|&r| filter.allows(r))
-                    .collect();
-                v.sort_unstable();
-                v.dedup();
-                Some(v)
-            };
+        let is_sorted_unique = is_strictly_ascending(rows_raw);
+        let owned_filtered: Option<Vec<u32>> = if is_sorted_unique {
+            None
+        } else {
+            let mut v: Vec<u32> = rows_raw
+                .iter()
+                .copied()
+                .filter(|&r| filter.allows(r))
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            Some(v)
+        };
+        let apply_filter = is_sorted_unique && !matches!(filter, RowFilter::All);
         let rows = owned_filtered.as_deref().unwrap_or(rows_raw);
         if rows.is_empty() {
             return Vec::new();
@@ -1685,18 +1746,38 @@ pub(crate) fn scan_sq8_candidates_slice(
         if threads <= 1 || rows.len().saturating_mul(dim) < 524_288 {
             let mut heap: BinaryHeap<QCand> = BinaryHeap::with_capacity(r_k + 1);
             let mut cutoff = u64::MAX;
-            for &r in rows {
-                let d = sq8_row_dist(
-                    codes,
-                    zero_norm_bits,
-                    is_cos,
-                    zero_qdist,
-                    dim,
-                    r as usize,
-                    q_u8,
-                );
-                if d <= cutoff {
-                    push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+            if apply_filter {
+                for &r in rows {
+                    if !filter.allows(r) {
+                        continue;
+                    }
+                    let d = sq8_row_dist(
+                        codes,
+                        zero_norm_bits,
+                        is_cos,
+                        zero_qdist,
+                        dim,
+                        r as usize,
+                        q_u8,
+                    );
+                    if d <= cutoff {
+                        push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+                    }
+                }
+            } else {
+                for &r in rows {
+                    let d = sq8_row_dist(
+                        codes,
+                        zero_norm_bits,
+                        is_cos,
+                        zero_qdist,
+                        dim,
+                        r as usize,
+                        q_u8,
+                    );
+                    if d <= cutoff {
+                        push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+                    }
                 }
             }
             return heap.into_iter().map(|c| c.row).collect();
@@ -1719,18 +1800,38 @@ pub(crate) fn scan_sq8_candidates_slice(
                         }
                         let lo = ci * chunk;
                         let hi = (lo + chunk).min(rows.len());
-                        for &r in &rows[lo..hi] {
-                            let d = sq8_row_dist(
-                                codes,
-                                zero_norm_bits,
-                                is_cos,
-                                zero_qdist,
-                                dim,
-                                r as usize,
-                                q_u8,
-                            );
-                            if d <= cutoff {
-                                push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+                        if apply_filter {
+                            for &r in &rows[lo..hi] {
+                                if !filter.allows(r) {
+                                    continue;
+                                }
+                                let d = sq8_row_dist(
+                                    codes,
+                                    zero_norm_bits,
+                                    is_cos,
+                                    zero_qdist,
+                                    dim,
+                                    r as usize,
+                                    q_u8,
+                                );
+                                if d <= cutoff {
+                                    push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+                                }
+                            }
+                        } else {
+                            for &r in &rows[lo..hi] {
+                                let d = sq8_row_dist(
+                                    codes,
+                                    zero_norm_bits,
+                                    is_cos,
+                                    zero_qdist,
+                                    dim,
+                                    r as usize,
+                                    q_u8,
+                                );
+                                if d <= cutoff {
+                                    push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+                                }
                             }
                         }
                     }
@@ -2018,8 +2119,10 @@ pub(crate) fn materialize_rows(
 ) -> Option<Vec<u32>> {
     if let Some(rows) = rows_opt {
         let mut out: Vec<u32> = rows.iter().copied().filter(|&r| filter.allows(r)).collect();
-        out.sort_unstable();
-        out.dedup();
+        if !is_strictly_ascending(rows) {
+            out.sort_unstable();
+            out.dedup();
+        }
         return Some(out);
     }
     if matches!(filter, RowFilter::All) {
@@ -2488,38 +2591,60 @@ pub(crate) fn scan_bq1_candidates_slice(
         if rows_raw.is_empty() {
             return Vec::new();
         }
-        let owned_filtered: Option<Vec<u32>> =
-            if matches!(filter, RowFilter::All) && rows_raw.windows(2).all(|w| w[0] < w[1]) {
-                None
-            } else {
-                let mut v: Vec<u32> = rows_raw
-                    .iter()
-                    .copied()
-                    .filter(|&r| filter.allows(r))
-                    .collect();
-                v.sort_unstable();
-                v.dedup();
-                Some(v)
-            };
+        let is_sorted_unique = is_strictly_ascending(rows_raw);
+        let owned_filtered: Option<Vec<u32>> = if is_sorted_unique {
+            None
+        } else {
+            let mut v: Vec<u32> = rows_raw
+                .iter()
+                .copied()
+                .filter(|&r| filter.allows(r))
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            Some(v)
+        };
+        let apply_filter = is_sorted_unique && !matches!(filter, RowFilter::All);
         let rows = owned_filtered.as_deref().unwrap_or(rows_raw);
         if rows.is_empty() {
             return Vec::new();
         }
         let mut heap: BinaryHeap<QCand> = BinaryHeap::with_capacity(r_k + 1);
         let mut cutoff = u64::MAX;
-        for &r in rows {
-            let d = bq1_row_dist(
-                codes,
-                zero_norm_bits,
-                is_cos,
-                zero_qdist,
-                dim,
-                row_bytes,
-                r as usize,
-                q_planes,
-            );
-            if heap.len() < r_k || d <= cutoff {
-                push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+        if apply_filter {
+            for &r in rows {
+                if !filter.allows(r) {
+                    continue;
+                }
+                let d = bq1_row_dist(
+                    codes,
+                    zero_norm_bits,
+                    is_cos,
+                    zero_qdist,
+                    dim,
+                    row_bytes,
+                    r as usize,
+                    q_planes,
+                );
+                if heap.len() < r_k || d <= cutoff {
+                    push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+                }
+            }
+        } else {
+            for &r in rows {
+                let d = bq1_row_dist(
+                    codes,
+                    zero_norm_bits,
+                    is_cos,
+                    zero_qdist,
+                    dim,
+                    row_bytes,
+                    r as usize,
+                    q_planes,
+                );
+                if heap.len() < r_k || d <= cutoff {
+                    push_qcand(&mut heap, &mut cutoff, r_k, d, r);
+                }
             }
         }
         return heap.into_iter().map(|c| c.row).collect();

@@ -25,6 +25,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Barrier, Mutex, RwLock};
 
 use rulite_columns::{VectorColumn, VectorError};
 
@@ -244,39 +245,165 @@ impl Ord for Scored32 {
     }
 }
 
-/// Compact O(1)-reset epoch-stamped visited table (`Vec<u16>`, 2 B/node) for `build()`.
-struct VisitedEpoch {
-    marks: Vec<u16>,
-    epoch: u16,
+/// L1D-resident dirty-word-list visited bitset for `build()` (`12.5 KB` for 100k nodes,
+/// 16× smaller than `Vec<u16>`, fitting inside every core's L1D cache).
+struct BuildVisitedBitset {
+    words: Vec<u64>,
+    dirty_words: Vec<u32>,
 }
 
-impl VisitedEpoch {
+impl BuildVisitedBitset {
     fn new(n: usize) -> Self {
         Self {
-            marks: vec![0; n],
-            epoch: 0,
+            words: vec![0u64; n.div_ceil(64)],
+            dirty_words: Vec::with_capacity(256),
         }
     }
 
     #[inline]
     fn reset(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
-        if self.epoch == 0 {
-            self.marks.fill(0);
-            self.epoch = 1;
+        if self.dirty_words.len() * 8 >= self.words.len() {
+            self.words.fill(0);
+        } else {
+            for &w in &self.dirty_words {
+                self.words[w as usize] = 0;
+            }
         }
+        self.dirty_words.clear();
     }
 
     #[inline]
     fn insert(&mut self, node: u32) -> bool {
-        let slot = &mut self.marks[node as usize];
-        if *slot == self.epoch {
+        let idx = (node as usize) >> 6;
+        let bit = 1u64 << (node & 63);
+        let word = &mut self.words[idx];
+        if (*word & bit) != 0 {
             false
         } else {
-            *slot = self.epoch;
+            if *word == 0 {
+                self.dirty_words.push(idx as u32);
+            }
+            *word |= bit;
             true
         }
     }
+}
+
+/// Vector backing view used during `build()` and `greedy_descent()`.
+#[derive(Clone, Copy)]
+enum BuildData<'a> {
+    Raw(&'a VectorColumn),
+    /// Contiguous unit-normalized `f32` vectors for `Metric::Cosine` when all rows
+    /// have normal positive `inv_norm > 0.0` (eliminates random `inv_norms` reads
+    /// and zero/extreme-scale branches in the inner build loops).
+    UnitCos {
+        data: &'a [f32],
+        dim: usize,
+    },
+}
+
+impl<'a> BuildData<'a> {
+    #[inline]
+    fn row(&self, r: usize) -> &'a [f32] {
+        match *self {
+            BuildData::Raw(col) => col.row(r),
+            BuildData::UnitCos { data, dim } => &data[r * dim..(r + 1) * dim],
+        }
+    }
+}
+
+struct PlanEntry {
+    off: usize,
+    layer: usize,
+    start: usize,
+    len: usize,
+}
+
+struct PruneEntry {
+    prune_idx: usize,
+    start: usize,
+    len: usize,
+}
+
+struct ThreadArenas {
+    plan_items: Vec<Scored32>,
+    plan_entries: Vec<PlanEntry>,
+    prune_items: Vec<Scored32>,
+    prune_entries: Vec<PruneEntry>,
+}
+
+impl ThreadArenas {
+    fn new(wave_size: usize, m_max0: usize) -> Self {
+        Self {
+            plan_items: Vec::with_capacity(wave_size * (m_max0 / 2).max(8)),
+            plan_entries: Vec::with_capacity(wave_size + wave_size / 8),
+            prune_items: Vec::with_capacity(wave_size * m_max0),
+            prune_entries: Vec::with_capacity(wave_size),
+        }
+    }
+}
+
+/// Reusable linked-list slab holding overflowed `(nb, layer)` back-edges per wave
+/// with zero heap allocations in steady state.
+struct ToPruneSlab {
+    nodes: Vec<(u32, usize, u32, u32)>,
+    next: Vec<u32>,
+    items: Vec<Scored32>,
+}
+
+impl ToPruneSlab {
+    fn new(wave_size: usize) -> Self {
+        Self {
+            nodes: Vec::with_capacity(wave_size * 2),
+            next: Vec::with_capacity(wave_size * 4),
+            items: Vec::with_capacity(wave_size * 4),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.next.clear();
+        self.items.clear();
+    }
+
+    #[inline]
+    fn push_new(&mut self, nb: u32, layer: usize, item: Scored32) -> u32 {
+        let edge_idx = self.items.len() as u32;
+        self.items.push(item);
+        self.next.push(NO_UPPER);
+        let slot = self.nodes.len() as u32;
+        self.nodes.push((nb, layer, edge_idx, edge_idx));
+        slot
+    }
+
+    #[inline]
+    fn push_to(&mut self, slot: u32, item: Scored32) {
+        let edge_idx = self.items.len() as u32;
+        self.items.push(item);
+        self.next.push(NO_UPPER);
+        let tail = self.nodes[slot as usize].3;
+        self.next[tail as usize] = edge_idx;
+        self.nodes[slot as usize].3 = edge_idx;
+    }
+
+    #[inline]
+    fn extend_into(&self, head: u32, out: &mut Vec<Scored32>) {
+        let mut cur = head;
+        while cur != NO_UPPER {
+            out.push(self.items[cur as usize]);
+            cur = self.next[cur as usize];
+        }
+    }
+}
+
+struct WaveCtrl {
+    w_start: usize,
+    w_len: usize,
+    wave_entry: u32,
+    wave_top: usize,
+    prune_len: usize,
+    done: bool,
 }
 
 /// 8-way unrolled squared L2 distance in `f32` (zero unsafe, SIMD-friendly,
@@ -314,7 +441,9 @@ fn l2_sq_f32_4x(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f
     let (c1, r1) = v1.as_chunks::<8>();
     let (c2, r2) = v2.as_chunks::<8>();
     let (c3, r3) = v3.as_chunks::<8>();
-    for i in 0..cq.len() {
+    let len = cq.len();
+    let (c0, c1, c2, c3) = (&c0[..len], &c1[..len], &c2[..len], &c3[..len]);
+    for i in 0..len {
         let qv = cq[i];
         let x0 = c0[i];
         let x1 = c1[i];
@@ -331,8 +460,10 @@ fn l2_sq_f32_4x(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f
             a3[k] += d3 * d3;
         }
     }
+    let rlen = rq.len();
+    let (r0, r1, r2, r3) = (&r0[..rlen], &r1[..rlen], &r2[..rlen], &r3[..rlen]);
     let (mut t0, mut t1, mut t2, mut t3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    for i in 0..rq.len() {
+    for i in 0..rlen {
         let qv = rq[i];
         let d0 = r0[i] - qv;
         let d1 = r1[i] - qv;
@@ -382,7 +513,9 @@ fn dot_f32_4x(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f32
     let (c1, r1) = v1.as_chunks::<8>();
     let (c2, r2) = v2.as_chunks::<8>();
     let (c3, r3) = v3.as_chunks::<8>();
-    for i in 0..cq.len() {
+    let len = cq.len();
+    let (c0, c1, c2, c3) = (&c0[..len], &c1[..len], &c2[..len], &c3[..len]);
+    for i in 0..len {
         let qv = cq[i];
         let x0 = c0[i];
         let x1 = c1[i];
@@ -395,8 +528,10 @@ fn dot_f32_4x(q: &[f32], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32]) -> [f32
             a3[k] += x3[k] * qv[k];
         }
     }
+    let rlen = rq.len();
+    let (r0, r1, r2, r3) = (&r0[..rlen], &r1[..rlen], &r2[..rlen], &r3[..rlen]);
     let (mut t0, mut t1, mut t2, mut t3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    for i in 0..rq.len() {
+    for i in 0..rlen {
         let qv = rq[i];
         t0 += r0[i] * qv;
         t1 += r1[i] * qv;
@@ -459,7 +594,7 @@ fn cosine_f32_safe(a: &[f32], b: &[f32], ia: f32, ib: f32) -> f32 {
 
 /// Reusable scratch buffers during `build()` to eliminate per-insert allocations.
 struct BuildScratch {
-    visited: VisitedEpoch,
+    visited: BuildVisitedBitset,
     cand: BinaryHeap<Reverse<Scored32>>,
     best: BinaryHeap<Scored32>,
     cands_sorted: Vec<Scored32>,
@@ -474,7 +609,7 @@ struct BuildScratch {
 impl BuildScratch {
     fn new(n: usize, dim: usize, ef_c: usize, m_max0: usize) -> Self {
         Self {
-            visited: VisitedEpoch::new(n),
+            visited: BuildVisitedBitset::new(n),
             cand: BinaryHeap::with_capacity(ef_c.min(n).saturating_mul(2)),
             best: BinaryHeap::with_capacity(ef_c.min(n).saturating_add(1)),
             cands_sorted: Vec::with_capacity(ef_c.min(n).saturating_add(1)),
@@ -544,6 +679,52 @@ impl HnswIndex {
             }
         };
 
+        let norm_vecs: Vec<f32> =
+            if params.metric == Metric::Cosine && n > 0 && inv_norms.iter().all(|&x| x > 0.0) {
+                if let Some(total) = n.checked_mul(dim) {
+                    let mut nv = vec![0.0f32; total];
+                    if n >= PARALLEL_MIN_N && n_threads > 1 {
+                        let chunk_rows = n.div_ceil(n_threads);
+                        let inv_ref = &inv_norms;
+                        std::thread::scope(|s| {
+                            for (ci, slice) in nv.chunks_mut(chunk_rows * dim).enumerate() {
+                                let start = ci * chunk_rows;
+                                s.spawn(move || {
+                                    for (off, dst_row) in slice.chunks_exact_mut(dim).enumerate() {
+                                        let r = start + off;
+                                        let inv = inv_ref[r];
+                                        for (dst, &src) in dst_row.iter_mut().zip(col.row(r).iter())
+                                        {
+                                            *dst = src * inv;
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    } else {
+                        for (r, dst_row) in nv.chunks_exact_mut(dim).enumerate() {
+                            let inv = inv_norms[r];
+                            for (dst, &src) in dst_row.iter_mut().zip(col.row(r).iter()) {
+                                *dst = src * inv;
+                            }
+                        }
+                    }
+                    nv
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+        let bdata = if !norm_vecs.is_empty() {
+            BuildData::UnitCos {
+                data: &norm_vecs,
+                dim,
+            }
+        } else {
+            BuildData::Raw(col)
+        };
+
         let l0_cap = n.checked_mul(l0_stride).ok_or(VectorError::DimMismatch {
             expected: usize::MAX / l0_stride,
             got: n,
@@ -569,7 +750,7 @@ impl HnswIndex {
             for r in 0..n as u32 {
                 let u = rng.next_open01();
                 let level = (((-u.ln()) * ml).floor() as usize).min(u8::MAX as usize);
-                idx.insert(col, r, level, ef_c, &mut scratch);
+                idx.insert(bdata, r, level, ef_c, &mut scratch);
             }
             return Ok(idx);
         }
@@ -582,229 +763,295 @@ impl HnswIndex {
             planned_levels.push(level as u8);
         }
 
-        let mut scratches: Vec<BuildScratch> = (0..n_threads)
-            .map(|_| BuildScratch::new(n, dim, ef_c, l0_stride))
-            .collect();
-
         // 1. Sequential warmup seed prefix so entry & upper layers are populated.
         let warmup = WAVE_WARMUP.min(n);
+        let mut main_scratch = BuildScratch::new(n, dim, ef_c, l0_stride);
         for (r, &lv) in planned_levels.iter().enumerate().take(warmup) {
-            idx.insert(col, r as u32, lv as usize, ef_c, &mut scratches[0]);
+            idx.insert(bdata, r as u32, lv as usize, ef_c, &mut main_scratch);
         }
 
-        // 2. Deterministic fixed-wave parallel construction.
+        // 2. Deterministic fixed-wave construction (reusable zero-alloc arenas).
         let mut overflow_l0_slot = vec![NO_UPPER; n];
-        let mut to_prune: Vec<(u32, usize, Vec<Scored32>)> = Vec::new();
-        let mut upper_overflow: BTreeMap<(u32, usize), Vec<Scored32>> = BTreeMap::new();
+        let mut to_prune = ToPruneSlab::new(WAVE_SIZE);
+        let mut upper_overflow: BTreeMap<(u32, usize), u32> = BTreeMap::new();
+        let mut l0_ref: Vec<(u8, usize, usize)> = vec![(0, 0, usize::MAX); WAVE_SIZE];
+        let mut upper_refs: BTreeMap<(usize, usize), (u8, usize, usize)> = BTreeMap::new();
 
-        let mut w_start = warmup;
-        while w_start < n {
-            let w_end = (w_start + WAVE_SIZE).min(n);
-            let w_len = w_end - w_start;
-            let wave_entry = idx.entry.expect("warmup inserted at least one node");
-            let wave_top = idx.top_layer;
+        if n_threads == 1 {
+            let mut arena = ThreadArenas::new(WAVE_SIZE, l0_stride);
+            let mut w_start = warmup;
+            while w_start < n {
+                let w_end = (w_start + WAVE_SIZE).min(n);
+                let w_len = w_end - w_start;
+                let wave_entry = idx.entry.expect("warmup inserted at least one node");
+                let wave_top = idx.top_layer;
 
-            // Phase 1: Parallel read-only neighbor search & heuristic selection over `&idx`.
-            let wave_plans: Vec<Vec<Vec<Scored32>>> = if n_threads == 1 {
-                let sc = &mut scratches[0];
-                (w_start..w_end)
-                    .map(|u| {
-                        idx.plan_insert_readonly(
-                            col,
-                            u as u32,
-                            planned_levels[u] as usize,
-                            wave_entry,
-                            wave_top,
-                            ef_c,
-                            sc,
-                        )
-                    })
-                    .collect()
-            } else {
-                // Dynamic AtomicUsize work-stealing eliminates P/E-core stragglers while
-                // scattering back by exact slot index for 100% determinism across thread counts.
-                let cursor = AtomicUsize::new(0);
-                let mut per_thread: Vec<Vec<(usize, Vec<Vec<Scored32>>)>> =
-                    (0..n_threads).map(|_| Vec::new()).collect();
-                let idx_ref = &idx;
-                let levels_ref = &planned_levels;
-                std::thread::scope(|s| {
-                    for (sc, out_slot) in scratches.iter_mut().zip(per_thread.iter_mut()) {
-                        let cursor_ref = &cursor;
-                        s.spawn(move || loop {
-                            let lo = cursor_ref.fetch_add(4, Ordering::Relaxed);
-                            if lo >= w_len {
-                                break;
-                            }
-                            let hi = (lo + 4).min(w_len);
-                            for off in lo..hi {
-                                let u = w_start + off;
-                                out_slot.push((
-                                    off,
-                                    idx_ref.plan_insert_readonly(
-                                        col,
-                                        u as u32,
-                                        levels_ref[u] as usize,
-                                        wave_entry,
-                                        wave_top,
-                                        ef_c,
-                                        sc,
-                                    ),
-                                ));
-                            }
-                        });
+                arena.plan_items.clear();
+                arena.plan_entries.clear();
+                for off in 0..w_len {
+                    let u = w_start + off;
+                    idx.plan_insert_readonly(
+                        bdata,
+                        u as u32,
+                        off,
+                        planned_levels[u] as usize,
+                        wave_entry,
+                        wave_top,
+                        ef_c,
+                        &mut main_scratch,
+                        &mut arena,
+                    );
+                }
+
+                // Phase 2: Sequential deterministic link commit.
+                let slot_arenas = [&arena];
+                commit_wave_phase2(
+                    &mut idx,
+                    &planned_levels,
+                    w_start,
+                    w_len,
+                    wave_top,
+                    &slot_arenas,
+                    &mut l0_ref,
+                    &mut upper_refs,
+                    &mut overflow_l0_slot,
+                    &mut upper_overflow,
+                    &mut to_prune,
+                );
+
+                // Phase 3 & 4: Prune and write back.
+                if !to_prune.nodes.is_empty() {
+                    arena.prune_items.clear();
+                    arena.prune_entries.clear();
+                    for (pi, &(nb, layer, head, _)) in to_prune.nodes.iter().enumerate() {
+                        idx.prune_overflow_readonly(
+                            bdata,
+                            nb,
+                            layer,
+                            head,
+                            &to_prune,
+                            pi,
+                            &mut main_scratch,
+                            &mut arena,
+                        );
+                    }
+                    for pe in &arena.prune_entries {
+                        let (nb, layer, _, _) = to_prune.nodes[pe.prune_idx];
+                        idx.set_neighbors_scored(
+                            nb,
+                            layer,
+                            &arena.prune_items[pe.start..pe.start + pe.len],
+                        );
+                    }
+                }
+                w_start = w_end;
+            }
+            return Ok(idx);
+        }
+
+        // Persistent scoped worker pool: spawns `n_threads - 1` OS threads ONCE per
+        // build (instead of 2× per wave = thousands of pthread spawns) while keeping
+        // per-thread L1D-resident `BuildScratch` and arenas warm across all waves.
+        let barrier = Barrier::new(n_threads);
+        let plan_cursor = AtomicUsize::new(0);
+        let prune_cursor = AtomicUsize::new(0);
+        let idx_lock = RwLock::new(idx);
+        let to_prune_lock = RwLock::new(to_prune);
+        let ctrl = RwLock::new(WaveCtrl {
+            w_start: 0,
+            w_len: 0,
+            wave_entry: 0,
+            wave_top: 0,
+            prune_len: 0,
+            done: false,
+        });
+        let slot_arenas: Vec<Mutex<ThreadArenas>> = (0..n_threads)
+            .map(|_| Mutex::new(ThreadArenas::new(WAVE_SIZE, l0_stride)))
+            .collect();
+        let levels_ref = &planned_levels;
+        let run_phase1 = |tid: usize, sc: &mut BuildScratch| {
+            let (w_start, w_len, wave_entry, wave_top) = {
+                let c = ctrl.read().unwrap();
+                (c.w_start, c.w_len, c.wave_entry, c.wave_top)
+            };
+            let idx_r = idx_lock.read().unwrap();
+            let mut arena = slot_arenas[tid].lock().unwrap();
+            arena.plan_items.clear();
+            arena.plan_entries.clear();
+            loop {
+                let lo = plan_cursor.fetch_add(4, Ordering::Relaxed);
+                if lo >= w_len {
+                    break;
+                }
+                let hi = (lo + 4).min(w_len);
+                for off in lo..hi {
+                    let u = w_start + off;
+                    idx_r.plan_insert_readonly(
+                        bdata,
+                        u as u32,
+                        off,
+                        levels_ref[u] as usize,
+                        wave_entry,
+                        wave_top,
+                        ef_c,
+                        sc,
+                        &mut arena,
+                    );
+                }
+            }
+        };
+        let run_phase3 = |tid: usize, prune_len: usize, sc: &mut BuildScratch| {
+            let idx_r = idx_lock.read().unwrap();
+            let slab = to_prune_lock.read().unwrap();
+            let mut arena = slot_arenas[tid].lock().unwrap();
+            arena.prune_items.clear();
+            arena.prune_entries.clear();
+            loop {
+                let lo = prune_cursor.fetch_add(8, Ordering::Relaxed);
+                if lo >= prune_len {
+                    break;
+                }
+                let hi = (lo + 8).min(prune_len);
+                for (off, &(nb, layer, head, _)) in slab.nodes[lo..hi].iter().enumerate() {
+                    idx_r.prune_overflow_readonly(
+                        bdata,
+                        nb,
+                        layer,
+                        head,
+                        &slab,
+                        lo + off,
+                        sc,
+                        &mut arena,
+                    );
+                }
+            }
+        };
+
+        std::thread::scope(|s| {
+            for tid in 1..n_threads {
+                let barrier_ref = &barrier;
+                let ctrl_ref = &ctrl;
+                let rp1 = &run_phase1;
+                let rp3 = &run_phase3;
+                s.spawn(move || {
+                    let mut sc = BuildScratch::new(n, dim, ef_c, l0_stride);
+                    loop {
+                        barrier_ref.wait(); // B1: wave prepared or done
+                        let done = ctrl_ref.read().unwrap().done;
+                        if done {
+                            break;
+                        }
+                        rp1(tid, &mut sc);
+                        barrier_ref.wait(); // B2: phase 1 done
+                        barrier_ref.wait(); // B3: phase 2 done
+                        let prune_len = ctrl_ref.read().unwrap().prune_len;
+                        if prune_len >= 16 {
+                            rp3(tid, prune_len, &mut sc);
+                        }
+                        barrier_ref.wait(); // B4: phase 3 done
                     }
                 });
-                let mut flat: Vec<Vec<Vec<Scored32>>> = vec![Vec::new(); w_len];
-                for part in per_thread {
-                    for (off, plan) in part {
-                        flat[off] = plan;
-                    }
-                }
-                flat
-            };
-
-            // Phase 2: Sequential deterministic link commit + collect overflowed back-edges.
-            to_prune.clear();
-            upper_overflow.clear();
-            for (off, layers_chosen) in wave_plans.into_iter().enumerate() {
-                let u_usize = w_start + off;
-                let u = u_usize as u32;
-                let level_u = planned_levels[u_usize] as usize;
-                idx.levels[u_usize] = level_u as u8;
-                if level_u > 0 {
-                    let slot = idx.upper_nodes.len() as u32;
-                    idx.upper_slot[u_usize] = slot;
-                    idx.upper_nodes
-                        .push(vec![Vec::with_capacity(idx.m); level_u]);
-                }
-
-                for (layer, chosen) in layers_chosen.into_iter().enumerate() {
-                    idx.set_neighbors_scored(u, layer, &chosen);
-                    let m_max = if layer == 0 { idx.l0_stride } else { idx.m };
-                    for chosen_nb in chosen {
-                        let nb = chosen_nb.row;
-                        let nb_u = nb as usize;
-                        if layer == 0 {
-                            let slot = overflow_l0_slot[nb_u];
-                            if slot != NO_UPPER {
-                                to_prune[slot as usize].2.push(Scored32 {
-                                    dist: chosen_nb.dist,
-                                    row: u,
-                                });
-                            } else if !idx.neighbors(nb, 0).contains(&u) {
-                                let cur_len = idx.l0_len[nb_u] as usize;
-                                if cur_len < m_max {
-                                    idx.l0_links[nb_u * idx.l0_stride + cur_len] = u;
-                                    idx.l0_len[nb_u] = (cur_len + 1) as u16;
-                                } else {
-                                    let new_slot = to_prune.len() as u32;
-                                    overflow_l0_slot[nb_u] = new_slot;
-                                    to_prune.push((
-                                        nb,
-                                        0,
-                                        vec![Scored32 {
-                                            dist: chosen_nb.dist,
-                                            row: u,
-                                        }],
-                                    ));
-                                }
-                            }
-                        } else if let Some(added) = upper_overflow.get_mut(&(nb, layer)) {
-                            added.push(Scored32 {
-                                dist: chosen_nb.dist,
-                                row: u,
-                            });
-                        } else if !idx.neighbors(nb, layer).contains(&u) {
-                            let slot = idx.upper_slot[nb_u] as usize;
-                            let dst = &mut idx.upper_nodes[slot][layer - 1];
-                            if dst.len() < m_max {
-                                dst.push(u);
-                            } else {
-                                upper_overflow.insert(
-                                    (nb, layer),
-                                    vec![Scored32 {
-                                        dist: chosen_nb.dist,
-                                        row: u,
-                                    }],
-                                );
-                            }
-                        }
-                    }
-                }
-
-                if level_u > idx.top_layer {
-                    idx.top_layer = level_u;
-                    idx.entry = Some(u);
-                }
             }
 
-            // Reset layer-0 overflow lookup table in O(|to_prune|).
-            for &(nb, layer, _) in &to_prune {
-                if layer == 0 {
-                    overflow_l0_slot[nb as usize] = NO_UPPER;
-                }
-            }
-            for ((nb, layer), added) in upper_overflow.iter_mut() {
-                to_prune.push((*nb, *layer, std::mem::take(added)));
-            }
-
-            // Phase 3: Parallel read-only back-edge heuristic pruning.
-            if !to_prune.is_empty() {
-                let p_len = to_prune.len();
-                let pruned_lists: Vec<Vec<Scored32>> = if n_threads == 1 || p_len < 16 {
-                    let sc = &mut scratches[0];
-                    to_prune
-                        .iter()
-                        .map(|(nb, layer, added)| {
-                            idx.prune_overflow_readonly(col, *nb, *layer, added, sc)
-                        })
-                        .collect()
-                } else {
-                    let cursor = AtomicUsize::new(0);
-                    let mut per_thread: Vec<Vec<(usize, Vec<Scored32>)>> =
-                        (0..n_threads).map(|_| Vec::new()).collect();
-                    let idx_ref = &idx;
-                    let prune_ref = &to_prune;
-                    std::thread::scope(|s| {
-                        for (sc, out_slot) in scratches.iter_mut().zip(per_thread.iter_mut()) {
-                            let cursor_ref = &cursor;
-                            s.spawn(move || loop {
-                                let lo = cursor_ref.fetch_add(8, Ordering::Relaxed);
-                                if lo >= p_len {
-                                    break;
-                                }
-                                let hi = (lo + 8).min(p_len);
-                                for (off, (nb, layer, added)) in
-                                    prune_ref[lo..hi].iter().enumerate()
-                                {
-                                    out_slot.push((
-                                        lo + off,
-                                        idx_ref
-                                            .prune_overflow_readonly(col, *nb, *layer, added, sc),
-                                    ));
-                                }
-                            });
-                        }
-                    });
-                    let mut flat: Vec<Vec<Scored32>> = vec![Vec::new(); p_len];
-                    for part in per_thread {
-                        for (i, pruned) in part {
-                            flat[i] = pruned;
-                        }
-                    }
-                    flat
+            let mut w_start = warmup;
+            while w_start < n {
+                let w_end = (w_start + WAVE_SIZE).min(n);
+                let w_len = w_end - w_start;
+                let (wave_entry, wave_top) = {
+                    let idx_r = idx_lock.read().unwrap();
+                    (
+                        idx_r.entry.expect("warmup inserted at least one node"),
+                        idx_r.top_layer,
+                    )
                 };
+                {
+                    let mut c = ctrl.write().unwrap();
+                    c.w_start = w_start;
+                    c.w_len = w_len;
+                    c.wave_entry = wave_entry;
+                    c.wave_top = wave_top;
+                    c.prune_len = 0;
+                }
+                plan_cursor.store(0, Ordering::Relaxed);
+
+                barrier.wait(); // B1
+                run_phase1(0, &mut main_scratch);
+                barrier.wait(); // B2
+
+                // Phase 2: Sequential deterministic link commit.
+                let prune_len = {
+                    let mut idx_w = idx_lock.write().unwrap();
+                    let mut slab = to_prune_lock.write().unwrap();
+                    let guards: Vec<_> = slot_arenas.iter().map(|m| m.lock().unwrap()).collect();
+                    let arena_refs: Vec<&ThreadArenas> = guards.iter().map(|g| &**g).collect();
+                    commit_wave_phase2(
+                        &mut idx_w,
+                        levels_ref,
+                        w_start,
+                        w_len,
+                        wave_top,
+                        &arena_refs,
+                        &mut l0_ref,
+                        &mut upper_refs,
+                        &mut overflow_l0_slot,
+                        &mut upper_overflow,
+                        &mut slab,
+                    );
+                    slab.nodes.len()
+                };
+                ctrl.write().unwrap().prune_len = prune_len;
+                prune_cursor.store(0, Ordering::Relaxed);
+
+                barrier.wait(); // B3
+                if prune_len >= 16 {
+                    run_phase3(0, prune_len, &mut main_scratch);
+                } else if prune_len > 0 {
+                    let idx_r = idx_lock.read().unwrap();
+                    let slab = to_prune_lock.read().unwrap();
+                    let mut arena = slot_arenas[0].lock().unwrap();
+                    arena.prune_items.clear();
+                    arena.prune_entries.clear();
+                    for (pi, &(nb, layer, head, _)) in slab.nodes.iter().enumerate() {
+                        idx_r.prune_overflow_readonly(
+                            bdata,
+                            nb,
+                            layer,
+                            head,
+                            &slab,
+                            pi,
+                            &mut main_scratch,
+                            &mut arena,
+                        );
+                    }
+                }
+                barrier.wait(); // B4
 
                 // Phase 4: Sequential deterministic write-back.
-                for ((nb, layer, _), pruned) in to_prune.iter().zip(pruned_lists.iter()) {
-                    idx.set_neighbors_scored(*nb, *layer, pruned);
+                if prune_len > 0 {
+                    let mut idx_w = idx_lock.write().unwrap();
+                    let slab = to_prune_lock.read().unwrap();
+                    let active = if prune_len >= 16 { n_threads } else { 1 };
+                    for slot in &slot_arenas[..active] {
+                        let arena = slot.lock().unwrap();
+                        for pe in &arena.prune_entries {
+                            let (nb, layer, _, _) = slab.nodes[pe.prune_idx];
+                            idx_w.set_neighbors_scored(
+                                nb,
+                                layer,
+                                &arena.prune_items[pe.start..pe.start + pe.len],
+                            );
+                        }
+                    }
                 }
+
+                w_start = w_end;
             }
 
-            w_start = w_end;
-        }
-        Ok(idx)
+            ctrl.write().unwrap().done = true;
+            barrier.wait(); // Wake workers to exit
+        });
+
+        Ok(idx_lock.into_inner().unwrap())
     }
 
     /// Number of indexed vectors.
@@ -916,25 +1163,16 @@ impl HnswIndex {
     }
 
     #[inline]
-    fn dist_f32(&self, col: &VectorColumn, query: &[f32], q_inv_norm: f32, row: u32) -> f32 {
-        let v = col.row(row as usize);
-        match self.metric {
-            Metric::L2Squared => l2_sq_f32_unrolled8(v, query),
-            Metric::Cosine => cosine_f32_safe(v, query, self.inv_norms[row as usize], q_inv_norm),
-        }
-    }
-
-    #[inline]
-    fn dist_rows_f32(&self, col: &VectorColumn, a: u32, a_vec: &[f32], b: u32) -> f32 {
-        let b_vec = col.row(b as usize);
-        match self.metric {
-            Metric::L2Squared => l2_sq_f32_unrolled8(a_vec, b_vec),
-            Metric::Cosine => cosine_f32_safe(
-                a_vec,
-                b_vec,
-                self.inv_norms[a as usize],
-                self.inv_norms[b as usize],
-            ),
+    fn dist_f32(&self, bdata: BuildData<'_>, query: &[f32], q_inv_norm: f32, row: u32) -> f32 {
+        let v = bdata.row(row as usize);
+        match bdata {
+            BuildData::UnitCos { .. } => 1.0 - dot_f32_unrolled8(v, query),
+            BuildData::Raw(_) => match self.metric {
+                Metric::L2Squared => l2_sq_f32_unrolled8(v, query),
+                Metric::Cosine => {
+                    cosine_f32_safe(v, query, self.inv_norms[row as usize], q_inv_norm)
+                }
+            },
         }
     }
 
@@ -976,28 +1214,28 @@ impl HnswIndex {
         }
     }
 
-    /// Zero-allocation greedy hill-climbing descent on a single layer (`ef = 1`).
-    /// For `Metric::Cosine`:
-    /// - `q_mode == 0`: normal (`q_eff` pre-scaled by `q_inv_norm`),
-    /// - `q_mode == 1`: exact zero query (all distances `1.0`),
-    /// - `q_mode == 2`: extreme-scale query (`q_eff` is raw `query`, use exact `f64` fallback).
     #[inline]
     fn greedy_descent(
         &self,
-        col: &VectorColumn,
+        bdata: BuildData<'_>,
         raw_query: &[f32],
         q_eff: &[f32],
         q_mode: u8,
         mut ep: u32,
         layer: usize,
     ) -> u32 {
-        match self.metric {
-            Metric::L2Squared => {
-                let mut ep_dist = l2_sq_f32_unrolled8(col.row(ep as usize), q_eff);
+        match bdata {
+            BuildData::UnitCos { data, dim } => {
+                let mut ep_dist = 1.0
+                    - dot_f32_unrolled8(&data[ep as usize * dim..(ep as usize + 1) * dim], q_eff);
                 loop {
                     let mut improved = false;
                     for &nb in self.neighbors(ep, layer) {
-                        let d = l2_sq_f32_unrolled8(col.row(nb as usize), q_eff);
+                        let d = 1.0
+                            - dot_f32_unrolled8(
+                                &data[nb as usize * dim..(nb as usize + 1) * dim],
+                                q_eff,
+                            );
                         if d.total_cmp(&ep_dist).then(nb.cmp(&ep)).is_lt() {
                             ep = nb;
                             ep_dist = d;
@@ -1009,36 +1247,55 @@ impl HnswIndex {
                     }
                 }
             }
-            Metric::Cosine => {
-                if q_mode == 1 {
-                    return ep;
-                }
-                let score_cos = |row: u32| -> f32 {
-                    let r_inv = self.inv_norms[row as usize];
-                    if r_inv == 0.0 {
-                        1.0
-                    } else if q_mode == 2 || r_inv < 0.0 {
-                        distance(Metric::Cosine, col.row(row as usize), raw_query) as f32
-                    } else {
-                        1.0 - dot_f32_unrolled8(col.row(row as usize), q_eff) * r_inv
-                    }
-                };
-                let mut ep_dist = score_cos(ep);
-                loop {
-                    let mut improved = false;
-                    for &nb in self.neighbors(ep, layer) {
-                        let d = score_cos(nb);
-                        if d.total_cmp(&ep_dist).then(nb.cmp(&ep)).is_lt() {
-                            ep = nb;
-                            ep_dist = d;
-                            improved = true;
+            BuildData::Raw(col) => match self.metric {
+                Metric::L2Squared => {
+                    let mut ep_dist = l2_sq_f32_unrolled8(col.row(ep as usize), q_eff);
+                    loop {
+                        let mut improved = false;
+                        for &nb in self.neighbors(ep, layer) {
+                            let d = l2_sq_f32_unrolled8(col.row(nb as usize), q_eff);
+                            if d.total_cmp(&ep_dist).then(nb.cmp(&ep)).is_lt() {
+                                ep = nb;
+                                ep_dist = d;
+                                improved = true;
+                            }
+                        }
+                        if !improved {
+                            break;
                         }
                     }
-                    if !improved {
-                        break;
+                }
+                Metric::Cosine => {
+                    if q_mode == 1 {
+                        return ep;
+                    }
+                    let score_cos = |row: u32| -> f32 {
+                        let r_inv = self.inv_norms[row as usize];
+                        if r_inv == 0.0 {
+                            1.0
+                        } else if q_mode == 2 || r_inv < 0.0 {
+                            distance(Metric::Cosine, col.row(row as usize), raw_query) as f32
+                        } else {
+                            1.0 - dot_f32_unrolled8(col.row(row as usize), q_eff) * r_inv
+                        }
+                    };
+                    let mut ep_dist = score_cos(ep);
+                    loop {
+                        let mut improved = false;
+                        for &nb in self.neighbors(ep, layer) {
+                            let d = score_cos(nb);
+                            if d.total_cmp(&ep_dist).then(nb.cmp(&ep)).is_lt() {
+                                ep = nb;
+                                ep_dist = d;
+                                improved = true;
+                            }
+                        }
+                        if !improved {
+                            break;
+                        }
                     }
                 }
-            }
+            },
         }
         ep
     }
@@ -1048,7 +1305,7 @@ impl HnswIndex {
     #[allow(clippy::too_many_arguments)]
     fn select_neighbors_heuristic(
         &self,
-        col: &VectorColumn,
+        bdata: BuildData<'_>,
         skip_node: u32,
         candidates: &[Scored32],
         m_max: usize,
@@ -1060,27 +1317,89 @@ impl HnswIndex {
         discarded.clear();
         out.clear();
 
-        for &e in candidates {
-            if e.row == skip_node {
-                continue;
-            }
-            if selected.len() >= m_max {
-                break;
-            }
-            let e_vec = col.row(e.row as usize);
-            let mut closer_to_query = true;
-            for r in selected.iter() {
-                let d_er = self.dist_rows_f32(col, e.row, e_vec, r.row);
-                if d_er.total_cmp(&e.dist).is_lt() {
-                    closer_to_query = false;
-                    break;
+        match bdata {
+            BuildData::UnitCos { data, dim } => {
+                for &e in candidates {
+                    if e.row == skip_node {
+                        continue;
+                    }
+                    if selected.len() >= m_max {
+                        break;
+                    }
+                    let eu = e.row as usize * dim;
+                    let e_vec = &data[eu..eu + dim];
+                    let mut closer_to_query = true;
+                    for r in selected.iter() {
+                        let ru = r.row as usize * dim;
+                        let d_er = 1.0 - dot_f32_unrolled8(e_vec, &data[ru..ru + dim]);
+                        if d_er.total_cmp(&e.dist).is_lt() {
+                            closer_to_query = false;
+                            break;
+                        }
+                    }
+                    if closer_to_query {
+                        selected.push(e);
+                    } else {
+                        discarded.push(e);
+                    }
                 }
             }
-            if closer_to_query {
-                selected.push(e);
-            } else {
-                discarded.push(e);
-            }
+            BuildData::Raw(col) => match self.metric {
+                Metric::L2Squared => {
+                    for &e in candidates {
+                        if e.row == skip_node {
+                            continue;
+                        }
+                        if selected.len() >= m_max {
+                            break;
+                        }
+                        let e_vec = col.row(e.row as usize);
+                        let mut closer_to_query = true;
+                        for r in selected.iter() {
+                            let d_er = l2_sq_f32_unrolled8(e_vec, col.row(r.row as usize));
+                            if d_er.total_cmp(&e.dist).is_lt() {
+                                closer_to_query = false;
+                                break;
+                            }
+                        }
+                        if closer_to_query {
+                            selected.push(e);
+                        } else {
+                            discarded.push(e);
+                        }
+                    }
+                }
+                Metric::Cosine => {
+                    for &e in candidates {
+                        if e.row == skip_node {
+                            continue;
+                        }
+                        if selected.len() >= m_max {
+                            break;
+                        }
+                        let e_vec = col.row(e.row as usize);
+                        let e_inv = self.inv_norms[e.row as usize];
+                        let mut closer_to_query = true;
+                        for r in selected.iter() {
+                            let d_er = cosine_f32_safe(
+                                e_vec,
+                                col.row(r.row as usize),
+                                e_inv,
+                                self.inv_norms[r.row as usize],
+                            );
+                            if d_er.total_cmp(&e.dist).is_lt() {
+                                closer_to_query = false;
+                                break;
+                            }
+                        }
+                        if closer_to_query {
+                            selected.push(e);
+                        } else {
+                            discarded.push(e);
+                        }
+                    }
+                }
+            },
         }
 
         for &e in discarded.iter() {
@@ -1093,12 +1412,12 @@ impl HnswIndex {
         out.extend_from_slice(selected);
     }
 
-    /// Beam search during construction using reusable `BuildScratch` (`VisitedEpoch`)
-    /// and 4-neighbor batched scoring with hoisted metric dispatch.
+    /// Beam search during construction using L1D-resident `BuildVisitedBitset`,
+    /// cached `worst_dist`, hoisted `layer == 0` adjacency, and 4-neighbor batched scoring.
     #[allow(clippy::too_many_arguments)]
     fn search_layer_build(
         &self,
-        col: &VectorColumn,
+        bdata: BuildData<'_>,
         raw_query: &[f32],
         q_eff: &[f32],
         q_mode: u8,
@@ -1112,18 +1431,24 @@ impl HnswIndex {
         scratch.best.clear();
         scratch.cands_sorted.clear();
 
-        let d0 = match self.metric {
-            Metric::L2Squared => l2_sq_f32_unrolled8(col.row(entry as usize), q_eff),
-            Metric::Cosine => {
-                let r_inv = self.inv_norms[entry as usize];
-                if q_mode == 1 || r_inv == 0.0 {
-                    1.0
-                } else if q_mode == 2 || r_inv < 0.0 {
-                    distance(Metric::Cosine, col.row(entry as usize), raw_query) as f32
-                } else {
-                    1.0 - dot_f32_unrolled8(col.row(entry as usize), q_eff) * r_inv
-                }
+        let d0 = match bdata {
+            BuildData::UnitCos { data, dim } => {
+                let eu = entry as usize * dim;
+                1.0 - dot_f32_unrolled8(&data[eu..eu + dim], q_eff)
             }
+            BuildData::Raw(col) => match self.metric {
+                Metric::L2Squared => l2_sq_f32_unrolled8(col.row(entry as usize), q_eff),
+                Metric::Cosine => {
+                    let r_inv = self.inv_norms[entry as usize];
+                    if q_mode == 1 || r_inv == 0.0 {
+                        1.0
+                    } else if q_mode == 2 || r_inv < 0.0 {
+                        distance(Metric::Cosine, col.row(entry as usize), raw_query) as f32
+                    } else {
+                        1.0 - dot_f32_unrolled8(col.row(entry as usize), q_eff) * r_inv
+                    }
+                }
+            },
         };
         let s0 = Scored32 {
             dist: d0,
@@ -1132,111 +1457,255 @@ impl HnswIndex {
         scratch.visited.insert(entry);
         scratch.cand.push(Reverse(s0));
         scratch.best.push(s0);
+        let mut best_full = ef == 1;
+        let mut worst_dist = if best_full { d0 } else { f32::INFINITY };
 
         let mut unvisited = [0u32; 64];
-        while let Some(Reverse(c)) = scratch.cand.pop() {
-            if scratch.best.len() >= ef {
-                if let Some(worst) = scratch.best.peek() {
-                    if c.dist.total_cmp(&worst.dist).is_gt() {
+        match bdata {
+            BuildData::UnitCos { data, dim } => {
+                while let Some(Reverse(c)) = scratch.cand.pop() {
+                    if best_full && c.dist.total_cmp(&worst_dist).is_gt() {
                         break;
                     }
-                }
-            }
-            let nbs = self.neighbors(c.row, layer);
-            let mut offset = 0usize;
-            while offset < nbs.len() {
-                let mut count = 0usize;
-                while offset < nbs.len() && count < unvisited.len() {
-                    let nb = nbs[offset];
-                    offset += 1;
-                    if scratch.visited.insert(nb) {
-                        unvisited[count] = nb;
-                        count += 1;
-                    }
-                }
-                let batch = &unvisited[..count];
-                let mut bi = 0usize;
-                match self.metric {
-                    Metric::L2Squared => {
+                    let nbs = if layer == 0 {
+                        let u = c.row as usize;
+                        let start = u * self.l0_stride;
+                        &self.l0_links[start..start + self.l0_len[u] as usize]
+                    } else {
+                        self.neighbors(c.row, layer)
+                    };
+                    let mut offset = 0usize;
+                    while offset < nbs.len() {
+                        let mut count = 0usize;
+                        while offset < nbs.len() && count < unvisited.len() {
+                            let nb = nbs[offset];
+                            offset += 1;
+                            if scratch.visited.insert(nb) {
+                                unvisited[count] = nb;
+                                count += 1;
+                            }
+                        }
+                        let batch = &unvisited[..count];
+                        let mut bi = 0usize;
                         while bi + 4 <= batch.len() {
                             let (r0, r1, r2, r3) =
                                 (batch[bi], batch[bi + 1], batch[bi + 2], batch[bi + 3]);
-                            let ds = l2_sq_f32_4x(
-                                q_eff,
-                                col.row(r0 as usize),
-                                col.row(r1 as usize),
-                                col.row(r2 as usize),
-                                col.row(r3 as usize),
+                            let (o0, o1, o2, o3) = (
+                                r0 as usize * dim,
+                                r1 as usize * dim,
+                                r2 as usize * dim,
+                                r3 as usize * dim,
                             );
-                            for (row, d) in [(r0, ds[0]), (r1, ds[1]), (r2, ds[2]), (r3, ds[3])] {
-                                push_build_cand(&mut scratch.cand, &mut scratch.best, ef, row, d);
+                            let dots = dot_f32_4x(
+                                q_eff,
+                                &data[o0..o0 + dim],
+                                &data[o1..o1 + dim],
+                                &data[o2..o2 + dim],
+                                &data[o3..o3 + dim],
+                            );
+                            for (row, dot) in
+                                [(r0, dots[0]), (r1, dots[1]), (r2, dots[2]), (r3, dots[3])]
+                            {
+                                push_build_cand_fast(
+                                    &mut scratch.cand,
+                                    &mut scratch.best,
+                                    ef,
+                                    &mut best_full,
+                                    &mut worst_dist,
+                                    row,
+                                    1.0 - dot,
+                                );
                             }
                             bi += 4;
                         }
                         while bi < batch.len() {
                             let row = batch[bi];
-                            let d = l2_sq_f32_unrolled8(col.row(row as usize), q_eff);
-                            push_build_cand(&mut scratch.cand, &mut scratch.best, ef, row, d);
+                            let off = row as usize * dim;
+                            let d = 1.0 - dot_f32_unrolled8(&data[off..off + dim], q_eff);
+                            push_build_cand_fast(
+                                &mut scratch.cand,
+                                &mut scratch.best,
+                                ef,
+                                &mut best_full,
+                                &mut worst_dist,
+                                row,
+                                d,
+                            );
                             bi += 1;
                         }
                     }
-                    Metric::Cosine => {
-                        if q_mode == 1 {
-                            for &row in batch {
-                                push_build_cand(&mut scratch.cand, &mut scratch.best, ef, row, 1.0);
+                }
+            }
+            BuildData::Raw(col) => {
+                while let Some(Reverse(c)) = scratch.cand.pop() {
+                    if best_full && c.dist.total_cmp(&worst_dist).is_gt() {
+                        break;
+                    }
+                    let nbs = if layer == 0 {
+                        let u = c.row as usize;
+                        let start = u * self.l0_stride;
+                        &self.l0_links[start..start + self.l0_len[u] as usize]
+                    } else {
+                        self.neighbors(c.row, layer)
+                    };
+                    let mut offset = 0usize;
+                    while offset < nbs.len() {
+                        let mut count = 0usize;
+                        while offset < nbs.len() && count < unvisited.len() {
+                            let nb = nbs[offset];
+                            offset += 1;
+                            if scratch.visited.insert(nb) {
+                                unvisited[count] = nb;
+                                count += 1;
                             }
-                        } else if q_mode == 2 {
-                            for &row in batch {
-                                let d = distance(Metric::Cosine, col.row(row as usize), raw_query)
-                                    as f32;
-                                push_build_cand(&mut scratch.cand, &mut scratch.best, ef, row, d);
-                            }
-                        } else {
-                            while bi + 4 <= batch.len() {
-                                let (r0, r1, r2, r3) =
-                                    (batch[bi], batch[bi + 1], batch[bi + 2], batch[bi + 3]);
-                                let dots = dot_f32_4x(
-                                    q_eff,
-                                    col.row(r0 as usize),
-                                    col.row(r1 as usize),
-                                    col.row(r2 as usize),
-                                    col.row(r3 as usize),
-                                );
-                                for (row, dot) in
-                                    [(r0, dots[0]), (r1, dots[1]), (r2, dots[2]), (r3, dots[3])]
-                                {
-                                    let r_inv = self.inv_norms[row as usize];
-                                    let d = if r_inv == 0.0 {
-                                        1.0
-                                    } else if r_inv < 0.0 {
-                                        distance(Metric::Cosine, col.row(row as usize), raw_query)
-                                            as f32
-                                    } else {
-                                        1.0 - dot * r_inv
-                                    };
-                                    push_build_cand(
+                        }
+                        let batch = &unvisited[..count];
+                        let mut bi = 0usize;
+                        match self.metric {
+                            Metric::L2Squared => {
+                                while bi + 4 <= batch.len() {
+                                    let (r0, r1, r2, r3) =
+                                        (batch[bi], batch[bi + 1], batch[bi + 2], batch[bi + 3]);
+                                    let ds = l2_sq_f32_4x(
+                                        q_eff,
+                                        col.row(r0 as usize),
+                                        col.row(r1 as usize),
+                                        col.row(r2 as usize),
+                                        col.row(r3 as usize),
+                                    );
+                                    for (row, d) in
+                                        [(r0, ds[0]), (r1, ds[1]), (r2, ds[2]), (r3, ds[3])]
+                                    {
+                                        push_build_cand_fast(
+                                            &mut scratch.cand,
+                                            &mut scratch.best,
+                                            ef,
+                                            &mut best_full,
+                                            &mut worst_dist,
+                                            row,
+                                            d,
+                                        );
+                                    }
+                                    bi += 4;
+                                }
+                                while bi < batch.len() {
+                                    let row = batch[bi];
+                                    let d = l2_sq_f32_unrolled8(col.row(row as usize), q_eff);
+                                    push_build_cand_fast(
                                         &mut scratch.cand,
                                         &mut scratch.best,
                                         ef,
+                                        &mut best_full,
+                                        &mut worst_dist,
                                         row,
                                         d,
                                     );
+                                    bi += 1;
                                 }
-                                bi += 4;
                             }
-                            while bi < batch.len() {
-                                let row = batch[bi];
-                                let r_inv = self.inv_norms[row as usize];
-                                let d = if r_inv == 0.0 {
-                                    1.0
-                                } else if r_inv < 0.0 {
-                                    distance(Metric::Cosine, col.row(row as usize), raw_query)
-                                        as f32
+                            Metric::Cosine => {
+                                if q_mode == 1 {
+                                    for &row in batch {
+                                        push_build_cand_fast(
+                                            &mut scratch.cand,
+                                            &mut scratch.best,
+                                            ef,
+                                            &mut best_full,
+                                            &mut worst_dist,
+                                            row,
+                                            1.0,
+                                        );
+                                    }
+                                } else if q_mode == 2 {
+                                    for &row in batch {
+                                        let d = distance(
+                                            Metric::Cosine,
+                                            col.row(row as usize),
+                                            raw_query,
+                                        ) as f32;
+                                        push_build_cand_fast(
+                                            &mut scratch.cand,
+                                            &mut scratch.best,
+                                            ef,
+                                            &mut best_full,
+                                            &mut worst_dist,
+                                            row,
+                                            d,
+                                        );
+                                    }
                                 } else {
-                                    1.0 - dot_f32_unrolled8(col.row(row as usize), q_eff) * r_inv
-                                };
-                                push_build_cand(&mut scratch.cand, &mut scratch.best, ef, row, d);
-                                bi += 1;
+                                    while bi + 4 <= batch.len() {
+                                        let (r0, r1, r2, r3) = (
+                                            batch[bi],
+                                            batch[bi + 1],
+                                            batch[bi + 2],
+                                            batch[bi + 3],
+                                        );
+                                        let dots = dot_f32_4x(
+                                            q_eff,
+                                            col.row(r0 as usize),
+                                            col.row(r1 as usize),
+                                            col.row(r2 as usize),
+                                            col.row(r3 as usize),
+                                        );
+                                        for (row, dot) in [
+                                            (r0, dots[0]),
+                                            (r1, dots[1]),
+                                            (r2, dots[2]),
+                                            (r3, dots[3]),
+                                        ] {
+                                            let r_inv = self.inv_norms[row as usize];
+                                            let d = if r_inv == 0.0 {
+                                                1.0
+                                            } else if r_inv < 0.0 {
+                                                distance(
+                                                    Metric::Cosine,
+                                                    col.row(row as usize),
+                                                    raw_query,
+                                                )
+                                                    as f32
+                                            } else {
+                                                1.0 - dot * r_inv
+                                            };
+                                            push_build_cand_fast(
+                                                &mut scratch.cand,
+                                                &mut scratch.best,
+                                                ef,
+                                                &mut best_full,
+                                                &mut worst_dist,
+                                                row,
+                                                d,
+                                            );
+                                        }
+                                        bi += 4;
+                                    }
+                                    while bi < batch.len() {
+                                        let row = batch[bi];
+                                        let r_inv = self.inv_norms[row as usize];
+                                        let d = if r_inv == 0.0 {
+                                            1.0
+                                        } else if r_inv < 0.0 {
+                                            distance(
+                                                Metric::Cosine,
+                                                col.row(row as usize),
+                                                raw_query,
+                                            ) as f32
+                                        } else {
+                                            1.0 - dot_f32_unrolled8(col.row(row as usize), q_eff)
+                                                * r_inv
+                                        };
+                                        push_build_cand_fast(
+                                            &mut scratch.cand,
+                                            &mut scratch.best,
+                                            ef,
+                                            &mut best_full,
+                                            &mut worst_dist,
+                                            row,
+                                            d,
+                                        );
+                                        bi += 1;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1250,7 +1719,7 @@ impl HnswIndex {
 
     fn insert(
         &mut self,
-        col: &VectorColumn,
+        bdata: BuildData<'_>,
         node: u32,
         level: usize,
         ef_c: usize,
@@ -1271,55 +1740,53 @@ impl HnswIndex {
             return;
         };
 
-        let raw_query = col.row(u);
-        let q_mode: u8 = match self.metric {
-            Metric::L2Squared => 0,
-            Metric::Cosine => {
-                let q_inv = self.inv_norms[u];
-                if q_inv == 0.0 {
-                    1
-                } else if q_inv < 0.0 {
-                    2
-                } else {
-                    for (dst, &src) in scratch.scaled_query.iter_mut().zip(raw_query.iter()) {
-                        *dst = src * q_inv;
-                    }
-                    0
+        let raw_query = bdata.row(u);
+        let use_scaled = matches!(bdata, BuildData::Raw(_)) && self.metric == Metric::Cosine;
+        let q_mode: u8 = if !use_scaled {
+            0
+        } else {
+            let q_inv = self.inv_norms[u];
+            if q_inv == 0.0 {
+                1
+            } else if q_inv < 0.0 {
+                2
+            } else {
+                for (dst, &src) in scratch.scaled_query.iter_mut().zip(raw_query.iter()) {
+                    *dst = src * q_inv;
                 }
+                0
             }
         };
 
         // Zero-alloc greedy descent above the node's own level.
         let mut cur_layer = self.top_layer;
         while cur_layer > level {
-            let q_eff = match self.metric {
-                Metric::L2Squared => raw_query,
-                Metric::Cosine => &scratch.scaled_query,
+            let q_eff = if use_scaled {
+                &scratch.scaled_query
+            } else {
+                raw_query
             };
-            ep = self.greedy_descent(col, raw_query, q_eff, q_mode, ep, cur_layer);
+            ep = self.greedy_descent(bdata, raw_query, q_eff, q_mode, ep, cur_layer);
             cur_layer -= 1;
         }
 
         // Connect on every layer the node occupies.
         for layer in (0..=level.min(self.top_layer)).rev() {
-            match self.metric {
-                Metric::L2Squared => {
-                    self.search_layer_build(col, raw_query, raw_query, 0, ep, ef_c, layer, scratch);
-                }
-                Metric::Cosine => {
-                    let scaled = std::mem::take(&mut scratch.scaled_query);
-                    self.search_layer_build(
-                        col, raw_query, &scaled, q_mode, ep, ef_c, layer, scratch,
-                    );
-                    scratch.scaled_query = scaled;
-                }
+            if use_scaled {
+                let scaled = std::mem::take(&mut scratch.scaled_query);
+                self.search_layer_build(
+                    bdata, raw_query, &scaled, q_mode, ep, ef_c, layer, scratch,
+                );
+                scratch.scaled_query = scaled;
+            } else {
+                self.search_layer_build(bdata, raw_query, raw_query, 0, ep, ef_c, layer, scratch);
             }
             if let Some(best) = scratch.cands_sorted.first() {
                 ep = best.row;
             }
             let m_max = if layer == 0 { self.l0_stride } else { self.m };
             self.select_neighbors_heuristic(
-                col,
+                bdata,
                 node,
                 &scratch.cands_sorted,
                 self.m,
@@ -1349,15 +1816,18 @@ impl HnswIndex {
                 } else {
                     // Degree exceeded m_max: prune with Algorithm 4 heuristic.
                     // Reuse `chosen_nb.dist` (symmetric distance between `node` and `nb`).
-                    let nb_vec = col.row(nb as usize);
-                    let nb_inv = match self.metric {
-                        Metric::L2Squared => 0.0,
-                        Metric::Cosine => self.inv_norms[nb as usize],
+                    let nb_vec = bdata.row(nb as usize);
+                    let nb_inv = match bdata {
+                        BuildData::UnitCos { .. } => 1.0,
+                        BuildData::Raw(_) => match self.metric {
+                            Metric::L2Squared => 0.0,
+                            Metric::Cosine => self.inv_norms[nb as usize],
+                        },
                     };
                     scratch.prune_in.clear();
                     for &r in existing {
                         scratch.prune_in.push(Scored32 {
-                            dist: self.dist_f32(col, nb_vec, nb_inv, r),
+                            dist: self.dist_f32(bdata, nb_vec, nb_inv, r),
                             row: r,
                         });
                     }
@@ -1367,7 +1837,7 @@ impl HnswIndex {
                     });
                     scratch.prune_in.sort_unstable();
                     self.select_neighbors_heuristic(
-                        col,
+                        bdata,
                         nb,
                         &scratch.prune_in,
                         m_max,
@@ -1387,68 +1857,67 @@ impl HnswIndex {
     }
 
     /// Read-only Phase 1 of wave-parallel construction: searches the committed
-    /// graph snapshot `&self` and selects `<= M` forward neighbors for every
-    /// layer `0..=level.min(wave_top)` without mutating `&self`.
+    /// graph snapshot `&self` and appends `<= M` forward neighbors for every
+    /// layer `0..=level.min(wave_top)` into `arena` with zero per-node heap allocs.
     #[allow(clippy::too_many_arguments)]
     fn plan_insert_readonly(
         &self,
-        col: &VectorColumn,
+        bdata: BuildData<'_>,
         node: u32,
+        off: usize,
         level: usize,
         mut ep: u32,
         wave_top: usize,
         ef_c: usize,
         scratch: &mut BuildScratch,
-    ) -> Vec<Vec<Scored32>> {
+        arena: &mut ThreadArenas,
+    ) {
         let u = node as usize;
-        let raw_query = col.row(u);
-        let q_mode: u8 = match self.metric {
-            Metric::L2Squared => 0,
-            Metric::Cosine => {
-                let q_inv = self.inv_norms[u];
-                if q_inv == 0.0 {
-                    1
-                } else if q_inv < 0.0 {
-                    2
-                } else {
-                    for (dst, &src) in scratch.scaled_query.iter_mut().zip(raw_query.iter()) {
-                        *dst = src * q_inv;
-                    }
-                    0
+        let raw_query = bdata.row(u);
+        let use_scaled = matches!(bdata, BuildData::Raw(_)) && self.metric == Metric::Cosine;
+        let q_mode: u8 = if !use_scaled {
+            0
+        } else {
+            let q_inv = self.inv_norms[u];
+            if q_inv == 0.0 {
+                1
+            } else if q_inv < 0.0 {
+                2
+            } else {
+                for (dst, &src) in scratch.scaled_query.iter_mut().zip(raw_query.iter()) {
+                    *dst = src * q_inv;
                 }
+                0
             }
         };
 
         let mut cur_layer = wave_top;
         while cur_layer > level {
-            let q_eff = match self.metric {
-                Metric::L2Squared => raw_query,
-                Metric::Cosine => &scratch.scaled_query,
+            let q_eff = if use_scaled {
+                &scratch.scaled_query
+            } else {
+                raw_query
             };
-            ep = self.greedy_descent(col, raw_query, q_eff, q_mode, ep, cur_layer);
+            ep = self.greedy_descent(bdata, raw_query, q_eff, q_mode, ep, cur_layer);
             cur_layer -= 1;
         }
 
         let max_layer = level.min(wave_top);
-        let mut layers_chosen: Vec<Vec<Scored32>> = vec![Vec::new(); max_layer + 1];
         for layer in (0..=max_layer).rev() {
-            match self.metric {
-                Metric::L2Squared => {
-                    self.search_layer_build(col, raw_query, raw_query, 0, ep, ef_c, layer, scratch);
-                }
-                Metric::Cosine => {
-                    let scaled = std::mem::take(&mut scratch.scaled_query);
-                    self.search_layer_build(
-                        col, raw_query, &scaled, q_mode, ep, ef_c, layer, scratch,
-                    );
-                    scratch.scaled_query = scaled;
-                }
+            if use_scaled {
+                let scaled = std::mem::take(&mut scratch.scaled_query);
+                self.search_layer_build(
+                    bdata, raw_query, &scaled, q_mode, ep, ef_c, layer, scratch,
+                );
+                scratch.scaled_query = scaled;
+            } else {
+                self.search_layer_build(bdata, raw_query, raw_query, 0, ep, ef_c, layer, scratch);
             }
             if let Some(best) = scratch.cands_sorted.first() {
                 ep = best.row;
             }
             self.select_neighbors_heuristic(
-                col,
+                bdata,
                 node,
                 &scratch.cands_sorted,
                 self.m,
@@ -1456,49 +1925,166 @@ impl HnswIndex {
                 &mut scratch.discarded,
                 &mut scratch.chosen,
             );
-            layers_chosen[layer] = scratch.chosen.clone();
+            let start = arena.plan_items.len();
+            arena.plan_items.extend_from_slice(&scratch.chosen);
+            arena.plan_entries.push(PlanEntry {
+                off,
+                layer,
+                start,
+                len: scratch.chosen.len(),
+            });
         }
-        layers_chosen
     }
 
     /// Read-only Phase 3 of wave-parallel construction: prunes an overflowed
-    /// neighbor's combined `(existing + wave_added)` list with Algorithm 4.
+    /// neighbor's combined `(existing + wave_added)` list with Algorithm 4,
+    /// using 4× batched scoring on `UnitCos` and `L2Squared` and writing into `arena`.
+    #[allow(clippy::too_many_arguments)]
     fn prune_overflow_readonly(
         &self,
-        col: &VectorColumn,
+        bdata: BuildData<'_>,
         nb: u32,
         layer: usize,
-        added: &[Scored32],
+        added_head: u32,
+        slab: &ToPruneSlab,
+        prune_idx: usize,
         scratch: &mut BuildScratch,
-    ) -> Vec<Scored32> {
+        arena: &mut ThreadArenas,
+    ) {
         let m_max = if layer == 0 { self.l0_stride } else { self.m };
         let existing = self.neighbors(nb, layer);
-        let nb_vec = col.row(nb as usize);
-        let nb_inv = match self.metric {
-            Metric::L2Squared => 0.0,
-            Metric::Cosine => self.inv_norms[nb as usize],
-        };
+        let nb_vec = bdata.row(nb as usize);
         scratch.prune_in.clear();
-        for &r in existing {
-            scratch.prune_in.push(Scored32 {
-                dist: self.dist_f32(col, nb_vec, nb_inv, r),
-                row: r,
-            });
-        }
-        scratch.prune_in.extend_from_slice(added);
-        scratch.prune_in.sort_unstable();
-        // Guard against any duplicate row IDs after sort.
-        let mut write = 0usize;
-        for read in 0..scratch.prune_in.len() {
-            let cand = scratch.prune_in[read];
-            if !scratch.prune_in[..write].iter().any(|x| x.row == cand.row) {
-                scratch.prune_in[write] = cand;
-                write += 1;
+        match bdata {
+            BuildData::UnitCos { data, dim } => {
+                let mut i = 0usize;
+                while i + 4 <= existing.len() {
+                    let (r0, r1, r2, r3) = (
+                        existing[i],
+                        existing[i + 1],
+                        existing[i + 2],
+                        existing[i + 3],
+                    );
+                    let (o0, o1, o2, o3) = (
+                        r0 as usize * dim,
+                        r1 as usize * dim,
+                        r2 as usize * dim,
+                        r3 as usize * dim,
+                    );
+                    let dots = dot_f32_4x(
+                        nb_vec,
+                        &data[o0..o0 + dim],
+                        &data[o1..o1 + dim],
+                        &data[o2..o2 + dim],
+                        &data[o3..o3 + dim],
+                    );
+                    scratch.prune_in.push(Scored32 {
+                        dist: 1.0 - dots[0],
+                        row: r0,
+                    });
+                    scratch.prune_in.push(Scored32 {
+                        dist: 1.0 - dots[1],
+                        row: r1,
+                    });
+                    scratch.prune_in.push(Scored32 {
+                        dist: 1.0 - dots[2],
+                        row: r2,
+                    });
+                    scratch.prune_in.push(Scored32 {
+                        dist: 1.0 - dots[3],
+                        row: r3,
+                    });
+                    i += 4;
+                }
+                while i < existing.len() {
+                    let r = existing[i];
+                    let off = r as usize * dim;
+                    scratch.prune_in.push(Scored32 {
+                        dist: 1.0 - dot_f32_unrolled8(&data[off..off + dim], nb_vec),
+                        row: r,
+                    });
+                    i += 1;
+                }
             }
+            BuildData::Raw(col) => match self.metric {
+                Metric::L2Squared => {
+                    let mut i = 0usize;
+                    while i + 4 <= existing.len() {
+                        let (r0, r1, r2, r3) = (
+                            existing[i],
+                            existing[i + 1],
+                            existing[i + 2],
+                            existing[i + 3],
+                        );
+                        let ds = l2_sq_f32_4x(
+                            nb_vec,
+                            col.row(r0 as usize),
+                            col.row(r1 as usize),
+                            col.row(r2 as usize),
+                            col.row(r3 as usize),
+                        );
+                        scratch.prune_in.push(Scored32 {
+                            dist: ds[0],
+                            row: r0,
+                        });
+                        scratch.prune_in.push(Scored32 {
+                            dist: ds[1],
+                            row: r1,
+                        });
+                        scratch.prune_in.push(Scored32 {
+                            dist: ds[2],
+                            row: r2,
+                        });
+                        scratch.prune_in.push(Scored32 {
+                            dist: ds[3],
+                            row: r3,
+                        });
+                        i += 4;
+                    }
+                    while i < existing.len() {
+                        let r = existing[i];
+                        scratch.prune_in.push(Scored32 {
+                            dist: l2_sq_f32_unrolled8(col.row(r as usize), nb_vec),
+                            row: r,
+                        });
+                        i += 1;
+                    }
+                }
+                Metric::Cosine => {
+                    let nb_inv = self.inv_norms[nb as usize];
+                    for &r in existing {
+                        scratch.prune_in.push(Scored32 {
+                            dist: cosine_f32_safe(
+                                col.row(r as usize),
+                                nb_vec,
+                                self.inv_norms[r as usize],
+                                nb_inv,
+                            ),
+                            row: r,
+                        });
+                    }
+                }
+            },
         }
-        scratch.prune_in.truncate(write);
+        slab.extend_into(added_head, &mut scratch.prune_in);
+        if scratch.prune_in.len() > 64 {
+            scratch.prune_in.sort_unstable_by_key(|x| x.row);
+            scratch.prune_in.dedup_by_key(|x| x.row);
+            scratch.prune_in.sort_unstable();
+        } else {
+            scratch.prune_in.sort_unstable();
+            let mut write = 0usize;
+            for read in 0..scratch.prune_in.len() {
+                let cand = scratch.prune_in[read];
+                if !scratch.prune_in[..write].iter().any(|x| x.row == cand.row) {
+                    scratch.prune_in[write] = cand;
+                    write += 1;
+                }
+            }
+            scratch.prune_in.truncate(write);
+        }
         self.select_neighbors_heuristic(
-            col,
+            bdata,
             nb,
             &scratch.prune_in,
             m_max,
@@ -1506,7 +2092,13 @@ impl HnswIndex {
             &mut scratch.discarded,
             &mut scratch.prune_out,
         );
-        scratch.prune_out.clone()
+        let start = arena.prune_items.len();
+        arena.prune_items.extend_from_slice(&scratch.prune_out);
+        arena.prune_entries.push(PruneEntry {
+            prune_idx,
+            start,
+            len: scratch.prune_out.len(),
+        });
     }
 
     /// Layer-0 beam search using reusable dirty-word `HnswSearchScratch`,
@@ -1885,13 +2477,14 @@ impl HnswIndex {
         match self.metric {
             Metric::L2Squared => {
                 for layer in (1..=self.top_layer).rev() {
-                    ep = self.greedy_descent(col, query, query, 0, ep, layer);
+                    ep = self.greedy_descent(BuildData::Raw(col), query, query, 0, ep, layer);
                 }
             }
             Metric::Cosine => {
                 let scaled = std::mem::take(&mut scratch.scaled_query);
                 for layer in (1..=self.top_layer).rev() {
-                    ep = self.greedy_descent(col, query, &scaled, q_mode, ep, layer);
+                    ep =
+                        self.greedy_descent(BuildData::Raw(col), query, &scaled, q_mode, ep, layer);
                 }
                 scratch.scaled_query = scaled;
             }
@@ -2201,22 +2794,158 @@ fn dot_le_bytes_unrolled8(row_bytes: &[u8], q: &[f32]) -> f32 {
     ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7])) + rem
 }
 
+#[allow(clippy::too_many_arguments)]
+fn commit_wave_phase2(
+    idx: &mut HnswIndex,
+    planned_levels: &[u8],
+    w_start: usize,
+    w_len: usize,
+    wave_top: usize,
+    slot_arenas: &[&ThreadArenas],
+    l0_ref: &mut [(u8, usize, usize)],
+    upper_refs: &mut BTreeMap<(usize, usize), (u8, usize, usize)>,
+    overflow_l0_slot: &mut [u32],
+    upper_overflow: &mut BTreeMap<(u32, usize), u32>,
+    to_prune: &mut ToPruneSlab,
+) {
+    to_prune.clear();
+    upper_overflow.clear();
+    upper_refs.clear();
+    for (tid, arena) in slot_arenas.iter().enumerate() {
+        let tid_u8 = tid as u8;
+        for pe in &arena.plan_entries {
+            if pe.layer == 0 {
+                l0_ref[pe.off] = (tid_u8, pe.start, pe.len);
+            } else {
+                upper_refs.insert((pe.off, pe.layer), (tid_u8, pe.start, pe.len));
+            }
+        }
+    }
+
+    for off in 0..w_len {
+        let u_usize = w_start + off;
+        let u = u_usize as u32;
+        let level_u = planned_levels[u_usize] as usize;
+        idx.levels[u_usize] = level_u as u8;
+        if level_u > 0 {
+            let slot = idx.upper_nodes.len() as u32;
+            idx.upper_slot[u_usize] = slot;
+            idx.upper_nodes
+                .push(vec![Vec::with_capacity(idx.m); level_u]);
+        }
+
+        let max_layer = level_u.min(wave_top);
+        for layer in 0..=max_layer {
+            let (tid, start, len) = if layer == 0 {
+                l0_ref[off]
+            } else {
+                upper_refs[&(off, layer)]
+            };
+            let chosen = &slot_arenas[tid as usize].plan_items[start..start + len];
+            idx.set_neighbors_scored(u, layer, chosen);
+            let m_max = if layer == 0 { idx.l0_stride } else { idx.m };
+            for &chosen_nb in chosen {
+                let nb = chosen_nb.row;
+                let nb_u = nb as usize;
+                if layer == 0 {
+                    let slot = overflow_l0_slot[nb_u];
+                    if slot != NO_UPPER {
+                        to_prune.push_to(
+                            slot,
+                            Scored32 {
+                                dist: chosen_nb.dist,
+                                row: u,
+                            },
+                        );
+                    } else if !idx.neighbors(nb, 0).contains(&u) {
+                        let cur_len = idx.l0_len[nb_u] as usize;
+                        if cur_len < m_max {
+                            idx.l0_links[nb_u * idx.l0_stride + cur_len] = u;
+                            idx.l0_len[nb_u] = (cur_len + 1) as u16;
+                        } else {
+                            let new_slot = to_prune.push_new(
+                                nb,
+                                0,
+                                Scored32 {
+                                    dist: chosen_nb.dist,
+                                    row: u,
+                                },
+                            );
+                            overflow_l0_slot[nb_u] = new_slot;
+                        }
+                    }
+                } else if let Some(&slot) = upper_overflow.get(&(nb, layer)) {
+                    to_prune.push_to(
+                        slot,
+                        Scored32 {
+                            dist: chosen_nb.dist,
+                            row: u,
+                        },
+                    );
+                } else if !idx.neighbors(nb, layer).contains(&u) {
+                    let uslot = idx.upper_slot[nb_u] as usize;
+                    let dst = &mut idx.upper_nodes[uslot][layer - 1];
+                    if dst.len() < m_max {
+                        dst.push(u);
+                    } else {
+                        let new_slot = to_prune.push_new(
+                            nb,
+                            layer,
+                            Scored32 {
+                                dist: chosen_nb.dist,
+                                row: u,
+                            },
+                        );
+                        upper_overflow.insert((nb, layer), new_slot);
+                    }
+                }
+            }
+        }
+
+        if level_u > idx.top_layer {
+            idx.top_layer = level_u;
+            idx.entry = Some(u);
+        }
+    }
+
+    // Reset layer-0 overflow lookup table in O(|to_prune|).
+    for &(nb, layer, _, _) in &to_prune.nodes {
+        if layer == 0 {
+            overflow_l0_slot[nb as usize] = NO_UPPER;
+        }
+    }
+}
+
 #[inline]
-fn push_build_cand(
+fn push_build_cand_fast(
     cand: &mut BinaryHeap<Reverse<Scored32>>,
     best: &mut BinaryHeap<Scored32>,
     ef: usize,
+    best_full: &mut bool,
+    worst_dist: &mut f32,
     row: u32,
     dist: f32,
 ) {
-    let s = Scored32 { dist, row };
-    if best.len() < ef {
+    if !*best_full {
+        let s = Scored32 { dist, row };
         cand.push(Reverse(s));
         best.push(s);
-    } else if let Some(mut worst) = best.peek_mut() {
-        if s < *worst {
-            cand.push(Reverse(s));
-            *worst = s;
+        if best.len() == ef {
+            *best_full = true;
+            *worst_dist = best.peek().expect("non-empty").dist;
+        }
+    } else if dist.total_cmp(worst_dist).is_le() {
+        let s = Scored32 { dist, row };
+        let mut replaced = false;
+        if let Some(mut worst) = best.peek_mut() {
+            if s < *worst {
+                cand.push(Reverse(s));
+                *worst = s;
+                replaced = true;
+            }
+        }
+        if replaced {
+            *worst_dist = best.peek().expect("non-empty").dist;
         }
     }
 }
