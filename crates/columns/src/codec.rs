@@ -57,6 +57,210 @@
 pub const TILE: usize = 1024;
 /// Fixed dictionary-free ZSTD compression level (issue #37).
 pub const ZSTD_LEVEL: i32 = 3;
+/// Minimum valid zstd compression level.
+pub const ZSTD_MIN_LEVEL: i32 = 1;
+/// Maximum valid zstd compression level.
+pub const ZSTD_MAX_LEVEL: i32 = 22;
+/// Minimum configurable zstd `WindowLog` (`1 KiB`).
+pub const ZSTD_MIN_WINDOW_LOG: u8 = 10;
+/// Maximum configurable zstd `WindowLog` (`128 MiB`).
+pub const ZSTD_MAX_WINDOW_LOG: u8 = 27;
+/// Default max single-entry in-memory buffer before bundle packing streams via temp file (`8 MiB`).
+pub const DEFAULT_MAX_ENTRY_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+/// Default max decompressed entry size guard (`256 MiB`, zip-bomb protection).
+pub const DEFAULT_MAX_DECOMPRESSED_ENTRY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Named compression profile balancing wire size, CPU speed, and memory vitals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CompressionProfile {
+    /// Disable compression (`Raw` tiles / uncompressed bundle entries).
+    None,
+    /// Lowest latency preset (`zstd` level 1, `1 MiB` window).
+    Fast,
+    /// Default balanced preset matching historical `ZSTD_LEVEL = 3` (`2 MiB` window).
+    Balanced,
+    /// High-ratio WAN / object-store transfer preset (`zstd` level 19, `4 MiB` window).
+    MaxTransfer,
+    /// Maximum transfer compression preset (`zstd` level 22, `8 MiB` window).
+    Ultra,
+}
+
+/// Composable, memory-bounded compression configuration shared across
+/// `rulite-columns`, `rulite-store`, and `rulite-interchange`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompressionConfig {
+    /// Preset label (`None` disables compression).
+    pub profile: CompressionProfile,
+    /// Zstd compression level (`0` for `None`, `1..=22` when enabled).
+    pub zstd_level: i32,
+    /// Base-2 logarithm of the zstd sliding window (`10..=27`, bounding decoder RAM).
+    pub window_log: u8,
+    /// When `true`, allows `Zstd` to beat `Delta`/`DoubleDelta` on tile size.
+    /// Leave `false` for `Fast`/`Balanced` to preserve fused integer scan paths (#37).
+    pub allow_zstd_over_delta: bool,
+    /// Minimum additional byte savings required to choose `Zstd` over a simpler encoding.
+    pub min_savings_bytes: usize,
+    /// Single-entry byte threshold above which `pack_store_dir_to_bundle_with_config`
+    /// streams through a bounded-buffer temp file instead of buffering the whole entry in RAM.
+    pub max_entry_buffer_bytes: usize,
+    /// Maximum allowed uncompressed entry size during decode (zip-bomb guard).
+    pub max_decompressed_entry_bytes: usize,
+    /// Emit zstd frame content checksums.
+    pub include_checksum: bool,
+}
+
+impl Default for CompressionConfig {
+    fn default() -> Self {
+        Self::balanced()
+    }
+}
+
+impl CompressionConfig {
+    /// Uncompressed preset (`Raw` tiles / raw bundle entries).
+    pub const fn none() -> Self {
+        Self {
+            profile: CompressionProfile::None,
+            zstd_level: 0,
+            window_log: ZSTD_MIN_WINDOW_LOG,
+            allow_zstd_over_delta: false,
+            min_savings_bytes: 0,
+            max_entry_buffer_bytes: DEFAULT_MAX_ENTRY_BUFFER_BYTES,
+            max_decompressed_entry_bytes: DEFAULT_MAX_DECOMPRESSED_ENTRY_BYTES,
+            include_checksum: true,
+        }
+    }
+
+    /// Low-CPU preset (`zstd` level 1, `1 MiB` window).
+    pub const fn fast() -> Self {
+        Self {
+            profile: CompressionProfile::Fast,
+            zstd_level: 1,
+            window_log: 20,
+            allow_zstd_over_delta: false,
+            min_savings_bytes: 64,
+            max_entry_buffer_bytes: DEFAULT_MAX_ENTRY_BUFFER_BYTES,
+            max_decompressed_entry_bytes: DEFAULT_MAX_DECOMPRESSED_ENTRY_BYTES,
+            include_checksum: true,
+        }
+    }
+
+    /// Default balanced preset (`zstd` level 3, `2 MiB` window).
+    pub const fn balanced() -> Self {
+        Self {
+            profile: CompressionProfile::Balanced,
+            zstd_level: ZSTD_LEVEL,
+            window_log: 21,
+            allow_zstd_over_delta: false,
+            min_savings_bytes: 0,
+            max_entry_buffer_bytes: DEFAULT_MAX_ENTRY_BUFFER_BYTES,
+            max_decompressed_entry_bytes: DEFAULT_MAX_DECOMPRESSED_ENTRY_BYTES,
+            include_checksum: true,
+        }
+    }
+
+    /// Network-transfer preset (`zstd` level 19, `4 MiB` window, allows zstd over delta).
+    pub const fn max_transfer() -> Self {
+        Self {
+            profile: CompressionProfile::MaxTransfer,
+            zstd_level: 19,
+            window_log: 22,
+            allow_zstd_over_delta: true,
+            min_savings_bytes: 32,
+            max_entry_buffer_bytes: DEFAULT_MAX_ENTRY_BUFFER_BYTES,
+            max_decompressed_entry_bytes: DEFAULT_MAX_DECOMPRESSED_ENTRY_BYTES,
+            include_checksum: true,
+        }
+    }
+
+    /// Maximum-ratio preset (`zstd` level 22, `8 MiB` window, allows zstd over delta).
+    pub const fn ultra() -> Self {
+        Self {
+            profile: CompressionProfile::Ultra,
+            zstd_level: 22,
+            window_log: 23,
+            allow_zstd_over_delta: true,
+            min_savings_bytes: 0,
+            max_entry_buffer_bytes: DEFAULT_MAX_ENTRY_BUFFER_BYTES,
+            max_decompressed_entry_bytes: DEFAULT_MAX_DECOMPRESSED_ENTRY_BYTES,
+            include_checksum: true,
+        }
+    }
+
+    pub const fn with_level(mut self, level: i32) -> Self {
+        self.zstd_level = level;
+        self
+    }
+
+    pub const fn with_window_log(mut self, window_log: u8) -> Self {
+        self.window_log = window_log;
+        self
+    }
+
+    pub const fn with_allow_zstd_over_delta(mut self, allow: bool) -> Self {
+        self.allow_zstd_over_delta = allow;
+        self
+    }
+
+    pub const fn with_min_savings_bytes(mut self, min_savings_bytes: usize) -> Self {
+        self.min_savings_bytes = min_savings_bytes;
+        self
+    }
+
+    pub const fn with_max_entry_buffer_bytes(mut self, max_entry_buffer_bytes: usize) -> Self {
+        self.max_entry_buffer_bytes = max_entry_buffer_bytes;
+        self
+    }
+
+    pub const fn with_max_decompressed_entry_bytes(
+        mut self,
+        max_decompressed_entry_bytes: usize,
+    ) -> Self {
+        self.max_decompressed_entry_bytes = max_decompressed_entry_bytes;
+        self
+    }
+
+    pub const fn with_include_checksum(mut self, include_checksum: bool) -> Self {
+        self.include_checksum = include_checksum;
+        self
+    }
+
+    /// Returns `true` when compression is enabled (`profile != None && zstd_level > 0`).
+    pub const fn is_enabled(&self) -> bool {
+        !matches!(self.profile, CompressionProfile::None) && self.zstd_level > 0
+    }
+
+    /// Upper bound on decoder sliding-window memory in bytes (`1 << window_log`).
+    pub const fn estimated_decoder_window_bytes(&self) -> usize {
+        if !self.is_enabled() {
+            0
+        } else {
+            let log = if self.window_log > ZSTD_MAX_WINDOW_LOG {
+                ZSTD_MAX_WINDOW_LOG
+            } else {
+                self.window_log
+            };
+            1usize << log
+        }
+    }
+
+    /// Validates all parameter bounds fail-closed.
+    pub const fn validate(&self) -> Result<(), &'static str> {
+        if matches!(self.profile, CompressionProfile::None) {
+            if self.zstd_level != 0 {
+                return Err("CompressionProfile::None requires zstd_level == 0");
+            }
+        } else if self.zstd_level < ZSTD_MIN_LEVEL || self.zstd_level > ZSTD_MAX_LEVEL {
+            return Err("zstd_level must be in 1..=22 when compression is enabled");
+        }
+        if self.window_log < ZSTD_MIN_WINDOW_LOG || self.window_log > ZSTD_MAX_WINDOW_LOG {
+            return Err("window_log must be in 10..=27");
+        }
+        if self.max_decompressed_entry_bytes == 0 {
+            return Err("max_decompressed_entry_bytes must be > 0");
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -114,6 +318,18 @@ impl CompressedColumn {
         let mut tiles = Vec::with_capacity(col.len().div_ceil(TILE));
         for chunk in col.chunks(TILE) {
             tiles.push(compress_tile(chunk));
+        }
+        CompressedColumn {
+            tiles,
+            len: col.len(),
+        }
+    }
+
+    /// Compress a column using an explicit [`CompressionConfig`].
+    pub fn compress_with_config(col: &[f64], cfg: &CompressionConfig) -> CompressedColumn {
+        let mut tiles = Vec::with_capacity(col.len().div_ceil(TILE));
+        for chunk in col.chunks(TILE) {
+            tiles.push(compress_tile_with_config(chunk, cfg));
         }
         CompressedColumn {
             tiles,
@@ -504,6 +720,61 @@ pub fn compress_tile(chunk: &[f64]) -> Tile {
     best
 }
 
+/// Compress a single tile of up to [`TILE`] values according to `cfg`.
+///
+/// - `CompressionProfile::None` emits `CodecId::Raw` directly.
+/// - `Zstd` only overrides `Delta`/`DoubleDelta` when `cfg.allow_zstd_over_delta`
+///   is `true`, preserving fused integer scan paths on `Fast`/`Balanced` (#37).
+/// - Requires `data.len() + cfg.min_savings_bytes < best.data.len()` to pick `Zstd`.
+pub fn compress_tile_with_config(chunk: &[f64], cfg: &CompressionConfig) -> Tile {
+    if matches!(cfg.profile, CompressionProfile::None) {
+        return Tile {
+            codec: CodecId::Raw,
+            data: encode_raw(chunk),
+            len: chunk.len(),
+        };
+    }
+    let mut best = Tile {
+        codec: CodecId::Raw,
+        data: encode_raw(chunk),
+        len: chunk.len(),
+    };
+    let mut consider = |codec: CodecId, data: Vec<u8>| {
+        if data.len() < best.data.len() {
+            best = Tile {
+                codec,
+                data,
+                len: chunk.len(),
+            };
+        }
+    };
+    if let Some(d) = encode_delta(chunk) {
+        consider(CodecId::Delta, d);
+    }
+    if let Some(d) = encode_double_delta(chunk) {
+        consider(CodecId::DoubleDelta, d);
+    }
+    consider(CodecId::Gorilla, encode_gorilla(chunk));
+    consider(CodecId::Lz4, encode_lz4(chunk));
+    #[cfg(not(target_arch = "wasm32"))]
+    if cfg.is_enabled()
+        && cfg.validate().is_ok()
+        && (cfg.allow_zstd_over_delta
+            || !matches!(best.codec, CodecId::Delta | CodecId::DoubleDelta))
+    {
+        if let Ok(data) = encode_zstd_with_config(chunk, cfg) {
+            if data.len().saturating_add(cfg.min_savings_bytes) < best.data.len() {
+                best = Tile {
+                    codec: CodecId::Zstd,
+                    data,
+                    len: chunk.len(),
+                };
+            }
+        }
+    }
+    best
+}
+
 /// Force one codec for a tile (tests / measurement).
 pub fn encode_with(codec: CodecId, chunk: &[f64]) -> Option<Vec<u8>> {
     match codec {
@@ -788,8 +1059,11 @@ fn encode_lz4(chunk: &[f64]) -> Vec<u8> {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod zstd_codec {
-    use super::ZSTD_LEVEL;
+    use super::{CompressionConfig, ZSTD_LEVEL};
     use std::cell::RefCell;
+    use std::io;
+
+    type ConfigKey = (i32, u8, bool);
 
     thread_local! {
         static COMP: RefCell<zstd::bulk::Compressor<'static>> = RefCell::new({
@@ -797,6 +1071,11 @@ mod zstd_codec {
             c.include_checksum(true).expect("enable zstd frame checksum");
             c
         });
+        static CONFIG_COMP: RefCell<(Option<ConfigKey>, zstd::bulk::Compressor<'static>)> =
+            RefCell::new((
+                None,
+                zstd::bulk::Compressor::new(ZSTD_LEVEL).expect("init configurable zstd compressor"),
+            ));
         static DECOMP: RefCell<zstd::bulk::Decompressor<'static>> = RefCell::new(
             zstd::bulk::Decompressor::new().expect("init zstd decompressor"),
         );
@@ -807,6 +1086,53 @@ mod zstd_codec {
             let mut guard = c.borrow_mut();
             zstd::bulk::Compressor::compress(&mut guard, src).expect("zstd tile compression failed")
         })
+    }
+
+    pub(super) fn encode_with_config(src: &[u8], cfg: &CompressionConfig) -> io::Result<Vec<u8>> {
+        let key = (cfg.zstd_level, cfg.window_log, cfg.include_checksum);
+        CONFIG_COMP.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let (cached_key, comp) = &mut *guard;
+            if *cached_key != Some(key) {
+                comp.set_compression_level(cfg.zstd_level)?;
+                comp.set_parameter(zstd::zstd_safe::CParameter::WindowLog(
+                    cfg.window_log as u32,
+                ))?;
+                comp.include_checksum(cfg.include_checksum)?;
+                *cached_key = Some(key);
+            }
+            comp.compress(src)
+        })
+    }
+
+    pub(super) fn encode_stream<R: io::Read, W: io::Write>(
+        reader: &mut R,
+        writer: &mut W,
+        cfg: &CompressionConfig,
+        pledged_src_size: Option<u64>,
+    ) -> io::Result<u64> {
+        let mut encoder = zstd::stream::write::Encoder::new(writer, cfg.zstd_level)?;
+        encoder.set_parameter(zstd::zstd_safe::CParameter::WindowLog(
+            cfg.window_log as u32,
+        ))?;
+        encoder.include_checksum(cfg.include_checksum)?;
+        if let Some(size) = pledged_src_size {
+            encoder.set_pledged_src_size(Some(size))?;
+        }
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            io::Write::write_all(&mut encoder, &buf[..n])?;
+            total = total.checked_add(n as u64).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "stream input size overflow")
+            })?;
+        }
+        let _ = encoder.finish()?;
+        Ok(total)
     }
 
     pub(super) fn decode_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
@@ -827,6 +1153,19 @@ fn encode_zstd(chunk: &[f64]) -> Vec<u8> {
     #[cfg(target_endian = "big")]
     {
         zstd_codec::encode(&raw_bytes(chunk))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_zstd_with_config(chunk: &[f64], cfg: &CompressionConfig) -> std::io::Result<Vec<u8>> {
+    #[cfg(target_endian = "little")]
+    {
+        use zerocopy::IntoBytes;
+        zstd_compress_bytes_with_config(chunk.as_bytes(), cfg)
+    }
+    #[cfg(target_endian = "big")]
+    {
+        zstd_compress_bytes_with_config(&raw_bytes(chunk), cfg)
     }
 }
 
@@ -879,6 +1218,49 @@ pub fn lz4_decompress_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn zstd_compress_bytes(src: &[u8]) -> Vec<u8> {
     zstd_codec::encode(src)
+}
+
+/// Compress arbitrary bytes using an explicit, validated [`CompressionConfig`]
+/// with bounded `window_log` (native only; `zstd` is excluded on `wasm32`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn zstd_compress_bytes_with_config(
+    src: &[u8],
+    cfg: &CompressionConfig,
+) -> std::io::Result<Vec<u8>> {
+    cfg.validate()
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+    if !cfg.is_enabled() {
+        return Ok(src.to_vec());
+    }
+    zstd_codec::encode_with_config(src, cfg)
+}
+
+/// Stream `reader` through a bounded-window zstd encoder into `writer` using
+/// a 64 KiB buffer, returning exact total uncompressed bytes read.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn zstd_compress_reader_to_writer<R: std::io::Read, W: std::io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+    cfg: &CompressionConfig,
+) -> std::io::Result<u64> {
+    zstd_compress_reader_to_writer_with_size(reader, writer, cfg, None)
+}
+
+/// Like [`zstd_compress_reader_to_writer`], optionally setting the zstd frame's
+/// pledged uncompressed content size so streamed frames match bulk frames.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn zstd_compress_reader_to_writer_with_size<R: std::io::Read, W: std::io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+    cfg: &CompressionConfig,
+    pledged_src_size: Option<u64>,
+) -> std::io::Result<u64> {
+    cfg.validate()
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+    if !cfg.is_enabled() {
+        return std::io::copy(reader, writer);
+    }
+    zstd_codec::encode_stream(reader, writer, cfg, pledged_src_size)
 }
 
 /// Decompress a zstd frame directly into a caller-provided buffer whose length
@@ -1637,5 +2019,119 @@ mod tests {
             .fold((0i64, 0.0), |(c, s), (_, &v)| (c + 1, s + v));
         assert_eq!((c, s), (rc, rs));
         assert_eq!(cv.count_sum(), (10_000, values.iter().sum()));
+    }
+
+    #[test]
+    fn compression_config_presets_validate_and_reject_invalid_bounds() {
+        for cfg in [
+            CompressionConfig::none(),
+            CompressionConfig::fast(),
+            CompressionConfig::balanced(),
+            CompressionConfig::max_transfer(),
+            CompressionConfig::ultra(),
+        ] {
+            assert_eq!(cfg.validate(), Ok(()), "preset {cfg:?} must validate");
+        }
+        assert!(!CompressionConfig::none().is_enabled());
+        assert_eq!(
+            CompressionConfig::none().estimated_decoder_window_bytes(),
+            0
+        );
+        assert_eq!(
+            CompressionConfig::balanced().estimated_decoder_window_bytes(),
+            2 * 1024 * 1024
+        );
+        assert_eq!(
+            CompressionConfig::max_transfer().estimated_decoder_window_bytes(),
+            4 * 1024 * 1024
+        );
+        assert_eq!(
+            CompressionConfig::ultra().estimated_decoder_window_bytes(),
+            8 * 1024 * 1024
+        );
+        assert!(CompressionConfig::none().with_level(3).validate().is_err());
+        assert!(CompressionConfig::fast().with_level(0).validate().is_err());
+        assert!(CompressionConfig::fast().with_level(23).validate().is_err());
+        assert!(CompressionConfig::balanced()
+            .with_window_log(9)
+            .validate()
+            .is_err());
+        assert!(CompressionConfig::balanced()
+            .with_window_log(28)
+            .validate()
+            .is_err());
+        assert!(CompressionConfig::max_transfer()
+            .with_max_decompressed_entry_bytes(0)
+            .validate()
+            .is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn zstd_config_roundtrip_window_log_and_streaming_parity() {
+        let mut payload = Vec::with_capacity(256 * 1024);
+        for i in 0..8192u32 {
+            payload.extend_from_slice(
+                format!(
+                    "org=acme;proj=alpha;agent=bot_{:02};seq={i:06};v={}\n",
+                    i % 17,
+                    i / 9
+                )
+                .as_bytes(),
+            );
+        }
+        let mut fast_len = 0usize;
+        let mut max_len = 0usize;
+        for cfg in [
+            CompressionConfig::fast(),
+            CompressionConfig::balanced(),
+            CompressionConfig::max_transfer(),
+            CompressionConfig::ultra(),
+        ] {
+            let bulk = zstd_compress_bytes_with_config(&payload, &cfg).unwrap();
+            let mut streamed = Vec::new();
+            let read_n =
+                zstd_compress_reader_to_writer(&mut payload.as_slice(), &mut streamed, &cfg)
+                    .unwrap();
+            assert_eq!(read_n, payload.len() as u64);
+            for frame in [&bulk, &streamed] {
+                let mut out = vec![0u8; payload.len()];
+                let n = zstd_decompress_into(frame, &mut out).unwrap();
+                assert_eq!(n, payload.len());
+                assert_eq!(out, payload);
+            }
+            if cfg.profile == CompressionProfile::Fast {
+                fast_len = bulk.len();
+            } else if cfg.profile == CompressionProfile::MaxTransfer {
+                max_len = bulk.len();
+            }
+        }
+        assert!(
+            max_len < fast_len,
+            "expected MaxTransfer ({max_len}) < Fast ({fast_len})"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn compress_tile_with_config_allow_zstd_over_delta_bit_exact() {
+        let mut rng = SplitMix64(crate::SEED);
+        let cat: Vec<f64> = (0..TILE).map(|_| (rng.next_u64() % 16) as f64).collect();
+        let raw_t = compress_tile_with_config(&cat, &CompressionConfig::none());
+        assert_eq!(raw_t.codec, CodecId::Raw);
+
+        let bal_t = compress_tile_with_config(&cat, &CompressionConfig::balanced());
+        assert_eq!(bal_t.codec, CodecId::Delta);
+
+        let max_t = compress_tile_with_config(
+            &cat,
+            &CompressionConfig::max_transfer().with_min_savings_bytes(0),
+        );
+        assert_eq!(max_t.codec, CodecId::Zstd);
+        assert!(max_t.data.len() < bal_t.data.len());
+
+        let mut out = Vec::new();
+        try_decode_tile(max_t.codec, &max_t.data, max_t.len, &mut out).unwrap();
+        assert_eq!(out, cat);
     }
 }
