@@ -495,12 +495,14 @@ fn store_single_huge_ccol_parallel_tile_decode_bit_exact() {
         assert_eq!(a.to_bits(), b.to_bits());
     }
 
-    // Verify public `read_ccol_bytes_parallel` matches as well.
+    // Verify public `read_ccol_bytes_parallel` matches on the committed data `.ccol`
+    // (skip the 0-row file from `create_table`'s initial epoch regardless of `read_dir` order).
     let ccol_path = fs::read_dir(&dir)
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|ext| ext == "ccol"))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "ccol"))
+        .max_by_key(|p| p.metadata().map(|m| m.len()).unwrap_or(0))
         .unwrap();
     let raw = fs::read(ccol_path).unwrap();
     let decoded =
