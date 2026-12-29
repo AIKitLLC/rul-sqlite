@@ -17,7 +17,7 @@ pub mod codec;
 pub mod refinement;
 pub mod vector;
 
-pub use codec::{CompressionConfig, CompressionProfile};
+pub use codec::{AdaptiveTransferPolicy, CompressionConfig, CompressionProfile};
 pub use refinement::{
     validate_refinement_str, validate_safe_int53_batch, FixedSizeBinaryColumn, FixedWidth,
     RefinementError, RefinementKind, SafeInt53, U256Column, MAX_SAFE_INT53, U256,

@@ -1299,7 +1299,8 @@ impl<S: BundleRangeSource> RangeBundleClient<S> {
     }
 
     /// Fetches, SHA-256-verifies **before** decompressing, and decodes ONLY the
-    /// requested entry's byte range using `cfg.max_decompressed_entry_bytes`.
+    /// requested entry's byte range using `cfg.max_decompressed_entry_bytes` and
+    /// `cfg` for multi-threaded `RULZ` decode.
     pub fn read_verified_decoded_entry_with_config(
         &self,
         name: &str,
@@ -1307,7 +1308,17 @@ impl<S: BundleRangeSource> RangeBundleClient<S> {
     ) -> Result<Vec<u8>, BundleError> {
         cfg.validate()
             .map_err(|m| BundleError::InvalidConfig(m.to_string()))?;
-        self.read_verified_decoded_entry_with_limit(name, cfg.max_decompressed_entry_bytes)
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| BundleError::EntryNotFound(name.to_string()))?;
+        let raw = self.read_verified_entry(name)?;
+        crate::bundle::decode_entry_payload_with_config(
+            entry,
+            &raw,
+            cfg.max_decompressed_entry_bytes,
+            cfg,
+        )
     }
 
     /// Fetches, SHA-256-verifies **before** decompressing, and decodes ONLY the

@@ -320,3 +320,192 @@ fn redteam_invalid_configs_tamper_and_zip_bomb_limits_fail_closed() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn chunked_parallel_streaming_matches_buffered_byte_for_byte_and_mt_unpack() {
+    let dir = fresh_dir("chunked_mt");
+    let store_dir = dir.join("store");
+    let out_dir = dir.join("bundles");
+    let unpack_dir = dir.join("unpacked");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Build > 4 MiB `.dict` payload so chunked `RULZ` triggers across >= 8 chunks.
+    let store = Store::open(&store_dir).unwrap();
+    store
+        .create_table(
+            1,
+            "logs",
+            vec![
+                ColumnDef {
+                    name: "id".into(),
+                    kind: ColKind::F64,
+                },
+                ColumnDef {
+                    name: "msg".into(),
+                    kind: ColKind::Text,
+                },
+            ],
+            vec![],
+        )
+        .unwrap();
+    let rows = 40_000usize;
+    let mut rng = SplitMix64(0x4710_BEEF_1234_5678);
+    let ids: Vec<f64> = (0..rows).map(|i| i as f64).collect();
+    let msgs: Vec<String> = (0..rows)
+        .map(|i| {
+            let h = rng.next_u64();
+            format!(
+                "{{\"svc\":\"gw-{:02}\",\"org\":\"tenant_{:04}\",\"trace\":\"{:016x}\",\"msg\":\"parallel_rulz_chunked_transfer_payload\"}}",
+                i % 16,
+                h % 1024,
+                h
+            )
+        })
+        .collect();
+    store
+        .append(
+            1,
+            vec![
+                ColumnBatch::F64(ids.clone()),
+                ColumnBatch::Text(msgs.clone()),
+            ],
+        )
+        .unwrap();
+
+    let cfg_stream = CompressionConfig::max_transfer()
+        .with_parallel_chunk_bytes(512 * 1024)
+        .with_max_entry_buffer_bytes(1024 * 1024);
+    let cfg_buf = CompressionConfig::max_transfer()
+        .with_parallel_chunk_bytes(512 * 1024)
+        .with_max_entry_buffer_bytes(64 * 1024 * 1024);
+
+    let p_stream = out_dir.join("stream.rulb");
+    let p_buf = out_dir.join("buf.rulb");
+    let (entries_s, stats_s) =
+        pack_store_dir_to_bundle_with_config(&store_dir, &p_stream, &cfg_stream).unwrap();
+    let (_, stats_b) = pack_store_dir_to_bundle_with_config(&store_dir, &p_buf, &cfg_buf).unwrap();
+
+    assert!(stats_s.entries_streamed > 0);
+    assert_eq!(stats_b.entries_streamed, 0);
+    assert!(
+        entries_s.iter().any(|e| e.kind.is_zstd_chunked()),
+        "expected at least one *ZstdChunked entry"
+    );
+
+    let b_stream = fs::read(&p_stream).unwrap();
+    let b_buf = fs::read(&p_buf).unwrap();
+    assert_eq!(
+        b_stream, b_buf,
+        "chunked streaming and buffered RULB1 outputs must be byte-identical"
+    );
+
+    // Tier 1 parallel verify + batch decode + RangeBundleClient + atomic unpack.
+    let view = BundleView::open(&b_stream).unwrap();
+    view.verify_all_parallel(&cfg_stream).unwrap();
+    let names: Vec<&str> = entries_s.iter().map(|e| e.name.as_str()).collect();
+    let decoded_par = view
+        .read_verified_decoded_entries_parallel(&names, &cfg_stream)
+        .unwrap();
+    assert_eq!(decoded_par.len(), names.len());
+
+    let client = RangeBundleClient::open(SliceBundleRangeSource::new(&b_stream)).unwrap();
+    for (name, data) in &decoded_par {
+        let range_data = client
+            .read_verified_decoded_entry_with_config(name, &cfg_stream)
+            .unwrap();
+        assert_eq!(&range_data, data, "range chunked mismatch for {name}");
+    }
+
+    let unpacked_count = view
+        .unpack_to_dir_parallel(&unpack_dir, &cfg_stream)
+        .unwrap();
+    assert_eq!(unpacked_count, names.len());
+    let reopened = Store::open(&unpack_dir).unwrap();
+    let td = reopened.reader().table(1).unwrap();
+    assert_eq!(td.columns[0].as_f64(), ids.as_slice());
+    assert_eq!(td.rows(), rows);
+
+    for e in fs::read_dir(&out_dir).unwrap() {
+        let name = e.unwrap().file_name().to_string_lossy().to_string();
+        assert!(!name.contains(".tmp-"), "leftover temp file: {name}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn unpack_to_dir_parallel_rejects_path_traversal_fail_closed() {
+    let dir = fresh_dir("traversal");
+    let cfg = CompressionConfig::balanced();
+    for bad_name in ["../escape", "sub/file", "a\\b", ".", "..", ""] {
+        let bundle = rulite_store::build_bundle_bytes(vec![(
+            bad_name.to_string(),
+            BundleEntryKind::Other,
+            b"evil".to_vec(),
+        )])
+        .unwrap();
+        let view = BundleView::open(&bundle).unwrap();
+        let target = dir.join("out");
+        assert!(
+            matches!(
+                view.unpack_to_dir_parallel(&target, &cfg),
+                Err(BundleError::CorruptIndex(_))
+            ),
+            "expected path traversal rejection for {bad_name:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn store_single_huge_ccol_parallel_tile_decode_bit_exact() {
+    let dir = fresh_dir("single_ccol_mt");
+    let rows = 100_000usize;
+    let mut rng = SplitMix64(0x4710_CC01);
+    let cats: Vec<f64> = (0..rows).map(|_| (rng.next_u64() % 16) as f64).collect();
+
+    let writer = Store::open_with_compression(
+        &dir,
+        CompressionConfig::max_transfer().with_min_savings_bytes(0),
+    )
+    .unwrap();
+    writer
+        .create_table(
+            1,
+            "single",
+            vec![ColumnDef {
+                name: "c".into(),
+                kind: ColKind::F64,
+            }],
+            vec![],
+        )
+        .unwrap();
+    writer
+        .append(1, vec![ColumnBatch::F64(cats.clone())])
+        .unwrap();
+
+    // Reopening a 1-column store triggers parallel batch-streaming tile decode.
+    let reopened = Store::open(&dir).unwrap();
+    let td = reopened.reader().table(1).unwrap();
+    let got = td.columns[0].as_f64();
+    assert_eq!(got.len(), rows);
+    for (a, b) in got.iter().zip(&cats) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    // Verify public `read_ccol_bytes_parallel` matches as well.
+    let ccol_path = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "ccol"))
+        .unwrap();
+    let raw = fs::read(ccol_path).unwrap();
+    let decoded =
+        rulite_store::read_ccol_bytes_parallel(&raw, &CompressionConfig::max_transfer()).unwrap();
+    assert_eq!(decoded, cats);
+
+    let _ = fs::remove_dir_all(&dir);
+}

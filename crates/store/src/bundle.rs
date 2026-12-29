@@ -41,6 +41,9 @@ pub enum BundleEntryKind {
     DictionaryZstd = 5,
     ColumnDataZstd = 6,
     VectorDataZstd = 7,
+    DictionaryZstdChunked = 8,
+    ColumnDataZstdChunked = 9,
+    VectorDataZstdChunked = 10,
     Other = 255,
 }
 
@@ -54,6 +57,9 @@ impl BundleEntryKind {
             5 => Ok(Self::DictionaryZstd),
             6 => Ok(Self::ColumnDataZstd),
             7 => Ok(Self::VectorDataZstd),
+            8 => Ok(Self::DictionaryZstdChunked),
+            9 => Ok(Self::ColumnDataZstdChunked),
+            10 => Ok(Self::VectorDataZstdChunked),
             255 => Ok(Self::Other),
             other => Err(BundleError::CorruptIndex(format!(
                 "unknown entry kind {other}"
@@ -61,20 +67,34 @@ impl BundleEntryKind {
         }
     }
 
-    /// Returns `true` when the stored entry payload is `raw_len (u64 LE) || zstd_frame`.
+    /// Returns `true` when the stored entry payload is compressed with zstd
+    /// (single-frame `raw_len || zstd_frame` or chunked `RULZ`).
     pub fn is_zstd(self) -> bool {
         matches!(
             self,
-            Self::DictionaryZstd | Self::ColumnDataZstd | Self::VectorDataZstd
+            Self::DictionaryZstd
+                | Self::ColumnDataZstd
+                | Self::VectorDataZstd
+                | Self::DictionaryZstdChunked
+                | Self::ColumnDataZstdChunked
+                | Self::VectorDataZstdChunked
+        )
+    }
+
+    /// Returns `true` when the stored entry payload is a `RULZ` chunked parallel zstd stream.
+    pub fn is_zstd_chunked(self) -> bool {
+        matches!(
+            self,
+            Self::DictionaryZstdChunked | Self::ColumnDataZstdChunked | Self::VectorDataZstdChunked
         )
     }
 
     /// Returns the base uncompressed entry kind corresponding to `self`.
     pub fn uncompressed_kind(self) -> Self {
         match self {
-            Self::DictionaryZstd => Self::Dictionary,
-            Self::ColumnDataZstd => Self::ColumnData,
-            Self::VectorDataZstd => Self::VectorData,
+            Self::DictionaryZstd | Self::DictionaryZstdChunked => Self::Dictionary,
+            Self::ColumnDataZstd | Self::ColumnDataZstdChunked => Self::ColumnData,
+            Self::VectorDataZstd | Self::VectorDataZstdChunked => Self::VectorData,
             other => other,
         }
     }
@@ -85,6 +105,16 @@ impl BundleEntryKind {
             Self::Dictionary => Some(Self::DictionaryZstd),
             Self::ColumnData => Some(Self::ColumnDataZstd),
             Self::VectorData => Some(Self::VectorDataZstd),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn to_zstd_chunked(self) -> Option<Self> {
+        match self {
+            Self::Dictionary => Some(Self::DictionaryZstdChunked),
+            Self::ColumnData => Some(Self::ColumnDataZstdChunked),
+            Self::VectorData => Some(Self::VectorDataZstdChunked),
             _ => None,
         }
     }
@@ -618,8 +648,10 @@ pub fn build_bundle_bytes(
 }
 
 /// Size-gated zstd compression for `Dictionary`, `ColumnData`, and `VectorData`
-/// entries using [`CompressionConfig`]. Keeps raw bytes whenever compression is
-/// disabled or `8 + compressed.len() + cfg.min_savings_bytes >= data.len()`.
+/// entries using [`CompressionConfig`]. Uses `RULZ` chunked parallel zstd when
+/// `cfg.parallel_chunk_bytes > 0 && data.len() >= 2 * cfg.parallel_chunk_bytes`;
+/// otherwise uses a single standard zstd frame. Keeps raw bytes whenever
+/// compression is disabled or fails to beat `cfg.min_savings_bytes`.
 pub(crate) fn maybe_compress_entry_with_config(
     kind: BundleEntryKind,
     data: Vec<u8>,
@@ -631,6 +663,17 @@ pub(crate) fn maybe_compress_entry_with_config(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        if cfg.parallel_chunk_bytes > 0 && data.len() >= cfg.parallel_chunk_bytes.saturating_mul(2)
+        {
+            if let Some(ckind) = kind.to_zstd_chunked() {
+                let compressed = rulite_columns::codec::zstd_compress_chunked_parallel(&data, cfg)
+                    .map_err(|e| BundleError::InvalidConfig(e.to_string()))?;
+                if compressed.len().saturating_add(cfg.min_savings_bytes) < data.len() {
+                    return Ok((ckind, compressed, true));
+                }
+                return Ok((kind, data, false));
+            }
+        }
         if let Some(zkind) = kind.to_zstd() {
             let compressed = rulite_columns::codec::zstd_compress_bytes_with_config(&data, cfg)
                 .map_err(|e| BundleError::InvalidConfig(e.to_string()))?;
@@ -650,15 +693,49 @@ pub(crate) fn maybe_compress_entry_with_config(
 }
 
 /// Decodes a bundle entry payload that has **already passed SHA-256 verification**
-/// against `entry.sha256`. Rejects oversized uncompressed declarations (`max_bytes`)
-/// and length mismatches fail-closed.
-pub(crate) fn decode_entry_payload(
+/// against `entry.sha256`, using `cfg` for multi-threaded `RULZ` decode and
+/// rejecting oversized uncompressed declarations (`max_bytes`) fail-closed.
+pub(crate) fn decode_entry_payload_with_config(
     entry: &BundleEntry,
     verified_raw: &[u8],
     max_bytes: usize,
+    cfg: &CompressionConfig,
 ) -> Result<Vec<u8>, BundleError> {
     if !entry.kind.is_zstd() {
         return Ok(verified_raw.to_vec());
+    }
+    if entry.kind.is_zstd_chunked() {
+        let (_, _, raw_len) = rulite_columns::codec::parse_chunked_zstd_header(verified_raw)
+            .map_err(|e| BundleError::DecompressFailed {
+                name: entry.name.clone(),
+                reason: e.to_string(),
+            })?;
+        if raw_len > max_bytes as u64 {
+            return Err(BundleError::DecompressedSizeLimit {
+                name: entry.name.clone(),
+                raw_len,
+                limit: max_bytes,
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cfg;
+            return Err(BundleError::UnsupportedCompression {
+                name: entry.name.clone(),
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            return rulite_columns::codec::zstd_decompress_chunked_parallel(
+                verified_raw,
+                max_bytes,
+                cfg,
+            )
+            .map_err(|e| BundleError::DecompressFailed {
+                name: entry.name.clone(),
+                reason: e.to_string(),
+            });
+        }
     }
     if verified_raw.len() < 8 {
         return Err(BundleError::DecompressFailed {
@@ -707,6 +784,22 @@ pub(crate) fn decode_entry_payload(
             }),
         }
     }
+}
+
+/// Decodes a bundle entry payload that has **already passed SHA-256 verification**
+/// against `entry.sha256` using [`CompressionConfig::balanced`].
+#[allow(dead_code)]
+pub(crate) fn decode_entry_payload(
+    entry: &BundleEntry,
+    verified_raw: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, BundleError> {
+    decode_entry_payload_with_config(
+        entry,
+        verified_raw,
+        max_bytes,
+        &CompressionConfig::balanced(),
+    )
 }
 
 /// Encodes entries deterministically into a `RULB1` bundle using an explicit
@@ -950,7 +1043,153 @@ fn pack_store_dir_inner(
         let (out_kind, len, sha256) = if let Some(zkind) = zkind_opt {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                if raw_len > cfg.max_entry_buffer_bytes as u64 {
+                let use_chunked = cfg.parallel_chunk_bytes > 0
+                    && raw_len >= (cfg.parallel_chunk_bytes as u64).saturating_mul(2)
+                    && kind.to_zstd_chunked().is_some();
+                if raw_len > cfg.max_entry_buffer_bytes as u64 && use_chunked {
+                    // Streaming bounded-RAM chunked parallel `RULZ` encode
+                    // (byte-identical to `zstd_compress_chunked_parallel`).
+                    stats.entries_streamed += 1;
+                    let ckind = kind.to_zstd_chunked().unwrap();
+                    let chunk_size = cfg.parallel_chunk_bytes;
+                    let chunk_cfg = cfg.with_window_log(rulite_columns::codec::chunked_window_log(
+                        chunk_size,
+                        cfg.window_log,
+                    ));
+                    let encode_threads = cfg.effective_encode_threads();
+                    let batch_chunks = (cfg.max_entry_buffer_bytes / chunk_size)
+                        .max(1)
+                        .min(encode_threads);
+                    let cseq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let body_tmp_path = parent.join(format!(
+                        "{file_name}.tmp-rulz-{}-{cseq}",
+                        std::process::id()
+                    ));
+                    let body_tmp_file = fs::File::create(&body_tmp_path)
+                        .map_err(|e| BundleError::Io(e.to_string()))?;
+                    let body_guard = TempFileGuard {
+                        path: &body_tmp_path,
+                        active: true,
+                    };
+                    let mut body_writer = BufWriter::with_capacity(64 * 1024, body_tmp_file);
+                    let mut src_file =
+                        fs::File::open(&path).map_err(|e| BundleError::Io(e.to_string()))?;
+                    let mut comp_lens: Vec<u32> = Vec::new();
+                    let mut body_len = 0u64;
+                    let mut total_read = 0u64;
+                    let mut eof = false;
+
+                    while !eof {
+                        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(batch_chunks);
+                        for _ in 0..batch_chunks {
+                            let mut chunk_buf = Vec::with_capacity(chunk_size);
+                            let mut take = (&mut src_file).take(chunk_size as u64);
+                            let n = take
+                                .read_to_end(&mut chunk_buf)
+                                .map_err(|e| BundleError::Io(e.to_string()))?;
+                            if n == 0 {
+                                eof = true;
+                                break;
+                            }
+                            total_read = total_read.checked_add(n as u64).ok_or_else(|| {
+                                BundleError::CorruptIndex("bundle entry size overflow".into())
+                            })?;
+                            batch.push(chunk_buf);
+                            if n < chunk_size {
+                                eof = true;
+                                break;
+                            }
+                        }
+                        if batch.is_empty() {
+                            break;
+                        }
+                        let frames: Vec<Vec<u8>> = if batch.len() == 1 || encode_threads <= 1 {
+                            let mut out = Vec::with_capacity(batch.len());
+                            for b in &batch {
+                                out.push(
+                                    rulite_columns::codec::zstd_compress_bytes_with_config(
+                                        b, &chunk_cfg,
+                                    )
+                                    .map_err(|e| BundleError::Io(e.to_string()))?,
+                                );
+                            }
+                            out
+                        } else {
+                            let res: Vec<std::io::Result<Vec<u8>>> = std::thread::scope(|s| {
+                                let handles: Vec<_> = batch
+                                    .iter()
+                                    .map(|b| {
+                                        s.spawn(move || {
+                                            rulite_columns::codec::zstd_compress_bytes_with_config(
+                                                b, &chunk_cfg,
+                                            )
+                                        })
+                                    })
+                                    .collect();
+                                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                            });
+                            let mut out = Vec::with_capacity(res.len());
+                            for r in res {
+                                out.push(r.map_err(|e| BundleError::Io(e.to_string()))?);
+                            }
+                            out
+                        };
+                        for f in frames {
+                            let flen = u32::try_from(f.len()).map_err(|_| {
+                                BundleError::CorruptIndex("compressed chunk exceeds u32".into())
+                            })?;
+                            comp_lens.push(flen);
+                            body_writer
+                                .write_all(&f)
+                                .map_err(|e| BundleError::Io(e.to_string()))?;
+                            body_len = body_len.checked_add(f.len() as u64).ok_or_else(|| {
+                                BundleError::CorruptIndex("RULZ body overflow".into())
+                            })?;
+                        }
+                    }
+                    if total_read != raw_len {
+                        return Err(BundleError::Io(format!(
+                            "entry {name:?} changed size during chunked streaming pack ({total_read} != {raw_len})"
+                        )));
+                    }
+                    body_writer
+                        .flush()
+                        .map_err(|e| BundleError::Io(e.to_string()))?;
+                    drop(body_writer);
+
+                    let header_len = 20u64.saturating_add((comp_lens.len() as u64) * 4);
+                    let comp_total_len = header_len.saturating_add(body_len);
+                    let result =
+                        if comp_total_len.saturating_add(cfg.min_savings_bytes as u64) < raw_len {
+                            let mut hw = HashingWriter::new(&mut writer);
+                            hw.write_all(rulite_columns::codec::CHUNKED_ZSTD_MAGIC)
+                                .map_err(|e| BundleError::Io(e.to_string()))?;
+                            hw.write_all(&(chunk_size as u32).to_le_bytes())
+                                .map_err(|e| BundleError::Io(e.to_string()))?;
+                            hw.write_all(&(comp_lens.len() as u32).to_le_bytes())
+                                .map_err(|e| BundleError::Io(e.to_string()))?;
+                            hw.write_all(&raw_len.to_le_bytes())
+                                .map_err(|e| BundleError::Io(e.to_string()))?;
+                            for cl in &comp_lens {
+                                hw.write_all(&cl.to_le_bytes())
+                                    .map_err(|e| BundleError::Io(e.to_string()))?;
+                            }
+                            let copied = stream_file_copy(&body_tmp_path, &mut hw, &mut buf)?;
+                            debug_assert_eq!(copied, body_len);
+                            let HashingWriter {
+                                hasher, written, ..
+                            } = hw;
+                            debug_assert_eq!(written, comp_total_len);
+                            stats.entries_compressed += 1;
+                            (ckind, written, hasher.finalize())
+                        } else {
+                            let (rlen, rsha) = stream_file_hashed(&path, &mut writer, &mut buf)?;
+                            stats.entries_raw += 1;
+                            (kind, rlen, rsha)
+                        };
+                    drop(body_guard);
+                    result
+                } else if raw_len > cfg.max_entry_buffer_bytes as u64 {
                     stats.entries_streamed += 1;
                     let cseq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
                     let comp_tmp_path = parent.join(format!(
@@ -1280,14 +1519,20 @@ impl<'a> BundleView<'a> {
     }
 
     /// Reads, SHA-256 verifies **before** decompressing, and decodes the requested entry
-    /// using `cfg.max_decompressed_entry_bytes` as the zip-bomb cap.
+    /// using `cfg.max_decompressed_entry_bytes` as the zip-bomb cap and `cfg` for
+    /// multi-threaded `RULZ` decode.
     pub fn read_verified_decoded_entry_with_config(
         &self,
         name: &str,
         cfg: &CompressionConfig,
     ) -> Result<Vec<u8>, BundleError> {
         validate_bundle_config(cfg)?;
-        self.read_verified_decoded_entry_with_limit(name, cfg.max_decompressed_entry_bytes)
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| BundleError::EntryNotFound(name.to_string()))?;
+        let verified_raw = self.read_verified_entry(name)?;
+        decode_entry_payload_with_config(entry, verified_raw, cfg.max_decompressed_entry_bytes, cfg)
     }
 
     /// Reads, SHA-256 verifies **before** decompressing, and decodes the requested entry
@@ -1302,7 +1547,12 @@ impl<'a> BundleView<'a> {
             .get(name)
             .ok_or_else(|| BundleError::EntryNotFound(name.to_string()))?;
         let verified_raw = self.read_verified_entry(name)?;
-        decode_entry_payload(entry, verified_raw, max_bytes)
+        decode_entry_payload_with_config(
+            entry,
+            verified_raw,
+            max_bytes,
+            &CompressionConfig::balanced(),
+        )
     }
 
     /// Verifies every entry in the bundle against its footer SHA-256 digest.
@@ -1312,6 +1562,190 @@ impl<'a> BundleView<'a> {
         }
         Ok(())
     }
+
+    /// Verifies every entry's SHA-256 digest concurrently across `cfg.effective_decode_threads()`.
+    pub fn verify_all_parallel(&self, cfg: &CompressionConfig) -> Result<(), BundleError> {
+        validate_bundle_config(cfg)?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.verify_all()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let names: Vec<&str> = self.entries.keys().map(String::as_str).collect();
+            let threads = cfg.effective_decode_threads().min(names.len().max(1));
+            if threads <= 1 || names.len() <= 1 {
+                return self.verify_all();
+            }
+            let per_worker = names.len().div_ceil(threads);
+            let results: Vec<Result<(), BundleError>> = std::thread::scope(|s| {
+                let handles: Vec<_> = names
+                    .chunks(per_worker)
+                    .map(|group| {
+                        s.spawn(move || -> Result<(), BundleError> {
+                            for name in group {
+                                let _ = self.read_verified_entry(name)?;
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for r in results {
+                r?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Reads, SHA-256 verifies before decoding, and decodes `names` concurrently in
+    /// deterministic input order. Automatically clamps inner `RULZ` chunk threads to
+    /// prevent oversubscribing `cfg.effective_decode_threads()` or `max_decode_memory_bytes`.
+    pub fn read_verified_decoded_entries_parallel(
+        &self,
+        names: &[&str],
+        cfg: &CompressionConfig,
+    ) -> Result<Vec<(String, Vec<u8>)>, BundleError> {
+        validate_bundle_config(cfg)?;
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut out = Vec::with_capacity(names.len());
+            for &name in names {
+                let data = self.read_verified_decoded_entry_with_config(name, cfg)?;
+                out.push((name.to_string(), data));
+            }
+            Ok(out)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let total_threads = cfg.effective_decode_threads();
+            let outer_threads = total_threads.min(names.len());
+            if outer_threads <= 1 || names.len() <= 1 {
+                let mut out = Vec::with_capacity(names.len());
+                for &name in names {
+                    let data = self.read_verified_decoded_entry_with_config(name, cfg)?;
+                    out.push((name.to_string(), data));
+                }
+                return Ok(out);
+            }
+            let inner_cfg = cfg.with_decode_threads((total_threads / outer_threads).max(1));
+            let per_worker = names.len().div_ceil(outer_threads);
+            type DecodedBatch = Vec<(String, Vec<u8>)>;
+            let groups: Vec<Result<DecodedBatch, BundleError>> = std::thread::scope(|s| {
+                let handles: Vec<_> = names
+                    .chunks(per_worker)
+                    .map(|group| {
+                        s.spawn(move || -> Result<DecodedBatch, BundleError> {
+                            let mut local = Vec::with_capacity(group.len());
+                            for &name in group {
+                                let data =
+                                    self.read_verified_decoded_entry_with_config(name, &inner_cfg)?;
+                                local.push((name.to_string(), data));
+                            }
+                            Ok(local)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut out = Vec::with_capacity(names.len());
+            for g in groups {
+                out.extend(g?);
+            }
+            Ok(out)
+        }
+    }
+
+    /// Atomically verifies, decodes, and unpacks every bundle entry into `out_dir`
+    /// concurrently across `cfg.effective_decode_threads()`. Fails closed on any
+    /// unsafe entry name (empty, `.`, `..`, `/`, `\`, `\0`) before creating files.
+    pub fn unpack_to_dir_parallel(
+        &self,
+        out_dir: &Path,
+        cfg: &CompressionConfig,
+    ) -> Result<usize, BundleError> {
+        validate_bundle_config(cfg)?;
+        for name in self.entries.keys() {
+            validate_unpack_entry_name(name)?;
+        }
+        fs::create_dir_all(out_dir).map_err(|e| BundleError::Io(e.to_string()))?;
+        let names: Vec<&str> = self.entries.keys().map(String::as_str).collect();
+        if names.is_empty() {
+            return Ok(0);
+        }
+        let write_one = |name: &str, inner_cfg: &CompressionConfig| -> Result<(), BundleError> {
+            static UNPACK_SEQ: AtomicU64 = AtomicU64::new(0);
+            let data = self.read_verified_decoded_entry_with_config(name, inner_cfg)?;
+            let seq = UNPACK_SEQ.fetch_add(1, Ordering::Relaxed);
+            let target = out_dir.join(name);
+            let tmp = out_dir.join(format!("{name}.tmp-{}-{seq}", std::process::id()));
+            let mut guard = TempFileGuard {
+                path: &tmp,
+                active: true,
+            };
+            fs::write(&tmp, &data).map_err(|e| BundleError::Io(e.to_string()))?;
+            fs::rename(&tmp, &target).map_err(|e| BundleError::Io(e.to_string()))?;
+            guard.active = false;
+            Ok(())
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            for &name in &names {
+                write_one(name, cfg)?;
+            }
+            Ok(names.len())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let total_threads = cfg.effective_decode_threads();
+            let outer_threads = total_threads.min(names.len());
+            if outer_threads <= 1 || names.len() <= 1 {
+                for &name in &names {
+                    write_one(name, cfg)?;
+                }
+                return Ok(names.len());
+            }
+            let inner_cfg = cfg.with_decode_threads((total_threads / outer_threads).max(1));
+            let per_worker = names.len().div_ceil(outer_threads);
+            let results: Vec<Result<(), BundleError>> = std::thread::scope(|s| {
+                let handles: Vec<_> = names
+                    .chunks(per_worker)
+                    .map(|group| {
+                        s.spawn(move || -> Result<(), BundleError> {
+                            for &name in group {
+                                write_one(name, &inner_cfg)?;
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for r in results {
+                r?;
+            }
+            Ok(names.len())
+        }
+    }
+}
+
+fn validate_unpack_entry_name(name: &str) -> Result<(), BundleError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(BundleError::CorruptIndex(format!(
+            "unsafe bundle entry name for unpack: {name:?}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

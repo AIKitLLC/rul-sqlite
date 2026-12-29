@@ -69,6 +69,18 @@ pub const ZSTD_MAX_WINDOW_LOG: u8 = 27;
 pub const DEFAULT_MAX_ENTRY_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 /// Default max decompressed entry size guard (`256 MiB`, zip-bomb protection).
 pub const DEFAULT_MAX_DECOMPRESSED_ENTRY_BYTES: usize = 256 * 1024 * 1024;
+/// Default 2025 parallel decode memory budget (`64 MiB`).
+pub const DEFAULT_MAX_DECODE_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+/// Default 2025 upper bound on implicit auto-detected worker threads.
+pub const DEFAULT_MAX_THREADS_2025: usize = 8;
+/// Default chunk size (`2 MiB`) for chunked parallel zstd frames (`RULZ`).
+pub const DEFAULT_PARALLEL_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+/// Minimum allowed chunk size (`64 KiB`) for `RULZ` chunked parallel zstd.
+pub const MIN_PARALLEL_CHUNK_BYTES: usize = 64 * 1024;
+/// Maximum allowed chunk size (`64 MiB`) for `RULZ` chunked parallel zstd.
+pub const MAX_PARALLEL_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+/// 4-byte magic prefix for independent chunked parallel zstd frames.
+pub const CHUNKED_ZSTD_MAGIC: &[u8; 4] = b"RULZ";
 
 /// Named compression profile balancing wire size, CPU speed, and memory vitals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -79,9 +91,9 @@ pub enum CompressionProfile {
     Fast,
     /// Default balanced preset matching historical `ZSTD_LEVEL = 3` (`2 MiB` window).
     Balanced,
-    /// High-ratio WAN / object-store transfer preset (`zstd` level 19, `4 MiB` window).
+    /// High-ratio WAN / object-store transfer preset (`zstd` level 19, `4 MiB` window, `2 MiB` parallel chunks).
     MaxTransfer,
-    /// Maximum transfer compression preset (`zstd` level 22, `8 MiB` window).
+    /// Maximum transfer compression preset (`zstd` level 22, `8 MiB` window, `4 MiB` parallel chunks).
     Ultra,
 }
 
@@ -107,6 +119,14 @@ pub struct CompressionConfig {
     pub max_decompressed_entry_bytes: usize,
     /// Emit zstd frame content checksums.
     pub include_checksum: bool,
+    /// Worker threads for parallel decode/encode (`0` = implicit 2025 auto-detect
+    /// clamped by CPU count and `max_decode_memory_bytes`; `>= 1` = explicit pin).
+    pub decode_threads: usize,
+    /// Total RAM budget across concurrent decoder sliding windows (default `64 MiB`).
+    pub max_decode_memory_bytes: usize,
+    /// Independent chunk size for parallel zstd (`RULZ`); `0` emits a single standard
+    /// zstd frame for full backward compatibility with legacy single-frame readers.
+    pub parallel_chunk_bytes: usize,
 }
 
 impl Default for CompressionConfig {
@@ -127,10 +147,13 @@ impl CompressionConfig {
             max_entry_buffer_bytes: DEFAULT_MAX_ENTRY_BUFFER_BYTES,
             max_decompressed_entry_bytes: DEFAULT_MAX_DECOMPRESSED_ENTRY_BYTES,
             include_checksum: true,
+            decode_threads: 0,
+            max_decode_memory_bytes: DEFAULT_MAX_DECODE_MEMORY_BYTES,
+            parallel_chunk_bytes: 0,
         }
     }
 
-    /// Low-CPU preset (`zstd` level 1, `1 MiB` window).
+    /// Low-CPU preset (`zstd` level 1, `1 MiB` window, single frame).
     pub const fn fast() -> Self {
         Self {
             profile: CompressionProfile::Fast,
@@ -141,10 +164,13 @@ impl CompressionConfig {
             max_entry_buffer_bytes: DEFAULT_MAX_ENTRY_BUFFER_BYTES,
             max_decompressed_entry_bytes: DEFAULT_MAX_DECOMPRESSED_ENTRY_BYTES,
             include_checksum: true,
+            decode_threads: 0,
+            max_decode_memory_bytes: DEFAULT_MAX_DECODE_MEMORY_BYTES,
+            parallel_chunk_bytes: 0,
         }
     }
 
-    /// Default balanced preset (`zstd` level 3, `2 MiB` window).
+    /// Default balanced preset (`zstd` level 3, `2 MiB` window, single frame).
     pub const fn balanced() -> Self {
         Self {
             profile: CompressionProfile::Balanced,
@@ -155,10 +181,13 @@ impl CompressionConfig {
             max_entry_buffer_bytes: DEFAULT_MAX_ENTRY_BUFFER_BYTES,
             max_decompressed_entry_bytes: DEFAULT_MAX_DECOMPRESSED_ENTRY_BYTES,
             include_checksum: true,
+            decode_threads: 0,
+            max_decode_memory_bytes: DEFAULT_MAX_DECODE_MEMORY_BYTES,
+            parallel_chunk_bytes: 0,
         }
     }
 
-    /// Network-transfer preset (`zstd` level 19, `4 MiB` window, allows zstd over delta).
+    /// Network-transfer preset (`zstd` level 19, `4 MiB` window, `2 MiB` parallel chunks).
     pub const fn max_transfer() -> Self {
         Self {
             profile: CompressionProfile::MaxTransfer,
@@ -169,10 +198,13 @@ impl CompressionConfig {
             max_entry_buffer_bytes: DEFAULT_MAX_ENTRY_BUFFER_BYTES,
             max_decompressed_entry_bytes: DEFAULT_MAX_DECOMPRESSED_ENTRY_BYTES,
             include_checksum: true,
+            decode_threads: 0,
+            max_decode_memory_bytes: DEFAULT_MAX_DECODE_MEMORY_BYTES,
+            parallel_chunk_bytes: DEFAULT_PARALLEL_CHUNK_BYTES,
         }
     }
 
-    /// Maximum-ratio preset (`zstd` level 22, `8 MiB` window, allows zstd over delta).
+    /// Maximum-ratio preset (`zstd` level 22, `8 MiB` window, `4 MiB` parallel chunks).
     pub const fn ultra() -> Self {
         Self {
             profile: CompressionProfile::Ultra,
@@ -183,6 +215,28 @@ impl CompressionConfig {
             max_entry_buffer_bytes: DEFAULT_MAX_ENTRY_BUFFER_BYTES,
             max_decompressed_entry_bytes: DEFAULT_MAX_DECOMPRESSED_ENTRY_BYTES,
             include_checksum: true,
+            decode_threads: 0,
+            max_decode_memory_bytes: DEFAULT_MAX_DECODE_MEMORY_BYTES,
+            parallel_chunk_bytes: 4 * 1024 * 1024,
+        }
+    }
+
+    /// Implicitly select a balanced profile from observed link throughput (Mbps).
+    pub fn for_link_mbps(mbps: f64) -> Self {
+        if !mbps.is_finite() || mbps <= 0.0 {
+            Self::balanced()
+        } else if mbps < 25.0 {
+            Self::max_transfer()
+        } else if mbps < 150.0 {
+            Self::balanced()
+                .with_level(6)
+                .with_parallel_chunk_bytes(DEFAULT_PARALLEL_CHUNK_BYTES)
+        } else if mbps < 1_000.0 {
+            Self::fast().with_parallel_chunk_bytes(DEFAULT_PARALLEL_CHUNK_BYTES)
+        } else if mbps < 4_000.0 {
+            Self::fast()
+        } else {
+            Self::none()
         }
     }
 
@@ -224,6 +278,21 @@ impl CompressionConfig {
         self
     }
 
+    pub const fn with_decode_threads(mut self, decode_threads: usize) -> Self {
+        self.decode_threads = decode_threads;
+        self
+    }
+
+    pub const fn with_max_decode_memory_bytes(mut self, max_decode_memory_bytes: usize) -> Self {
+        self.max_decode_memory_bytes = max_decode_memory_bytes;
+        self
+    }
+
+    pub const fn with_parallel_chunk_bytes(mut self, parallel_chunk_bytes: usize) -> Self {
+        self.parallel_chunk_bytes = parallel_chunk_bytes;
+        self
+    }
+
     /// Returns `true` when compression is enabled (`profile != None && zstd_level > 0`).
     pub const fn is_enabled(&self) -> bool {
         !matches!(self.profile, CompressionProfile::None) && self.zstd_level > 0
@@ -243,6 +312,51 @@ impl CompressionConfig {
         }
     }
 
+    /// Effective per-worker window bound, clamped by `parallel_chunk_bytes` when chunked.
+    pub const fn effective_chunk_window_bytes(&self) -> usize {
+        let win = self.estimated_decoder_window_bytes();
+        if self.parallel_chunk_bytes > 0 && self.parallel_chunk_bytes < win {
+            self.parallel_chunk_bytes
+        } else {
+            win
+        }
+    }
+
+    /// Implicitly resolved worker thread count for parallel decode, clamped by
+    /// host CPU cores (`<= 8` when auto) and `max_decode_memory_bytes`.
+    pub fn effective_decode_threads(&self) -> usize {
+        #[cfg(target_arch = "wasm32")]
+        {
+            1
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let cpu = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, DEFAULT_MAX_THREADS_2025);
+            let requested = if self.decode_threads == 0 {
+                cpu
+            } else {
+                self.decode_threads
+            };
+            let win = self.effective_chunk_window_bytes().max(64 * 1024);
+            let mem_cap = (self.max_decode_memory_bytes / win).max(1);
+            requested.min(mem_cap).max(1)
+        }
+    }
+
+    /// Implicitly resolved worker thread count for parallel chunk encoding.
+    pub fn effective_encode_threads(&self) -> usize {
+        self.effective_decode_threads()
+    }
+
+    /// Estimated upper bound on RAM occupied by concurrent decoder windows.
+    pub fn estimated_parallel_decode_memory_bytes(&self) -> usize {
+        self.effective_decode_threads()
+            .saturating_mul(self.effective_chunk_window_bytes())
+    }
+
     /// Validates all parameter bounds fail-closed.
     pub const fn validate(&self) -> Result<(), &'static str> {
         if matches!(self.profile, CompressionProfile::None) {
@@ -258,7 +372,109 @@ impl CompressionConfig {
         if self.max_decompressed_entry_bytes == 0 {
             return Err("max_decompressed_entry_bytes must be > 0");
         }
+        if self.max_decode_memory_bytes == 0 {
+            return Err("max_decode_memory_bytes must be > 0");
+        }
+        if self.parallel_chunk_bytes != 0
+            && (self.parallel_chunk_bytes < MIN_PARALLEL_CHUNK_BYTES
+                || self.parallel_chunk_bytes > MAX_PARALLEL_CHUNK_BYTES)
+        {
+            return Err("parallel_chunk_bytes must be 0 or in 64 KiB..=64 MiB");
+        }
         Ok(())
+    }
+}
+
+/// Implicit, non-interactive link-speed tracker that tunes [`CompressionConfig`]
+/// from real transfer observations using an EWMA throughput estimator.
+#[derive(Clone, Debug)]
+pub struct AdaptiveTransferPolicy {
+    alpha: f64,
+    observed_mbps: Option<f64>,
+    samples: u64,
+    max_decode_memory_bytes: usize,
+    decode_threads: usize,
+    max_entry_buffer_bytes: usize,
+    allow_chunked: bool,
+}
+
+impl Default for AdaptiveTransferPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AdaptiveTransferPolicy {
+    pub const fn new() -> Self {
+        Self {
+            alpha: 0.3,
+            observed_mbps: None,
+            samples: 0,
+            max_decode_memory_bytes: DEFAULT_MAX_DECODE_MEMORY_BYTES,
+            decode_threads: 0,
+            max_entry_buffer_bytes: DEFAULT_MAX_ENTRY_BUFFER_BYTES,
+            allow_chunked: true,
+        }
+    }
+
+    pub const fn with_memory_budget(mut self, max_decode_memory_bytes: usize) -> Self {
+        self.max_decode_memory_bytes = max_decode_memory_bytes;
+        self
+    }
+
+    pub const fn with_decode_threads(mut self, decode_threads: usize) -> Self {
+        self.decode_threads = decode_threads;
+        self
+    }
+
+    pub const fn with_max_entry_buffer_bytes(mut self, max_entry_buffer_bytes: usize) -> Self {
+        self.max_entry_buffer_bytes = max_entry_buffer_bytes;
+        self
+    }
+
+    pub const fn with_allow_chunked(mut self, allow_chunked: bool) -> Self {
+        self.allow_chunked = allow_chunked;
+        self
+    }
+
+    /// Record one completed network transfer observation (ignores zero-byte or zero-duration inputs).
+    pub fn observe_transfer(&mut self, bytes: u64, elapsed: std::time::Duration) {
+        let secs = elapsed.as_secs_f64();
+        if bytes == 0 || !secs.is_finite() || secs <= 0.0 {
+            return;
+        }
+        let sample_mbps = (bytes as f64 * 8.0) / (secs * 1_000_000.0);
+        if !sample_mbps.is_finite() || sample_mbps <= 0.0 {
+            return;
+        }
+        self.observed_mbps = Some(match self.observed_mbps {
+            Some(prev) => prev * (1.0 - self.alpha) + sample_mbps * self.alpha,
+            None => sample_mbps,
+        });
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    pub fn observed_mbps(&self) -> Option<f64> {
+        self.observed_mbps
+    }
+
+    pub fn samples(&self) -> u64 {
+        self.samples
+    }
+
+    /// Return the implicitly tuned [`CompressionConfig`] honoring caller clamps.
+    pub fn recommend_config(&self) -> CompressionConfig {
+        let mut cfg = match self.observed_mbps {
+            Some(mbps) => CompressionConfig::for_link_mbps(mbps),
+            None => CompressionConfig::balanced(),
+        };
+        cfg.max_decode_memory_bytes = self.max_decode_memory_bytes;
+        cfg.decode_threads = self.decode_threads;
+        cfg.max_entry_buffer_bytes = self.max_entry_buffer_bytes;
+        if !self.allow_chunked {
+            cfg.parallel_chunk_bytes = 0;
+        }
+        cfg
     }
 }
 
@@ -364,6 +580,50 @@ impl CompressedColumn {
             out.extend_from_slice(&buf);
         }
         out
+    }
+
+    /// Multi-threaded full materialisation of a compressed column (`0 unsafe`),
+    /// honoring `cfg.effective_decode_threads()` and falling back to serial
+    /// [`Self::decode_all`] on small columns or `wasm32`.
+    pub fn decode_all_parallel(&self, cfg: &CompressionConfig) -> Vec<f64> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cfg;
+            self.decode_all()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let threads = cfg.effective_decode_threads();
+            if threads <= 1 || self.tiles.len() < 4 || self.len < 8 * TILE {
+                return self.decode_all();
+            }
+            let workers = threads.min(self.tiles.len());
+            let tiles_per_worker = self.tiles.len().div_ceil(workers);
+            let mut out = vec![0.0f64; self.len];
+            let mut rest = out.as_mut_slice();
+            let mut work: Vec<(&[Tile], &mut [f64])> = Vec::with_capacity(workers);
+            for tile_group in self.tiles.chunks(tiles_per_worker) {
+                let rows: usize = tile_group.iter().map(|t| t.len).sum();
+                let (head, tail) = rest.split_at_mut(rows);
+                rest = tail;
+                work.push((tile_group, head));
+            }
+            debug_assert!(rest.is_empty());
+            std::thread::scope(|s| {
+                for (tile_group, dst) in work {
+                    s.spawn(move || {
+                        let mut scratch = Vec::with_capacity(TILE);
+                        let mut off = 0usize;
+                        for t in tile_group {
+                            decode_tile(t.codec, &t.data, t.len, &mut scratch);
+                            dst[off..off + t.len].copy_from_slice(&scratch);
+                            off += t.len;
+                        }
+                    });
+                }
+            });
+            out
+        }
     }
 
     /// Decode tile-by-tile into a reusable buffer and call `f` on
@@ -1263,6 +1523,279 @@ pub fn zstd_compress_reader_to_writer_with_size<R: std::io::Read, W: std::io::Wr
     zstd_codec::encode_stream(reader, writer, cfg, pledged_src_size)
 }
 
+/// Clamp `window_log` to `ceil(log2(chunk_size))` so chunked encoders/decoders
+/// never allocate a larger sliding window than the chunk itself.
+#[inline]
+pub fn chunked_window_log(chunk_size: usize, requested: u8) -> u8 {
+    let min_log = if chunk_size <= 1 {
+        ZSTD_MIN_WINDOW_LOG
+    } else {
+        (usize::BITS - (chunk_size - 1).leading_zeros()) as u8
+    };
+    requested.min(min_log.clamp(ZSTD_MIN_WINDOW_LOG, ZSTD_MAX_WINDOW_LOG))
+}
+
+/// Compress a slice as a deterministic `RULZ` chunked parallel zstd stream:
+/// `b"RULZ" (4 B) || chunk_size (u32 LE) || chunk_count (u32 LE) || raw_len (u64 LE) || [comp_len_i: u32 LE] || [frame_0 || ...]`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn zstd_compress_chunked_parallel(
+    src: &[u8],
+    cfg: &CompressionConfig,
+) -> std::io::Result<Vec<u8>> {
+    cfg.validate()
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+    if !cfg.is_enabled() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "chunked zstd requires compression to be enabled",
+        ));
+    }
+    let chunk_size = cfg.parallel_chunk_bytes;
+    if chunk_size < MIN_PARALLEL_CHUNK_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "parallel_chunk_bytes must be >= 64 KiB",
+        ));
+    }
+    let chunk_cfg = cfg.with_window_log(chunked_window_log(chunk_size, cfg.window_log));
+    let raw_len = src.len() as u64;
+    let chunk_count = if src.is_empty() {
+        0usize
+    } else {
+        src.len().div_ceil(chunk_size)
+    };
+    let chunk_count_u32 = u32::try_from(chunk_count).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "chunk count exceeds u32")
+    })?;
+    let threads = cfg.effective_encode_threads().min(chunk_count.max(1));
+
+    let frames: Vec<Vec<u8>> = if threads <= 1 || chunk_count <= 1 {
+        let mut out = Vec::with_capacity(chunk_count);
+        for chunk in src.chunks(chunk_size) {
+            out.push(zstd_codec::encode_with_config(chunk, &chunk_cfg)?);
+        }
+        out
+    } else {
+        let slices: Vec<&[u8]> = src.chunks(chunk_size).collect();
+        let per_worker = slices.len().div_ceil(threads);
+        let group_results: Vec<std::io::Result<Vec<Vec<u8>>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = slices
+                .chunks(per_worker)
+                .map(|group| {
+                    s.spawn(move || -> std::io::Result<Vec<Vec<u8>>> {
+                        let mut local = Vec::with_capacity(group.len());
+                        for ch in group {
+                            local.push(zstd_codec::encode_with_config(ch, &chunk_cfg)?);
+                        }
+                        Ok(local)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut merged = Vec::with_capacity(chunk_count);
+        for res in group_results {
+            merged.extend(res?);
+        }
+        merged
+    };
+
+    let mut body_len = 0usize;
+    for f in &frames {
+        let _ = u32::try_from(f.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "compressed chunk exceeds u32",
+            )
+        })?;
+        body_len = body_len.checked_add(f.len()).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "chunked body overflow")
+        })?;
+    }
+    let header_len = 20usize
+        .checked_add(chunk_count.checked_mul(4).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "chunk table overflow")
+        })?)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "chunk header overflow")
+        })?;
+    let total_len = header_len.checked_add(body_len).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "chunked total overflow")
+    })?;
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(CHUNKED_ZSTD_MAGIC);
+    out.extend_from_slice(&(chunk_size as u32).to_le_bytes());
+    out.extend_from_slice(&chunk_count_u32.to_le_bytes());
+    out.extend_from_slice(&raw_len.to_le_bytes());
+    for f in &frames {
+        out.extend_from_slice(&(f.len() as u32).to_le_bytes());
+    }
+    for f in &frames {
+        out.extend_from_slice(f);
+    }
+    Ok(out)
+}
+
+/// Parse and validate a `RULZ` chunked header, returning `(chunk_size, chunk_count, raw_len)`.
+pub fn parse_chunked_zstd_header(src: &[u8]) -> std::io::Result<(usize, usize, u64)> {
+    if src.len() < 20 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "truncated RULZ header",
+        ));
+    }
+    if &src[0..4] != CHUNKED_ZSTD_MAGIC {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid RULZ magic",
+        ));
+    }
+    let chunk_size = u32::from_le_bytes(src[4..8].try_into().unwrap()) as usize;
+    let chunk_count = u32::from_le_bytes(src[8..12].try_into().unwrap()) as usize;
+    let raw_len = u64::from_le_bytes(src[12..20].try_into().unwrap());
+    if !(MIN_PARALLEL_CHUNK_BYTES..=MAX_PARALLEL_CHUNK_BYTES).contains(&chunk_size) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "RULZ chunk_size out of bounds",
+        ));
+    }
+    let expected_chunks = if raw_len == 0 {
+        0u64
+    } else {
+        raw_len.div_ceil(chunk_size as u64)
+    };
+    if expected_chunks != chunk_count as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "RULZ chunk_count mismatch",
+        ));
+    }
+    Ok((chunk_size, chunk_count, raw_len))
+}
+
+/// Decompress a `RULZ` chunked parallel zstd frame fail-closed (`0 unsafe`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn zstd_decompress_chunked_parallel(
+    src: &[u8],
+    max_bytes: usize,
+    cfg: &CompressionConfig,
+) -> std::io::Result<Vec<u8>> {
+    cfg.validate()
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+    let (chunk_size, chunk_count, raw_len) = parse_chunked_zstd_header(src)?;
+    if raw_len > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("RULZ declares {raw_len} bytes exceeding limit {max_bytes}"),
+        ));
+    }
+    let table_bytes = chunk_count.checked_mul(4).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "RULZ table overflow")
+    })?;
+    let table_end = 20usize.checked_add(table_bytes).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "RULZ table end overflow")
+    })?;
+    if table_end > src.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "truncated RULZ length table",
+        ));
+    }
+
+    let mut frame_slices: Vec<&[u8]> = Vec::with_capacity(chunk_count);
+    let mut off = table_end;
+    for i in 0..chunk_count {
+        let len_off = 20 + i * 4;
+        let clen = u32::from_le_bytes(src[len_off..len_off + 4].try_into().unwrap()) as usize;
+        let end = off.checked_add(clen).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "RULZ frame offset overflow",
+            )
+        })?;
+        if end > src.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated RULZ chunk payload",
+            ));
+        }
+        frame_slices.push(&src[off..end]);
+        off = end;
+    }
+    if off != src.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "trailing bytes after RULZ payload",
+        ));
+    }
+    if raw_len == 0 {
+        return Ok(Vec::new());
+    }
+
+    let expected_total = usize::try_from(raw_len).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "RULZ raw_len overflow")
+    })?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(expected_total).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            "RULZ output allocation failed",
+        )
+    })?;
+    out.resize(expected_total, 0);
+
+    let threads = cfg.effective_decode_threads().min(chunk_count);
+    if threads <= 1 || chunk_count <= 1 {
+        for (frame, dst) in frame_slices.iter().zip(out.chunks_mut(chunk_size)) {
+            match zstd_codec::decode_into(frame, dst) {
+                Some(n) if n == dst.len() => {}
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid or corrupted RULZ zstd chunk",
+                    ));
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    let per_worker = chunk_count.div_ceil(threads);
+    let mut pairs: Vec<(&[u8], &mut [u8])> = frame_slices
+        .into_iter()
+        .zip(out.chunks_mut(chunk_size))
+        .collect();
+    let results: Vec<std::io::Result<()>> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        let mut rest = pairs.as_mut_slice();
+        while !rest.is_empty() {
+            let take = per_worker.min(rest.len());
+            let (group, tail) = rest.split_at_mut(take);
+            rest = tail;
+            handles.push(s.spawn(move || -> std::io::Result<()> {
+                for (frame, dst) in group.iter_mut() {
+                    match zstd_codec::decode_into(frame, dst) {
+                        Some(n) if n == dst.len() => {}
+                        _ => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "invalid or corrupted RULZ zstd chunk",
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for r in results {
+        r?;
+    }
+    Ok(out)
+}
+
 /// Decompress a zstd frame directly into a caller-provided buffer whose length
 /// matches the expected uncompressed size. Returns the number of bytes written.
 #[cfg(not(target_arch = "wasm32"))]
@@ -2133,5 +2666,179 @@ mod tests {
         let mut out = Vec::new();
         try_decode_tile(max_t.codec, &max_t.data, max_t.len, &mut out).unwrap();
         assert_eq!(out, cat);
+    }
+
+    #[test]
+    fn adaptive_transfer_policy_tracks_speed_and_respects_memory_budget() {
+        // Invalid speed samples fall back safely to Balanced.
+        assert_eq!(
+            CompressionConfig::for_link_mbps(f64::NAN).profile,
+            CompressionProfile::Balanced
+        );
+        assert_eq!(
+            CompressionConfig::for_link_mbps(0.0).profile,
+            CompressionProfile::Balanced
+        );
+        assert_eq!(
+            CompressionConfig::for_link_mbps(-5.0).profile,
+            CompressionProfile::Balanced
+        );
+
+        // Verify all 5 link-speed bands.
+        assert_eq!(
+            CompressionConfig::for_link_mbps(10.0).profile,
+            CompressionProfile::MaxTransfer
+        );
+        let mid = CompressionConfig::for_link_mbps(80.0);
+        assert_eq!(mid.profile, CompressionProfile::Balanced);
+        assert_eq!(mid.zstd_level, 6);
+        assert_eq!(mid.parallel_chunk_bytes, DEFAULT_PARALLEL_CHUNK_BYTES);
+
+        let fast_chunked = CompressionConfig::for_link_mbps(500.0);
+        assert_eq!(fast_chunked.profile, CompressionProfile::Fast);
+        assert_eq!(
+            fast_chunked.parallel_chunk_bytes,
+            DEFAULT_PARALLEL_CHUNK_BYTES
+        );
+
+        let fast_single = CompressionConfig::for_link_mbps(2_000.0);
+        assert_eq!(fast_single.profile, CompressionProfile::Fast);
+        assert_eq!(fast_single.parallel_chunk_bytes, 0);
+
+        assert_eq!(
+            CompressionConfig::for_link_mbps(10_000.0).profile,
+            CompressionProfile::None
+        );
+
+        // Memory-budget thread clamping: window = 4 MiB (single frame) with 4 MiB cap => 1 thread.
+        let clamped = CompressionConfig::max_transfer()
+            .with_parallel_chunk_bytes(0)
+            .with_max_decode_memory_bytes(4 * 1024 * 1024)
+            .with_decode_threads(8);
+        assert_eq!(clamped.effective_decode_threads(), 1);
+
+        // Invalid thread/chunk bounds fail closed.
+        assert!(CompressionConfig::balanced()
+            .with_max_decode_memory_bytes(0)
+            .validate()
+            .is_err());
+        assert!(CompressionConfig::balanced()
+            .with_parallel_chunk_bytes(1024)
+            .validate()
+            .is_err());
+
+        // EWMA convergence & zero-duration ignore.
+        let mut policy = AdaptiveTransferPolicy::new()
+            .with_memory_budget(16 * 1024 * 1024)
+            .with_allow_chunked(false);
+        assert_eq!(policy.observed_mbps(), None);
+        assert_eq!(
+            policy.recommend_config().profile,
+            CompressionProfile::Balanced
+        );
+
+        policy.observe_transfer(0, std::time::Duration::from_secs(1));
+        policy.observe_transfer(1024, std::time::Duration::ZERO);
+        assert_eq!(policy.samples(), 0);
+
+        // 10 MB in 10s = 8 Mbps -> MaxTransfer.
+        policy.observe_transfer(10_000_000, std::time::Duration::from_secs(10));
+        assert_eq!(policy.samples(), 1);
+        let rec = policy.recommend_config();
+        assert_eq!(rec.profile, CompressionProfile::MaxTransfer);
+        assert_eq!(rec.max_decode_memory_bytes, 16 * 1024 * 1024);
+        assert_eq!(rec.parallel_chunk_bytes, 0);
+
+        // Shift toward 10 Gbps with repeated samples -> None.
+        for _ in 0..20 {
+            policy.observe_transfer(10_000_000_000, std::time::Duration::from_secs(8));
+        }
+        assert_eq!(policy.recommend_config().profile, CompressionProfile::None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn compressed_column_decode_all_parallel_matches_serial_bit_exact() {
+        let mut rng = SplitMix64(0xCAFE_4710);
+        let n = 100_000usize;
+        let mut col = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = match (i / TILE) % 5 {
+                0 => i as f64,                                    // Delta
+                1 => ((i * i) % 1_000_000) as f64,                // DoubleDelta
+                2 => (rng.next_u64() % 16) as f64,                // Delta/Zstd
+                3 => ((rng.next_u64() as f64) * 1e-12) + 0.12345, // Gorilla/Lz4/Zstd
+                _ => (1 + (i % 1024) / 64) as f64,                // Zstd
+            };
+            col.push(v);
+        }
+        let cc = CompressedColumn::compress_with_config(
+            &col,
+            &CompressionConfig::max_transfer().with_min_savings_bytes(0),
+        );
+        let serial = cc.decode_all();
+        assert_eq!(serial.len(), n);
+        for threads in [1usize, 2, 4, 0] {
+            let par = cc.decode_all_parallel(
+                &CompressionConfig::max_transfer().with_decode_threads(threads),
+            );
+            assert_eq!(par.len(), serial.len());
+            for (a, b) in serial.iter().zip(&par) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn chunked_zstd_parallel_roundtrip_and_redteam_corrupt_headers() {
+        let cfg = CompressionConfig::max_transfer()
+            .with_parallel_chunk_bytes(MIN_PARALLEL_CHUNK_BYTES)
+            .with_decode_threads(4);
+
+        // 0-byte input round-trips cleanly.
+        let empty = zstd_compress_chunked_parallel(&[], &cfg).unwrap();
+        assert_eq!(
+            zstd_decompress_chunked_parallel(&empty, 1024, &cfg).unwrap(),
+            Vec::<u8>::new()
+        );
+
+        // Non-multiple-of-chunk input (> 4 chunks).
+        let mut data = Vec::with_capacity(MIN_PARALLEL_CHUNK_BYTES * 4 + 137);
+        for i in 0..data.capacity() {
+            data.push(((i * 31 + (i / 256) * 7) % 251) as u8);
+        }
+        let packed = zstd_compress_chunked_parallel(&data, &cfg).unwrap();
+        let unpacked = zstd_decompress_chunked_parallel(&packed, data.len(), &cfg).unwrap();
+        assert_eq!(unpacked, data);
+
+        // Single-thread decode matches multi-thread decode bit-identically.
+        let unpacked_1t =
+            zstd_decompress_chunked_parallel(&packed, data.len(), &cfg.with_decode_threads(1))
+                .unwrap();
+        assert_eq!(unpacked_1t, data);
+
+        // Red-team: bad magic.
+        let mut bad_magic = packed.clone();
+        bad_magic[0] = b'X';
+        assert!(zstd_decompress_chunked_parallel(&bad_magic, data.len(), &cfg).is_err());
+
+        // Red-team: truncated header & table.
+        assert!(zstd_decompress_chunked_parallel(&packed[..10], data.len(), &cfg).is_err());
+        assert!(zstd_decompress_chunked_parallel(&packed[..24], data.len(), &cfg).is_err());
+
+        // Red-team: trailing garbage byte.
+        let mut extra = packed.clone();
+        extra.push(0xAA);
+        assert!(zstd_decompress_chunked_parallel(&extra, data.len(), &cfg).is_err());
+
+        // Red-team: zip-bomb limit.
+        assert!(zstd_decompress_chunked_parallel(&packed, data.len() - 1, &cfg).is_err());
+
+        // Red-team: 1-bit flip inside a chunk payload.
+        let mut flipped = packed.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        assert!(zstd_decompress_chunked_parallel(&flipped, data.len(), &cfg).is_err());
     }
 }
