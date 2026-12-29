@@ -992,6 +992,23 @@ fn read_len_prefixed_str(
 
 /// Builds a `RULB1` single-file bundle containing `entries` (with size-gated zstd
 /// compression on data/dictionary/vector entries) plus the uncompressed,
+/// SHA-256-verified sub-row-group pruning index ([`PRUNE_INDEX_ENTRY`]) using an
+/// explicit [`rulite_columns::codec::CompressionConfig`].
+pub fn build_bundle_with_prune_meta_with_config(
+    mut entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
+    prune_entries: &[SubGroupPruneEntry],
+    cfg: &rulite_columns::codec::CompressionConfig,
+) -> Result<Vec<u8>, BundleError> {
+    if !prune_entries.is_empty() {
+        entries.push((
+            PRUNE_INDEX_ENTRY.to_string(),
+            BundleEntryKind::Other,
+            encode_prune_index(prune_entries),
+        ));
+    }
+    crate::bundle::build_bundle_bytes_with_config(entries, cfg)
+}
+
 /// SHA-256-verified sub-row-group pruning index ([`PRUNE_INDEX_ENTRY`]).
 pub fn build_bundle_with_prune_meta_zstd(
     mut entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
@@ -1021,6 +1038,23 @@ pub fn build_bundle_with_prune_meta(
         ));
     }
     build_bundle_bytes(entries)
+}
+
+/// Builds a `RULB1` single-file bundle containing `entries` (compressed with `cfg`)
+/// plus the uncompressed, SHA-256-verified `RULP2` ([`SplitBlockBloom`]) pruning index.
+pub fn build_bundle_with_prune_meta_v2_with_config(
+    mut entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
+    prune_entries: &[SubGroupPruneEntryV2],
+    cfg: &rulite_columns::codec::CompressionConfig,
+) -> Result<Vec<u8>, BundleError> {
+    if !prune_entries.is_empty() {
+        entries.push((
+            PRUNE_INDEX_ENTRY.to_string(),
+            BundleEntryKind::Other,
+            encode_prune_index_v2(prune_entries),
+        ));
+    }
+    crate::bundle::build_bundle_bytes_with_config(entries, cfg)
 }
 
 /// Builds a `RULB1` single-file bundle containing `entries` (with size-gated zstd
@@ -1054,6 +1088,23 @@ pub fn build_bundle_with_prune_meta_v2(
         ));
     }
     build_bundle_bytes(entries)
+}
+
+/// Builds a `RULB1` single-file bundle containing `entries` (compressed with `cfg`)
+/// plus the uncompressed, SHA-256-verified `RULP3` ([`SplitBlockBloom`]) pruning index.
+pub fn build_bundle_with_prune_meta_v3_with_config(
+    mut entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
+    prune_entries: &[SubGroupPruneEntryV3],
+    cfg: &rulite_columns::codec::CompressionConfig,
+) -> Result<Vec<u8>, BundleError> {
+    if !prune_entries.is_empty() {
+        entries.push((
+            PRUNE_INDEX_ENTRY.to_string(),
+            BundleEntryKind::Other,
+            encode_prune_index_v3(prune_entries),
+        ));
+    }
+    crate::bundle::build_bundle_bytes_with_config(entries, cfg)
 }
 
 /// Builds a `RULB1` single-file bundle containing `entries` (with size-gated zstd
@@ -1245,6 +1296,18 @@ impl<S: BundleRangeSource> RangeBundleClient<S> {
     /// [`MAX_DECOMPRESSED_ENTRY_BYTES`].
     pub fn read_verified_decoded_entry(&self, name: &str) -> Result<Vec<u8>, BundleError> {
         self.read_verified_decoded_entry_with_limit(name, MAX_DECOMPRESSED_ENTRY_BYTES)
+    }
+
+    /// Fetches, SHA-256-verifies **before** decompressing, and decodes ONLY the
+    /// requested entry's byte range using `cfg.max_decompressed_entry_bytes`.
+    pub fn read_verified_decoded_entry_with_config(
+        &self,
+        name: &str,
+        cfg: &rulite_columns::codec::CompressionConfig,
+    ) -> Result<Vec<u8>, BundleError> {
+        cfg.validate()
+            .map_err(|m| BundleError::InvalidConfig(m.to_string()))?;
+        self.read_verified_decoded_entry_with_limit(name, cfg.max_decompressed_entry_bytes)
     }
 
     /// Fetches, SHA-256-verifies **before** decompressing, and decodes ONLY the

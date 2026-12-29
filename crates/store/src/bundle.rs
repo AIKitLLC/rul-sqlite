@@ -21,6 +21,8 @@ use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rulite_columns::codec::CompressionConfig;
+
 /// 8-byte trailer magic identifying a `rulite-store` partition bundle.
 pub const BUNDLE_MAGIC: &[u8; 8] = b"RULB1\0\0\0";
 /// Trailer size: `magic (8 B) + index_len (8 B) + index_sha256 (32 B)`.
@@ -139,6 +141,7 @@ pub enum BundleError {
         name: String,
         reason: String,
     },
+    InvalidConfig(String),
     Io(String),
 }
 
@@ -179,9 +182,48 @@ impl fmt::Display for BundleError {
             Self::DecompressFailed { name, reason } => {
                 write!(f, "bundle entry {name:?} decompression failed: {reason}")
             }
+            Self::InvalidConfig(m) => write!(f, "invalid compression config: {m}"),
             Self::Io(m) => write!(f, "bundle io error: {m}"),
         }
     }
+}
+
+/// Summary statistics returned by [`pack_store_dir_to_bundle_with_config`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BundlePackStats {
+    pub entries_total: usize,
+    pub entries_compressed: usize,
+    pub entries_raw: usize,
+    pub entries_streamed: usize,
+    pub raw_payload_bytes: u64,
+    pub wire_payload_bytes: u64,
+    pub bundle_total_bytes: u64,
+    pub decoder_window_bytes: usize,
+}
+
+impl BundlePackStats {
+    /// Raw payload bytes divided by stored wire payload bytes (`1.0` when empty).
+    pub fn compression_ratio(&self) -> f64 {
+        if self.wire_payload_bytes == 0 {
+            1.0
+        } else {
+            self.raw_payload_bytes as f64 / self.wire_payload_bytes as f64
+        }
+    }
+
+    /// Percentage reduction from raw payload bytes to wire payload bytes.
+    pub fn savings_pct(&self) -> f64 {
+        if self.raw_payload_bytes == 0 {
+            0.0
+        } else {
+            (1.0 - (self.wire_payload_bytes as f64 / self.raw_payload_bytes as f64)) * 100.0
+        }
+    }
+}
+
+fn validate_bundle_config(cfg: &CompressionConfig) -> Result<(), BundleError> {
+    cfg.validate()
+        .map_err(|m| BundleError::InvalidConfig(m.to_string()))
 }
 
 impl std::error::Error for BundleError {}
@@ -576,24 +618,35 @@ pub fn build_bundle_bytes(
 }
 
 /// Size-gated zstd compression for `Dictionary`, `ColumnData`, and `VectorData`
-/// entries. Keeps raw bytes whenever `8 + compressed.len() >= data.len()`.
-pub(crate) fn maybe_compress_entry(
+/// entries using [`CompressionConfig`]. Keeps raw bytes whenever compression is
+/// disabled or `8 + compressed.len() + cfg.min_savings_bytes >= data.len()`.
+pub(crate) fn maybe_compress_entry_with_config(
     kind: BundleEntryKind,
     data: Vec<u8>,
-) -> (BundleEntryKind, Vec<u8>) {
+    cfg: &CompressionConfig,
+) -> Result<(BundleEntryKind, Vec<u8>, bool), BundleError> {
+    validate_bundle_config(cfg)?;
+    if !cfg.is_enabled() {
+        return Ok((kind, data, false));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         if let Some(zkind) = kind.to_zstd() {
-            let compressed = rulite_columns::codec::zstd_compress_bytes(&data);
-            if 8usize.saturating_add(compressed.len()) < data.len() {
+            let compressed = rulite_columns::codec::zstd_compress_bytes_with_config(&data, cfg)
+                .map_err(|e| BundleError::InvalidConfig(e.to_string()))?;
+            if 8usize
+                .saturating_add(compressed.len())
+                .saturating_add(cfg.min_savings_bytes)
+                < data.len()
+            {
                 let mut framed = Vec::with_capacity(8 + compressed.len());
                 framed.extend_from_slice(&(data.len() as u64).to_le_bytes());
                 framed.extend_from_slice(&compressed);
-                return (zkind, framed);
+                return Ok((zkind, framed, true));
             }
         }
     }
-    (kind, data)
+    Ok((kind, data, false))
 }
 
 /// Decodes a bundle entry payload that has **already passed SHA-256 verification**
@@ -656,6 +709,25 @@ pub(crate) fn decode_entry_payload(
     }
 }
 
+/// Encodes entries deterministically into a `RULB1` bundle using an explicit
+/// [`CompressionConfig`]. Each entry's SHA-256 digest covers the **stored**
+/// (possibly compressed) bytes, so tamper verification runs before decompression.
+pub fn build_bundle_bytes_with_config(
+    entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
+    cfg: &CompressionConfig,
+) -> Result<Vec<u8>, BundleError> {
+    validate_bundle_config(cfg)?;
+    if !cfg.is_enabled() {
+        return build_bundle_bytes(entries);
+    }
+    let mut compressed = Vec::with_capacity(entries.len());
+    for (name, kind, data) in entries {
+        let (out_kind, out_data, _) = maybe_compress_entry_with_config(kind, data, cfg)?;
+        compressed.push((name, out_kind, out_data));
+    }
+    build_bundle_bytes(compressed)
+}
+
 /// Encodes entries deterministically into a `RULB1` bundle, applying size-gated
 /// zstd compression to `Dictionary`, `ColumnData`, and `VectorData` entries.
 /// Each entry's SHA-256 digest covers the **stored** (possibly compressed) bytes,
@@ -663,14 +735,21 @@ pub(crate) fn decode_entry_payload(
 pub fn build_bundle_bytes_zstd(
     entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
 ) -> Result<Vec<u8>, BundleError> {
-    let compressed = entries
-        .into_iter()
-        .map(|(name, kind, data)| {
-            let (out_kind, out_data) = maybe_compress_entry(kind, data);
-            (name, out_kind, out_data)
-        })
-        .collect();
-    build_bundle_bytes(compressed)
+    build_bundle_bytes_with_config(entries, &CompressionConfig::balanced())
+}
+
+/// Packs `MANIFEST`, `.ccol`, `.col`, `.dict`, and `.vec` files from `store_dir`
+/// into a single deterministic `RULB1` bundle using an explicit [`CompressionConfig`].
+/// Entries larger than `cfg.max_entry_buffer_bytes` stream through a bounded-buffer
+/// temporary file so peak RAM stays `O(max_entry_buffer_bytes)` while producing
+/// tamper-evident SHA-256 digests and returning [`BundlePackStats`].
+pub fn pack_store_dir_to_bundle_with_config(
+    store_dir: &Path,
+    out_path: &Path,
+    cfg: &CompressionConfig,
+) -> Result<(Vec<BundleEntry>, BundlePackStats), BundleError> {
+    validate_bundle_config(cfg)?;
+    pack_store_dir_inner(store_dir, out_path, cfg)
 }
 
 /// Packs `MANIFEST`, `.ccol`, `.col`, `.dict`, and `.vec` files from `store_dir`
@@ -680,7 +759,8 @@ pub fn pack_store_dir_to_bundle_zstd(
     store_dir: &Path,
     out_path: &Path,
 ) -> Result<Vec<BundleEntry>, BundleError> {
-    pack_store_dir_inner(store_dir, out_path, true)
+    let (entries, _) = pack_store_dir_inner(store_dir, out_path, &CompressionConfig::balanced())?;
+    Ok(entries)
 }
 
 /// Packs `MANIFEST`, `.ccol`, `.col`, `.dict`, and `.vec` files from `store_dir`
@@ -689,7 +769,8 @@ pub fn pack_store_dir_to_bundle(
     store_dir: &Path,
     out_path: &Path,
 ) -> Result<Vec<BundleEntry>, BundleError> {
-    pack_store_dir_inner(store_dir, out_path, false)
+    let (entries, _) = pack_store_dir_inner(store_dir, out_path, &CompressionConfig::none())?;
+    Ok(entries)
 }
 
 struct TempFileGuard<'a> {
@@ -702,6 +783,43 @@ impl Drop for TempFileGuard<'_> {
         if self.active {
             let _ = fs::remove_file(self.path);
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    written: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            written: 0,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(data)?;
+        self.hasher.update(&data[..n]);
+        self.written = self.written.checked_add(n as u64).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bundle entry size overflow",
+            )
+        })?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -729,11 +847,34 @@ fn stream_file_hashed(
     Ok((len, hasher.finalize()))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn stream_file_copy(
+    path: &Path,
+    writer: &mut impl Write,
+    buf: &mut [u8],
+) -> Result<u64, BundleError> {
+    let mut file = fs::File::open(path).map_err(|e| BundleError::Io(e.to_string()))?;
+    let mut len = 0u64;
+    loop {
+        let n = file.read(buf).map_err(|e| BundleError::Io(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| BundleError::Io(e.to_string()))?;
+        len = len
+            .checked_add(n as u64)
+            .ok_or_else(|| BundleError::CorruptIndex("bundle entry size overflow".into()))?;
+    }
+    Ok(len)
+}
+
 fn pack_store_dir_inner(
     store_dir: &Path,
     out_path: &Path,
-    use_zstd: bool,
-) -> Result<Vec<BundleEntry>, BundleError> {
+    cfg: &CompressionConfig,
+) -> Result<(Vec<BundleEntry>, BundlePackStats), BundleError> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     // Pass 1: collect metadata only (zero file bytes held in RAM).
@@ -750,11 +891,15 @@ fn pack_store_dir_inner(
         if kind == BundleEntryKind::Other {
             continue;
         }
-        sources.push((name, kind, path));
+        let raw_len = entry
+            .metadata()
+            .map_err(|e| BundleError::Io(e.to_string()))?
+            .len();
+        sources.push((name, kind, path, raw_len));
     }
     sources.sort_by(|a, b| a.0.cmp(&b.0));
     let mut prev_name: Option<&str> = None;
-    for (name, _, _) in &sources {
+    for (name, _, _, _) in &sources {
         if prev_name == Some(name.as_str()) {
             return Err(BundleError::DuplicateEntry(name.clone()));
         }
@@ -781,27 +926,109 @@ fn pack_store_dir_inner(
     // Pass 2: stream entries one at a time in canonical sorted order.
     let mut offset = 0u64;
     let mut index_entries = Vec::with_capacity(sources.len());
+    let mut stats = BundlePackStats {
+        entries_total: sources.len(),
+        decoder_window_bytes: cfg.estimated_decoder_window_bytes(),
+        ..BundlePackStats::default()
+    };
     let mut buf = vec![0u8; 64 * 1024];
 
-    for (name, kind, path) in sources {
+    for (name, kind, path, raw_len) in sources {
+        stats.raw_payload_bytes = stats
+            .raw_payload_bytes
+            .checked_add(raw_len)
+            .ok_or_else(|| BundleError::CorruptIndex("bundle raw payload overflow".into()))?;
         #[cfg(not(target_arch = "wasm32"))]
-        let compress = use_zstd && kind.to_zstd().is_some();
-        #[cfg(target_arch = "wasm32")]
-        let compress = {
-            let _ = use_zstd;
-            false
+        let zkind_opt = if cfg.is_enabled() {
+            kind.to_zstd()
+        } else {
+            None
         };
+        #[cfg(target_arch = "wasm32")]
+        let zkind_opt: Option<BundleEntryKind> = None;
 
-        let (out_kind, len, sha256) = if compress {
-            let data = fs::read(&path).map_err(|e| BundleError::Io(e.to_string()))?;
-            let (out_kind, out_data) = maybe_compress_entry(kind, data);
-            let sha256 = sha256_bytes(&out_data);
-            writer
-                .write_all(&out_data)
-                .map_err(|e| BundleError::Io(e.to_string()))?;
-            (out_kind, out_data.len() as u64, sha256)
+        let (out_kind, len, sha256) = if let Some(zkind) = zkind_opt {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if raw_len > cfg.max_entry_buffer_bytes as u64 {
+                    stats.entries_streamed += 1;
+                    let cseq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let comp_tmp_path = parent.join(format!(
+                        "{file_name}.tmp-zstd-{}-{cseq}",
+                        std::process::id()
+                    ));
+                    let comp_tmp_file = fs::File::create(&comp_tmp_path)
+                        .map_err(|e| BundleError::Io(e.to_string()))?;
+                    let comp_guard = TempFileGuard {
+                        path: &comp_tmp_path,
+                        active: true,
+                    };
+                    let mut hw =
+                        HashingWriter::new(BufWriter::with_capacity(64 * 1024, comp_tmp_file));
+                    hw.write_all(&raw_len.to_le_bytes())
+                        .map_err(|e| BundleError::Io(e.to_string()))?;
+                    let mut src_file =
+                        fs::File::open(&path).map_err(|e| BundleError::Io(e.to_string()))?;
+                    let read_len = rulite_columns::codec::zstd_compress_reader_to_writer_with_size(
+                        &mut src_file,
+                        &mut hw,
+                        cfg,
+                        Some(raw_len),
+                    )
+                    .map_err(|e| BundleError::Io(e.to_string()))?;
+                    if read_len != raw_len {
+                        return Err(BundleError::Io(format!(
+                            "entry {name:?} changed size during streaming pack ({read_len} != {raw_len})"
+                        )));
+                    }
+                    hw.flush().map_err(|e| BundleError::Io(e.to_string()))?;
+                    let HashingWriter {
+                        inner,
+                        hasher,
+                        written: comp_len,
+                    } = hw;
+                    drop(inner);
+                    let comp_sha = hasher.finalize();
+
+                    let result = if comp_len.saturating_add(cfg.min_savings_bytes as u64) < raw_len
+                    {
+                        let copied = stream_file_copy(&comp_tmp_path, &mut writer, &mut buf)?;
+                        debug_assert_eq!(copied, comp_len);
+                        stats.entries_compressed += 1;
+                        (zkind, comp_len, comp_sha)
+                    } else {
+                        let (rlen, rsha) = stream_file_hashed(&path, &mut writer, &mut buf)?;
+                        stats.entries_raw += 1;
+                        (kind, rlen, rsha)
+                    };
+                    drop(comp_guard);
+                    result
+                } else {
+                    let data = fs::read(&path).map_err(|e| BundleError::Io(e.to_string()))?;
+                    let (out_kind, out_data, was_comp) =
+                        maybe_compress_entry_with_config(kind, data, cfg)?;
+                    let sha256 = sha256_bytes(&out_data);
+                    writer
+                        .write_all(&out_data)
+                        .map_err(|e| BundleError::Io(e.to_string()))?;
+                    if was_comp {
+                        stats.entries_compressed += 1;
+                    } else {
+                        stats.entries_raw += 1;
+                    }
+                    (out_kind, out_data.len() as u64, sha256)
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = zkind;
+                let (len, sha256) = stream_file_hashed(&path, &mut writer, &mut buf)?;
+                stats.entries_raw += 1;
+                (kind, len, sha256)
+            }
         } else {
             let (len, sha256) = stream_file_hashed(&path, &mut writer, &mut buf)?;
+            stats.entries_raw += 1;
             (kind, len, sha256)
         };
 
@@ -839,7 +1066,12 @@ fn pack_store_dir_inner(
     drop(file);
     fs::rename(&tmp_path, out_path).map_err(|e| BundleError::Io(e.to_string()))?;
     guard.active = false;
-    Ok(index_entries)
+    stats.wire_payload_bytes = offset;
+    stats.bundle_total_bytes = offset
+        .checked_add(index_bytes.len() as u64)
+        .and_then(|n| n.checked_add(BUNDLE_TRAILER_LEN as u64))
+        .ok_or_else(|| BundleError::CorruptIndex("bundle total size overflow".into()))?;
+    Ok((index_entries, stats))
 }
 
 fn encode_index(entries: &[BundleEntry]) -> Result<Vec<u8>, BundleError> {
@@ -1045,6 +1277,17 @@ impl<'a> BundleView<'a> {
     /// using [`MAX_DECOMPRESSED_ENTRY_BYTES`] as the zip-bomb cap.
     pub fn read_verified_decoded_entry(&self, name: &str) -> Result<Vec<u8>, BundleError> {
         self.read_verified_decoded_entry_with_limit(name, MAX_DECOMPRESSED_ENTRY_BYTES)
+    }
+
+    /// Reads, SHA-256 verifies **before** decompressing, and decodes the requested entry
+    /// using `cfg.max_decompressed_entry_bytes` as the zip-bomb cap.
+    pub fn read_verified_decoded_entry_with_config(
+        &self,
+        name: &str,
+        cfg: &CompressionConfig,
+    ) -> Result<Vec<u8>, BundleError> {
+        validate_bundle_config(cfg)?;
+        self.read_verified_decoded_entry_with_limit(name, cfg.max_decompressed_entry_bytes)
     }
 
     /// Reads, SHA-256 verifies **before** decompressing, and decodes the requested entry
