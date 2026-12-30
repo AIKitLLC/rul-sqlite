@@ -1,0 +1,115 @@
+;;; tests/alien_pit/stats_spec.aln
+;;; Pure-Alien (--caps none --strict-types, 0 imports) leaf spec mirroring
+;;; Sterbenz-shift origin selection and online Welford M2 variance updates:
+;;;   - NaN rejection (fail-closed ok=false / NaN output)
+;;;   - -0.0 unshifted preservation (origin = 0.0 / -0.0 stays unshifted)
+;;;   - Sterbenz band [(1 - 2^-8)*x0, (1 + 2^-8)*x0] for positive & negative x0
+;;;   - Exact offset cancellation at 1e16 (zero catastrophic cancellation)
+;;;   - Welford mean / M2 update with band activation and unshifted fallback
+
+(module stats_spec
+  (export
+    Welford make-welford
+    welford-count welford-shifted welford-origin welford-mean welford-m2 welford-ok
+    st-nan st-pos-inf st-neg-inf
+    st-nan? st-finite? st-neg-zero?
+    st-in-sterbenz-band? st-shift-origin
+    st-welford-empty st-welford-push
+    st-welford-mean st-welford-var-pop st-welford-var-sample)
+
+  (struct Welford
+    (count i64)
+    (shifted bool)
+    (origin f64)
+    (mean f64)
+    (m2 f64)
+    (ok bool))
+
+  (def- st-nan () -> f64
+    (f64/ 0.0 0.0))
+
+  (def- st-pos-inf () -> f64
+    (f64/ 1.0 0.0))
+
+  (def- st-neg-inf () -> f64
+    (f64/ -1.0 0.0))
+
+  (def- st-nan? ((x f64)) -> bool
+    (not (f64= x x)))
+
+  ;; True iff x is finite (neither NaN nor +/-Inf).
+  (def- st-finite? ((x f64)) -> bool
+    (let ((d (f64- x x)))
+      (f64= d d)))
+
+  ;; True iff x is -0.0 (distinguished via 1.0 / -0.0 = -inf < 0.0).
+  (def- st-neg-zero? ((x f64)) -> bool
+    (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)))
+
+  ;; Sterbenz-safe band: x lies within [(1 - 2^-8)*x0, (1 + 2^-8)*x0] for nonzero finite x0.
+  ;; Exact binary fractions: 1 - 2^-8 = 0.99609375, 1 + 2^-8 = 1.00390625.
+  (def- st-in-sterbenz-band? ((x0 f64) (x f64)) -> bool
+    (if (or (not (st-finite? x0)) (not (st-finite? x)) (f64= x0 0.0))
+      nil
+      (let ((lo (f64* x0 0.99609375))
+            (hi (f64* x0 1.00390625)))
+        (if (f64> x0 0.0)
+          (and (or (f64> x lo) (f64= x lo))
+               (or (f64< x hi) (f64= x hi)))
+          (and (or (f64< x lo) (f64= x lo))
+               (or (f64> x hi) (f64= x hi)))))))
+
+  ;; Shift x relative to x0 when Sterbenz-exact; reject NaN; preserve -0.0 & out-of-band unshifted.
+  (def- st-shift-origin ((x0 f64) (x f64)) -> f64
+    (if (or (st-nan? x0) (st-nan? x))
+      (st-nan)
+      (if (st-in-sterbenz-band? x0 x)
+        (f64- x x0)
+        x)))
+
+  (def- st-welford-empty () -> Welford
+    (make-welford 0 nil 0.0 0.0 0.0 t))
+
+  (def- st-welford-step ((n i64) (shifted bool) (origin f64) (cur-mean f64) (cur-m2 f64) (val f64)) -> Welford
+    (let* ((delta (f64- val cur-mean))
+           (nf (f64 n))
+           (next-mean (f64+ cur-mean (f64/ delta nf)))
+           (delta2 (f64- val next-mean))
+           (next-m2 (f64+ cur-m2 (f64* delta delta2))))
+      (make-welford n shifted origin next-mean next-m2 t)))
+
+  ;; Push one finite observation; NaN or +/-Inf fails closed (ok = nil).
+  (def- st-welford-push ((st Welford) (x f64)) -> Welford
+    (if (or (not (welford-ok st)) (not (st-finite? x)))
+      (make-welford (welford-count st) (welford-shifted st) (welford-origin st) (welford-mean st) (welford-m2 st) nil)
+      (let ((c (welford-count st)))
+        (if (fx= c 0)
+          (make-welford 1 nil x x 0.0 t)
+          (let ((n (fx+ c 1))
+                (orig (welford-origin st))
+                (mu (welford-mean st))
+                (m2 (welford-m2 st)))
+            (if (welford-shifted st)
+              (if (st-in-sterbenz-band? orig x)
+                (st-welford-step n t orig mu m2 (f64- x orig))
+                (st-welford-step n nil 0.0 (f64+ mu orig) m2 x))
+              (if (and (fx= c 1) (st-in-sterbenz-band? orig x))
+                (st-welford-step n t orig 0.0 0.0 (f64- x orig))
+                (st-welford-step n nil 0.0 mu m2 x))))))))
+
+  (def- st-welford-mean ((st Welford)) -> f64
+    (if (or (not (welford-ok st)) (fx= (welford-count st) 0))
+      (st-nan)
+      (if (welford-shifted st)
+        (f64+ (welford-origin st) (welford-mean st))
+        (welford-mean st))))
+
+  (def- st-welford-var-pop ((st Welford)) -> f64
+    (if (or (not (welford-ok st)) (fx< (welford-count st) 1))
+      (st-nan)
+      (f64/ (welford-m2 st) (f64 (welford-count st)))))
+
+  (def- st-welford-var-sample ((st Welford)) -> f64
+    (if (or (not (welford-ok st)) (fx< (welford-count st) 2))
+      (st-nan)
+      (f64/ (welford-m2 st) (f64 (fx- (welford-count st) 1))))))

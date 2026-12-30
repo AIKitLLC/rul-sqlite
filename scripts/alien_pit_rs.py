@@ -981,6 +981,18 @@ def _stage_workspace_clean(repo_root: Path, target_rel: Path, stage_root: Path) 
     return staged
 
 
+def _format_baseline_path(baseline_path: Path, repo_root: Path) -> str:
+    """Return a repo-relative POSIX path, or basename if outside repo_root (never host abs paths)."""
+    try:
+        rel = baseline_path.resolve().relative_to(repo_root.resolve())
+        rel_str = rel.as_posix()
+        if rel_str:
+            return rel_str
+    except ValueError:
+        pass
+    return baseline_path.name or "baseline.json"
+
+
 def _run_cmd(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float) -> tuple[int, bool, str]:
     """Run subprocess in its own process group so timeouts kill descendants cleanly."""
     try:
@@ -1004,6 +1016,35 @@ def _run_cmd(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float) -
             return -1, True, out.decode("utf-8", errors="replace")
     except OSError as exc:
         return 127, False, str(exc)
+
+
+def _restore_baseline(
+    staged_target: Path,
+    orig_bytes: bytes,
+    last_mtime_ns: int,
+    build_quiet: list[str],
+    stage_root: Path,
+    env: dict[str, str],
+    build_timeout: float,
+    *,
+    writer: Any = _write_and_freshen,
+    runner: Any = _run_cmd,
+) -> str | None:
+    """Restore unmodified target bytes and rebuild baseline in shared CARGO_TARGET_DIR.
+
+    Returns an error string on failure (never raises), so callers can surface
+    restore failures without masking an earlier fatal error or exception.
+    """
+    try:
+        writer(staged_target, orig_bytes, last_mtime_ns)
+        r_rc, r_to, r_out = runner(build_quiet, stage_root, env, build_timeout)
+    except (OSError, RuntimeError) as exc:
+        return f"baseline restore failed: {exc}"
+    if r_to or r_rc != 0:
+        tail = [ln.strip() for ln in r_out.splitlines() if ln.strip()][-3:]
+        detail = " | ".join(tail) if tail else "no output"
+        return f"baseline restore rebuild failed (rc={r_rc}, timeout={r_to}): {detail}"
+    return None
 
 
 def _score_bps(killed: int, timeout: int, survived: int) -> int:
@@ -1349,6 +1390,38 @@ mod tests {
         assert _package_rebuilt(stale_msg, "rulite-frames") is False
         assert _package_rebuilt(fresh_msg, "rulite-frames") is True
 
+        # Verify baseline.path never leaks host absolute paths.
+        inside_bl = td_p / "reports" / "before.json"
+        inside_bl.parent.mkdir(parents=True, exist_ok=True)
+        inside_bl.write_text("{}", encoding="utf-8")
+        assert _format_baseline_path(inside_bl, td_p) == "reports/before.json"
+        assert _format_baseline_path(Path("/private/tmp/other/before.json"), td_p) == "before.json"
+
+        # Verify _restore_baseline catches (OSError, RuntimeError) and non-zero/timeout rc.
+        def _fail_os(*_a: Any) -> int:
+            raise OSError("disk full")
+
+        def _fail_rt(*_a: Any) -> int:
+            raise RuntimeError("mtime stuck")
+
+        def _ok_write(*_a: Any) -> int:
+            return 1
+
+        def _rc_fail(*_a: Any) -> tuple[int, bool, str]:
+            return 101, False, "compile err\n"
+
+        def _rc_timeout(*_a: Any) -> tuple[int, bool, str]:
+            return -1, True, ""
+
+        def _rc_ok(*_a: Any) -> tuple[int, bool, str]:
+            return 0, False, ""
+
+        assert "disk full" in (_restore_baseline(leaf, b"", 0, [], td_p, {}, 1.0, writer=_fail_os, runner=_rc_ok) or "")
+        assert "mtime stuck" in (_restore_baseline(leaf, b"", 0, [], td_p, {}, 1.0, writer=_fail_rt, runner=_rc_ok) or "")
+        assert "rc=101" in (_restore_baseline(leaf, b"", 0, [], td_p, {}, 1.0, writer=_ok_write, runner=_rc_fail) or "")
+        assert "timeout=True" in (_restore_baseline(leaf, b"", 0, [], td_p, {}, 1.0, writer=_ok_write, runner=_rc_timeout) or "")
+        assert _restore_baseline(leaf, b"", 0, [], td_p, {}, 1.0, writer=_ok_write, runner=_rc_ok) is None
+
     print(f"alien_pit_rs --self-test: PASS ({len(ALL_FAMILIES)} families verified, {len(sites)} sample sites, isolation & fail-closed checks OK)")
     return 0
 
@@ -1471,6 +1544,8 @@ def main(argv: list[str] | None = None) -> int:
         outcomes: list[tuple[MutantSite, str, int]] = []
         build_quiet = ["cargo", "test", "--offline", "--locked", "-p", pkg, "--no-run", "--message-format=json"]
         mutated_any = False
+        loop_completed = False
+        restore_err: str | None = None
         try:
             for m in selected:
                 mt0 = time.monotonic()
@@ -1507,16 +1582,27 @@ def main(argv: list[str] | None = None) -> int:
                 outcomes.append((m, status, ms))
                 if not args.quiet:
                     print(f"  [{status.upper()}] #{m.id} ({m.kind}) {m.fn} L{m.line}: {m.orig} -> {m.repl} ({ms}ms)")
+            loop_completed = True
         finally:
             if mutated_any:
                 # Restore unmodified artifact in shared CARGO_TARGET_DIR before cleaning temp stage.
-                try:
-                    _write_and_freshen(staged_target, orig_bytes, last_mtime_ns)
-                    _run_cmd(build_quiet, stage_root, env, args.build_timeout)
-                except OSError:
-                    pass
+                restore_err = _restore_baseline(
+                    staged_target,
+                    orig_bytes,
+                    last_mtime_ns,
+                    build_quiet,
+                    stage_root,
+                    env,
+                    args.build_timeout,
+                )
+                if restore_err is not None:
+                    level = "error" if loop_completed else "warning"
+                    print(f"{level}: {restore_err}", file=sys.stderr)
     finally:
         stage_tmp.cleanup()
+
+    if restore_err is not None and loop_completed:
+        return 1
 
     # Assert live repo file is byte-for-byte untouched.
     after_sha = _sha256_bytes(target_abs.read_bytes())
@@ -1536,7 +1622,7 @@ def main(argv: list[str] | None = None) -> int:
         delta = curr_score - prev_score
         baseline_passed = delta >= -args.max_drop_bps
         baseline_result = {
-            "path": str(args.baseline),
+            "path": _format_baseline_path(Path(args.baseline), repo_root),
             "prev_score_bps": prev_score,
             "delta_bps": delta,
             "prev_survived": baseline_data["survived"],
