@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reproducible 10-competitor x 30 multi-level weighted axes scorecard for rul-sqlite (0.6.0+).
 
-Tracks GitHub issue #478 (2026-12-29 immutable Wave 1 baseline) and #491 (2026-12-30 Wave 2 delta).
+Tracks GitHub issue #478 (2026-12-29 immutable Wave 1 baseline), #491 (2026-12-30 immutable Wave 2 archive),
+and #502 (2026-12-30-w3 Wave 3 delta + 10 competitors x 3 best strengths = 30 add-ons, ref lumilink-be#8033).
 Every cell carries:
   - score (0..=100)
   - evidence_type (MEASURED_SAME_HOST | MEASURED_CI_SNAPSHOT | SPEC_VERIFIED | ESTIMATED_DOC)
@@ -10,7 +11,8 @@ Every cell carries:
 
 Usage:
   python3 scripts/compare_10_competitors_30axes.py --validate
-  python3 scripts/compare_10_competitors_30axes.py --validate --out-date 2026-12-30 --write
+  python3 scripts/compare_10_competitors_30axes.py --validate --out-date 2026-12-30-w3 --write
+  python3 scripts/compare_10_competitors_30axes.py --validate --out-date 2026-12-30
   python3 scripts/compare_10_competitors_30axes.py --validate --out-date 2026-12-29
 """
 
@@ -26,10 +28,31 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE_DATE = "2026-12-29"
-DEFAULT_OUT_DATE = "2026-12-30"
+WAVE2_DATE = "2026-12-30"
+WAVE3_DATE = "2026-12-30-w3"
+DEFAULT_OUT_DATE = WAVE3_DATE
 BASELINE_JSON_DEFAULT = ROOT / "docs" / f"competitor_matrix_30axes_{BASELINE_DATE}.json"
-IMMUTABLE_DATES: frozenset[str] = frozenset({BASELINE_DATE})
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+WAVE2_JSON_DEFAULT = ROOT / "docs" / f"competitor_matrix_30axes_{WAVE2_DATE}.json"
+ADDONS_MD_OUT = ROOT / "docs" / "competitor_30_addons_2026-12-30.md"
+IMMUTABLE_DATES: frozenset[str] = frozenset({BASELINE_DATE, WAVE2_DATE})
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:-w\d+)?$")
+HOST_PATH_RE = re.compile(r"(?:/Users/|/private/tmp/|C:\\Users\\)")
+
+CORE_PRINCIPLES_REF = "https://github.com/AIKitLLC/lumilink-be/issues/8033"
+CORE_PRINCIPLES_VERSION = "v1.1"
+CORE_PRINCIPLES_SUMMARY = (
+    "Root WHY First · SKY (Living Truth / No Embellishment / Proof-Only) · "
+    "2 Layers / 3 Filters · Untrusted Tool Output · Score = I x C / E (1-5) · "
+    "Multi-options · WIP Backpressure & Ship-First · Closed-Loop OODA · Show Proof Hide Secrets"
+)
+
+ADDON_STATUSES: tuple[str, ...] = (
+    "EXISTING",
+    "SHIPPED_W1_W2",
+    "SHIPPED_W3",
+    "ISSUE_OPENED",
+    "DECLINED_OUT_OF_SCOPE",
+)
 
 JSON_OUT = ROOT / "docs" / f"competitor_matrix_30axes_{DEFAULT_OUT_DATE}.json"
 MD_OUT = ROOT / "docs" / f"competitor_matrix_30axes_{DEFAULT_OUT_DATE}.md"
@@ -1296,29 +1319,561 @@ def _load_baseline_file(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _verify_inline_matches_baseline_file(
+def _a(
+    addon_id: str,
+    competitor: str,
+    strength: str,
+    why: str,
+    impact: int,
+    confidence: int,
+    effort: int,
+    target_crate: str,
+    design_note: str,
+    status: str,
+    ref: str,
+) -> dict[str, Any]:
+    return {
+        "id": addon_id,
+        "competitor": competitor,
+        "strength": strength,
+        "why": why,
+        "impact": impact,
+        "confidence": confidence,
+        "effort": effort,
+        "score": round((impact * confidence) / effort, 6),
+        "target_crate": target_crate,
+        "design_note": design_note,
+        "status": status,
+        "ref": ref,
+    }
+
+
+# Wave 3 framing (#502, Ref: lumilink-be#8033 Core Principles v1.1).
+# Approved Wave 3 PRs folded from verifier-w3 (#277, #279, #280, #285) & coordinator (#286).
+SRC_SQL_W3 = "docs/bench_sql_addons_2026-12-30.md (#498/PR #505, 568220c; load 40.5-43.2 disclosed)"
+SRC_NDJSON_W3 = "docs/bench_ndjson_leaf_2026-12-30.md (#499/PR #504, cda5689; load 62.2-68.5 disclosed)"
+SRC_MCP8033_W3 = "docs/mcp_8033_alignment_2026-12-30.md (#500/PR #503, b0c44df; load 74.9-100.2 disclosed)"
+SRC_PIT_W3 = "docs/alien_pit_wave3_2026-12-30.md (#501/PR #506, e933e85)"
+
+WAVE3_BASE_COMMIT = "094415b"
+WAVE3_SNAPSHOT_STATUS = "final_wave3_approved"
+WAVE3_APPROVED_PRS: list[str] = [
+    "#498 (PR #505)",
+    "#499 (PR #504)",
+    "#500 (PR #503)",
+    "#501 (PR #506)",
+]
+
+# Declarative delta overlay applied on top of immutable 2026-12-30 Wave 2 matrix.
+# Conservative, proof-only updates; zero competitor cells moved; zero unverified claims.
+SNAPSHOT_UPDATES_2026_12_30_W3: dict[tuple[str, str], dict[str, Any]] = {
+    ("D4", "rul_sqlite"): {
+        "score": 74,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": (
+            SRC_FEAT + " + " + SRC_ZONEMAP_W1 + " + " + SRC_PIT_W1 + " + " + SRC_STATS_W2
+            + " + " + SRC_INDEX_W2 + " + " + SRC_PIT_W2 + " + " + SRC_NDJSON_W3 + " + " + SRC_PIT_W3
+        ),
+        "rationale": (
+            "228-stmt SQL parity, 53 seed SLT (NO upstream SLT corpus claimed!), C99 oracle, red-team, vitals_lock.json; "
+            "Wave 1+2 alien-pit (zonemap 10000, stats_spec 10000, bloom 9600, zonemap_rs 9750, tdigest 6500, crc32c 9384, sha256 8636 bps); "
+            "Wave 3 #501/PR #506 adds sexp_spec.aln 9523->10000 bps (126 mutants), stats_rs 7142->9428 bps (+2286, closed-form tests fixing parity_100k tautology), "
+            "sexp_rs 7407->9259 bps (+1852); #499/PR #504 adds 110k randomized NDJSON/RFC 7464 fuzz. Still below Qdrant/Polars (76) due to Lean [SKIP] & 53 seed SLT."
+        ),
+        "reason": (
+            "#501/PR #506 expanded alien-pit v2.0.0 + Rust PITest (sexp_spec 10000 bps, stats_rs +2286->9428 bps, sexp_rs +1852->9259 bps; "
+            "non-tautological closed-form tests) and #499/PR #504 added 110k NDJSON/RFC 7464 fuzz. Still below 76 (Lean [SKIP], 53 seed SLT)."
+        ),
+        "pr_refs": ["#499", "PR #504", "#501", "PR #506"],
+    },
+    ("E1", "rul_sqlite"): {
+        "score": 26,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": SRC_FEAT + " + " + SRC_SQL_W3,
+        "rationale": (
+            "STILL LOSES MASSIVELY: f64+dict TEXT+f32 vec; NO native runtime i64/NULL/BLOB, NO CTE/subquery/window/outer-join/OR/LIKE/HAVING/IS NULL/triggers/views. "
+            "#498/PR #505 wires rulite-stats (STDDEV/STDDEV_SAMP/STDDEV_POP/VARIANCE/VAR_SAMP/VAR_POP/SKEWNESS/KURTOSIS), "
+            "rulite-zonemap::TDigest APPROX_QUANTILE(col, q) (err <=9.223e-4, fail-closed q/empty/NaN), and deterministic EXPLAIN [QUERY PLAN] <SELECT ...> (41/41 PASS, 0 ext deps, 0 unsafe)."
+        ),
+        "reason": (
+            "#498/PR #505 added STDDEV*/VAR*/SKEWNESS/KURTOSIS, TDigest APPROX_QUANTILE(col, q), and deterministic EXPLAIN to rulite-sql "
+            "(41/41 PASS, 0 ext deps, 0 unsafe). Score remains well below ceiling 35 (no runtime i64/NULL/BLOB, CTE, window, or outer join)."
+        ),
+        "pr_refs": ["#498", "PR #505"],
+    },
+    ("E2", "rul_sqlite"): {
+        "score": 55,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": SRC_FEAT + " + " + SRC_NDJSON_W3,
+        "rationale": (
+            "Parquet 60.2, Arrow IPC, CSV/TSV (SafeInt53/U256/FSB), JSONL, RULB1; #499/PR #504 adds zero-dep #![forbid(unsafe_code)] WASM-safe "
+            "rulite-ndjson (RFC 8259/7464 streaming codec, lossless >2^53 ints, flat_100k 7.36x, 0/0 B allocs). "
+            "STILL LOSES on NO native `.db` runtime compat (import-sqlite bulk only), no Iceberg/Vortex/DuckLake."
+        ),
+        "reason": (
+            "#499/PR #504 added zero-dep RFC 8259/7464 streaming leaf crate rulite-ndjson with lossless >2^53 integer preservation "
+            "(flat_100k 7.36x, 0/0 B allocs, 110k fuzz). Native .db runtime compat & Iceberg/Vortex remain absent."
+        ),
+        "pr_refs": ["#499", "PR #504"],
+    },
+    ("F3", "rul_sqlite"): {
+        "score": 94,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": SRC_MCP + " + " + SRC_MCP8033_W3,
+        "rationale": (
+            "Built-in `rulite-mcp` stdio JSON-RPC (search->execute frames; 96.5-99.4% token reduction, 32.8-47.1x vs grep); "
+            "#500/PR #503 adds SSoT principles.rs (lumilink-be#8033 Core Principles v1.1, SHA-256 via rulite-digest) feeding "
+            "initialize/server/discover instructions (436 B < 512 B) + read-only MCP Resources "
+            "(rulite://principles/core 6.23 us med, rulite://catalog/summary 7.06 us med, -32002/-32602 fail-closed, 73/73 PASS, __TEXT +0.36%)."
+        ),
+        "reason": (
+            "#500/PR #503 embedded lumilink-be#8033 Core Principles v1.1 SSoT into initialize/server/discover instructions (436 B) "
+            "plus read-only MCP Resources (6.23/7.06 us med, SHA-256 verified, 73/73 PASS) for zero-extra-turn onboarding."
+        ),
+        "pr_refs": ["#500", "PR #503"],
+    },
+    # --- Citation-only refreshes (delta = 0, no score inflation) ---
+    ("B5", "rul_sqlite"): {
+        "score": 58,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": SRC_SPILL + " + " + SRC_MT_W1 + " + " + SRC_INDEX_W2 + " + " + SRC_SQL_W3 + " + " + SRC_NDJSON_W3,
+        "rationale": (
+            "#420/#463 disk-spilling HashAgg (-49.6% RSS) & Grace Join (-70.3% RSS); #484 RULZ cap; #488 bounded heaps. "
+            "Wave 3 #498 APPROX_QUANTILE 1M alloc 8 MB->44 KB (-99.44%, RSS -12.99%, fp -15.81%; +253.52% cyc trade-off vs sort); "
+            "#499 streaming rulite-ndjson 4.82M/250.6 MB->0/0 B (ins -64.20%, cyc -63.82%, RSS -1.01%). Output Vec/full SQL spill limits remain."
+        ),
+        "reason": "Citation refresh only (Wave 3 trimmed microbench alloc/RSS; full streaming SQL/window/sort spill unchanged).",
+        "pr_refs": ["#498", "PR #505", "#499", "PR #504"],
+    },
+    ("D1", "rul_sqlite"): {
+        "score": 94,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": (
+            SRC_VIT + " + " + SRC_ZONEMAP_W1 + " + " + SRC_DIGEST_W1 + " + " + SRC_STATS_W2
+            + " + " + SRC_SEXP_W2 + " + " + SRC_SQL_W3 + " + " + SRC_NDJSON_W3 + " + " + SRC_MCP8033_W3 + " + " + SRC_PIT_W3
+        ),
+        "rationale": (
+            "CI-locked unsafe_budget + 5 zero-ext-dep #![forbid(unsafe_code)] leaf crates (zonemap, digest, stats, sexp, ndjson #499); "
+            "#498/#500 added 0 unsafe; #501 locked sexp/stats in vitals_lock.json (ndjson not yet added to vitals_lock.json). "
+            "codec.rs=12, mmap.rs=1, range_reader.rs=0 unchanged."
+        ),
+        "reason": "Citation refresh only (5th zero-unsafe leaf crate rulite-ndjson; already #1 by +10).",
+        "pr_refs": ["#498", "#499", "#500", "#501"],
+    },
+    ("D3", "rul_sqlite"): {
+        "score": 94,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": SRC_H2H21 + " + " + SRC_RUL132_W2 + " + " + SRC_STATS_W2 + " + " + SRC_SQL_W3 + " + " + SRC_NDJSON_W3 + " + " + SRC_MCP8033_W3,
+        "rationale": (
+            "Bit-exact 1T==4T==8T==10T reductions & wave-parallel HNSW; Wave 3 adds #498 1e16 var_pop 4.323e-6->5.116e-14 / skew 1.432e-5->5.188e-20 "
+            "+ deterministic EXPLAIN, #499 lossless >2^53 ints, and #500 canonical SHA-256 principles digest. Already #1 by +8."
+        ),
+        "reason": "Citation refresh only (already #1 by +8 over SQLite; 6 ULP tree & 1e16 merge caveats remain).",
+        "pr_refs": ["#498", "#499", "#500"],
+    },
+    ("D5", "rul_sqlite"): {
+        "score": 94,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": SRC_DICT + " + " + SRC_MT_W1 + " + " + SRC_DURAB_W1 + " + " + SRC_INDEX_W2 + " + " + SRC_NDJSON_W3 + " + " + SRC_MCP8033_W3,
+        "rationale": (
+            "Mandatory SHA-256 verify-before-decode, CRC32C, RULZ pre-validation, sql_render SQLi immunity; Wave 3 #499 adds hard depth/length/token caps "
+            "+ strict UTF-8/surrogate/RFC 7464 fail-closed parsing; #500 adds URI validation (-32002/-32602) + real rulite-digest SHA-256 digest."
+        ),
+        "reason": "Citation refresh only (Wave 3 hardened NDJSON framing & MCP resource URIs with 0 new unsafe).",
+        "pr_refs": ["#499", "PR #504", "#500", "PR #503"],
+    },
+    ("E4", "rul_sqlite"): {
+        "score": 28,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": SRC_DIST + " + " + SRC_WASM + " + " + SRC_NDJSON_W3 + " + " + SRC_PIT_W3,
+        "rationale": (
+            "LOSES HARD: workspace now 19 crates (rulite-ndjson added in #499, NOT yet in publish_crates.py Wave 0 / vitals_lock.json). "
+            "#501/PR #506 added rulite-sexp & rulite-stats to Wave 0 (validate_wave_order() OK) + vitals_lock.json + synced bindings/python/Cargo.lock to rul@679fc624. "
+            "Still only 8/14 legacy crates on crates.io (6 blocked by upstream rul 0.1.0!), PyPI rulite-vec HTTP 404, MCP Registry blocked."
+        ),
+        "reason": "Citation refresh only (#501 fixed Wave 0 & python lock, but rul 0.1.0 still blocks 6 crates & rulite-ndjson awaits Wave 0).",
+        "pr_refs": ["#499", "#501", "PR #506"],
+    },
+    ("F1", "rul_sqlite"): {
+        "score": 96,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": SRC_WASM + " + " + SRC_HON + " + " + SRC_NDJSON_W3 + " + " + SRC_MCP8033_W3,
+        "rationale": (
+            "wasm/lite no_std 2,801 B raw / 2,188 B gz; pkg-web 381,372 B raw / 128,219 B gz; "
+            "#499 rulite-ndjson wasm32-unknown-unknown clean (74,280 B rmeta); #500 Mach-O __TEXT +0.36% / __text +0.21%."
+        ),
+        "reason": "Citation refresh only (5/5 leaf crates wasm32 clean; browser bundle sizes unrerun).",
+        "pr_refs": ["#499", "#500"],
+    },
+    ("F5", "rul_sqlite"): {
+        "score": 92,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": SRC_HON + " + " + SRC_MCP8033_W3,
+        "rationale": (
+            "CAP_NONE frame IR, verify-once handles, fail-closed typed UNSUPPORTED errors, sql_render SQLi-safe, rusqlite CI isolation guard, "
+            "plus #500/PR #503 embedding lumilink-be#8033 Core Principles v1.1 SSoT directly into MCP runtime instructions + SHA-256 verified resource."
+        ),
+        "reason": "Citation refresh only (already #1 by +18 over SQLite; Core Principles v1.1 runtime enforcement added in #500).",
+        "pr_refs": ["#500", "PR #503"],
+    },
+}
+
+
+# EXACTLY 10 competitors x 3 best strengths = 30 concrete add-ons for rul-sqlite (#502).
+# Statuses reflect verified repo reality only (no #498-#501 item marked SHIPPED_W3 until merged & approved).
+COMPETITOR_ADDONS: list[dict[str, Any]] = [
+    # 1. SQLite (3)
+    _a(
+        "SQ-1", "sqlite",
+        "Parameterized SQLi-immune bindings ($1/?1) & safe SQL rendering",
+        "Prevent SQL injection and ambiguous literal interpolation when agents or hosts render queries targeting Postgres/DuckDB/SQLite.",
+        4, 5, 1, "rulite-sql",
+        "Zero-bloat pure-Rust renderer (render_select_query, render_table_ddl) in crates/sql/src/render.rs; keeps hot frame path untouched.",
+        "EXISTING", "#421 (crates/sql/src/render.rs)",
+    ),
+    _a(
+        "SQ-2", "sqlite",
+        "Deterministic EXPLAIN <SELECT ...> query plan inspection",
+        "Make scan, pushdown, join, aggregate, GROUP BY, and fail-closed errors visible up front (SQLite EXPLAIN QUERY PLAN ergonomics) before burning latency.",
+        4, 5, 2, "rulite-sql",
+        "Emit deterministic (step, detail) rows from existing SQL planner without adding a second executor or modifying frame hot loops (O(AST), 210/45,862 B).",
+        "SHIPPED_W3", "#498 (PR #505, docs/bench_sql_addons_2026-12-30.md)",
+    ),
+    _a(
+        "SQ-3", "sqlite",
+        "In-place B-Tree ACID WAL OLTP mutations (BEGIN/ROLLBACK/triggers/multi-writer PK)",
+        "Would close A4/D2 OLTP gap, but conflicts with Root WHY: immutable-epoch columnar+vector+codegraph engine cannot duplicate SQLite's row-level B-Tree without bloating RSS/disk & breaking frame simplicity.",
+        5, 4, 5, "rulite-store",
+        "Declined; reversible alternative is bulk import_sqlite_table for analytics or running SQLite alongside rul-sqlite for OLTP writes (36.86 KB vs 38.55 MB @ epoch 1,052).",
+        "DECLINED_OUT_OF_SCOPE", "examples/sqlite-oltp/results_2026-12-18.md",
+    ),
+    # 2. DuckDB (3)
+    _a(
+        "DK-1", "duckdb",
+        "Built-in statistical SQL aggregates (STDDEV/VAR/SKEWNESS/KURTOSIS)",
+        "SQL callers cannot invoke the already-shipped Sterbenz-shift rulite-stats leaf crate (#487), losing numerical exactness on 1e16-offset analytics.",
+        4, 5, 2, "rulite-sql",
+        "Wire existing zero-dep #![forbid(unsafe_code)] Layer 0 rulite-stats directly into rulite-sql (1e16 var_pop 4.323e-6->5.116e-14, skew 1.432e-5->5.188e-20, 37/1,387 B constant, 41/41 PASS).",
+        "SHIPPED_W3", "#498 (PR #505, reuses #487 / PR #494)",
+    ),
+    _a(
+        "DK-2", "duckdb",
+        "Footer-first HTTP 206 / S3 Range-pruned Parquet reader with PAR1 coalescing",
+        "Cut remote object-store egress by 51.8%-93.8% on edge/R2 reads without downloading full Parquet files.",
+        5, 5, 2, "rulite-interchange",
+        "Safe Waker::noop() (0 unsafe in range_reader.rs), header coalescing (22->21 and 4->3 requests), row-group zone-map pruning, isolated from wasm-edge.",
+        "EXISTING", "#229 / #417 (docs/bench_range_reader_229.md)",
+    ),
+    _a(
+        "DK-3", "duckdb",
+        "Full analytical SQL dialect (CTEs, windows, outer joins, i64/NULL/BLOB) & .db/lakehouse attach",
+        "E1 (-2.590 Bal ROI) and E2 (-1.320 Bal ROI) are the #1 and #6 code-controllable gaps vs DuckDB 2.0.1 LTS.",
+        5, 4, 5, "rulite-sql",
+        "Stage incrementally on top of typed frames (SQL stays a frontend, never a second engine); preserve <=3% frame-path perf gate per compatibility_roadmap.md.",
+        "ISSUE_OPENED", "#59 (docs/compatibility_roadmap.md)",
+    ),
+    # 3. Polars (3)
+    _a(
+        "PL-1", "polars",
+        "Bounded-memory out-of-core disk spilling (HashAgg & Grace Hash Join)",
+        "Prevent OOM when analytical working sets exceed RAM while preserving explicit memory_limit_bytes backpressure.",
+        4, 5, 3, "rulite-kernels",
+        "External TempSpillDir spilling cuts HashAgg RSS -49.6% & Grace Join -70.3% at 1.69-2.07x SSD cost; output Vec stays in RAM today (honest limit).",
+        "EXISTING", "#420 (docs/bench_spill_420.md)",
+    ),
+    _a(
+        "PL-2", "polars",
+        "Streaming zero-copy NDJSON / RFC 7464 ingestion with lossless >2^53 ints",
+        "Avoid serde_json DOM heap bloat and silent f64 truncation on ETH-wei/snowflake IDs while rejecting untrusted malformed/deeply nested streams.",
+        4, 4, 2, "rulite-ndjson",
+        "New zero-dep #![forbid(unsafe_code)] WASM-safe Layer 0 leaf crate (flat_100k 7.36x, 4.82M/250.6 MB->0/0 B, ins -64.20%, cyc -63.82%, RSS -1.01%, 110k fuzz).",
+        "SHIPPED_W3", "#499 (PR #504, docs/bench_ndjson_leaf_2026-12-30.md)",
+    ),
+    _a(
+        "PL-3", "polars",
+        "GPU DataFrame execution (cudf-polars) & managed cloud execution",
+        "Heavy CUDA/cloud runtime conflicts with zero-daemon, single static binary, WASM/edge portability (<20 MiB RSS) target.",
+        3, 3, 5, "rulite-engine",
+        "Declined; users needing GPU/cluster ETL can read/write Parquet/Arrow directly via Polars while keeping rul-sqlite lean for local-first edge/MCP.",
+        "DECLINED_OUT_OF_SCOPE", "docs/competitor_matrix_30axes_2026-12-30.md",
+    ),
+    # 4. Apache DataFusion (3)
+    _a(
+        "DF-1", "datafusion",
+        "Composable zero-dep #![forbid(unsafe_code)] Layer 0 leaf crates",
+        "Mirror DataFusion's modular crate graph so hashing, zone maps, exact moments, and s-expr parsing stay independently auditable, WASM-safe, and reusable.",
+        4, 5, 2, "rulite-{digest,zonemap,stats,sexp}",
+        "Extracted 4 pure-Rust 0-ext-dep leaf crates (xtask check-dag enforces 18 crates, 69 deps, strict DAG layering, 0 unsafe).",
+        "SHIPPED_W1_W2", "#473 / #474 / #487 (PR #494) / #489 (PR #492)",
+    ),
+    _a(
+        "DF-2", "datafusion",
+        "Publishable Wave 0 crate hygiene & lockfile parity across workspace/bindings",
+        "Close red publish_crates.validate_wave_order() and missing vitals_lock entries so leaf crates stay release-ready while upstream rul 0.1.0 remains blocked.",
+        4, 5, 1, "scripts/publish_crates.py",
+        "Registered rulite-sexp & rulite-stats in Wave 0 (validate_wave_order() OK) + vitals_lock.json + synced bindings/python/Cargo.lock to rul@679fc624 (rulite-ndjson Wave 0 follow-up pending).",
+        "SHIPPED_W3", "#501 (PR #506, docs/alien_pit_wave3_2026-12-30.md)",
+    ),
+    _a(
+        "DF-3", "datafusion",
+        "Wide-table / extensible multi-column planner & larger SQLLogicTest corpus",
+        "Narrow frame-advantage gap on 30-100 column tables (#62) and grow SQL verification depth beyond 53 seed statements toward DataFusion-class .slt coverage.",
+        4, 3, 4, "rulite-engine",
+        "Add wide-table benchmark & opt-in .slt corpus runner without inflating core crate deps or claiming unrun upstream corpus results.",
+        "ISSUE_OPENED", "#62 (also #38 ClickBench audit)",
+    ),
+    # 5. ClickHouse (chDB) (3)
+    _a(
+        "CH-1", "chdb",
+        "Multi-codec columnar compression & memory-bounded MT decompression",
+        "Keep storage compact while preventing parallel decode cap overshoot and forged zstd raw_len memory bombs on untrusted bundles.",
+        5, 5, 3, "rulite-columns",
+        "Raw/Delta/DoubleDelta/Gorilla/LZ4/Zstd + CompressionConfig::for_link_mbps + decode_threads_for_window (4T->1T @ 4 MiB cap; 64 MiB bomb 66.28->2.03 MiB RSS).",
+        "SHIPPED_W1_W2", "#469 / #471 / #476 (#484)",
+    ),
+    _a(
+        "CH-2", "chdb",
+        "Approximate quantile SQL aggregate APPROX_QUANTILE(col, q) via T-Digest",
+        "Expose ClickHouse quantileTDigest-style bounded-memory tail latency/distribution queries directly in SQL using existing rulite-zonemap::TDigest.",
+        4, 5, 2, "rulite-sql",
+        "Reuse Layer 0 rulite-zonemap::TDigest (compression=100; 1M alloc 8 MB->44 KB -99.44%, RSS -12.99%, fp -15.81%, err <=9.223e-4; fail-closed q/NaN/empty).",
+        "SHIPPED_W3", "#498 (PR #505, reuses #480)",
+    ),
+    _a(
+        "CH-3", "chdb",
+        "Zero-lookahead backward ASOF JOIN & fixed-point OHLCV / rolling VWAP kernels",
+        "Deliver tick/time-series analytical speed (408-567 M rows/s ASOF, 197.9 M ticks/s OHLCV) without Python/Arrow IPC overhead or i64 drift.",
+        4, 5, 2, "rulite-kernels",
+        "Pre-allocated AsofScratch + checked i128 OHLCV aggregation verified bit-exact vs C99 oracle; fail closed on unsorted timestamps.",
+        "EXISTING", "#357 (docs/bench_trading_2026-12-21.md)",
+    ),
+    # 6. LanceDB (3)
+    _a(
+        "LA-1", "lancedb",
+        "Zero-copy mmap vector sidecars (RULQ1/RULH1) & lossless Arrow refinement types",
+        "Achieve 0.270-0.392 ms cold open on 2.86 GiB 1M x 768 stores (3.57-3.71 MiB dirty heap) while rejecting precision-losing SafeInt53/U256/FSB ingests.",
+        5, 5, 2, "rulite-index",
+        "MmapVecStore + checksum-bound RULQ1/RULH1 sidecars + SafeInt53/U256/FixedSizeBinary validators; zero full-file RAM materialization.",
+        "EXISTING", "#363 / #369 (docs/bench_trading_2026-12-21.md)",
+    ),
+    _a(
+        "LA-2", "lancedb",
+        "Tamper-evident single-file bundle (RULB1) with SHA-256, Bloom pruning & fsync durability",
+        "Close torn-rename crash risk and untrusted-bundle tampering while skipping negative lookups via Split-Block Bloom (RULP2/RULP3).",
+        4, 5, 2, "rulite-store",
+        "Mandatory SHA-256 verify-before-decode (rulite-digest), single-frame zstd pre-validation, and sync_all() + fsync_dir() on publish/unpack.",
+        "SHIPPED_W1_W2", "#364 / #418 / #483 / #485",
+    ),
+    _a(
+        "LA-3", "lancedb",
+        "PQ / RaBitQ quantization, disk-exact rerank sidecars & faster bulk Arrow ingest",
+        "Close C4 (-3.000 L1-C ROI) and 1M disk gap (533.6 MB LanceDB IVF_PQ vs 744.0 MB rulite) plus 100k bulk ingest gap (0.040-0.112 s vs 0.185-0.237 s).",
+        4, 4, 4, "rulite-index",
+        "Add optional PQ/RaBitQ sidecar format reusing existing checksum header + batch Arrow column ingest without slowing SQ8/BQ1 hot loops.",
+        "ISSUE_OPENED", "#357 (docs/bench_head2head_2026-12-22.md)",
+    ),
+    # 7. sqlite-vec (3)
+    _a(
+        "SV-1", "sqlite_vec",
+        "Tiny zero-daemon no_std WASM/edge footprint (<50 KiB lite ratchet)",
+        "Enable instant browser/edge/Worker deployment where 10-30+ MB DuckDB/chDB WASM bundles are prohibitive.",
+        5, 5, 2, "wasm/lite",
+        "no_std C-ABI core is 2,801 B raw / 2,188 B gz; pkg-web 381,372 B raw / 128,219 B gz; size-ratcheted in CI.",
+        "EXISTING", "#419 (wasm/README.md)",
+    ),
+    _a(
+        "SV-2", "sqlite_vec",
+        "Exact zero-build quantized vector scan with fast pre-filtering",
+        "Keep sqlite-vec's zero-graph-build determinism (1.000 recall oracle) while eliminating its 718-921 ms @ 1M scalar pre-filter fallback.",
+        4, 5, 2, "rulite-index",
+        "SQ8/SQ4/BQ1 flat exact scan + bitmap pre-filter (0.183-0.210 ms @ 100k hot 0-alloc; 2.25-2.41 ms @ 1M uniform filtered, 1.000 recall).",
+        "EXISTING", "#369 (docs/bench_head2head_2026-12-22.md)",
+    ),
+    _a(
+        "SV-3", "sqlite_vec",
+        "Lower vector build/ingest peak RSS & browser IndexedDB/OPFS snapshot persistence",
+        "Narrow 1M x 128 build RSS gap (2,036.5 MiB rulite vs 543.0 MiB sqlite-vec) and persist L4 store snapshots in browser demos.",
+        4, 3, 3, "rulite-vec",
+        "Stream-quantize chunks during build to avoid holding 3 full codecs in RAM simultaneously; add opt-in IndexedDB snapshot adapter outside core crate.",
+        "ISSUE_OPENED", "#83 (docs/bench_head2head_2026-12-22.md)",
+    ),
+    # 8. Qdrant (3)
+    _a(
+        "QD-1", "qdrant",
+        "Filtered dictionary metadata + unified hybrid search (dense + BM25 + FTS + RRF)",
+        "C5 (-7.400 L1-C ROI) is the #1 vector gap vs Qdrant; combine metadata filters, BM25, FTS, and deterministic 3-way RRF in one API.",
+        5, 4, 3, "rulite-vec",
+        "hybrid_search + fuse_rrf_3way exist in crates/vec/src/hybrid_api.rs & crates/index/src/rrf.rs (honest gap: F9 text inverted index is RAM-only today).",
+        "EXISTING", "#370 (crates/vec/src/hybrid_api.rs)",
+    ),
+    _a(
+        "QD-2", "qdrant",
+        "Bounded max-heap top-K/IVF centroid pruning & NaN/range fail-closed hardening",
+        "Eliminate unbounded flatten+full-sort transient buffers on large-k / filtered IVF queries and prevent corrupted NaN/inverted-range pruning.",
+        4, 5, 2, "rulite-index",
+        "Wire rulite-zonemap into pruning.rs + bounded heaps (ivf-p1-k16k alloc -97.3%, ivf-p4-k16k -88.5% / 1.83x min, ivf-p4-k10-filt -42.2%); 0 new unsafe.",
+        "SHIPPED_W1_W2", "#488 (PR #493)",
+    ),
+    _a(
+        "QD-3", "qdrant",
+        "Distributed Raft consensus, horizontal sharding & multi-tenant cloud server",
+        "Would lift E5 (+1.740 Bal ROI vs DuckDB), but violates zero-daemon local-first embedded/edge scope and adds heavy ops/consensus complexity.",
+        4, 3, 5, "rulite-engine",
+        "Declined; use Qdrant Rust server for distributed billion-vector clusters while keeping rul-sqlite a single-node static binary / WASM library.",
+        "DECLINED_OUT_OF_SCOPE", "docs/competitor_matrix_30axes_2026-12-30.md",
+    ),
+    # 9. Turso / libSQL (3)
+    _a(
+        "TL-1", "turso_libsql",
+        "Mutation-testing & formal verification rigor (alien-pit v2.0.0 + Rust PITest + Lean 4)",
+        "Move from 'tests pass' to proof-grade mutation kill rates (Antithesis DST inspiration) with strict Report v3 schema & SHA-256 attestations.",
+        5, 4, 2, "tests/alien_pit",
+        "Zero runtime overhead; pure-Alien specs (zonemap 100%, stats 84/84=100%) + Rust PITest (bloom 9600, zonemap 9750, tdigest 6500, frames 9795 bps). Caveat: Lean [SKIP] locally.",
+        "SHIPPED_W1_W2", "#477 / #490 (PR #496) / #422",
+    ),
+    _a(
+        "TL-2", "turso_libsql",
+        "Wave 3 leaf-crate mutation ratchet (sexp_spec.aln + stats/sexp Rust PITest)",
+        "Extend #490 mutation coverage and --max-drop-bps 0 ratchet to the two new Wave 2 leaf crates (rulite-stats, rulite-sexp) per Closed-Loop OODA.",
+        4, 5, 1, "crates/{stats,sexp}/tests",
+        "Added pure-Alien sexp_spec.aln (10000 bps) + stats_rs (7142->9428 bps, +2286) + sexp_rs (7407->9259 bps, +1852) + non-tautological closed-form tests & Report v3 JSONs.",
+        "SHIPPED_W3", "#501 (PR #506, docs/alien_pit_wave3_2026-12-30.md)",
+    ),
+    _a(
+        "TL-3", "turso_libsql",
+        "io_uring multi-writer MVCC (BEGIN CONCURRENT) & Hrana HTTP/WS replica protocol",
+        "Requires OS-specific io_uring reactor, page-level MVCC, and network replication daemon incompatible with cross-platform no_std/WASM immutable epochs.",
+        4, 3, 5, "rulite-store",
+        "Declined; keep single-writer immutable-epoch commits + deterministic RULB1 bundle replication outside core crate.",
+        "DECLINED_OUT_OF_SCOPE", "docs/competitor_matrix_30axes_2026-12-30.md",
+    ),
+    # 10. ChromaDB (3)
+    _a(
+        "CR-1", "chromadb",
+        "Zero-extra-turn AI/MCP runtime onboarding (instructions + MCP Resources #8033)",
+        "Passive docs are not reliably read by connecting agents; inject Core Principles v1.1 Single Source of Truth and catalog summary straight into MCP initialize + resources.",
+        5, 5, 1, "crates/mcp",
+        "Static principles.rs -> 436 B initialize/server/discover instructions + rulite://principles/core (6.23 us, real SHA-256 via rulite-digest) & rulite://catalog/summary (7.06 us); -32002/-32602 fail-closed, 73/73 PASS.",
+        "SHIPPED_W3", "#500 (PR #503, docs/mcp_8033_alignment_2026-12-30.md)",
+    ),
+    _a(
+        "CR-2", "chromadb",
+        "Zero-Docker local-first RAG/codegraph MCP & multi-language SDK DX",
+        "Ship fast local-first agent workflows (96.50%-99.38% token reduction, 32.75x-47.08x speedup vs grep) without Docker/daemon setup.",
+        5, 4, 2, "rulite-mcp",
+        "Built-in stdio JSON-RPC rulite-mcp + npm WASM + PyO3 rulite-vec (honest gap: PyPI rulite-vec HTTP 404; 6 crates blocked on crates.io/rul 0.1.0).",
+        "EXISTING", "#93 / #371 (docs/mcp_codegraph_proof_2026-12-18.md)",
+    ),
+    _a(
+        "CR-3", "chromadb",
+        "Post-compaction paraphrase/correction recall & silent-backend/damaged-call guards",
+        "Prevent agent memory drift and silent failures across long MCP sessions (Chroma-class reliability for local AI/RAG memory).",
+        4, 4, 2, "rulite-mcp",
+        "Add low-RAM tool-log notes, paraphrase/correction recall checks, and fail-closed damaged tool-call / silent-backend detection behind existing MCP interface.",
+        "ISSUE_OPENED", "#468",
+    ),
+]
+
+
+def _verify_inline_matches_snapshot_file(
     inline_scores: dict[str, dict[str, dict[str, Any]]],
-    baseline_json: dict[str, Any],
+    snapshot_json: dict[str, Any],
+    expected_date: str,
+    label: str,
 ) -> None:
-    if baseline_json.get("generated_date") != BASELINE_DATE:
+    if snapshot_json.get("generated_date") != expected_date:
         raise AssertionError(
-            f"Baseline JSON generated_date={baseline_json.get('generated_date')!r}, expected {BASELINE_DATE!r}"
+            f"{label} JSON generated_date={snapshot_json.get('generated_date')!r}, expected {expected_date!r}"
         )
-    file_scores = baseline_json.get("scores", {})
+    file_scores = snapshot_json.get("scores", {})
     if set(file_scores.keys()) != set(inline_scores.keys()):
-        raise AssertionError("Baseline JSON axis keys diverged from inline Wave 1 SCORES")
+        raise AssertionError(f"{label} JSON axis keys diverged from inline scores")
     for aid, row in inline_scores.items():
         frow = file_scores[aid]
         if set(frow.keys()) != set(row.keys()):
-            raise AssertionError(f"Baseline JSON systems diverged at axis {aid}")
+            raise AssertionError(f"{label} JSON systems diverged at axis {aid}")
         for sid, cell in row.items():
             fcell = frow[sid]
             for field in ("score", "evidence_type", "source", "rationale"):
                 if fcell.get(field) != cell.get(field):
                     raise AssertionError(
-                        f"Immutable baseline drift detected at {aid}/{sid}.{field}: "
+                        f"Immutable {label} drift detected at {aid}/{sid}.{field}: "
                         f"file={fcell.get(field)!r} != inline={cell.get(field)!r}"
                     )
+
+
+def _verify_inline_matches_baseline_file(
+    inline_scores: dict[str, dict[str, dict[str, Any]]],
+    baseline_json: dict[str, Any],
+) -> None:
+    _verify_inline_matches_snapshot_file(inline_scores, baseline_json, BASELINE_DATE, "Wave 1 baseline")
+
+
+def validate_addons(addons: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(addons) != 30:
+        raise AssertionError(f"Expected exactly 30 competitor add-ons (10 x 3), got {len(addons)}")
+    seen_ids: set[str] = set()
+    per_comp: dict[str, int] = {cid: 0 for cid in COMPETITOR_IDS}
+    by_status: dict[str, int] = {st: 0 for st in ADDON_STATUSES}
+    scores_list: list[float] = []
+    required_str_fields = ("id", "competitor", "strength", "why", "target_crate", "design_note", "status", "ref")
+
+    for idx, item in enumerate(addons):
+        if not isinstance(item, dict):
+            raise AssertionError(f"Addon[{idx}] must be a dict")
+        for field in required_str_fields:
+            val = item.get(field)
+            if not isinstance(val, str) or not val.strip():
+                raise AssertionError(f"Addon[{idx}] ({item.get('id')!r}) has empty/invalid {field!r}")
+            if HOST_PATH_RE.search(val):
+                raise AssertionError(f"Addon {item['id']} field {field!r} leaks host path")
+        aid = item["id"]
+        if aid in seen_ids:
+            raise AssertionError(f"Duplicate addon id {aid!r}")
+        seen_ids.add(aid)
+
+        cid = item["competitor"]
+        if cid not in per_comp:
+            raise AssertionError(f"Addon {aid} references unknown competitor {cid!r}")
+        per_comp[cid] += 1
+
+        st = item["status"]
+        if st not in ADDON_STATUSES:
+            raise AssertionError(f"Addon {aid} has invalid status {st!r}; allowed={ADDON_STATUSES}")
+        by_status[st] += 1
+
+        imp, conf, eff = item.get("impact"), item.get("confidence"), item.get("effort")
+        for label, val in (("impact", imp), ("confidence", conf), ("effort", eff)):
+            if isinstance(val, bool) or not isinstance(val, int) or not (1 <= val <= 5):
+                raise AssertionError(f"Addon {aid} {label}={val!r} must be int in 1..=5")
+        expected_score = (imp * conf) / eff
+        sc = item.get("score")
+        if isinstance(sc, bool) or not isinstance(sc, (int, float)) or not math.isfinite(sc):
+            raise AssertionError(f"Addon {aid} invalid score={sc!r}")
+        if abs(float(sc) - expected_score) > 1e-6:
+            raise AssertionError(
+                f"Addon {aid} score={sc} != I*C/E ({imp}*{conf}/{eff}={expected_score:.6f})"
+            )
+        scores_list.append(float(sc))
+
+    bad_counts = {cid: cnt for cid, cnt in per_comp.items() if cnt != 3}
+    if bad_counts:
+        raise AssertionError(f"Every competitor must have exactly 3 add-ons; mismatches={bad_counts}")
+
+    ranked_ids = [
+        a["id"] for a in sorted(addons, key=lambda x: (-x["score"], -x["impact"], x["effort"], x["id"]))
+    ]
+    return {
+        "total_addons": len(addons),
+        "competitor_count": len(per_comp),
+        "addons_per_competitor": 3,
+        "by_status": by_status,
+        "by_competitor": per_comp,
+        "score_min": round(min(scores_list), 6),
+        "score_max": round(max(scores_list), 6),
+        "score_mean": round(sum(scores_list) / len(scores_list), 6),
+        "ranked_ids": ranked_ids,
+    }
 
 
 def compute_rollups(scores_matrix: dict[str, dict[str, dict[str, Any]]]) -> dict[str, Any]:
@@ -1407,6 +1962,8 @@ def compute_deltas(
     cur_scores: dict[str, dict[str, dict[str, Any]]],
     cur_rollups: dict[str, Any],
     updates: dict[tuple[str, str], dict[str, Any]],
+    *,
+    from_date: str = BASELINE_DATE,
 ) -> dict[str, Any]:
     moved_axes: list[dict[str, Any]] = []
     refreshed_only: list[dict[str, Any]] = []
@@ -1533,7 +2090,7 @@ def compute_deltas(
 
     competitor_moved = [m for m in moved_axes if m["system_id"] != "rul_sqlite"]
     return {
-        "from_date": BASELINE_DATE,
+        "from_date": from_date,
         "to_date": None,  # populated by caller
         "moved_score_count": sum(1 for m in moved_axes if m["delta_score"] != 0),
         "evidence_changed_count": sum(1 for m in moved_axes if m["old_evidence_type"] != m["new_evidence_type"]),
@@ -1725,9 +2282,10 @@ def validate(
     scores_matrix: dict[str, dict[str, dict[str, Any]]],
     *,
     baseline_path: Path | None = None,
+    wave2_path: Path | None = WAVE2_JSON_DEFAULT,
     updates: dict[tuple[str, str], dict[str, Any]] | None = None,
     out_date: str = DEFAULT_OUT_DATE,
-) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     # 1. Exact counts
     if len(COMPETITORS) != 10:
         raise AssertionError(f"Expected exactly 10 competitors, got {len(COMPETITORS)}")
@@ -1820,19 +2378,32 @@ def validate(
         if abs(PROFILES["balanced"]["weights"][cat["id"]] - cat["weight_pct"]) > TOL:
             raise AssertionError("Balanced profile diverges from base L1 weights")
 
-    # 7. Immutable baseline integrity check + delta calculation
+    # 7. Immutable archive integrity checks + delta calculation
     deltas = None
     if baseline_path is not None:
         base_json = _load_baseline_file(baseline_path)
         _verify_inline_matches_baseline_file(SCORES, base_json)
-        if out_date != BASELINE_DATE:
+        w2_scores = _apply_updates(SCORES, SNAPSHOT_UPDATES_2026_12_30)
+        if wave2_path is not None and wave2_path.is_file():
+            w2_json = _load_baseline_file(wave2_path)
+            _verify_inline_matches_snapshot_file(w2_scores, w2_json, WAVE2_DATE, "Wave 2 archive")
+        elif out_date == WAVE3_DATE:
+            raise AssertionError(f"Immutable Wave 2 JSON not found: {wave2_path}")
+        if out_date == WAVE2_DATE:
             base_rollups = compute_rollups(SCORES)
-            deltas = compute_deltas(SCORES, base_rollups, scores_matrix, rollups, updates or {})
+            deltas = compute_deltas(SCORES, base_rollups, scores_matrix, rollups, updates or {}, from_date=BASELINE_DATE)
             deltas["to_date"] = out_date
+        elif out_date == WAVE3_DATE:
+            w2_rollups = compute_rollups(w2_scores)
+            deltas = compute_deltas(w2_scores, w2_rollups, scores_matrix, rollups, updates or {}, from_date=WAVE2_DATE)
+            deltas["to_date"] = out_date
+
+    # 8. Validate 10 competitors x 3 best strengths = 30 add-ons (#502 / lumilink-be#8033)
+    addon_summary = validate_addons(COMPETITOR_ADDONS)
 
     l1_margins = compute_l1_margins(scores_matrix, rollups)
     roadmap = compute_gap_to_leader_roadmap(scores_matrix, rollups)
-    return rollups, deltas, l1_margins, roadmap
+    return rollups, deltas, l1_margins, roadmap, addon_summary
 
 
 def build_json_payload(
@@ -1845,9 +2416,10 @@ def build_json_payload(
     deltas: dict[str, Any] | None,
     l1_margins: list[dict[str, Any]],
     roadmap: list[dict[str, Any]],
+    addon_summary: dict[str, Any],
 ) -> dict[str, Any]:
     subject = dict(SUBJECT)
-    if out_date != BASELINE_DATE:
+    if out_date == WAVE2_DATE:
         subject["version"] = f"0.6.0+ (base @ {base_commit} + Wave 1 #480-#485 & Wave 2 #486-#490)"
         subject["mode_note"] = (
             "Measured in native Rust release (`-C target-cpu=native`), PyO3 `rulite-vec 0.3.0` "
@@ -1857,8 +2429,24 @@ def build_json_payload(
             "`publish_crates.py` Wave 0 (unpublished); `rulite-stats`/`rulite-sexp` not yet added to `publish_crates.py` Wave 0; "
             "PyPI `rulite-vec` HTTP 404; npm `@aikitllc/rul-sqlite-wasm` recorded as `0.5.0` in `wasm/README.md` vs `0.4.0` in `docs/distribution_listing_pack.md`."
         )
+    elif out_date == WAVE3_DATE:
+        w3_suffix = (
+            f" + Wave 3 {', '.join(WAVE3_APPROVED_PRS)}"
+            if WAVE3_APPROVED_PRS
+            else " (Wave 3 draft awaiting approved #498-#501 metrics)"
+        )
+        subject["version"] = f"0.6.0+ (main @ {base_commit}{w3_suffix})"
+        subject["mode_note"] = (
+            "Measured in native Rust release (`-C target-cpu=native`), PyO3 `rulite-vec 0.3.0` "
+            "(head-to-head), Node.js `v24.24.0` WASM, and `wasm/lite` `no_std`. "
+            "Workspace now has 19 crates after #499 (`rulite-ndjson` added, not yet in `publish_crates.py` Wave 0 / `vitals_lock.json`); "
+            "8/14 legacy crates live on crates.io (6 blocked by upstream `rul 0.1.0`); `digest`/`zonemap`/`sexp`/`stats` in `publish_crates.py` Wave 0 "
+            "(`#501` synced `vitals_lock.json` & `bindings/python/Cargo.lock` to `679fc624`, unpublished); PyPI `rulite-vec` HTTP 404; "
+            "npm `@aikitllc/rul-sqlite-wasm` recorded as `0.5.0` in `wasm/README.md` vs `0.4.0` in `docs/distribution_listing_pack.md`."
+        )
+    schema_ver = 1 if out_date == BASELINE_DATE else (2 if out_date == WAVE2_DATE else 3)
     payload: dict[str, Any] = {
-        "schema_version": 1 if out_date == BASELINE_DATE else 2,
+        "schema_version": schema_ver,
         "issue": issue,
         "generated_date": out_date,
         "base_commit": base_commit,
@@ -1886,7 +2474,7 @@ def build_json_payload(
         "where_competitors_beat_rul_sqlite": BEATS_RUL_SQLITE,
         "rul_sqlite_hard_limits": RUL_SQLITE_HARD_LIMITS,
     }
-    if out_date != BASELINE_DATE:
+    if out_date == WAVE2_DATE:
         payload["snapshot_status"] = WAVE2_SNAPSHOT_STATUS
         payload["approved_wave2_prs"] = WAVE2_APPROVED_PRS
         payload["baseline_date"] = BASELINE_DATE
@@ -1895,6 +2483,22 @@ def build_json_payload(
         payload["deltas"] = deltas
         payload["l1_margin_vs_leader"] = l1_margins
         payload["gap_to_leader_roadmap"] = roadmap
+    elif out_date == WAVE3_DATE:
+        payload["core_principles_ref"] = CORE_PRINCIPLES_REF
+        payload["core_principles_version"] = CORE_PRINCIPLES_VERSION
+        payload["core_principles_summary"] = CORE_PRINCIPLES_SUMMARY
+        payload["snapshot_status"] = WAVE3_SNAPSHOT_STATUS
+        payload["approved_wave3_prs"] = WAVE3_APPROVED_PRS
+        payload["wave1_baseline_date"] = BASELINE_DATE
+        payload["baseline_date"] = WAVE2_DATE
+        payload["baseline_commit"] = WAVE3_BASE_COMMIT
+        payload["baseline_file"] = f"docs/competitor_matrix_30axes_{WAVE2_DATE}.json"
+        payload["deltas"] = deltas
+        payload["l1_margin_vs_leader"] = l1_margins
+        payload["gap_to_leader_roadmap"] = roadmap
+        payload["competitor_addons_summary"] = addon_summary
+        payload["competitor_addons_doc"] = "docs/competitor_30_addons_2026-12-30.md"
+        payload["competitor_addons"] = COMPETITOR_ADDONS
     return payload
 
 
@@ -1924,6 +2528,109 @@ def _fmt_rank_delta(dr: int) -> str:
     return f"+{dr} (up)" if dr > 0 else f"{dr} (down)"
 
 
+def build_addons_markdown(
+    addons: list[dict[str, Any]],
+    addon_summary: dict[str, Any],
+    *,
+    out_date: str,
+    issue: int,
+    base_commit: str,
+    snapshot_status: str,
+) -> str:
+    lines: list[str] = []
+    lines.append("# 10 Competitors × 3 Best Strengths — 30 Concrete Add-Ons for `rul-sqlite`")
+    lines.append("")
+    lines.append(
+        f"**Issue:** `#{issue}` · **Date:** `{out_date}` · **Base commit:** `{base_commit}` · "
+        f"**Status:** `{snapshot_status}` · "
+        f"**Core Principles Ref:** [`AIKitLLC/lumilink-be#8033`]({CORE_PRINCIPLES_REF}) (`{CORE_PRINCIPLES_VERSION}`) · "
+        "**Generated from:** `COMPETITOR_ADDONS` in `scripts/compare_10_competitors_30axes.py` (Single Source of Truth) · "
+        f"**Scorecard:** [`competitor_matrix_30axes_{out_date}.md`](competitor_matrix_30axes_{out_date}.md)"
+    )
+    lines.append("")
+    lines.append(
+        f"> **Core Principles `{CORE_PRINCIPLES_VERSION}` (`#8033`) Framing:** {CORE_PRINCIPLES_SUMMARY}. "
+        "Zero fabricated benchmarks, zero unmerged items marked `SHIPPED_W3`, zero host-path/secret leaks. "
+        "Every add-on carries explicit `Root WHY`, integer `Impact` / `Confidence` / `Effort` (`1..=5`), exact "
+        "`Score = I × C ÷ E`, reversible zero-bloat design note, honest status enum, and verified repo `ref`."
+    )
+    lines.append("")
+    lines.append("## 1. Status Rollup (`10 × 3 = 30` Add-Ons)")
+    lines.append("")
+    lines.append(
+        f"Total: **`{addon_summary['total_addons']}`** (`{addon_summary['competitor_count']}` competitors × "
+        f"`{addon_summary['addons_per_competitor']}`) · `I×C÷E` range: **`{addon_summary['score_min']:.2f}` – "
+        f"`{addon_summary['score_max']:.2f}`** (mean **`{addon_summary['score_mean']:.2f}`**)."
+    )
+    lines.append("")
+    lines.append("| Status | Count | Meaning |")
+    lines.append("|---|---:|---|")
+    status_desc = {
+        "EXISTING": "Already present on `main` prior to Wave 1 (`043d599`)",
+        "SHIPPED_W1_W2": "Merged in Wave 1/Wave 2 (`#469`–`#490`, `main @ 094415b`)",
+        "SHIPPED_W3": "Merged & approved in Wave 3 (`#498`/PR `#505`, `#499`/PR `#504`, `#500`/PR `#503`, `#501`/PR `#506`)",
+        "ISSUE_OPENED": "Tracked by an open GitHub issue (not yet merged on `main`)",
+        "DECLINED_OUT_OF_SCOPE": "Explicitly declined with `#8033` Root WHY (protects lean local-first mission)",
+    }
+    for st in ADDON_STATUSES:
+        lines.append(f"| `{st}` | **{addon_summary['by_status'][st]}** | {status_desc[st]} |")
+    lines.append("")
+
+    lines.append("## 2. Prioritized `I × C ÷ E` Ranking (Highest ROI First)")
+    lines.append("")
+    lines.append("| Rank | ID | Competitor | Strength | I | C | E | Score | Status | Target Crate | Ref |")
+    lines.append("|---:|---|---|---|---:|---:|---:|---:|---|---|---|")
+    ranked = sorted(addons, key=lambda x: (-x["score"], -x["impact"], x["effort"], x["id"]))
+    for rank, item in enumerate(ranked, start=1):
+        lines.append(
+            f"| {rank} | `{item['id']}` | {_short_by_id(item['competitor'])} | {item['strength']} | "
+            f"{item['impact']} | {item['confidence']} | {item['effort']} | **{item['score']:.2f}** | "
+            f"`{item['status']}` | `{item['target_crate']}` | {item['ref']} |"
+        )
+    lines.append("")
+
+    lines.append("## 3. Full Catalog: 10 Competitors × 3 Best Strengths")
+    lines.append("")
+    for comp in COMPETITORS:
+        cid = comp["id"]
+        items = [a for a in addons if a["competitor"] == cid]
+        lines.append(f"### {comp['name']} (`{cid}`)")
+        lines.append("")
+        lines.append("| ID | Strength | Root WHY (`#8033`) | I×C÷E | Target Crate | Reversible / Zero-Bloat Design Note | Status | Ref |")
+        lines.append("|---|---|---|---:|---|---|---|---|")
+        for item in items:
+            ice = f"{item['impact']}×{item['confidence']}÷{item['effort']} = **{item['score']:.2f}**"
+            lines.append(
+                f"| `{item['id']}` | {item['strength']} | {item['why']} | {ice} | "
+                f"`{item['target_crate']}` | {item['design_note']} | `{item['status']}` | {item['ref']} |"
+            )
+        lines.append("")
+
+    lines.append("## 4. Explicitly Declined (Out-of-Scope Boundaries)")
+    lines.append("")
+    lines.append(
+        "Per `#8033` (**Yên tâm khi sự thật lên tiếng** & **Multi-options**), declining high-bloat features explicitly "
+        "protects `rul-sqlite`'s zero-daemon, single-static-binary, `no_std`/WASM-edge mission:"
+    )
+    lines.append("")
+    for item in addons:
+        if item["status"] == "DECLINED_OUT_OF_SCOPE":
+            lines.append(f"- **`{item['id']}` ({_name_by_id(item['competitor'])}) — {item['strength']}:** {item['why']} *Alternative:* {item['design_note']}")
+    lines.append("")
+
+    lines.append("## 5. Re-run & Verify Commands")
+    lines.append("")
+    lines.append("```bash")
+    lines.append(f"python3 scripts/compare_10_competitors_30axes.py --validate --out-date {out_date}")
+    lines.append(f"python3 scripts/compare_10_competitors_30axes.py --validate --out-date {out_date} --write")
+    lines.append(f"python3 scripts/compare_10_competitors_30axes.py --validate --out-date {WAVE2_DATE}")
+    lines.append(f"python3 scripts/compare_10_competitors_30axes.py --validate --out-date {BASELINE_DATE}")
+    lines.append("python3 scripts/check --guards-only")
+    lines.append("```")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def build_markdown(
     rollups: dict[str, Any],
     scores_matrix: dict[str, dict[str, dict[str, Any]]],
@@ -1934,6 +2641,7 @@ def build_markdown(
     deltas: dict[str, Any] | None,
     l1_margins: list[dict[str, Any]],
     roadmap: list[dict[str, Any]],
+    addon_summary: dict[str, Any],
 ) -> str:
     lines: list[str] = []
     ev = rollups["evidence_coverage"]
@@ -1941,19 +2649,55 @@ def build_markdown(
     json_name = f"competitor_matrix_30axes_{out_date}.json"
     base_json_name = f"competitor_matrix_30axes_{BASELINE_DATE}.json"
     base_md_name = f"competitor_matrix_30axes_{BASELINE_DATE}.md"
+    w2_json_name = f"competitor_matrix_30axes_{WAVE2_DATE}.json"
+    w2_md_name = f"competitor_matrix_30axes_{WAVE2_DATE}.md"
+    addons_md_name = ADDONS_MD_OUT.name
 
     lines.append("# 10-Competitor x 30 Multi-Level Weighted Axes Scorecard — `rul-sqlite` (0.6.0+)")
     lines.append("")
-    status_bit = (
-        f" · **Status:** `{WAVE2_SNAPSHOT_STATUS}`" if out_date != BASELINE_DATE else ""
-    )
+    if out_date == WAVE3_DATE:
+        status_bit = f" · **Status:** `{WAVE3_SNAPSHOT_STATUS}`"
+        scope_label = (
+            "`0.6.0+` + Wave 1 `#480`-`#485` + Wave 2 `#486`-`#490` + Wave 3 `#498`-`#501`"
+            if WAVE3_APPROVED_PRS
+            else "`0.6.0+` + Wave 1 `#480`-`#485` + Wave 2 `#486`-`#490` (Wave 3 draft)"
+        )
+        principles_bit = f" · **Ref:** [`lumilink-be#8033`]({CORE_PRINCIPLES_REF}) (`{CORE_PRINCIPLES_VERSION}`)"
+    elif out_date == WAVE2_DATE:
+        status_bit = f" · **Status:** `{WAVE2_SNAPSHOT_STATUS}`"
+        scope_label = "`0.6.0+` + Wave 1 `#480`-`#485` & Wave 2 `#486`-`#490`"
+        principles_bit = ""
+    else:
+        status_bit = ""
+        scope_label = "`0.6.0+` + Wave 1 `#480`-`#485` & Wave 2 `#486`-`#490`"
+        principles_bit = ""
     lines.append(
-        f"**Issue:** `#{issue}` · **Date:** `{out_date}` · **Base commit:** `{base_commit}` (`0.6.0+` + Wave 1 `#480`-`#485` & Wave 2 `#486`-`#490`){status_bit} · "
+        f"**Issue:** `#{issue}` · **Date:** `{out_date}` · **Base commit:** `{base_commit}` ({scope_label}){status_bit}{principles_bit} · "
         f"**Generated by:** `python3 scripts/compare_10_competitors_30axes.py --validate --out-date {out_date} --write` · "
         f"**Raw JSON:** [`{json_name}`]({json_name})"
     )
     lines.append("")
-    if out_date != BASELINE_DATE:
+    if out_date == WAVE3_DATE:
+        w3_note = (
+            "Approved Wave 3 PRs folded: "
+            + ", ".join(f"`{p}`" for p in WAVE3_APPROVED_PRS)
+            + " (on top of Wave 2 `2026-12-30` @ `094415b`). Workspace now has `19` crates (`rulite-ndjson` not yet in `publish_crates.py` Wave 0 / `vitals_lock.json`); `crates.io/rul` still `0.1.0`."
+            if WAVE3_APPROVED_PRS
+            else (
+                "**DRAFT — Wave 3 PRs (`#498`-`#501`) are NOT yet folded into this snapshot**; "
+                "zero Wave 3 score changes or invented metrics are present (`delta = 0` vs `2026-12-30`)."
+            )
+        )
+        lines.append(
+            f"> **Core Principles `{CORE_PRINCIPLES_VERSION}` ([`lumilink-be#8033`]({CORE_PRINCIPLES_REF})) & Immutable Archives Notice:** "
+            f"{CORE_PRINCIPLES_SUMMARY}. Both Wave 1 ([`{base_md_name}`]({base_md_name}) / [`{base_json_name}`]({base_json_name}), `043d599`) "
+            f"and Wave 2 ([`{w2_md_name}`]({w2_md_name}) / [`{w2_json_name}`]({w2_json_name}), `3e0ae84`) archives are untouched and bit-exact. "
+            f"Full 10×3 add-ons catalog: [`{addons_md_name}`]({addons_md_name}). {w3_note} "
+            "Zero benchmark numbers were fabricated and zero competitor scores changed without new same-host measurements. "
+            "`Q3`/`Q4` remain overhead-dominated (`†`). Unmeasured engines (`Apache DataFusion`, `chDB`, `ChromaDB`, `Qdrant` Rust server) "
+            "carry **zero** `MEASURED_SAME_HOST` / `MEASURED_CI_SNAPSHOT` labels."
+        )
+    elif out_date == WAVE2_DATE:
         w2_note = (
             "Approved Wave 2 PRs folded: "
             + ", ".join(f"`{p}`" for p in WAVE2_APPROVED_PRS)
@@ -2035,9 +2779,9 @@ def build_markdown(
         lines.append(f"| {name} | {cells[0]} | {cells[1]} | {cells[2]} | {cells[3]} |")
     lines.append("")
 
-    # Section 2: Explicit 2026-12-29 -> 2026-12-30 Delta Table
+    # Section 2: Explicit baseline -> out_date Delta Table
     if deltas is not None:
-        lines.append(f"## 2. Explicit `{BASELINE_DATE}` -> `{out_date}` Delta Table")
+        lines.append(f"## 2. Explicit `{deltas['from_date']}` -> `{out_date}` Delta Table")
         lines.append("")
         lines.append(
             f"Moved score cells: **`{deltas['moved_score_count']}`** · "
@@ -2115,7 +2859,8 @@ def build_markdown(
         sec_ev = "7"
         sec_mat = "8"
         sec_beats = "9"
-        sec_src = "10"
+        sec_addons = "10" if out_date == WAVE3_DATE else None
+        sec_src = "11" if out_date == WAVE3_DATE else "10"
     else:
         sec_l1 = "2"
         sec_margin = None
@@ -2124,6 +2869,7 @@ def build_markdown(
         sec_ev = "4"
         sec_mat = "5"
         sec_beats = "6"
+        sec_addons = None
         sec_src = "7"
 
     # Section: L1 Category Summary
@@ -2302,6 +3048,26 @@ def build_markdown(
         lines.append(f"- {limit}")
     lines.append("")
 
+    # Section: 30 Competitor Add-Ons Rollup (Wave 3+)
+    if sec_addons is not None:
+        lines.append(f"## {sec_addons}. 10 Competitors × 3 Best Strengths = 30 Add-Ons (`#502` / `#8033`)")
+        lines.append("")
+        lines.append(
+            f"Full catalog with Root WHY, `I×C÷E`, reversible design notes, and refs: [`{addons_md_name}`]({addons_md_name}). "
+            + " · ".join(f"`{st}`: **`{addon_summary['by_status'][st]}`**" for st in ADDON_STATUSES)
+            + f" · `I×C÷E` mean: **`{addon_summary['score_mean']:.2f}`**."
+        )
+        lines.append("")
+        lines.append("| ID | Competitor | Strength | I×C÷E | Status | Ref |")
+        lines.append("|---|---|---|---:|---|---|")
+        top_addons = sorted(COMPETITOR_ADDONS, key=lambda x: (-x["score"], -x["impact"], x["effort"], x["id"]))[:10]
+        for item in top_addons:
+            lines.append(
+                f"| `{item['id']}` | {_short_by_id(item['competitor'])} | {item['strength']} | "
+                f"**{item['score']:.2f}** | `{item['status']}` | {item['ref']} |"
+            )
+        lines.append("")
+
     # Section: Reproducibility & local tool notes
     lines.append(f"## {sec_src}. Competitors & Sources Evaluated")
     lines.append("")
@@ -2344,7 +3110,7 @@ def build_markdown(
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Validate and generate 10-competitor x 30-axis scorecard (#478 / #491)"
+        description="Validate and generate 10-competitor x 30-axis scorecard & 30 add-ons (#478 / #491 / #502)"
     )
     ap.add_argument("--validate", action="store_true", help="Run strict schema, weight, honesty, delta, and rollup assertions")
     ap.add_argument("--write", action="store_true", help="Write JSON and Markdown outputs under docs/")
@@ -2380,17 +3146,24 @@ def main() -> int:
         updates: dict[tuple[str, str], dict[str, Any]] | None = None
         issue = 478
         base_commit = BASE_COMMIT
-    elif out_date == "2026-12-30":
+    elif out_date == WAVE2_DATE:
         updates = SNAPSHOT_UPDATES_2026_12_30
         scores_matrix = _apply_updates(SCORES, updates)
         issue = 491
         base_commit = WAVE2_BASE_COMMIT
+    elif out_date == WAVE3_DATE:
+        w2_scores = _apply_updates(SCORES, SNAPSHOT_UPDATES_2026_12_30)
+        updates = SNAPSHOT_UPDATES_2026_12_30_W3
+        scores_matrix = _apply_updates(w2_scores, updates)
+        issue = 502
+        base_commit = WAVE3_BASE_COMMIT
     else:
         raise SystemExit(f"ERROR: no snapshot definition registered for --out-date {out_date!r}")
 
-    rollups, deltas, l1_margins, roadmap = validate(
+    rollups, deltas, l1_margins, roadmap, addon_summary = validate(
         scores_matrix,
         baseline_path=args.baseline,
+        wave2_path=WAVE2_JSON_DEFAULT,
         updates=updates,
         out_date=out_date,
     )
@@ -2399,6 +3172,11 @@ def main() -> int:
         print(
             f"validate[{out_date}]: PASS (10 competitors + rul-sqlite, 6 L1 x 5 L2 = 30 axes, "
             f"sum=100.0%, {ev['total_cells']} cells, tol={TOL}, 4 profiles)"
+        )
+        print(
+            f"addons: PASS (10 competitors x 3 = {addon_summary['total_addons']} add-ons, "
+            + ", ".join(f"{st}={addon_summary['by_status'][st]}" for st in ADDON_STATUSES)
+            + f", score_mean={addon_summary['score_mean']:.2f})"
         )
         print(
             "evidence (all 330 cells): "
@@ -2431,6 +3209,7 @@ def main() -> int:
             deltas=deltas,
             l1_margins=l1_margins,
             roadmap=roadmap,
+            addon_summary=addon_summary,
         )
         json_out.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         md_out.write_text(
@@ -2443,11 +3222,25 @@ def main() -> int:
                 deltas=deltas,
                 l1_margins=l1_margins,
                 roadmap=roadmap,
+                addon_summary=addon_summary,
             ),
             encoding="utf-8",
         )
         print(f"wrote: {json_out.relative_to(ROOT)} ({json_out.stat().st_size} B)")
         print(f"wrote: {md_out.relative_to(ROOT)} ({md_out.stat().st_size} B)")
+        if out_date == WAVE3_DATE:
+            ADDONS_MD_OUT.write_text(
+                build_addons_markdown(
+                    COMPETITOR_ADDONS,
+                    addon_summary,
+                    out_date=out_date,
+                    issue=issue,
+                    base_commit=base_commit,
+                    snapshot_status=WAVE3_SNAPSHOT_STATUS,
+                ),
+                encoding="utf-8",
+            )
+            print(f"wrote: {ADDONS_MD_OUT.relative_to(ROOT)} ({ADDONS_MD_OUT.stat().st_size} B)")
 
     return 0
 
