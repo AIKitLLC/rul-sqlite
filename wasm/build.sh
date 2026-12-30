@@ -11,7 +11,7 @@
 #   pkg-vec-web/      wasm-bindgen --target web
 #   pkg-vec-bundler/  wasm-bindgen --target bundler
 #
-# Step 1 vendors rul: pristine rul-lang/rul @ e63c76b5 (v1.3.3) compiles for
+# Step 1 vendors rul: pristine rul-lang/rul @ 679fc624 (v1.3.3 + #132) compiles for
 # wasm32-unknown-unknown as-is. Upstream rul-lang/rul #74 absorbed the
 # old spike patch (../wasm-spike/rul-wasm.patch, kept as a historical
 # artifact): engine.rs now ships its own monotonic_now() wasm clock
@@ -22,7 +22,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-RUL_REV="e63c76b5af0c539a3f598c9ca81a812d28ad1fe4"
+RUL_REV="679fc624e4b487a5e24461e8b01bf0b4336a0923"
 
 # --- 1. vendor patched rul -------------------------------------------------
 if [ ! -f vendor/rul-patched/src/engine.rs ]; then
