@@ -1193,6 +1193,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rulite-zonemap"
+version = "0.6.0"
+
+[[package]]
 name = "rusqlite"
 version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
