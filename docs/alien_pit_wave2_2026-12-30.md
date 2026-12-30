@@ -9,7 +9,7 @@ Issue: `#490` | Base commit: `3e0ae84` | Branch: `test/w2-alien-pit-digest-zonem
 ## 1. Harness Caveat Fixes (`scripts/alien_pit_rs.py`, from Wave 1 review `#201`)
 
 1. **Fail-closed baseline restore (`_restore_baseline`):** `finally:` now catches `(OSError, RuntimeError)`, checks `build_quiet`'s exit code and timeout flag, logs `warning:` without masking an earlier fatal error or active exception, and logs `error:` + returns exit code `1` if the mutant loop completed normally and baseline restoration failed.
-2. **No host absolute paths in `baseline.path` (`_format_baseline_path`):** stores a repo-relative POSIX path when `--baseline` lies under `--repo-root`, or the basename otherwise. Verified across all 3 Wave 2 AFTER reports (`tests/alien_pit/reports/{bloom,zonemap,tdigest}_rs_before_v3.json`).
+2. **No host absolute paths in `baseline.path` (`_format_baseline_path`):** stores a repo-relative POSIX path when `--baseline` lies under `--repo-root`, or the basename otherwise. Verified across all 3 Wave 2 AFTER reports (`tests/alien_pit/reports/{bloom,zonemap,tdigest}_rs_after_v3.json`).
 3. **Self-test coverage:** `python3 scripts/alien_pit_rs.py --self-test` verifies both helpers (`OSError`, `RuntimeError`, `rc=101`, `timeout=True`, clean `None`, inside-repo relative path, outside-repo basename) alongside the 15 mutator families, `#[cfg(test)]` / generic / comment skips, staging isolation, corrupt baseline rejection, and stale `"fresh": true` rejection.
 
 Fail-closed CLI probes:
