@@ -1,0 +1,12 @@
+[package]
+name = "rulite-ndjson"
+version.workspace = true
+edition.workspace = true
+description = "Zero-dependency, #![forbid(unsafe_code)], WASM-safe strict RFC 8259 NDJSON and RFC 7464 JSON Text Sequences streaming validator, zero-copy flat-object visitor, lossless >2^53 integer parser, and writer."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rulite-ndjson"
+keywords = ["rulite", "ndjson", "jsonl", "rfc7464", "json"]
+categories = ["encoding", "parsing"]
+rust-version.workspace = true
