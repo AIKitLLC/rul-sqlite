@@ -1073,6 +1073,7 @@ dependencies = [
  "rulite-columns",
  "rulite-index",
  "rulite-rul",
+ "rulite-sexp",
  "rulite-store",
 ]
 
@@ -1152,6 +1153,10 @@ dependencies = [
  "rulite-frames",
  "rulite-kernels",
 ]
+
+[[package]]
+name = "rulite-sexp"
+version = "0.6.0"
 
 [[package]]
 name = "rulite-sql"

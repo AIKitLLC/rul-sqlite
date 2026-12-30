@@ -25,6 +25,7 @@ ts-ast = [
 [dependencies]
 rulite-columns = { workspace = true }
 rulite-index = { workspace = true }
+rulite-sexp = { version = "0.6.0", path = "../sexp" }
 rulite-store = { workspace = true }
 # Issue #104: the Rul host runs hand-written .rl programs via
 # the one crate allowed to depend on rul (assemble + CAP_NONE

@@ -2,8 +2,9 @@
 //!
 //! Pure-Rust, zero-`unsafe`, WASM-safe, deterministic module hosting language
 //! plugins under [`RuleCategory::Perf`]. Phase 1 implements Alien/Lisp (`.aln`)
-//! detection by reusing [`crate::ingest_alien`]'s iterative, depth-bounded
-//! (`MAX_SEXP_DEPTH = 256`) S-expression reader and lexical scope tracker.
+//! detection by reusing [`rulite_sexp`]'s iterative, depth-bounded
+//! (`MAX_SEXP_DEPTH = 256`) S-expression reader and [`crate::ingest_alien`]'s
+//! lexical scope tracker.
 //! Brace-language plugins (JS/TS/Rust/Python/Java/Go/C++) can attach inside
 //! [`scan_source_perf`] without refactoring [`crate::error_hygiene`] or
 //! [`crate::error_hygiene::StaticCheckConfig`].
@@ -39,11 +40,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use rulite_sexp::{collect_unquote_exprs, parse_sexps, Sexp};
+
 use crate::error_hygiene::{HygieneFinding, HygieneReport, HygieneRuleKind, RuleCategory};
 use crate::ingest_alien::{
-    ascii_lower_cow, bind_let_lhs_name, collect_unquote_exprs, extract_param_names,
-    is_capability_list, is_capability_or_arrow_token, parse_sexps, split_qualified_cow, LocalScope,
-    Sexp,
+    ascii_lower_cow, bind_let_lhs_name, extract_param_names, is_capability_list,
+    is_capability_or_arrow_token, split_qualified_cow, LocalScope,
 };
 use crate::{CodeGraph, EdgeKind, NodeKind};
 
@@ -578,7 +580,7 @@ fn format_short_snippet(items: &[Sexp<'_>]) -> String {
                 text, is_string, ..
             } => {
                 if *is_string {
-                    // `ingest_alien::parse_sexps` interns string literal text as `""`
+                    // `rulite_sexp::parse_sexps` interns string literal text as `""`
                     // to avoid heap copies; display a neutral placeholder instead of `""`.
                     if text.is_empty() {
                         out.push_str("\"...\"");
