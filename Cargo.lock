@@ -1166,6 +1166,8 @@ dependencies = [
  "rulite-columns",
  "rulite-frames",
  "rulite-kernels",
+ "rulite-stats",
+ "rulite-zonemap",
  "rusqlite",
  "sqlparser",
 ]
