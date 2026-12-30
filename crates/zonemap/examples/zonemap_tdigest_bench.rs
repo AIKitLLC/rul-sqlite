@@ -24,12 +24,8 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 fn update_peak(now: usize) {
     let mut prev = PEAK_LIVE_BYTES.load(Ordering::Relaxed);
     while now > prev {
-        match PEAK_LIVE_BYTES.compare_exchange_weak(
-            prev,
-            now,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
+        match PEAK_LIVE_BYTES.compare_exchange_weak(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+        {
             Ok(_) => break,
             Err(x) => prev = x,
         }
@@ -482,7 +478,9 @@ fn make_zm_data(n: usize, layout: &str) -> (Vec<f64>, Vec<f32>, Option<Vec<u64>>
 fn make_td_data(n: usize, layout: &str) -> Vec<f64> {
     let mut rng = Rng(0xcafe_babe_dead_beef ^ (n as u64));
     match layout {
-        "shuffled" => (0..n).map(|_| ((rng.next_u64() % 1_000_000) as f64) * 0.001).collect(),
+        "shuffled" => (0..n)
+            .map(|_| ((rng.next_u64() % 1_000_000) as f64) * 0.001)
+            .collect(),
         "sorted" => (0..n).map(|i| i as f64).collect(),
         "constant" => vec![42.0; n],
         _ => unreachable!(),
@@ -541,7 +539,12 @@ where
             before_ns.push(t1.elapsed().as_nanos() as f64 / iters as f64);
         }
     }
-    (stats(&mut before_ns), stats(&mut after_ns), alloc_b, alloc_a)
+    (
+        stats(&mut before_ns),
+        stats(&mut after_ns),
+        alloc_b,
+        alloc_a,
+    )
 }
 
 fn run_interleaved() {
@@ -565,11 +568,17 @@ fn run_interleaved() {
             let bm_ref = bm.as_deref();
             let exp64 = naive_zone_f64(&v64, bm_ref);
             let got64 = ZoneMap::from_f64_validity(&v64, bm_ref).unwrap();
-            assert!(zone_eq(got64, exp64), "zm f64 mismatch layout={layout} n={n}");
+            assert!(
+                zone_eq(got64, exp64),
+                "zm f64 mismatch layout={layout} n={n}"
+            );
 
             let exp32 = naive_zone_f32(&v32, bm_ref);
             let got32 = ZoneMap::from_f32_validity(&v32, bm_ref).unwrap();
-            assert!(zone_eq(got32, exp32), "zm f32 mismatch layout={layout} n={n}");
+            assert!(
+                zone_eq(got32, exp32),
+                "zm f32 mismatch layout={layout} n={n}"
+            );
 
             let iters = if n <= 64 {
                 4_000

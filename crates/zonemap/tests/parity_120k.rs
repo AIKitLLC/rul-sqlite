@@ -210,13 +210,21 @@ fn gen_f64_value(rng: &mut Rng, mode: usize) -> f64 {
         1 => {
             // NaN payloads, signaling & quiet
             let payload = (rng.next_u64() & 0x000f_ffff_ffff_ffff) | 1;
-            let sign = if rng.bool(1, 2) { 0x8000_0000_0000_0000 } else { 0 };
+            let sign = if rng.bool(1, 2) {
+                0x8000_0000_0000_0000
+            } else {
+                0
+            };
             f64::from_bits(sign | 0x7ff0_0000_0000_0000 | payload)
         }
         2 => {
             // Subnormals and signed zeros
             let mant = rng.next_u64() & 0x000f_ffff_ffff_ffff;
-            let sign = if rng.bool(1, 2) { 0x8000_0000_0000_0000 } else { 0 };
+            let sign = if rng.bool(1, 2) {
+                0x8000_0000_0000_0000
+            } else {
+                0
+            };
             f64::from_bits(sign | mant)
         }
         3 => {
@@ -475,7 +483,10 @@ fn zonemap_parity_120k_randomized() {
                     zone_bit_eq(got64_bm, exp64),
                     "case={case} f64 bitmap mismatch"
                 );
-                assert!(zone_bit_eq(got64_mk, exp64), "case={case} f64 mask mismatch");
+                assert!(
+                    zone_bit_eq(got64_mk, exp64),
+                    "case={case} f64 mask mismatch"
+                );
 
                 let got32_bm = ZoneMap::from_f32_validity(&f32_buf, Some(&bitmap)).unwrap();
                 let got32_mk = ZoneMap::from_f32_mask(&f32_buf, mask).unwrap();
@@ -483,7 +494,10 @@ fn zonemap_parity_120k_randomized() {
                     zone_bit_eq(got32_bm, exp32),
                     "case={case} f32 bitmap mismatch"
                 );
-                assert!(zone_bit_eq(got32_mk, exp32), "case={case} f32 mask mismatch");
+                assert!(
+                    zone_bit_eq(got32_mk, exp32),
+                    "case={case} f32 mask mismatch"
+                );
 
                 if case < 5_000 {
                     check_pruning_soundness(&got64_bm, &f64_buf, Some(mask));
@@ -800,9 +814,21 @@ fn assert_td_matches_naive(got: &TDigest, exp: &NaiveTDigest, ctx: &str) {
     assert_eq!(got.finite_count(), exp.finite_n, "{ctx}: finite_count");
     assert_eq!(got.neg_inf_count(), exp.neg_inf, "{ctx}: neg_inf");
     assert_eq!(got.pos_inf_count(), exp.pos_inf, "{ctx}: pos_inf");
-    assert_eq!(got.min_finite().unwrap_or(0.0).to_bits(), exp.min.to_bits(), "{ctx}: min");
-    assert_eq!(got.max_finite().unwrap_or(0.0).to_bits(), exp.max.to_bits(), "{ctx}: max");
-    assert_eq!(got.centroids().len(), exp.points.len(), "{ctx}: centroid len");
+    assert_eq!(
+        got.min_finite().unwrap_or(0.0).to_bits(),
+        exp.min.to_bits(),
+        "{ctx}: min"
+    );
+    assert_eq!(
+        got.max_finite().unwrap_or(0.0).to_bits(),
+        exp.max.to_bits(),
+        "{ctx}: max"
+    );
+    assert_eq!(
+        got.centroids().len(),
+        exp.points.len(),
+        "{ctx}: centroid len"
+    );
     for (i, (g, e)) in got.centroids().iter().zip(&exp.points).enumerate() {
         assert_eq!(g.mean.to_bits(), e.0.to_bits(), "{ctx}: centroid[{i}].mean");
         assert_eq!(
@@ -938,7 +964,11 @@ fn tdigest_parity_120k_randomized() {
                 if g.finite_count() as usize > g.capacity() {
                     overflow_cases += 1;
                 }
-                assert_td_matches_naive(&g, &e, &format!("case={case} c={c} len={len} mode={mode}"));
+                assert_td_matches_naive(
+                    &g,
+                    &e,
+                    &format!("case={case} c={c} len={len} mode={mode}"),
+                );
                 if case < 4_000 {
                     // Verify quantile & CDF endpoints and incremental add parity
                     let mut inc = TDigest::new(c).unwrap();
@@ -964,8 +994,14 @@ fn tdigest_parity_120k_randomized() {
         }
     }
 
-    assert!(overflow_cases > 5_000, "expected heavy overflow coverage, got {overflow_cases}");
-    assert!(err_cases > 10_000, "expected heavy error coverage, got {err_cases}");
+    assert!(
+        overflow_cases > 5_000,
+        "expected heavy overflow coverage, got {overflow_cases}"
+    );
+    assert!(
+        err_cases > 10_000,
+        "expected heavy error coverage, got {err_cases}"
+    );
 }
 
 #[test]
@@ -1066,7 +1102,10 @@ fn tdigest_boundaries_merge_cdf_and_errors() {
     let combined = TDigest::from_f64(&(0..600).map(|i| i as f64).collect::<Vec<_>>(), 10).unwrap();
     let q_merged = m_new.quantile(0.5).unwrap().unwrap();
     let q_single = combined.quantile(0.5).unwrap().unwrap();
-    assert!((q_merged - q_single).abs() < 20.0, "merged={q_merged} single={q_single}");
+    assert!(
+        (q_merged - q_single).abs() < 20.0,
+        "merged={q_merged} single={q_single}"
+    );
 
     let other_c = TDigest::new(20).unwrap();
     assert_eq!(

@@ -168,7 +168,13 @@ fn stable_sort_centroids(data: &mut [Centroid], aux: &mut Vec<Centroid>) {
         return;
     }
     aux.clear();
-    aux.resize(n, Centroid { mean: 0.0, weight: 0.0 });
+    aux.resize(
+        n,
+        Centroid {
+            mean: 0.0,
+            weight: 0.0,
+        },
+    );
     let mut width = 1usize;
     let mut src_is_data = true;
     while width < n {
@@ -583,7 +589,13 @@ impl TDigest {
             weight: 1.0,
         });
         scratch.work.extend_from_slice(&self.centroids);
-        compress_into(scratch, &mut self.centroids, total, self.compression, self.cap);
+        compress_into(
+            scratch,
+            &mut self.centroids,
+            total,
+            self.compression,
+            self.cap,
+        );
     }
 
     /// Add one observation in place. Leaves `self` unchanged on error.
@@ -654,9 +666,7 @@ impl TDigest {
                 right: other.compression,
             });
         }
-        let total = self
-            .total_count()
-            .saturating_add(other.total_count());
+        let total = self.total_count().saturating_add(other.total_count());
         if total > MAX_TOTAL_COUNT {
             return Err(TDigestError::TotalOverflow);
         }
@@ -809,13 +819,7 @@ impl TDigest {
             let mut scratch = CompactScratch::default();
             scratch.work.extend_from_slice(&self.centroids);
             let mut flushed = Vec::with_capacity(self.centroids.len());
-            compress_into(
-                &mut scratch,
-                &mut flushed,
-                n,
-                self.compression,
-                self.cap,
-            );
+            compress_into(&mut scratch, &mut flushed, n, self.compression, self.cap);
             neg + td_mass(&flushed, value, self.min, self.max, n - 0.5)
         };
         Ok(Some(mass / total))
