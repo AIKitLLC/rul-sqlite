@@ -1,0 +1,2921 @@
+{
+  "schema_version": 1,
+  "issue": 478,
+  "generated_date": "2026-12-29",
+  "base_commit": "043d599",
+  "subject": {
+    "id": "rul_sqlite",
+    "name": "rul-sqlite",
+    "short": "rulite",
+    "version": "0.6.0+ (main @ 043d599)",
+    "category": "Embedded columnar + vector + codegraph/MCP engine (Rust)",
+    "license": "MIT OR Apache-2.0",
+    "mode_note": "Measured in native Rust release (`-C target-cpu=native`), PyO3 `rulite-vec 0.3.0` (head-to-head), Node.js `v24.24.0` WASM, and `wasm/lite` `no_std`. 8/14 crates live on crates.io (6 blocked by upstream `rul 0.1.0`); PyPI `rulite-vec` HTTP 404."
+  },
+  "competitors": [
+    {
+      "id": "sqlite",
+      "name": "SQLite",
+      "short": "SQLite",
+      "version": "3.55.0 (rusqlite 0.44; 3.54.1 in h2h)",
+      "category": "Embedded OLTP RDBMS (C)",
+      "license": "Public Domain",
+      "mode_note": "Single-file ACID row store; SQLite AI joined Akamai (2026-12-23)."
+    },
+    {
+      "id": "duckdb",
+      "name": "DuckDB",
+      "short": "DuckDB",
+      "version": "2.0.1 LTS (+ VSS ext)",
+      "category": "Embedded OLAP RDBMS (C++)",
+      "license": "MIT",
+      "mode_note": "Measured via Python API (native `:memory:`, Parquet, VSS HNSW); Quack server & DuckLake/Vortex in 2.0."
+    },
+    {
+      "id": "polars",
+      "name": "Polars",
+      "short": "Polars",
+      "version": "2.2.0",
+      "category": "DataFrame & streaming SQL engine (Rust/Arrow)",
+      "license": "MIT",
+      "mode_note": "Measured via lazy Parquet scan in CI snapshot (`147635d9`); streaming default + spill in 2.0-2.2."
+    },
+    {
+      "id": "datafusion",
+      "name": "Apache DataFusion",
+      "short": "DataFus",
+      "version": "2026 line (Rust/Arrow)",
+      "category": "Extensible SQL query engine library (Rust)",
+      "license": "Apache-2.0",
+      "mode_note": "Not benchmarked on same host/CI; scores use SPEC_VERIFIED / ESTIMATED_DOC only."
+    },
+    {
+      "id": "chdb",
+      "name": "ClickHouse (chDB)",
+      "short": "chDB",
+      "version": "chDB embedded (ClickHouse kernel)",
+      "category": "Embedded OLAP engine (C++)",
+      "license": "Apache-2.0",
+      "mode_note": "Not benchmarked on same host/CI; reflects embedded chDB with ClickHouse kernel context."
+    },
+    {
+      "id": "lancedb",
+      "name": "LanceDB",
+      "short": "LanceDB",
+      "version": "0.42.1",
+      "category": "Embedded/serverless multimodal vector DB (Rust/Lance)",
+      "license": "Apache-2.0",
+      "mode_note": "Measured via Python bindings (`flat_exact`, `IVF_PQ` default & tuned) on Apple M1 Max."
+    },
+    {
+      "id": "sqlite_vec",
+      "name": "sqlite-vec",
+      "short": "sq-vec",
+      "version": "0.1.9 (on SQLite 3.54.1)",
+      "category": "SQLite C vector extension",
+      "license": "MIT OR Apache-2.0",
+      "mode_note": "Measured via Python bindings (`vec0` unfiltered exact; scalar pre-filter exact)."
+    },
+    {
+      "id": "qdrant",
+      "name": "Qdrant",
+      "short": "Qdrant",
+      "version": "Rust server 1.21 line / qdrant-client 1.21.0 local",
+      "category": "Vector search engine (Rust server; Python local mode)",
+      "license": "Apache-2.0",
+      "mode_note": "CRITICAL MODE SPLIT: Only pure-Python local embedded `QdrantClient(path=...)` was measured locally (51-651 ms/q filtered; timed out at 900 s on 1M ingest; package warns >20k pts). Production Rust Qdrant server (HNSW/PiPNN, SQ/BQ/PQ, sparse+dense RRF, Raft sharding) was NOT run here and is scored from verified architectural specs (`SPEC_VERIFIED` / `ESTIMATED_DOC`), never `MEASURED_SAME_HOST`."
+    },
+    {
+      "id": "turso_libsql",
+      "name": "Turso / libSQL",
+      "short": "Turso",
+      "version": "libsql 0.1.11 measured; Turso Rust/Limbo line",
+      "category": "SQLite fork & Rust async rewrite (C/Rust)",
+      "license": "MIT",
+      "mode_note": "`libsql 0.1.11` (SQLite 3.45.1 core) measured in `examples/libsql-compare/results_2026-12-18.md`. Supabase acquired Turso (2026-10-02); Rust rewrite adds `io_uring`, MVCC `BEGIN CONCURRENT`, Antithesis DST."
+    },
+    {
+      "id": "chromadb",
+      "name": "ChromaDB",
+      "short": "Chroma",
+      "version": "2025-2026 Rust-core embedded/client-server",
+      "category": "AI-native vector store (Rust core + SQLite metadata)",
+      "license": "Apache-2.0",
+      "mode_note": "Not benchmarked on same host/CI; scores use SPEC_VERIFIED / ESTIMATED_DOC only."
+    }
+  ],
+  "l1_categories": [
+    {
+      "id": "L1-A",
+      "name": "Core Query & Analytical Speed",
+      "weight_pct": 25.0
+    },
+    {
+      "id": "L1-B",
+      "name": "Memory, Storage & Compression Footprint",
+      "weight_pct": 15.0
+    },
+    {
+      "id": "L1-C",
+      "name": "Vector Search & Hybrid Retrieval",
+      "weight_pct": 15.0
+    },
+    {
+      "id": "L1-D",
+      "name": "Safety, Determinism, Verification & Testing",
+      "weight_pct": 15.0
+    },
+    {
+      "id": "L1-E",
+      "name": "Ecosystem, SQL/Interchange & Operability",
+      "weight_pct": 15.0
+    },
+    {
+      "id": "L1-F",
+      "name": "Edge/WASM, Code Intelligence & AI-Agent Readiness",
+      "weight_pct": 15.0
+    }
+  ],
+  "axes": [
+    {
+      "id": "A1",
+      "l1_id": "L1-A",
+      "weight_pct": 6.0,
+      "name": "1M-Row Scan & Filter-Agg Latency (Q1/Q2)",
+      "rubric_100": "Sub-0.3 ms exact Q1/Q2 on 1M numeric rows on 4-core VM",
+      "rubric_50": "2-15 ms scan/filter-agg on 1M rows",
+      "rubric_0": "No columnar scan engine or >100 ms / inapplicable"
+    },
+    {
+      "id": "A2",
+      "l1_id": "L1-A",
+      "weight_pct": 6.0,
+      "name": "1M-Row Narrow GROUP BY Latency (Q5)",
+      "rubric_100": "Sub-1 ms 16-group aggregation on 1M rows (exact)",
+      "rubric_50": "5-40 ms (incl. SQLite covering-index best plan 35.1 ms)",
+      "rubric_0": "No SQL/frame GROUP BY or >500 ms"
+    },
+    {
+      "id": "A3",
+      "l1_id": "L1-A",
+      "weight_pct": 5.0,
+      "name": "Scale Throughput (10M-100M+ & ClickBench-Scale)",
+      "rubric_100": "Strong across 10M-100M in-RAM AND wide/multi-TB/ClickBench-scale",
+      "rubric_50": "Fast at 10M-100M narrow in-RAM OR moderate out-of-core only",
+      "rubric_0": "Single-node small-dataset or vector-only focus"
+    },
+    {
+      "id": "A4",
+      "l1_id": "L1-A",
+      "weight_pct": 4.0,
+      "name": "OLTP Point Lookup & In-Place Write/Update Latency",
+      "rubric_100": "~10 us B-Tree PK lookup + fast in-place row INSERT/UPDATE/DELETE",
+      "rubric_50": "Fast read lookups or batch upserts, slower row-by-row mutations",
+      "rubric_0": "Snapshot rewrite / append-heavy OLAP with poor mixed OLTP writes"
+    },
+    {
+      "id": "A5",
+      "l1_id": "L1-A",
+      "weight_pct": 4.0,
+      "name": "Specialized Kernels (Joins, ASOF, Multi-Pred, Prepare Cost)",
+      "rubric_100": "Fast multi-way joins, ASOF, rolling windows, zero ad-hoc prepare tax",
+      "rubric_50": "Excels in subset (e.g. ASOF/OHLCV) but weaker on general joins/multi-pred",
+      "rubric_0": "No general relational join or analytical kernel layer"
+    },
+    {
+      "id": "B1",
+      "l1_id": "L1-B",
+      "weight_pct": 3.5,
+      "name": "Small/Medium Process Peak RSS (1M Rows & Idle)",
+      "rubric_100": "<=30 MiB peak RSS at 1M rows (or minimal C/Rust idle footprint)",
+      "rubric_50": "80-150 MiB typical process RSS (e.g. Python+Arrow runtime)",
+      "rubric_0": ">500 MiB baseline daemon/runtime footprint"
+    },
+    {
+      "id": "B2",
+      "l1_id": "L1-B",
+      "weight_pct": 3.5,
+      "name": "Large-Scale Peak RSS (100M Rows / 1M Vectors)",
+      "rubric_100": "Tight compressed in-RAM RSS (<1.8 GiB @ 100M) or lean 1M vector RSS",
+      "rubric_50": "2.0-2.5 GiB @ 100M or moderate vector build RSS",
+      "rubric_0": "Unbounded RAM blowup, timeout, or >3 GiB @ 1M vectors"
+    },
+    {
+      "id": "B3",
+      "l1_id": "L1-B",
+      "weight_pct": 3.0,
+      "name": "On-Disk Size & Columnar/Bundle Compression",
+      "rubric_100": "Multi-codec columnar (Delta/DoubleDelta/Gorilla/LZ4/Zstd) + compact files",
+      "rubric_50": "Moderate page/bundle/vector compression",
+      "rubric_0": "Uncompressed row/JSON bloat on disk"
+    },
+    {
+      "id": "B4",
+      "l1_id": "L1-B",
+      "weight_pct": 2.5,
+      "name": "Cold Open, Zero-Copy Mmap & HTTP Range Pruning",
+      "rubric_100": "<1 ms mmap open + footer-first HTTP 206/S3 Range pruning (>50-90% saved)",
+      "rubric_50": "Fast local file open or partial S3/Parquet pushdown",
+      "rubric_0": "Full-file eager load or slow cold collection reopen"
+    },
+    {
+      "id": "B5",
+      "l1_id": "L1-B",
+      "weight_pct": 2.5,
+      "name": "Out-of-Core Disk Spilling & Bounded Streaming Memory",
+      "rubric_100": "Mature streaming spill for sort, window, GROUP BY, and joins",
+      "rubric_50": "Partial spill (e.g. Agg/Join with materialized output Vec)",
+      "rubric_0": "RAM-only; OOMs when working set exceeds memory"
+    },
+    {
+      "id": "C1",
+      "l1_id": "L1-C",
+      "weight_pct": 3.5,
+      "name": "Unfiltered Vector Latency & Recall@10 (Uniform + Clustered)",
+      "rubric_100": "Sub-2 ms @ 1M with >=0.95-1.00 recall across uniform & clustered",
+      "rubric_50": "Good clustered ANN or slow exact scan (>20 ms @ 1M)",
+      "rubric_0": "No native vector search / extensionless"
+    },
+    {
+      "id": "C2",
+      "l1_id": "L1-C",
+      "weight_pct": 3.5,
+      "name": "Pre-Filtered Vector Search & Metadata Filter Speed",
+      "rubric_100": "Sub-3 ms filtered @ 1M (or filterable HNSW + payload indexes) at high recall",
+      "rubric_50": "SQL/bitmap pre-filter exact (10-70 ms @ 1M)",
+      "rubric_0": "Scalar fallback (>500 ms @ 1M) or no vector filter pushdown"
+    },
+    {
+      "id": "C3",
+      "l1_id": "L1-C",
+      "weight_pct": 2.5,
+      "name": "Vector Ingest & Index Build Speed",
+      "rubric_100": "Fast bulk Arrow ingest + fast quant/HNSW index build at 1M",
+      "rubric_50": "Fast quantize OR fast ingest, slower HNSW graph build (>100 s @ 1M)",
+      "rubric_0": "No vector index or >900 s ingest at 1M"
+    },
+    {
+      "id": "C4",
+      "l1_id": "L1-C",
+      "weight_pct": 2.5,
+      "name": "Quantization Breadth (SQ8/SQ4/BQ1/PQ/RaBitQ) & Sidecars",
+      "rubric_100": "SQ+BQ+PQ(+RaBitQ), disk-backed rerank, persisted mmap sidecars",
+      "rubric_50": "1-2 quantization modes or in-memory index only",
+      "rubric_0": "Raw float32 only or no vector quantization"
+    },
+    {
+      "id": "C5",
+      "l1_id": "L1-C",
+      "weight_pct": 3.0,
+      "name": "Hybrid Search (FTS/BM25 + Sparse + Dense + RRF/Fusion)",
+      "rubric_100": "Persisted dense + sparse/BM25 + FTS + RRF/DBSF fusion natively",
+      "rubric_50": "RAM-only FTS or extension-composed FTS+vector",
+      "rubric_0": "No vector or no FTS/BM25 hybrid story"
+    },
+    {
+      "id": "D1",
+      "l1_id": "L1-D",
+      "weight_pct": 3.0,
+      "name": "Memory Safety & Minimal unsafe / FFI Surface",
+      "rubric_100": "Pure Rust with audited/locked minimal unsafe (0 in compute crates)",
+      "rubric_50": "Rust core with C/FFI boundaries (e.g. SQLite/C++ deps)",
+      "rubric_0": "Large C/C++ memory-unsafe surface (mitigated by fuzzing only)"
+    },
+    {
+      "id": "D2",
+      "l1_id": "L1-D",
+      "weight_pct": 3.5,
+      "name": "ACID Transactions, Crash Recovery & Concurrency Integrity",
+      "rubric_100": "Full multi-statement ACID, WAL/MVCC, rollback, battle-tested recovery",
+      "rubric_50": "Versioned commits / single-table atomic epoch without rollback API",
+      "rubric_0": "No transactions or durability guarantees"
+    },
+    {
+      "id": "D3",
+      "l1_id": "L1-D",
+      "weight_pct": 3.0,
+      "name": "Bit-Exact Determinism & Reproducibility",
+      "rubric_100": "Canonical -0.0/+0.0, thread-count bit-exact folds, exact default oracle",
+      "rubric_50": "Deterministic single-node SQL; minor nondeterminism in parallel/order",
+      "rubric_0": "Unbounded ordering drift or non-reproducible ANN defaults"
+    },
+    {
+      "id": "D4",
+      "l1_id": "L1-D",
+      "weight_pct": 3.0,
+      "name": "Verification Depth (TH3/DST/Fuzz/SLT/Lean/Parity)",
+      "rubric_100": "TH3/100% branch cov OR Antithesis DST OR massive SQLLogicTest + continuous fuzz",
+      "rubric_50": "Strong parity/red-team/CI locks, smaller external test corpus",
+      "rubric_0": "Minimal automated correctness testing"
+    },
+    {
+      "id": "D5",
+      "l1_id": "L1-D",
+      "weight_pct": 2.5,
+      "name": "Cryptographic Integrity, Supply-Chain & Input Hardening",
+      "rubric_100": "Verify-before-decode SHA-256, CRC32C, zip-bomb/mem caps, SQLi-safe render",
+      "rubric_50": "Page checksums, parameterized SQL, active CVE patching",
+      "rubric_0": "Weak/missing integrity checksums or unhardened untrusted-input path"
+    },
+    {
+      "id": "E1",
+      "l1_id": "L1-E",
+      "weight_pct": 3.5,
+      "name": "SQL Dialect Completeness & Type System",
+      "rubric_100": "Full ANSI/rich SQL: CTEs, windows, outer joins, NULL, i64, JSON/VARIANT, UDFs",
+      "rubric_50": "Substantial SQL subset or DataFrame-first + partial SQL",
+      "rubric_0": "Narrow SQL subset (no CTE/window/NULL/i64) or no SQL interface"
+    },
+    {
+      "id": "E2",
+      "l1_id": "L1-E",
+      "weight_pct": 3.0,
+      "name": "Interchange & Format Compat (.db, Parquet, Arrow, Iceberg, Vortex)",
+      "rubric_100": "Native `.db` OR multi-format lakehouse (Parquet/Arrow/Iceberg/Vortex/70+)",
+      "rubric_50": "Parquet + Arrow + CSV/JSONL without native `.db`/Iceberg/Vortex",
+      "rubric_0": "Proprietary format only with minimal interchange"
+    },
+    {
+      "id": "E3",
+      "l1_id": "L1-E",
+      "weight_pct": 3.0,
+      "name": "Adoption, Maturity & Multi-Language SDKs",
+      "rubric_100": "Decade+ or massive production adoption + 5-15+ official SDKs",
+      "rubric_50": "Growing niche ecosystem with Rust/Python/JS SDKs",
+      "rubric_0": "Very early v0.x niche adoption, minimal external users"
+    },
+    {
+      "id": "E4",
+      "l1_id": "L1-E",
+      "weight_pct": 2.5,
+      "name": "Packaging & Registry Completeness (crates.io, PyPI, npm, etc.)",
+      "rubric_100": "All flagship packages live & version-synced across primary registries",
+      "rubric_50": "Partial registry coverage (e.g. missing wheel or extension packaging)",
+      "rubric_0": "Blocked/incomplete (e.g. 6/14 crates blocked, PyPI 404, MCP Registry blocked)"
+    },
+    {
+      "id": "E5",
+      "l1_id": "L1-E",
+      "weight_pct": 3.0,
+      "name": "Client-Server, Replication, Clustering & Operability",
+      "rubric_100": "Distributed Raft/sharding, HA replication, cloud control plane, backup/vacuum",
+      "rubric_50": "Optional server mode (Quack/local HTTP) or object-store serverless scaling",
+      "rubric_0": "Embedded single-node only; no replication, clustering, or vacuum/backup"
+    },
+    {
+      "id": "F1",
+      "l1_id": "L1-F",
+      "weight_pct": 3.5,
+      "name": "WASM / Browser / Edge Binary Footprint",
+      "rubric_100": "Sub-10 KiB `no_std` core + <500 KiB full WASM on npm/OPFS/edge",
+      "rubric_50": "500 KiB-2 MiB WASM or partial experimental WASM target",
+      "rubric_0": "10-30+ MB WASM bundle or no usable browser/edge WASM build"
+    },
+    {
+      "id": "F2",
+      "l1_id": "L1-F",
+      "weight_pct": 3.0,
+      "name": "Zero-Daemon Local-First Portability & Cold-Start Embed",
+      "rubric_100": "Single static binary, 0 Docker, sub-5 ms cold start, <20 MiB idle RSS",
+      "rubric_50": "Embedded library with heavier runtime or multi-second cold open",
+      "rubric_0": "Requires external daemon/Docker/cluster (or local mode breaks >20k pts)"
+    },
+    {
+      "id": "F3",
+      "l1_id": "L1-F",
+      "weight_pct": 3.0,
+      "name": "Native AI-Agent / MCP Integration & Token Efficiency",
+      "rubric_100": "Built-in MCP server, search->execute catalog, frame output avoiding row dumps",
+      "rubric_50": "Agent mode / official RAG integrations / strong 3rd-party MCP ecosystem",
+      "rubric_0": "No agent/MCP tooling story"
+    },
+    {
+      "id": "F4",
+      "l1_id": "L1-F",
+      "weight_pct": 3.0,
+      "name": "Built-In Code Intelligence / Polyglot AST / SCIP Graph",
+      "rubric_100": "Built-in polyglot AST+SCIP+SCC+hotspot+blast_radius at <20 MiB RSS",
+      "rubric_50": "Generic graph/SQL storage capable of backing external code tools",
+      "rubric_0": "No built-in code intelligence or AST/SCIP graph capabilities"
+    },
+    {
+      "id": "F5",
+      "l1_id": "L1-F",
+      "weight_pct": 2.5,
+      "name": "Deterministic Verifiable Agent Execution & Sandboxing",
+      "rubric_100": "CAP_NONE IR, verify-once handles, fail-closed typed errors, isolation CI guard",
+      "rubric_50": "Read-only URI / external-access toggle / strict tenant filter",
+      "rubric_0": "Broad un-sandboxed host/extension execution surface"
+    }
+  ],
+  "profiles": {
+    "balanced": {
+      "label": "Balanced (Default)",
+      "weights": {
+        "L1-A": 25.0,
+        "L1-B": 15.0,
+        "L1-C": 15.0,
+        "L1-D": 15.0,
+        "L1-E": 15.0,
+        "L1-F": 15.0
+      },
+      "ranking": [
+        "duckdb",
+        "rul_sqlite",
+        "chdb",
+        "datafusion",
+        "lancedb",
+        "turso_libsql",
+        "qdrant",
+        "sqlite",
+        "polars",
+        "sqlite_vec",
+        "chromadb"
+      ],
+      "scores": {
+        "duckdb": 73.84,
+        "rul_sqlite": 70.05,
+        "chdb": 67.48,
+        "datafusion": 61.75,
+        "lancedb": 60.27,
+        "turso_libsql": 58.74,
+        "qdrant": 57.515,
+        "sqlite": 57.32,
+        "polars": 57.05,
+        "sqlite_vec": 50.34,
+        "chromadb": 49.0
+      }
+    },
+    "embedded_olap": {
+      "label": "Embedded OLAP",
+      "weights": {
+        "L1-A": 35.0,
+        "L1-B": 20.0,
+        "L1-C": 5.0,
+        "L1-D": 15.0,
+        "L1-E": 20.0,
+        "L1-F": 5.0
+      },
+      "ranking": [
+        "duckdb",
+        "chdb",
+        "datafusion",
+        "polars",
+        "rul_sqlite",
+        "sqlite",
+        "turso_libsql",
+        "lancedb",
+        "qdrant",
+        "sqlite_vec",
+        "chromadb"
+      ],
+      "scores": {
+        "duckdb": 78.383333,
+        "chdb": 73.136667,
+        "datafusion": 68.644667,
+        "polars": 66.658,
+        "rul_sqlite": 65.028667,
+        "sqlite": 60.45,
+        "turso_libsql": 58.791333,
+        "lancedb": 58.434,
+        "qdrant": 53.577333,
+        "sqlite_vec": 49.465333,
+        "chromadb": 44.275333
+      }
+    },
+    "edge_ai_agent": {
+      "label": "Edge / AI-Agent MCP",
+      "weights": {
+        "L1-A": 10.0,
+        "L1-B": 20.0,
+        "L1-C": 15.0,
+        "L1-D": 15.0,
+        "L1-E": 10.0,
+        "L1-F": 30.0
+      },
+      "ranking": [
+        "rul_sqlite",
+        "duckdb",
+        "turso_libsql",
+        "chdb",
+        "sqlite",
+        "lancedb",
+        "qdrant",
+        "datafusion",
+        "sqlite_vec",
+        "chromadb",
+        "polars"
+      ],
+      "scores": {
+        "rul_sqlite": 75.472,
+        "duckdb": 69.853333,
+        "turso_libsql": 62.214667,
+        "chdb": 62.023333,
+        "sqlite": 61.696667,
+        "lancedb": 61.250667,
+        "qdrant": 59.460667,
+        "datafusion": 58.298,
+        "sqlite_vec": 55.452,
+        "chromadb": 53.635333,
+        "polars": 52.214667
+      }
+    },
+    "vector_search": {
+      "label": "Vector Search",
+      "weights": {
+        "L1-A": 10.0,
+        "L1-B": 15.0,
+        "L1-C": 40.0,
+        "L1-D": 10.0,
+        "L1-E": 15.0,
+        "L1-F": 10.0
+      },
+      "ranking": [
+        "duckdb",
+        "rul_sqlite",
+        "qdrant",
+        "lancedb",
+        "chdb",
+        "turso_libsql",
+        "chromadb",
+        "datafusion",
+        "sqlite_vec",
+        "sqlite",
+        "polars"
+      ],
+      "scores": {
+        "duckdb": 71.31,
+        "rul_sqlite": 70.565333,
+        "qdrant": 70.172333,
+        "lancedb": 67.897333,
+        "chdb": 64.87,
+        "turso_libsql": 58.671333,
+        "chromadb": 56.862,
+        "datafusion": 54.128,
+        "sqlite_vec": 50.085333,
+        "sqlite": 48.303333,
+        "polars": 44.608
+      }
+    }
+  },
+  "l1_raw_scores": {
+    "rul_sqlite": {
+      "L1-A": 72.32,
+      "L1-B": 72.666667,
+      "L1-C": 79.066667,
+      "L1-D": 74.933333,
+      "L1-E": 26.666667,
+      "L1-F": 93.133333
+    },
+    "sqlite": {
+      "L1-A": 35.6,
+      "L1-B": 74.0,
+      "L1-C": 15.2,
+      "L1-D": 81.4,
+      "L1-E": 84.066667,
+      "L1-F": 68.133333
+    },
+    "duckdb": {
+      "L1-A": 77.6,
+      "L1-B": 79.4,
+      "L1-C": 62.466667,
+      "L1-D": 75.266667,
+      "L1-E": 90.933333,
+      "L1-F": 54.866667
+    },
+    "polars": {
+      "L1-A": 67.68,
+      "L1-B": 73.933333,
+      "L1-C": 11.2,
+      "L1-D": 64.133333,
+      "L1-E": 80.6,
+      "L1-F": 37.666667
+    },
+    "datafusion": {
+      "L1-A": 64.88,
+      "L1-B": 75.666667,
+      "L1-C": 31.066667,
+      "L1-D": 68.6,
+      "L1-E": 83.666667,
+      "L1-F": 44.533333
+    },
+    "chdb": {
+      "L1-A": 75.6,
+      "L1-B": 74.666667,
+      "L1-C": 56.333333,
+      "L1-D": 64.133333,
+      "L1-E": 85.8,
+      "L1-F": 42.933333
+    },
+    "lancedb": {
+      "L1-A": 39.84,
+      "L1-B": 65.6,
+      "L1-C": 78.4,
+      "L1-D": 71.6,
+      "L1-E": 71.466667,
+      "L1-F": 48.333333
+    },
+    "sqlite_vec": {
+      "L1-A": 25.12,
+      "L1-B": 65.4,
+      "L1-C": 39.466667,
+      "L1-D": 69.066667,
+      "L1-E": 61.8,
+      "L1-F": 58.0
+    },
+    "qdrant": {
+      "L1-A": 27.44,
+      "L1-B": 63.5,
+      "L1-C": 90.466667,
+      "L1-D": 75.333333,
+      "L1-E": 66.866667,
+      "L1-F": 41.533333
+    },
+    "turso_libsql": {
+      "L1-A": 31.68,
+      "L1-B": 68.8,
+      "L1-C": 47.133333,
+      "L1-D": 83.133333,
+      "L1-E": 80.866667,
+      "L1-F": 58.866667
+    },
+    "chromadb": {
+      "L1-A": 19.52,
+      "L1-B": 49.0,
+      "L1-C": 67.0,
+      "L1-D": 65.466667,
+      "L1-E": 58.933333,
+      "L1-F": 53.733333
+    }
+  },
+  "evidence_types": [
+    "MEASURED_SAME_HOST",
+    "MEASURED_CI_SNAPSHOT",
+    "SPEC_VERIFIED",
+    "ESTIMATED_DOC"
+  ],
+  "evidence_coverage": {
+    "total_cells": 330,
+    "all_counts": {
+      "MEASURED_SAME_HOST": 43,
+      "MEASURED_CI_SNAPSHOT": 14,
+      "SPEC_VERIFIED": 220,
+      "ESTIMATED_DOC": 53
+    },
+    "all_pct": {
+      "MEASURED_SAME_HOST": 13.03,
+      "MEASURED_CI_SNAPSHOT": 4.24,
+      "SPEC_VERIFIED": 66.67,
+      "ESTIMATED_DOC": 16.06
+    },
+    "subject_counts": {
+      "MEASURED_SAME_HOST": 16,
+      "MEASURED_CI_SNAPSHOT": 2,
+      "SPEC_VERIFIED": 12,
+      "ESTIMATED_DOC": 0
+    },
+    "subject_pct": {
+      "MEASURED_SAME_HOST": 53.33,
+      "MEASURED_CI_SNAPSHOT": 6.67,
+      "SPEC_VERIFIED": 40.0,
+      "ESTIMATED_DOC": 0.0
+    },
+    "competitors_counts": {
+      "MEASURED_SAME_HOST": 27,
+      "MEASURED_CI_SNAPSHOT": 12,
+      "SPEC_VERIFIED": 208,
+      "ESTIMATED_DOC": 53
+    },
+    "competitors_pct": {
+      "MEASURED_SAME_HOST": 9.0,
+      "MEASURED_CI_SNAPSHOT": 4.0,
+      "SPEC_VERIFIED": 69.33,
+      "ESTIMATED_DOC": 17.67
+    },
+    "per_system_counts": {
+      "rul_sqlite": {
+        "MEASURED_SAME_HOST": 16,
+        "MEASURED_CI_SNAPSHOT": 2,
+        "SPEC_VERIFIED": 12,
+        "ESTIMATED_DOC": 0
+      },
+      "sqlite": {
+        "MEASURED_SAME_HOST": 4,
+        "MEASURED_CI_SNAPSHOT": 4,
+        "SPEC_VERIFIED": 22,
+        "ESTIMATED_DOC": 0
+      },
+      "duckdb": {
+        "MEASURED_SAME_HOST": 5,
+        "MEASURED_CI_SNAPSHOT": 4,
+        "SPEC_VERIFIED": 20,
+        "ESTIMATED_DOC": 1
+      },
+      "polars": {
+        "MEASURED_SAME_HOST": 0,
+        "MEASURED_CI_SNAPSHOT": 4,
+        "SPEC_VERIFIED": 16,
+        "ESTIMATED_DOC": 10
+      },
+      "datafusion": {
+        "MEASURED_SAME_HOST": 0,
+        "MEASURED_CI_SNAPSHOT": 0,
+        "SPEC_VERIFIED": 22,
+        "ESTIMATED_DOC": 8
+      },
+      "chdb": {
+        "MEASURED_SAME_HOST": 0,
+        "MEASURED_CI_SNAPSHOT": 0,
+        "SPEC_VERIFIED": 24,
+        "ESTIMATED_DOC": 6
+      },
+      "lancedb": {
+        "MEASURED_SAME_HOST": 7,
+        "MEASURED_CI_SNAPSHOT": 0,
+        "SPEC_VERIFIED": 18,
+        "ESTIMATED_DOC": 5
+      },
+      "sqlite_vec": {
+        "MEASURED_SAME_HOST": 7,
+        "MEASURED_CI_SNAPSHOT": 0,
+        "SPEC_VERIFIED": 19,
+        "ESTIMATED_DOC": 4
+      },
+      "qdrant": {
+        "MEASURED_SAME_HOST": 1,
+        "MEASURED_CI_SNAPSHOT": 0,
+        "SPEC_VERIFIED": 23,
+        "ESTIMATED_DOC": 6
+      },
+      "turso_libsql": {
+        "MEASURED_SAME_HOST": 3,
+        "MEASURED_CI_SNAPSHOT": 0,
+        "SPEC_VERIFIED": 22,
+        "ESTIMATED_DOC": 5
+      },
+      "chromadb": {
+        "MEASURED_SAME_HOST": 0,
+        "MEASURED_CI_SNAPSHOT": 0,
+        "SPEC_VERIFIED": 22,
+        "ESTIMATED_DOC": 8
+      }
+    },
+    "per_l1_counts": {
+      "L1-A": {
+        "MEASURED_SAME_HOST": 8,
+        "MEASURED_CI_SNAPSHOT": 9,
+        "SPEC_VERIFIED": 25,
+        "ESTIMATED_DOC": 13
+      },
+      "L1-B": {
+        "MEASURED_SAME_HOST": 17,
+        "MEASURED_CI_SNAPSHOT": 5,
+        "SPEC_VERIFIED": 22,
+        "ESTIMATED_DOC": 11
+      },
+      "L1-C": {
+        "MEASURED_SAME_HOST": 13,
+        "MEASURED_CI_SNAPSHOT": 0,
+        "SPEC_VERIFIED": 30,
+        "ESTIMATED_DOC": 12
+      },
+      "L1-D": {
+        "MEASURED_SAME_HOST": 0,
+        "MEASURED_CI_SNAPSHOT": 0,
+        "SPEC_VERIFIED": 55,
+        "ESTIMATED_DOC": 0
+      },
+      "L1-E": {
+        "MEASURED_SAME_HOST": 0,
+        "MEASURED_CI_SNAPSHOT": 0,
+        "SPEC_VERIFIED": 55,
+        "ESTIMATED_DOC": 0
+      },
+      "L1-F": {
+        "MEASURED_SAME_HOST": 5,
+        "MEASURED_CI_SNAPSHOT": 0,
+        "SPEC_VERIFIED": 33,
+        "ESTIMATED_DOC": 17
+      }
+    }
+  },
+  "qdrant_mode_comparison": [
+    {
+      "dimension": "Engine core",
+      "local_python": "`qdrant-client 1.21.0` pure-Python/NumPy `LocalCollection` exact scan",
+      "rust_server": "Rust Qdrant server (HNSW / PiPNN, SIMD, Raft consensus)"
+    },
+    {
+      "dimension": "10k x 128 filtered (12.5%)",
+      "local_python": "76.6 ms L2 / 51.1 ms Cos uniform; 112.6 / 184.0 ms clustered (MEASURED_SAME_HOST)",
+      "rust_server": "Not run here (no local binary/Docker image); expected sub-ms-to-few-ms (ESTIMATED_DOC)"
+    },
+    {
+      "dimension": "100k x 128 filtered (12.5%)",
+      "local_python": "510.6-651.4 ms/q, 1.38 GiB peak RSS (MEASURED_SAME_HOST; warns >20k pts)",
+      "rust_server": "Not run here; filterable HNSW + payload indexes (SPEC_VERIFIED)"
+    },
+    {
+      "dimension": "1M x 128 ingest & query",
+      "local_python": "TIMEOUT at 900 s during L2 ingest (MEASURED_SAME_HOST)",
+      "rust_server": "Not run here; production-grade scale + SQ/BQ/PQ + sharding (SPEC_VERIFIED)"
+    },
+    {
+      "dimension": "Scorecard policy",
+      "local_python": "Explicitly disclosed in footnotes & losses table; never extrapolated to server",
+      "rust_server": "Scored via SPEC_VERIFIED / ESTIMATED_DOC only; zero MEASURED_SAME_HOST claims on server"
+    }
+  ],
+  "scores": {
+    "A1": {
+      "rul_sqlite": {
+        "score": 96,
+        "evidence_type": "MEASURED_CI_SNAPSHOT",
+        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows) + docs/bench_compare_2026-12-25.md (Linux x86_64 4 vCPU, 1M rows)",
+        "rationale": "1M Q1 0.153 ms, Q2 0.246 ms (0.142 ms Azure); M1 Max 0.117/0.183 ms; ~5.7-6.4x vs DuckDB t4."
+      },
+      "sqlite": {
+        "score": 18,
+        "evidence_type": "MEASURED_CI_SNAPSHOT",
+        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows)",
+        "rationale": "1M Q1 44.62 ms (~292x slower), Q2 35.76 ms (~145x slower) row-store full scan."
+      },
+      "duckdb": {
+        "score": 78,
+        "evidence_type": "MEASURED_CI_SNAPSHOT",
+        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows)",
+        "rationale": "1M memory t4 Q1 0.871 ms, Q2 1.580 ms; Parquet t4 2.17/2.30 ms."
+      },
+      "polars": {
+        "score": 70,
+        "evidence_type": "MEASURED_CI_SNAPSHOT",
+        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows)",
+        "rationale": "1M Parquet t4 Q1 1.861 ms, Q2 1.748 ms (lazy Arrow scan)."
+      },
+      "datafusion": {
+        "score": 68,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Vectorized Rust/Arrow execution; not benchmarked in CI/same-host matrix."
+      },
+      "chdb": {
+        "score": 80,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Embedded ClickHouse SIMD kernel; not benchmarked on same host/CI."
+      },
+      "lancedb": {
+        "score": 35,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "Vector/multimodal lakehouse; SQL scan-agg Q1/Q2 not benchmarked."
+      },
+      "sqlite_vec": {
+        "score": 16,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "SQLite C extension; inherits SQLite row-store scan cost."
+      },
+      "qdrant": {
+        "score": 10,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Vector engine (Rust server / local Python); not an analytical SQL scan engine."
+      },
+      "turso_libsql": {
+        "score": 16,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "examples/libsql-compare/results_2026-12-18.md (Linux 4 vCPU, 1M rows)",
+        "rationale": "libsql 0.1.11 1M Q1 56.61 ms, Q2 51.20 ms (row-store fork)."
+      },
+      "chromadb": {
+        "score": 8,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Metadata/vector store (SQLite+HNSW); not a columnar scan-agg engine."
+      }
+    },
+    "A2": {
+      "rul_sqlite": {
+        "score": 95,
+        "evidence_type": "MEASURED_CI_SNAPSHOT",
+        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows)",
+        "rationale": "1M Q5 0.759 ms (~4.5x vs DuckDB t4); M1 Max 0.295 ms 4T (direct u8/u32 lanes)."
+      },
+      "sqlite": {
+        "score": 24,
+        "evidence_type": "MEASURED_CI_SNAPSHOT",
+        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows) + docs/sqlite_upstream_groupby_2026-12-18.md (SQLite 3.55.0 covering index)",
+        "rationale": "Unindexed sorter 312.53 ms, but covering index (category,amount) hits 35.1 ms (SQLite 3.55.0)."
+      },
+      "duckdb": {
+        "score": 76,
+        "evidence_type": "MEASURED_CI_SNAPSHOT",
+        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows)",
+        "rationale": "1M memory t4 Q5 3.413 ms (general hash aggregation); Parquet t4 5.42 ms."
+      },
+      "polars": {
+        "score": 68,
+        "evidence_type": "MEASURED_CI_SNAPSHOT",
+        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows)",
+        "rationale": "1M Parquet t4 Q5 6.032 ms (5.877 ms Azure)."
+      },
+      "datafusion": {
+        "score": 66,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Strong vectorized Arrow hash aggregation; unmeasured here."
+      },
+      "chdb": {
+        "score": 82,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "ClickHouse specialized group-by hash tables; unmeasured here."
+      },
+      "lancedb": {
+        "score": 32,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "DataFusion-backed queries exist, no Q5 measurement here."
+      },
+      "sqlite_vec": {
+        "score": 16,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "Inherits SQLite row-store GROUP BY latency."
+      },
+      "qdrant": {
+        "score": 12,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Facet/count APIs only, not general SQL GROUP BY SUM."
+      },
+      "turso_libsql": {
+        "score": 10,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "examples/libsql-compare/results_2026-12-18.md (Linux 4 vCPU, 1M rows)",
+        "rationale": "libsql 0.1.11 Q5 1,673.4 ms via Python client (weakest measured row)."
+      },
+      "chromadb": {
+        "score": 8,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No analytical GROUP BY aggregation engine."
+      }
+    },
+    "A3": {
+      "rul_sqlite": {
+        "score": 62,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_scale_matrix_2026-12-21.md (Apple M1 Max, 1M/10M/100M)",
+        "rationale": "Strong 10M-100M narrow in-RAM (8.83/8.27/14.44 ms @ 100M 10T), but loses on wide/multi-TB/ClickBench-scale & distributed queries."
+      },
+      "sqlite": {
+        "score": 14,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_scale_matrix_2026-12-21.md (Apple M1 Max, 1M/10M/100M)",
+        "rationale": "100M Q1 3,716 ms, Q2 3,474 ms, Q5 39,759 ms unindexed (1T only)."
+      },
+      "duckdb": {
+        "score": 88,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_scale_matrix_2026-12-21.md (Apple M1 Max, 1M/10M/100M)",
+        "rationale": "100M 10T 29.4/35.8/103.5 ms; scales 128-192 vCPU, wide tables & ClickBench."
+      },
+      "polars": {
+        "score": 80,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Polars 2.0-2.2 streaming engine + Polars Cloud; strong 100M+ ETL."
+      },
+      "datafusion": {
+        "score": 82,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Modular multi-threaded Arrow engine powering distributed systems (Ballista/Greptime/etc.)."
+      },
+      "chdb": {
+        "score": 94,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "ClickHouse kernel dominates wide-table, ClickBench & TB-scale OLAP."
+      },
+      "lancedb": {
+        "score": 58,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Scales multimodal vector/table scans on S3/Ray/Spark; not general ClickBench OLAP."
+      },
+      "sqlite_vec": {
+        "score": 12,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "Single-thread C exact scan; degrades sharply above 100k vectors/rows."
+      },
+      "qdrant": {
+        "score": 50,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust server scales horizontally via Raft sharding for billion-vector search, not SQL OLAP."
+      },
+      "turso_libsql": {
+        "score": 20,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "OLTP-first; HN reports ClickBench bugs/speed gaps vs SQLite on Rust rewrite."
+      },
+      "chromadb": {
+        "score": 28,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Single-node/cloud vector retrieval focus; not wide analytical scale."
+      }
+    },
+    "A4": {
+      "rul_sqlite": {
+        "score": 24,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "examples/sqlite-oltp/results_2026-12-18.md (Linux 4 vCPU, 2k seed + 1.5k ops)",
+        "rationale": "LOSES HONESTLY: 1,500 mixed OLTP ops hit 91.61/91.41 ms INSERT/UPDATE vs SQLite 78.19/78.64 ms & 38.55 MB disk (epoch 1,052) vs 36.86 KB (~1,046x bloat); Q3/Q4† are overhead-dominated read-only frame lookups, NOT OLTP."
+      },
+      "sqlite": {
+        "score": 96,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_range_reader_229.md (Apple M1 Max, Parquet 60.2 HTTP 206) + examples/sqlite-oltp/results_2026-12-18.md (Linux 4 vCPU, 2k seed + 1.5k ops)",
+        "rationale": "10.1 us warm B-Tree PK lookup; 36.86 KB on-disk & ~1.2x faster fsynced single-row writes vs rulite L4 (O(log n) in-place ACID)."
+      },
+      "duckdb": {
+        "score": 52,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Columnar row-group updates improved in 2.0 (+triggers), still OLAP-oriented vs SQLite OLTP."
+      },
+      "polars": {
+        "score": 28,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "DataFrame/batch DML added in 2.2; not built for low-latency row OLTP."
+      },
+      "datafusion": {
+        "score": 22,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Analytical query library; delegates OLTP storage to TableProvider."
+      },
+      "chdb": {
+        "score": 26,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "MergeTree/append-batch OLAP; weak at single-row point updates."
+      },
+      "lancedb": {
+        "score": 36,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Append/versioned updates + compaction; oriented around batches/vectors."
+      },
+      "sqlite_vec": {
+        "score": 74,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "Co-resides in SQLite with full SQLite B-Tree PK & OLTP writes (vector updates slower)."
+      },
+      "qdrant": {
+        "score": 58,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust server supports fast point get/upsert by ID with payload updates; local Python slow."
+      },
+      "turso_libsql": {
+        "score": 90,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Async io_uring + BEGIN CONCURRENT MVCC targets concurrent OLTP writes."
+      },
+      "chromadb": {
+        "score": 48,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Document/embedding get & upsert API; backed by SQLite metadata."
+      }
+    },
+    "A5": {
+      "rul_sqlite": {
+        "score": 64,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_trading_2026-12-21.md (Apple M1 Max, 1M x 768 + ASOF/OHLCV) + docs/bench_compare_2026-12-25.md (Linux x86_64 4 vCPU, 1M rows) + CHANGELOG.md (v0.6.0, 2026-12-28)",
+        "rationale": "Strong ASOF (408-567 M rows/s) & OHLCV (198 M ticks/s) + #466 Q2 prepare (36-83 ms @ 100M); LOSES on Q9 multi-pred AND (8.99 vs 5.88 ms SQLite), one-shot Q2 prepare & multi-way joins."
+      },
+      "sqlite": {
+        "score": 46,
+        "evidence_type": "MEASURED_CI_SNAPSHOT",
+        "source": "docs/bench_compare_2026-12-25.md (Linux x86_64 4 vCPU, 1M rows)",
+        "rationale": "Beats rul-sqlite on Q9 multi-pred AND (5.88 vs 8.99 ms) & supports general joins, no ASOF."
+      },
+      "duckdb": {
+        "score": 92,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Fast multi-way hash/ASOF/range joins, window functions, zero threshold-specific prepare."
+      },
+      "polars": {
+        "score": 88,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "First-class ASOF JOIN, rolling windows, expressions & cudf-polars GPU option."
+      },
+      "datafusion": {
+        "score": 80,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Extensible planner, full join/window suite, custom UDFs & TableProviders."
+      },
+      "chdb": {
+        "score": 86,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "ASOF JOIN, window functions, array/bitmap/sketch analytical functions."
+      },
+      "lancedb": {
+        "score": 40,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Limited relational join surface compared to SQL OLAP engines."
+      },
+      "sqlite_vec": {
+        "score": 20,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "Vector UDFs only; relational joins fall back to SQLite."
+      },
+      "qdrant": {
+        "score": 18,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No relational SQL joins or ASOF/OHLCV analytics."
+      },
+      "turso_libsql": {
+        "score": 44,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "SQLite-compatible join planner; no columnar ASOF kernels."
+      },
+      "chromadb": {
+        "score": 15,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No relational join or analytical kernel surface."
+      }
+    },
+    "B1": {
+      "rul_sqlite": {
+        "score": 90,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_scale_matrix_2026-12-21.md (Apple M1 Max, 1M/10M/100M)",
+        "rationale": "26.4 MiB peak RSS @ 1M (M1 Max); 42.8 MiB CI (147635d9); 4.5-17.5 MiB codegraph."
+      },
+      "sqlite": {
+        "score": 94,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_scale_matrix_2026-12-21.md (Apple M1 Max, 1M/10M/100M)",
+        "rationale": "23.4 MiB peak RSS @ 1M (M1 Max) — lowest table RSS across all scales; 43.2 MiB CI."
+      },
+      "duckdb": {
+        "score": 58,
+        "evidence_type": "MEASURED_CI_SNAPSHOT",
+        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows)",
+        "rationale": "114-124 MiB peak RSS @ 1M (includes Python/NumPy/PyArrow baseline)."
+      },
+      "polars": {
+        "score": 56,
+        "evidence_type": "MEASURED_CI_SNAPSHOT",
+        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows)",
+        "rationale": "115-135 MiB peak RSS @ 1M Parquet (Python/Arrow worker process)."
+      },
+      "datafusion": {
+        "score": 64,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Embeddable Rust crate without Python overhead; Arrow batch pools larger than bare slice."
+      },
+      "chdb": {
+        "score": 42,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "ClickHouse C++ kernel carries materially higher idle/runtime RSS than SQLite/rulite."
+      },
+      "lancedb": {
+        "score": 48,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "232.1 MiB peak RSS @ 10k x 128 Python harness (incl. Arrow/Lance runtime)."
+      },
+      "sqlite_vec": {
+        "score": 88,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "60.4 MiB peak RSS @ 10k x 128 — lowest vector harness RSS."
+      },
+      "qdrant": {
+        "score": 45,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "Local Python 214 MiB @ 10k; Rust server lighter per-point but runs standalone daemon."
+      },
+      "turso_libsql": {
+        "score": 84,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "examples/libsql-compare/results_2026-12-18.md (Linux 4 vCPU, 1M rows)",
+        "rationale": "Embedded SQLite-class RSS footprint (low tens of MiB)."
+      },
+      "chromadb": {
+        "score": 44,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust core + SQLite reduces Python overhead vs v0.x, still heavier than bare C/Rust."
+      }
+    },
+    "B2": {
+      "rul_sqlite": {
+        "score": 52,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_scale_matrix_2026-12-21.md (Apple M1 Max, 1M/10M/100M)",
+        "rationale": "LOSES @ 100M table RSS (2,386 MiB uncompressed 3xf64+u8 vs DuckDB 1,833-2,196 / SQLite 1,717) & 1M vec build RSS (2,037 vs sqlite-vec 543); wins persisted .rulq dirty heap (3.57 MiB on 2.86 GiB .vec)."
+      },
+      "sqlite": {
+        "score": 92,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_scale_matrix_2026-12-21.md (Apple M1 Max, 1M/10M/100M)",
+        "rationale": "1,717.4 MiB @ 100M rows — lowest measured RSS at 1M, 10M, and 100M (varint records)."
+      },
+      "duckdb": {
+        "score": 80,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_scale_matrix_2026-12-21.md (Apple M1 Max, 1M/10M/100M)",
+        "rationale": "1,833.4 MiB (1T) / 2,195.9 MiB (10T) @ 100M — beats rul-sqlite via row-group compression; 2,641-2,939 MiB @ 1M vec."
+      },
+      "polars": {
+        "score": 74,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Streaming Arrow + dictionary/chunked execution keeps peak RSS bounded below naive materialization."
+      },
+      "datafusion": {
+        "score": 72,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Streaming Arrow RecordBatches avoid full-table materialization."
+      },
+      "chdb": {
+        "score": 78,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Compressed columnar blocks + jemalloc keep large analytical RSS lean."
+      },
+      "lancedb": {
+        "score": 54,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "3,061.8 MiB peak RSS @ 1M x 128 build+query in Python harness (higher than rulite 2,036.5 MiB)."
+      },
+      "sqlite_vec": {
+        "score": 90,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "543.0 MiB peak RSS @ 1M x 128 — lowest vector RSS across all 3 scales."
+      },
+      "qdrant": {
+        "score": 68,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust server SQ/BQ/PQ cuts RAM 4x-32x + disk-backed vectors (local Python timed out at 1M!)."
+      },
+      "turso_libsql": {
+        "score": 78,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Row-store varint paging like SQLite; strong RSS profile."
+      },
+      "chromadb": {
+        "score": 50,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "In-memory HNSW graph dominates RAM on large collections."
+      }
+    },
+    "B3": {
+      "rul_sqlite": {
+        "score": 76,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_bundle_dict_364.md (Apple M1 Max, RULB1/RULP2/CRC32C)",
+        "rationale": "2.92 MiB L4 F1 @ 1M CI; per-tile Raw/Delta/DoubleDelta/Gorilla/LZ4/Zstd + RULB1 zstd (-49.8%..-53.4%); #470/#472 MT codecs. Loses @ 100k vec disk vs LanceDB (66.4 vs 53.4 MB)."
+      },
+      "sqlite": {
+        "score": 48,
+        "evidence_type": "MEASURED_CI_SNAPSHOT",
+        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows)",
+        "rationale": "12.33 MiB .db @ 1M CI (4.2x larger than rulite/DuckDB); no native columnar compression."
+      },
+      "duckdb": {
+        "score": 86,
+        "evidence_type": "MEASURED_CI_SNAPSHOT",
+        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows) + docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "3.01 MiB .duckdb @ 1M CI; FSST, ALP, bit-packing, dict, RLE, Zstd; 2.20 GB @ 1M vec (both metrics)."
+      },
+      "polars": {
+        "score": 78,
+        "evidence_type": "MEASURED_CI_SNAPSHOT",
+        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows)",
+        "rationale": "Relies on Parquet (6.46 MiB @ 1M CI) / Arrow IPC compression."
+      },
+      "datafusion": {
+        "score": 78,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Parquet/Vortex/Iceberg ecosystem with FastLanes/ALP/FSST via Vortex provider."
+      },
+      "chdb": {
+        "score": 95,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Industry-leading MergeTree codecs: Delta, DoubleDelta, Gorilla, T64, LZ4, Zstd, GCD."
+      },
+      "lancedb": {
+        "score": 84,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "Smallest 1M x 128 on-disk footprint per metric table: 533.6 MB incl. IVF_PQ (vs rulite 744.0 MB raw+3 sidecars)."
+      },
+      "sqlite_vec": {
+        "score": 46,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "1,072.3 MB @ 1M x 128 (both metrics, uncompressed float32 vec0)."
+      },
+      "qdrant": {
+        "score": 74,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust server SQ/BQ/PQ compression (4x-32x); local Python SQLite store was 417 MB @ 100k."
+      },
+      "turso_libsql": {
+        "score": 50,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "examples/libsql-compare/results_2026-12-18.md (Linux 4 vCPU, 1M rows)",
+        "rationale": "12.33 MiB .db @ 1M (same as SQLite); optional page compression not columnar."
+      },
+      "chromadb": {
+        "score": 52,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "SQLite metadata + HNSW segment files without advanced columnar codecs."
+      }
+    },
+    "B4": {
+      "rul_sqlite": {
+        "score": 90,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_trading_2026-12-21.md (Apple M1 Max, 1M x 768 + ASOF/OHLCV)",
+        "rationale": "0.27-0.39 ms cold mmap open on 2.86 GiB 1M x 768 .rulq; 51.8-98.3% HTTP 206 bytes saved; PAR1 coalesce (#417)."
+      },
+      "sqlite": {
+        "score": 64,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Fast local file open (in-memory rusqlite bulk load 40.1 ms @ 100k); no native HTTP 206 Parquet/object-store pruning."
+      },
+      "duckdb": {
+        "score": 86,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "2.0 adds async S3/Parquet/CSV I/O (~3x ext.), Vortex ext, HTTP Range pushdown; VSS cold open 72.9 ms @ 1M."
+      },
+      "polars": {
+        "score": 76,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Lazy Parquet/Iceberg scan pushdown + projection pruning over object storage."
+      },
+      "datafusion": {
+        "score": 82,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "ObjectStore trait + Parquet metadata/page pruning for cloud-native range reads."
+      },
+      "chdb": {
+        "score": 76,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Reads remote S3 Parquet directly with granule/skip-index pruning."
+      },
+      "lancedb": {
+        "score": 84,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "3.61-11.38 ms cold open @ 1M x 128; native S3 zero-copy Lance format."
+      },
+      "sqlite_vec": {
+        "score": 48,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "230.15 ms cold open @ 1M x 128 (in-file SQLite scan); no remote Range reader."
+      },
+      "qdrant": {
+        "score": 62,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust server mmap segments & on-disk vectors; local Python cold open 3.3-4.8 s @ 100k."
+      },
+      "turso_libsql": {
+        "score": 66,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Embedded replica / async io_uring page reads; not Parquet HTTP 206 pruning."
+      },
+      "chromadb": {
+        "score": 50,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Local segment reload + HNSW load; no Parquet HTTP Range pruning."
+      }
+    },
+    "B5": {
+      "rul_sqlite": {
+        "score": 56,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_spill_420.md (Apple M1 Max, 1M rows disk spill)",
+        "rationale": "#420/#463 disk-spilling HashAgg (-49.6% RSS) & Grace Join (-70.3% RSS) at 1.69-2.07x SSD cost; output Vec stays in RAM; 100M/SQL spill not fully streaming."
+      },
+      "sqlite": {
+        "score": 62,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Temp-file B-Tree sorter/spooling for large ORDER BY/GROUP BY on disk."
+      },
+      "duckdb": {
+        "score": 94,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Mature buffer manager & out-of-core spilling across joins, agg, sorts, windows."
+      },
+      "polars": {
+        "score": 92,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Polars 2.0-2.2 streaming default + disk spill for sorts, windows, group-by & joins (memory grant system)."
+      },
+      "datafusion": {
+        "score": 88,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "MemoryPool + DiskManager spill for external sort, join, and aggregation."
+      },
+      "chdb": {
+        "score": 90,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Mature external sort/group-by spilling inherited from ClickHouse."
+      },
+      "lancedb": {
+        "score": 66,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Disk-backed Lance fragments + streaming batches; compaction handles fragmentation."
+      },
+      "sqlite_vec": {
+        "score": 40,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "Relies on SQLite pager; no ANN disk-spill planner."
+      },
+      "qdrant": {
+        "score": 72,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust server supports on-disk payloads/vectors/HNSW with mmap OS paging."
+      },
+      "turso_libsql": {
+        "score": 60,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Pager-backed disk footprint; not an out-of-core OLAP executor."
+      },
+      "chromadb": {
+        "score": 50,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Segment paging in Rust core; less mature out-of-core controls than OLAP/Qdrant."
+      }
+    },
+    "C1": {
+      "rul_sqlite": {
+        "score": 90,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "1M uniform L2 sq8 1.696 ms (recall 1.000); 10k clustered HNSW 0.023 ms; 1M clustered HNSW ef=64 0.562-0.828 ms (0.74-0.77 recall). Honest: bq1/sq4 drop recall on clustered 1M."
+      },
+      "sqlite": {
+        "score": 5,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "No built-in vector similarity search in core SQLite (requires extension like sqlite-vec)."
+      },
+      "duckdb": {
+        "score": 72,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "VSS 1M clustered HNSW ef=200 hits 0.919-0.931 recall @ 2.50-2.99 ms; uniform collapses to 0.05-0.26 recall."
+      },
+      "polars": {
+        "score": 10,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No built-in ANN index; manual array math only."
+      },
+      "datafusion": {
+        "score": 35,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No core ANN index; downstream engines (LanceDB/Hotdata) add USearch/Lance."
+      },
+      "chdb": {
+        "score": 58,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Array(Float32) cosineDistance/L2Distance + experimental HNSW/vector skip indexes; unmeasured here."
+      },
+      "lancedb": {
+        "score": 68,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "1M flat exact 50.5-122.0 ms; IVF_PQ fast (1.7-7.7 ms) but recall drops to 0.13-0.51 at tested params."
+      },
+      "sqlite_vec": {
+        "score": 38,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "Exact recall 1.000, but 1M vec0 unfiltered takes 133.5-254.4 ms/q."
+      },
+      "qdrant": {
+        "score": 88,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust server HNSW/PiPNN achieves sub-ms-to-few-ms high recall (NOT measured here; local Python timed out at 1M!)."
+      },
+      "turso_libsql": {
+        "score": 46,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Built-in vector/DiskANN-style SQL support in Turso/libSQL ecosystem; unmeasured at 1M."
+      },
+      "chromadb": {
+        "score": 72,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust-backed HNSW delivers fast clustered ANN; unmeasured on same host."
+      }
+    },
+    "C2": {
+      "rul_sqlite": {
+        "score": 92,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "1M uniform filtered 2.41 ms L2 / 2.25 ms Cos (recall 1.000); 100k hot 0-alloc 0.183-0.210 ms (~288-323x vs sqlite-vec)."
+      },
+      "sqlite": {
+        "score": 5,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "No native vector search or vector pre-filtering."
+      },
+      "duckdb": {
+        "score": 58,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "VSS SQL pre-filter exact: 26.4-34.4 ms @ 1M (recall 1.000); 14.0-17.6 ms @ 100k."
+      },
+      "polars": {
+        "score": 10,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No built-in pre-filtered ANN index."
+      },
+      "datafusion": {
+        "score": 35,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Predicate pushdown exists; no core vector index to pre-filter."
+      },
+      "chdb": {
+        "score": 52,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "SQL WHERE + vector distance / granule pruning; unmeasured here."
+      },
+      "lancedb": {
+        "score": 64,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "1M prefilter flat 62.5-112.3 ms; IVF_PQ 12.0 ms @ 0.18-0.34 recall (prefilter=True)."
+      },
+      "sqlite_vec": {
+        "score": 18,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "vec0 lacks arbitrary pre-filter; scalar fallback 718-921 ms @ 1M (246-397 ms @ 100k)."
+      },
+      "qdrant": {
+        "score": 94,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust server filterable HNSW + keyword/int/geo/tenant payload indexes (local Python was 511-651 ms @ 100k!)."
+      },
+      "turso_libsql": {
+        "score": 40,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "SQL WHERE + core vector index; no 1M filtered benchmark here."
+      },
+      "chromadb": {
+        "score": 66,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Metadata `where` filtering with Rust core + SQLite; unmeasured @ 1M here."
+      }
+    },
+    "C3": {
+      "rul_sqlite": {
+        "score": 74,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M) + docs/bench_head2head_2026-12-21.md (Apple M1 Max, 100k x 128)",
+        "rationale": "WINS quantize+persist (0.95-1.03 s for all 3 codecs @ 1M); LOSES bulk Arrow ingest vs LanceDB (0.185-0.237 vs 0.040-0.112 s @ 100k) & 1M clustered HNSW build (139.5-186.5 s vs DuckDB 94.3-146.7 s)."
+      },
+      "sqlite": {
+        "score": 5,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "No vector index."
+      },
+      "duckdb": {
+        "score": 68,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "Fast 1M ingest (0.77-1.45 s) & faster 1M clustered HNSW (94.3/146.7 s C++ USearch), uniform HNSW 182-192 s."
+      },
+      "polars": {
+        "score": 10,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No vector index build."
+      },
+      "datafusion": {
+        "score": 25,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No core vector index build."
+      },
+      "chdb": {
+        "score": 54,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Fast bulk ingest, slower/experimental vector graph build."
+      },
+      "lancedb": {
+        "score": 88,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "Fastest bulk Arrow ingest (0.04-0.11 s @ 100k, 1.30-1.82 s @ 1M); IVF_PQ build 11.0-16.9 s @ 1M."
+      },
+      "sqlite_vec": {
+        "score": 52,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "0 s index build (flat vec0); 6.69-6.84 s ingest @ 1M."
+      },
+      "qdrant": {
+        "score": 80,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust server PiPNN/effort controls cut HNSW build times sharply; local Python TIMED OUT at 900 s on 1M ingest."
+      },
+      "turso_libsql": {
+        "score": 42,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No measured 1M ingest/build here."
+      },
+      "chromadb": {
+        "score": 64,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust rewrite yielded 3x-5x faster writes vs legacy Python Chroma."
+      }
+    },
+    "C4": {
+      "rul_sqlite": {
+        "score": 76,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "SQ8, SQ4, BQ1 + persisted .rulq/.rulh mmap sidecars (0 B L2 dirty heap); lacks PQ/RaBitQ."
+      },
+      "sqlite": {
+        "score": 5,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "No built-in vector quantization."
+      },
+      "duckdb": {
+        "score": 48,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "VSS HNSW float32; quantization breadth narrower than Qdrant/LanceDB."
+      },
+      "polars": {
+        "score": 10,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No vector quantization sidecars."
+      },
+      "datafusion": {
+        "score": 25,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Delegates vector encoding to storage provider (e.g. Lance)."
+      },
+      "chdb": {
+        "score": 58,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "ClickHouse supports quantized vector codecs/binary quantization (emerging)."
+      },
+      "lancedb": {
+        "score": 92,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "IVF_PQ, SQ, BQ, and RaBitQ quantization directly in open Lance format."
+      },
+      "sqlite_vec": {
+        "score": 44,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Supports int8/binary quantization storage modes in vec0, no mmap ANN sidecar."
+      },
+      "qdrant": {
+        "score": 94,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "SQ, BQ, PQ with RAM-quantized + disk-exact reranking & mmap segments."
+      },
+      "turso_libsql": {
+        "score": 46,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "DiskANN/compressed vector types in Turso line; narrower than Qdrant/LanceDB."
+      },
+      "chromadb": {
+        "score": 56,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "HNSW with evolving compression in Rust core; narrower than Qdrant/LanceDB."
+      }
+    },
+    "C5": {
+      "rul_sqlite": {
+        "score": 58,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "F9 RAM-only token inverted index (not persisted in snapshots!) + doc RRF; trails Qdrant/LanceDB persisted BM25+sparse."
+      },
+      "sqlite": {
+        "score": 56,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "World-class persisted FTS5 (BM25), but requires extension (sqlite-vec) for hybrid vector."
+      },
+      "duckdb": {
+        "score": 64,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Persisted FTS extension + VSS extension composable in SQL."
+      },
+      "polars": {
+        "score": 16,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "String ops only; no FTS/BM25 inverted index or sparse+dense fusion."
+      },
+      "datafusion": {
+        "score": 32,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Requires external FTS/vector providers."
+      },
+      "chdb": {
+        "score": 60,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Full-text inverted indexes + vector distance + SQL scoring."
+      },
+      "lancedb": {
+        "score": 88,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Native persisted FTS (BM25) + vector + RRFReranker hybrid search."
+      },
+      "sqlite_vec": {
+        "score": 52,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Commonly composed with SQLite FTS5 + RRF in SQL CTEs (no built-in fusion API)."
+      },
+      "qdrant": {
+        "score": 95,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Best-in-class native dense + sparse (BM25/SPLADE) + prefetch + RRF/DBSF fusion."
+      },
+      "turso_libsql": {
+        "score": 62,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Turso Rust engine adds tantivy FTS alongside built-in vector search."
+      },
+      "chromadb": {
+        "score": 74,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Dense + document/regex/FTS filtering + hybrid search APIs in Rust core."
+      }
+    },
+    "D1": {
+      "rul_sqlite": {
+        "score": 94,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/vitals_lock.json (CI-enforced unsafe/deps/anchors)",
+        "rationale": "CI-locked unsafe_budget: 0 unsafe in kernels/frames/index/vec/engine/sql/codegraph/mcp; mmap.rs=1, codec.rs=12."
+      },
+      "sqlite": {
+        "score": 46,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "C codebase (memory-unsafe language, heavily mitigated by fuzzing/TH3/3.55.0 AI bugfixes)."
+      },
+      "duckdb": {
+        "score": 52,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "C++ core with modern smart pointers & sanitizers, still non-memory-safe."
+      },
+      "polars": {
+        "score": 78,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust core with selective Arrow/SIMD unsafe blocks."
+      },
+      "datafusion": {
+        "score": 84,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Pure Rust core atop Apache Arrow (small audited unsafe core in Arrow)."
+      },
+      "chdb": {
+        "score": 48,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Large C++ ClickHouse kernel with Python C-API bridge."
+      },
+      "lancedb": {
+        "score": 78,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust/Arrow core with PyO3/Node FFI."
+      },
+      "sqlite_vec": {
+        "score": 44,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Small zero-dep C extension (minimal code reduces attack surface, still C)."
+      },
+      "qdrant": {
+        "score": 84,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Memory-safe Rust server with zero GC pauses."
+      },
+      "turso_libsql": {
+        "score": 76,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "libSQL is C fork; new Turso/Limbo rewrite is memory-safe Rust."
+      },
+      "chromadb": {
+        "score": 74,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust core reduces memory/GIL risks, still wraps C SQLite metadata."
+      }
+    },
+    "D2": {
+      "rul_sqlite": {
+        "score": 36,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "LOSES SEVERELY: immutable epoch commits, 1 writer/table, NO rollback/abort API, NO WAL, snapshot-rebuild UPDATE/DELETE."
+      },
+      "sqlite": {
+        "score": 96,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "Gold-standard ACID, WAL, savepoints, rollback, fsync, multi-decade crash safety."
+      },
+      "duckdb": {
+        "score": 82,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Full single-file ACID MVCC transactions & WAL."
+      },
+      "polars": {
+        "score": 40,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "DataFrame/DML on files or Iceberg; not a general ACID OLTP store."
+      },
+      "datafusion": {
+        "score": 34,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Query engine only; ACID depends on Delta/Iceberg TableProvider."
+      },
+      "chdb": {
+        "score": 54,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Atomic MergeTree parts; not full multi-row ACID OLTP transactions."
+      },
+      "lancedb": {
+        "score": 72,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "ACID versioned commits & time-travel directly on Lance/S3."
+      },
+      "sqlite_vec": {
+        "score": 88,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "Inherits full SQLite ACID transactions and WAL for vector+relational rows."
+      },
+      "qdrant": {
+        "score": 74,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust server WAL, snapshots, Raft replication; not multi-statement relational ACID."
+      },
+      "turso_libsql": {
+        "score": 88,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "ACID + WAL + BEGIN CONCURRENT MVCC multi-writer in Rust rewrite."
+      },
+      "chromadb": {
+        "score": 64,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "SQLite-backed metadata ACID; segment sync weaker than full RDBMS."
+      }
+    },
+    "D3": {
+      "rul_sqlite": {
+        "score": 94,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/bench_head2head_2026-12-21.md (Apple M1 Max, 100k x 128)",
+        "rationale": "Bit-exact 1T==4T==8T==10T reductions & wave-parallel HNSW, -0.0==+0.0, exact default vector oracle, eq_oracle gated."
+      },
+      "sqlite": {
+        "score": 86,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Deterministic single-threaded execution; strict round(-0.0) discipline (3.55.0)."
+      },
+      "duckdb": {
+        "score": 72,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Deterministic SQL semantics; parallel floating-point/HNSW order may vary."
+      },
+      "polars": {
+        "score": 60,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Polars 2.0+ streaming drops row order on joins/group-bys unless maintain_order=True."
+      },
+      "datafusion": {
+        "score": 70,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Deterministic Arrow plans; unordered parallel hash outputs by default."
+      },
+      "chdb": {
+        "score": 64,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Parallel MergeTree execution; ORDER BY required for deterministic ties."
+      },
+      "lancedb": {
+        "score": 66,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Exact flat scan deterministic; IVF_PQ approximate & training-sensitive."
+      },
+      "sqlite_vec": {
+        "score": 80,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "Deterministic exact vec0 KNN matching SQLite ordering."
+      },
+      "qdrant": {
+        "score": 62,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "ANN HNSW/PiPNN non-exact by default; exact flag available."
+      },
+      "turso_libsql": {
+        "score": 82,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "SQLite-aligned semantics; DST enforces deterministic simulator replay."
+      },
+      "chromadb": {
+        "score": 58,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "ANN HNSW approximate; no bit-exact multi-thread invariant."
+      }
+    },
+    "D4": {
+      "rul_sqlite": {
+        "score": 68,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "228-stmt SQL parity, 53 seed SLT (NO upstream SLT corpus claimed!), C99 oracle, red-team, vitals_lock.json. Honest: Lean 4 kernel check [SKIP] locally (0 sorry static only)."
+      },
+      "sqlite": {
+        "score": 98,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "TH3 (100% branch cov), billions of fuzz cases, AI fuzzing fixes in 3.55.0 — unmatched."
+      },
+      "duckdb": {
+        "score": 90,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Millions of SQLLogicTest queries, continuous fuzzing, rigorous optimizer checks."
+      },
+      "polars": {
+        "score": 76,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Huge property/hypothesis + integration test suite across Python & Rust."
+      },
+      "datafusion": {
+        "score": 86,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Extensive sqllogictest suite (`.slt`), fuzzing, Apache ASF review gates."
+      },
+      "chdb": {
+        "score": 84,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Inherits ClickHouse massive stateless/stateful SQL & fuzzing suites."
+      },
+      "lancedb": {
+        "score": 70,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust/Python integration & recall test suites; smaller than SQLite/DuckDB."
+      },
+      "sqlite_vec": {
+        "score": 62,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Focused C unit + Python test suite; benefits from SQLite core testing."
+      },
+      "qdrant": {
+        "score": 76,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Comprehensive Rust unit, consensus/chaos & ann-benchmarks CI tests."
+      },
+      "turso_libsql": {
+        "score": 90,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Partnered with Antithesis DST + custom syscall simulator for fault injection."
+      },
+      "chromadb": {
+        "score": 64,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Growing Rust/Python property & integration tests."
+      }
+    },
+    "D5": {
+      "rul_sqlite": {
+        "score": 92,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/bench_bundle_dict_364.md (Apple M1 Max, RULB1/RULP2/CRC32C)",
+        "rationale": "Mandatory SHA-256 verify-before-decode on RULB1, Castagnoli CRC32C, 256 MiB zip-bomb cap, sql_render SQLi-immune, rusqlite isolation guard."
+      },
+      "sqlite": {
+        "score": 78,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Optional page checksum VFS, parameterized bindings, rapid CVE fixes (3.55.0)."
+      },
+      "duckdb": {
+        "score": 80,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Block checksums, parameterized SQL, external-access controls, signed extensions."
+      },
+      "polars": {
+        "score": 72,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust safe parsing + Apache Arrow bounds checks; no bundle SHA-256-before-decode."
+      },
+      "datafusion": {
+        "score": 76,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Apache ASF governance, parameterized SQL, Rust bounds safety."
+      },
+      "chdb": {
+        "score": 74,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Checksums per MergeTree block, mature ClickHouse security track record."
+      },
+      "lancedb": {
+        "score": 72,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Immutable manifest versions + Arrow validation; fewer cryptographic bundle proofs."
+      },
+      "sqlite_vec": {
+        "score": 68,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Minimal zero-dep C surface + SQLite bound parameters."
+      },
+      "qdrant": {
+        "score": 82,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "API key/RBAC/TLS, strict tenant isolation (`require_tenant_filter`), snapshots."
+      },
+      "turso_libsql": {
+        "score": 78,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Experimental encryption-at-rest layer + SQLite security posture."
+      },
+      "chromadb": {
+        "score": 68,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Auth/tenant options on server; standard OSS supply chain."
+      }
+    },
+    "E1": {
+      "rul_sqlite": {
+        "score": 24,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "LOSES MASSIVELY: f64+dict TEXT+f32 vec; NO native runtime i64/NULL/BLOB, NO CTE/subquery/window/outer-join/OR/LIKE/HAVING/IS NULL/scalar funcs/triggers/views."
+      },
+      "sqlite": {
+        "score": 88,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "Complete OLTP SQL: CTEs, windows, triggers, JSON, FTS5, NULL/BLOB/i64, strict tables."
+      },
+      "duckdb": {
+        "score": 98,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Gold-standard analytical SQL: recursive CTEs (~90x in 2.0), windows, ASOF, VARIANT, triggers, macros."
+      },
+      "polars": {
+        "score": 74,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Strong DataFrame API + expanding SQL (2.2 adds INSERT/UPDATE/DELETE/COPY, WITH RECURSIVE, ASOF, PIVOT)."
+      },
+      "datafusion": {
+        "score": 90,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rich PostgreSQL-flavored analytical SQL, windows, CTEs, ExprPlanner, UDFs."
+      },
+      "chdb": {
+        "score": 96,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Full ClickHouse SQL: massive function library, arrays/maps/tuples, windows, CTEs."
+      },
+      "lancedb": {
+        "score": 46,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Vector/search builder + SQL WHERE subset; richer DataFusion integration emerging."
+      },
+      "sqlite_vec": {
+        "score": 68,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "Full SQLite SQL around vec0 virtual tables (pre-filter limitations remain)."
+      },
+      "qdrant": {
+        "score": 32,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "JSON Query/Filter DSL (not SQL), rich nested payload types."
+      },
+      "turso_libsql": {
+        "score": 84,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "High SQLite dialect compat + experimental Postgres frontend in Turso Rust."
+      },
+      "chromadb": {
+        "score": 28,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Metadata `where` dict DSL (no SQL)."
+      }
+    },
+    "E2": {
+      "rul_sqlite": {
+        "score": 54,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "Parquet 60.2, Arrow IPC, CSV/TSV (SafeInt53/U256/FSB), JSONL, RULB1; LOSES on NO native `.db` runtime compat (import-sqlite bulk only), no Iceberg/Vortex/DuckLake."
+      },
+      "sqlite": {
+        "score": 82,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "Universal `.db` format (billions of files); lacks native Parquet/Arrow/Iceberg core."
+      },
+      "duckdb": {
+        "score": 98,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Parquet, Arrow, Iceberg, Delta, DuckLake, Vortex, CSV/JSON + direct SQLite `.db` attach!"
+      },
+      "polars": {
+        "score": 90,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Arrow-native; Parquet, Iceberg (2.2), Delta, CSV, JSON, Avro, Excel."
+      },
+      "datafusion": {
+        "score": 90,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Arrow-native; Parquet, CSV, JSON, Avro + Iceberg/Delta/Vortex providers."
+      },
+      "chdb": {
+        "score": 94,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "70+ formats (Parquet, ORC, Arrow, CSV, JSON, SQLite, S3, DuckDB/Iceberg)."
+      },
+      "lancedb": {
+        "score": 82,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Open Lance columnar format, zero-copy Arrow, Pandas/Polars/DuckDB interop."
+      },
+      "sqlite_vec": {
+        "score": 66,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "Lives inside standard `.sqlite` `.db` files; no Parquet/Arrow core."
+      },
+      "qdrant": {
+        "score": 46,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Snapshot/REST/gRPC JSON/Protobuf; not a Parquet/Arrow/SQLite lakehouse reader."
+      },
+      "turso_libsql": {
+        "score": 82,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Native SQLite `.db` format compatibility."
+      },
+      "chromadb": {
+        "score": 42,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Custom collection API over SQLite+segments; limited analytical format interop."
+      }
+    },
+    "E3": {
+      "rul_sqlite": {
+        "score": 12,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/distribution_listing_pack.md (crates.io/npm/PyPI status)",
+        "rationale": "LOSES CATASTROPHICALLY: v0.6.0 early project, tiny external user base, 1 primary org."
+      },
+      "sqlite": {
+        "score": 100,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Most deployed database in history; universal language bindings & tooling."
+      },
+      "duckdb": {
+        "score": 90,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Massive OLAP adoption across Python/R/Rust/JS/Go/Java; DuckDB 2.0 LTS."
+      },
+      "polars": {
+        "score": 86,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Dominant Rust/Python DataFrame (Polars 2.0 HN 472 pts), strong quant/DS base."
+      },
+      "datafusion": {
+        "score": 82,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Apache Foundation cornerstone powering dozens of commercial/OSS DBs."
+      },
+      "chdb": {
+        "score": 76,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Backed by ClickHouse Inc., strong Python/C/Go embedded growth."
+      },
+      "lancedb": {
+        "score": 74,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Widely adopted multimodal AI/RAG lakehouse; Python/JS/Rust SDKs."
+      },
+      "sqlite_vec": {
+        "score": 62,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Popular lightweight SQLite vector extension across hobby/local-first apps."
+      },
+      "qdrant": {
+        "score": 82,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Major production vector DB; broad official SDKs (Rust/Python/JS/Go/.NET/Java)."
+      },
+      "turso_libsql": {
+        "score": 70,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Large SQLite-edge developer base; acquired by Supabase (2026-10-02)."
+      },
+      "chromadb": {
+        "score": 80,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Huge LangChain/LlamaIndex/AI prototyping adoption; Python/JS/Rust."
+      }
+    },
+    "E4": {
+      "rul_sqlite": {
+        "score": 28,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/distribution_listing_pack.md (crates.io/npm/PyPI status)",
+        "rationale": "LOSES HARD: only 8/14 crates on crates.io (6/14 blocked by upstream `rul 0.1.0`!), PyPI `rulite-vec` HTTP 404, MCP Registry blocked. Only npm `@aikitllc/rul-sqlite-wasm@0.4.0` & GH Releases live."
+      },
+      "sqlite": {
+        "score": 98,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Ships in stdlib (Python/OS/browsers), crates.io (`rusqlite`), npm, Maven, NuGet."
+      },
+      "duckdb": {
+        "score": 94,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Live & synced on PyPI, npm, crates.io, CRAN, Maven, Go, C/C++, CLI."
+      },
+      "polars": {
+        "score": 92,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Live on PyPI, crates.io, npm (Node), R, prebuilt wheels across platforms."
+      },
+      "datafusion": {
+        "score": 88,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "All crates live on crates.io + `datafusion` on PyPI."
+      },
+      "chdb": {
+        "score": 78,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Live on PyPI, Go, Node, C bindings; large binary wheels."
+      },
+      "lancedb": {
+        "score": 86,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Live on PyPI, npm, crates.io (`lancedb`)."
+      },
+      "sqlite_vec": {
+        "score": 74,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Live on PyPI, npm, RubyGems, Go, loadable binaries; modest crate integration."
+      },
+      "qdrant": {
+        "score": 90,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Docker, crates.io (`qdrant-client`), PyPI, npm, Go, Java, .NET, Cloud."
+      },
+      "turso_libsql": {
+        "score": 82,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "crates.io, PyPI (`libsql`), npm, Go, .NET."
+      },
+      "chromadb": {
+        "score": 84,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "PyPI, npm, Rust client/core, Docker, Cloud."
+      }
+    },
+    "E5": {
+      "rul_sqlite": {
+        "score": 16,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "LOSES SEVERELY: single-node embedded only; NO server clustering, NO Raft, NO replication, NO backup/vacuum/incremental blob I/O, NO cloud control plane."
+      },
+      "sqlite": {
+        "score": 54,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "Single-node by design; strong backup/VACUUM/incremental BLOB I/O (+Litestream ecosystem)."
+      },
+      "duckdb": {
+        "score": 74,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "2.0 introduces client-server Quack (`CALL quack_serve`, `CONNECT`/`ATTACH`), DuckLake, MotherDuck."
+      },
+      "polars": {
+        "score": 64,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Embedded + Polars Cloud distributed execution & GPU."
+      },
+      "datafusion": {
+        "score": 68,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Embedded library designed as core for distributed engines (Ballista/Comet/etc.)."
+      },
+      "chdb": {
+        "score": 82,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Embedded chDB seamlessly targets ClickHouse Server/Cloud clustering & replication."
+      },
+      "lancedb": {
+        "score": 76,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Serverless S3/GCS, compaction, time-travel, enterprise distributed search/cloud."
+      },
+      "sqlite_vec": {
+        "score": 40,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "Single-node SQLite extension; inherits backup/VACUUM but no clustering."
+      },
+      "qdrant": {
+        "score": 94,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust server Raft consensus, sharding, replication, dynamic resharding, multi-tenancy, Cloud."
+      },
+      "turso_libsql": {
+        "score": 86,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Hrana HTTP/WS, embedded replicas, Turso Cloud (now Supabase-backed)."
+      },
+      "chromadb": {
+        "score": 70,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Embedded + client/server Docker + Chroma Cloud."
+      }
+    },
+    "F1": {
+      "rul_sqlite": {
+        "score": 96,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "wasm/lite/rul_sqlite_lite.wasm (2,801 B) + docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
+        "rationale": "`wasm/lite` no_std C-ABI is 2,801 B raw / 2,188 B gz; full web 372 KB / vec 417 KB; npm 0.4.0 live (no L4 store in browser yet)."
+      },
+      "sqlite": {
+        "score": 78,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Official `@sqlite.org/sqlite-wasm` ~500-900 KB raw (~150-400 KB gz) + mature OPFS."
+      },
+      "duckdb": {
+        "score": 36,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "DuckDB-WASM is ~10-30+ MB raw (9-15+ MB compressed w/ extensions)."
+      },
+      "polars": {
+        "score": 24,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No tiny browser/edge WASM distribution matching SQLite/rul-sqlite."
+      },
+      "datafusion": {
+        "score": 38,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Compiles to WASM (community playgrounds), multi-MB footprint."
+      },
+      "chdb": {
+        "score": 28,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "`chdb-wasm` runs ClickHouse in browser via SharedArrayBuffer, very heavy bundle."
+      },
+      "lancedb": {
+        "score": 26,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Node/Python/Rust native focus; no tiny edge browser WASM core."
+      },
+      "sqlite_vec": {
+        "score": 64,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Small C extension compiles alongside sqlite-wasm (~hundreds KB combined)."
+      },
+      "qdrant": {
+        "score": 18,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Server/container architecture; no browser WASM runtime."
+      },
+      "turso_libsql": {
+        "score": 68,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Turso Rust targets WASM/browser/edge runtimes cleanly."
+      },
+      "chromadb": {
+        "score": 54,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust core targets WASM + OPFS client-side RAG; heavier than 2.8 KB lite."
+      }
+    },
+    "F2": {
+      "rul_sqlite": {
+        "score": 95,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/mcp_codegraph_proof_2026-12-18.md (Darwin arm64, real repos)",
+        "rationale": "Single static binary, 0 Docker, 4.5-17.5 MiB codegraph RSS, 0.27-5.6 ms cold load."
+      },
+      "sqlite": {
+        "score": 96,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Ubiquitous zero-daemon single-file embed, instant open."
+      },
+      "duckdb": {
+        "score": 82,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Single embedded library, zero Docker; heavier binary/extensions than SQLite/rulite."
+      },
+      "polars": {
+        "score": 74,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "In-process Python/Rust library, zero daemon; larger wheel & runtime baseline."
+      },
+      "datafusion": {
+        "score": 78,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Pure Rust library crate, zero daemon."
+      },
+      "chdb": {
+        "score": 64,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "In-process ClickHouse without daemon, but very heavy binary footprint."
+      },
+      "lancedb": {
+        "score": 78,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Embedded serverless library, zero daemon, fast cold open (3.6-11.4 ms @ 1M)."
+      },
+      "sqlite_vec": {
+        "score": 84,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Zero-dep loadable C extension inside local SQLite."
+      },
+      "qdrant": {
+        "score": 32,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "Rust server needs daemon/Docker; local Python warns >20k pts & timed out @ 1M."
+      },
+      "turso_libsql": {
+        "score": 84,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Local-first file embed, zero daemon, async Rust core."
+      },
+      "chromadb": {
+        "score": 68,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Local embedded PersistentClient (Rust+SQLite), no Docker required for small-mid apps."
+      }
+    },
+    "F3": {
+      "rul_sqlite": {
+        "score": 92,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/mcp_codegraph_proof_2026-12-18.md (Darwin arm64, real repos)",
+        "rationale": "Built-in `rulite-mcp` stdio JSON-RPC (search->execute frames); 96.5-99.4% token reduction & 32.8-47.1x speedup vs naive grep."
+      },
+      "sqlite": {
+        "score": 64,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No official core MCP, but massive 3rd-party MCP server ecosystem."
+      },
+      "duckdb": {
+        "score": 72,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "DuckDB 2.0 adds agent mode + popular community MCP/Text-to-SQL integrations."
+      },
+      "polars": {
+        "score": 38,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Used inside Python agent code; no native MCP server."
+      },
+      "datafusion": {
+        "score": 32,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Engine building block; no native MCP server."
+      },
+      "chdb": {
+        "score": 58,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Positioned for local AI agent memory combining SQL+vector+FTS."
+      },
+      "lancedb": {
+        "score": 68,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Widely integrated in LangChain/LlamaIndex/agent memory & multimodal RAG."
+      },
+      "sqlite_vec": {
+        "score": 58,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Popular embedded RAG/agent-memory building block."
+      },
+      "qdrant": {
+        "score": 76,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Official `mcp-server-qdrant` + broad production RAG/agent memory adoption."
+      },
+      "turso_libsql": {
+        "score": 56,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Edge/AI agent database positioning; community MCP servers."
+      },
+      "chromadb": {
+        "score": 74,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Official/popular MCP & RAG ecosystem; flagship AI prototyping store."
+      }
+    },
+    "F4": {
+      "rul_sqlite": {
+        "score": 90,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": "docs/mcp_codegraph_proof_2026-12-18.md (Darwin arm64, real repos)",
+        "rationale": "Built-in polyglot AST (Rust/TS oxc/Py/Go/C/JVM/PHP/Alien) + SCIP + Kosaraju SCC + hotspots + blast_radius at 4.5-17.5 MiB RSS."
+      },
+      "sqlite": {
+        "score": 28,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Storage backend only (e.g. `sqlitecg` fork of SpannerCG); no built-in AST/SCIP."
+      },
+      "duckdb": {
+        "score": 20,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No built-in AST/SCIP codegraph analyzer (SQL backend only)."
+      },
+      "polars": {
+        "score": 10,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No built-in code intelligence engine."
+      },
+      "datafusion": {
+        "score": 15,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No built-in code intelligence engine."
+      },
+      "chdb": {
+        "score": 15,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No built-in code intelligence engine."
+      },
+      "lancedb": {
+        "score": 22,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Used for code-embedding RAG storage only; no AST/SCIP/SCC graph engine."
+      },
+      "sqlite_vec": {
+        "score": 20,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Vector storage backend for code search; no AST/SCIP."
+      },
+      "qdrant": {
+        "score": 22,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Semantic code-search vector backend only; no built-in AST/SCIP/SCC."
+      },
+      "turso_libsql": {
+        "score": 20,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Storage backend only; no built-in code intelligence."
+      },
+      "chromadb": {
+        "score": 22,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Embedding store for code RAG only; no AST/SCIP/SCC."
+      }
+    },
+    "F5": {
+      "rul_sqlite": {
+        "score": 92,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "docs/benchmarks_honestly.md (claim discipline & caveats)",
+        "rationale": "CAP_NONE frame IR, verify-once handles, fail-closed typed UNSUPPORTED errors, sql_render SQLi-safe, rusqlite CI isolation guard."
+      },
+      "sqlite": {
+        "score": 74,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Read-only URI, sqlite3_set_authorizer, deterministic PRAGMAs, bound params."
+      },
+      "duckdb": {
+        "score": 70,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "`enable_external_access=false`, safe/read-only mode, parameterized queries."
+      },
+      "polars": {
+        "score": 46,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Typically executes inside general Python host without CAP_NONE IR sandbox."
+      },
+      "datafusion": {
+        "score": 64,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust extensible planner; host controls ObjectStore/UDF exposure."
+      },
+      "chdb": {
+        "score": 54,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Read-only/file restrictions exist; large C++ function surface."
+      },
+      "lancedb": {
+        "score": 52,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "No CAP_NONE verifiable IR; relies on host/cloud IAM."
+      },
+      "sqlite_vec": {
+        "score": 64,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Inherits SQLite authorizer & read-only controls."
+      },
+      "qdrant": {
+        "score": 68,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Rust server strict mode / tenant filter enforcement / API RBAC."
+      },
+      "turso_libsql": {
+        "score": 66,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "SQLite-aligned read-only/authorizer + scoped token auth."
+      },
+      "chromadb": {
+        "score": 50,
+        "evidence_type": "ESTIMATED_DOC",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Standard API auth/tenant scoping; no verifiable IR sandbox."
+      }
+    }
+  },
+  "where_competitors_beat_rul_sqlite": [
+    {
+      "competitor": "SQLite 3.55.0",
+      "wins": "10.1 us indexed PK point lookups & full in-place ACID OLTP writes (`examples/sqlite-oltp`: 36.86 KB vs rul-sqlite 38.55 MB / ~1,046x bloat at epoch 1,052; INSERT 78.19 vs 91.61 ms, UPDATE 78.64 vs 91.41 ms); lowest peak RSS across all scales (1,717 MiB @ 100M vs rul-sqlite 2,386 MiB); beats rul-sqlite on Q9 multi-predicate AND (5.88 vs 8.99 ms in `bench_compare_2026-12-25.md`); covering-index Q5 hits 35.1 ms; full SQL + FTS5 + JSON + universal `.db` compatibility; TH3/fuzzing maturity (3.55.0 AI bugfixes) & unmatched global adoption."
+    },
+    {
+      "competitor": "DuckDB 2.0.1 LTS (+ VSS)",
+      "wins": "Full analytical SQL (recursive CTEs ~90x in 2.0, windows, outer joins, NULL, i64, VARIANT, triggers); lower peak RSS @ 100M rows (1,833-2,196 MiB vs 2,386 MiB); faster one-shot ad-hoc Q2 threshold queries (no 139-203 ms / #466 36-83 ms prepare tax); faster 1M clustered HNSW build (94.3/146.7 s vs 139.5/186.5 s) & higher clustered recall at ef=200 (0.919-0.931); mature out-of-core spilling, Quack client-server, Vortex/DuckLake/Iceberg/S3 async I/O, direct SQLite `.db` attach, and registry completeness."
+    },
+    {
+      "competitor": "Polars 2.2.0",
+      "wins": "Best-in-class Python/Rust DataFrame UX & expression library; streaming default with out-of-core disk spilling across sorts, windows, group-by & joins (memory grant system); Polars 2.2 SQL DML (`INSERT`/`UPDATE`/`DELETE`/`COPY`) + Iceberg maintenance + `WITH RECURSIVE` + `ASOF JOIN`; optional GPU execution (`cudf-polars`); Polars Cloud & huge quant/data-science adoption."
+    },
+    {
+      "competitor": "Apache DataFusion",
+      "wins": "Complete extensible PostgreSQL-flavored SQL planner/optimizer (`ExprPlanner`, `TableProvider`, `ObjectStore`, UDFs); foundation for distributed engines (Ballista/Comet/etc.); mature Apache sqllogictest suite, ASF governance, full Arrow/Parquet/Iceberg/Vortex interoperability, and complete crates.io + PyPI packaging."
+    },
+    {
+      "competitor": "ClickHouse (chDB)",
+      "wins": "ClickBench-scale / wide-table / multi-TB OLAP dominance and 70+ input/output formats (Parquet/ORC/Arrow/S3/SQLite); industry-leading MergeTree compression codecs (Delta/DoubleDelta/Gorilla/T64/LZ4/Zstd/GCD); full ClickHouse SQL & function library; seamless path to distributed ClickHouse Server/Cloud clustering & replication."
+    },
+    {
+      "competitor": "LanceDB 0.42.1",
+      "wins": "Fastest bulk Arrow ingest (0.040-0.112 s @ 100k vs rul-sqlite 0.185-0.237 s; 1.30-1.82 s @ 1M); smallest total 1M x 128 on-disk footprint per metric (533.6 MB incl. IVF_PQ vs rul-sqlite 744.0 MB raw+3 sidecars); broader quantization (IVF_PQ, SQ, BQ, RaBitQ); native persisted FTS (BM25) + hybrid RRF; open Lance format with S3/GCS ACID time-travel, compaction, enterprise distributed search, and live PyPI/npm/crates.io SDKs."
+    },
+    {
+      "competitor": "sqlite-vec 0.1.9",
+      "wins": "Lowest peak RSS across all 3 measured vector scales (60.4 MiB @ 10k, 107.4 MiB @ 100k, 543.0 MiB @ 1M vs rul-sqlite 2,036.5 MiB build+persist); drop-in single-file `.sqlite` compatibility with full SQLite ACID/WAL/OLTP transactions; zero index build time (`vec0`) and easy composition with SQLite FTS5 across ubiquitous languages & live PyPI/npm wheels."
+    },
+    {
+      "competitor": "Qdrant (Rust server; NOT local Python)",
+      "wins": "Production Rust server wins on filterable HNSW + PiPNN fast build + rich JSON keyword/int/geo/tenant payload indexes; native dense + sparse (BM25/SPLADE) + prefetch + RRF/DBSF hybrid fusion; SQ/BQ/PQ with RAM-quantized + disk-exact rerank; Raft consensus, horizontal sharding, dynamic resharding, RBAC/TLS, Qdrant Cloud, and official `mcp-server-qdrant` + broad SDKs. (Caveat: `qdrant-client 1.21.0` local Python mode LOST badly on M1 Max: 511-651 ms @ 100k filtered, timed out at 900 s on 1M ingest.)"
+    },
+    {
+      "competitor": "Turso / libSQL",
+      "wins": "Native SQLite `.db` file compatibility, full ACID OLTP + `BEGIN CONCURRENT` MVCC multi-writer & `io_uring` async I/O in Rust rewrite; Antithesis Deterministic Simulation Testing (DST) + custom syscall fault-injection simulator; Hrana HTTP/WS, embedded replicas, tantivy FTS, experimental Postgres frontend, and Supabase-backed cloud ecosystem."
+    },
+    {
+      "competitor": "ChromaDB",
+      "wins": "Massive AI/RAG developer adoption (LangChain/LlamaIndex), Rust-core embedded + Docker/Cloud deployment flexibility; simple document/metadata/embedding DX with SQLite-backed collection state; mature PyPI/npm/Rust packaging and Apache-2.0 OSS community."
+    }
+  ],
+  "rul_sqlite_hard_limits": [
+    "**Packaging blocker (`E4`):** Only `8/14` crates live on `crates.io`; `6/14` (`rulite-rul`, `rulite-codegraph`, `rulite-engine`, `rulite-vec`, `rulite-bench`, `rulite-mcp`) are blocked by upstream `rul` still being `0.1.0` on `crates.io`. PyPI `rulite-vec` is `HTTP 404`; MCP Registry waits on `crates.io`.",
+    "**OLTP / ACID (`A4`, `D2`):** Immutable epoch commits with single-writer-per-table, NO WAL, NO rollback/abort API, NO triggers/views/UNIQUE/CHECK/NOT NULL enforcement; snapshot-rebuild `UPDATE`/`DELETE` loses plainly to SQLite.",
+    "**SQL dialect & types (`E1`, `E2`):** Runtime executes `f64` + dict `TEXT` + `f32` vectors only (no native runtime `i64`, `NULL`, `BLOB`). No CTE, subquery, window, outer join, `OR`, `LIKE`, `HAVING`, `IS NULL`, or scalar function library. Zero `.db` runtime compatibility (`import-sqlite` is bulk-only).",
+    "**100M RSS & ad-hoc Q2 (`B2`, `A5`):** Uncompressed `3 x f64 + u8` hits `2,386 MiB` @ 100M (behind DuckDB `1,833-2,196 MiB` & SQLite `1,717 MiB`). One-shot ad-hoc `Q2` pays `AmountGt::prepare` scan cost (`139-203 ms` pre-`#466`, `36-83 ms` after `#466`). `Q9` multi-pred `AND` loses to SQLite (`8.99 vs 5.88 ms`).",
+    "**Clustering & operability (`E5`):** Single-node embedded only — no Raft, no sharding/replication, no backup/VACUUM/incremental blob I/O, no cloud control plane.",
+    "**Formal verification caveat (`D4`):** Offline `proofs/lean4/` passes static checks (`0 sorry`/`0 axiom`), but Lean kernel typechecking is `[SKIP]` locally when `lean`/`lake`/`elan` are absent. No upstream SQLLogicTest corpus numbers are claimed (53 seed statements only)."
+  ]
+}
