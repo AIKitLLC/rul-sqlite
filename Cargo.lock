@@ -1139,6 +1139,7 @@ version = "0.6.0"
 dependencies = [
  "rulite-codegraph",
  "rulite-columns",
+ "rulite-digest",
  "rulite-engine",
  "rulite-frames",
  "rulite-index",
