@@ -1111,6 +1111,7 @@ name = "rulite-index"
 version = "0.6.0"
 dependencies = [
  "rulite-columns",
+ "rulite-zonemap",
 ]
 
 [[package]]

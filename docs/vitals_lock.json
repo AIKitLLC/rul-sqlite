@@ -13,10 +13,13 @@
     "crates/columns/src/codec.rs": 12
   },
   "zero_ext_dep_crates": {
+    "digest": [],
     "kernels": [],
     "frames": [],
+    "zonemap": [],
     "index": [
-      "rulite-columns"
+      "rulite-columns",
+      "rulite-zonemap"
     ],
     "vec": [
       "rulite-columns",
