@@ -1,10 +1,13 @@
 //! A/B benchmark comparing Rul's `stdlib/sha256.rul` (Tier 0 interpreted RLFX
 //! export call via `execute_tier0_export_call`) against pure-Rust FIPS 180-4
-//! SHA-256 (matching `crates/store/src/bundle.rs::sha256_bytes`).
+//! SHA-256 (matching `crates/store/src/bundle.rs::sha256_bytes`), reporting
+//! interleaved AB/BA latency stats (median/min/max/p95), throughput (`MiB/s`),
+//! exact 32-byte parity, and process peak RSS (`getrusage`).
 //!
 //! Run in release mode:
-//!   cargo run --locked --release -p rulite-rul --example sha256_rul_ab
+//!   RUSTFLAGS="-C target-cpu=native" cargo run --locked --release -p rulite-rul --example sha256_rul_ab
 
+use std::env;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -168,12 +171,91 @@ fn rust_sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn median_us(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
-    v[v.len() / 2]
+#[cfg(all(unix, target_pointer_width = "64"))]
+#[allow(unsafe_code)]
+fn peak_rss_bytes() -> Option<u64> {
+    const RUSAGE_SELF: i32 = 0;
+
+    #[repr(C)]
+    struct Rusage {
+        ru_utime: [i64; 2],
+        ru_stime: [i64; 2],
+        ru_maxrss: i64,
+        _rest: [i64; 13],
+    }
+
+    extern "C" {
+        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+    }
+
+    // SAFETY: `usage` is a properly aligned, 144-byte `struct rusage` matching
+    // LP64 macOS/Linux ABI (`offsetof(ru_maxrss) == 32`).
+    let mut usage = Rusage {
+        ru_utime: [0; 2],
+        ru_stime: [0; 2],
+        ru_maxrss: 0,
+        _rest: [0; 13],
+    };
+    let rc = unsafe { getrusage(RUSAGE_SELF, &mut usage) };
+    if rc != 0 || usage.ru_maxrss < 0 {
+        return None;
+    }
+    let raw = usage.ru_maxrss as u64;
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        Some(raw)
+    } else {
+        Some(raw.saturating_mul(1024))
+    }
+}
+
+#[cfg(not(all(unix, target_pointer_width = "64")))]
+fn peak_rss_bytes() -> Option<u64> {
+    None
+}
+
+struct Stats {
+    median_us: f64,
+    min_us: f64,
+    max_us: f64,
+    p95_us: f64,
+}
+
+fn summarize(samples_us: &[f64]) -> Stats {
+    let mut sorted = samples_us.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    let median_us = if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) * 0.5
+    };
+    let p95_idx = ((n as f64) * 0.95).ceil() as usize;
+    let p95_us = sorted[p95_idx.saturating_sub(1).min(n - 1)];
+    Stats {
+        median_us,
+        min_us: sorted[0],
+        max_us: sorted[n - 1],
+        p95_us,
+    }
+}
+
+fn mib_per_s(bytes: usize, us: f64) -> String {
+    if bytes == 0 || us <= 0.0 {
+        return "—".to_owned();
+    }
+    let secs = us * 1e-6;
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    format!("{:.2}", mib / secs)
 }
 
 fn main() -> Result<(), String> {
+    let args: Vec<String> = env::args().collect();
+    let scale = args
+        .iter()
+        .position(|a| a == "--iters")
+        .and_then(|p| args.get(p + 1))
+        .and_then(|s| s.parse::<usize>().ok());
+
     let sha_src = stdlib_module_source("sha256")
         .ok_or_else(|| "missing embedded stdlib/sha256.rul".to_owned())?;
     let sha_mod = assemble_rul(sha_src).map_err(|e| format!("assemble sha256: {e}"))?;
@@ -196,15 +278,24 @@ fn main() -> Result<(), String> {
     assert_eq!(out, rust_sha256(msg), "NIST 'abc' digest mismatch");
 
     println!("# stdlib/sha256.rul (Tier 0 RLFX) vs pure-Rust SHA-256");
-    println!("| Input size | iters | Rust native median (µs) | rul Tier 0 median (µs) | ratio (rul / rust) | Parity |");
-    println!("|---|---:|---:|---:|---:|---|");
+    if let Some(rss) = peak_rss_bytes() {
+        println!(
+            "post_link_peak_rss_mib={:.2}",
+            rss as f64 / (1024.0 * 1024.0)
+        );
+    }
+    println!(
+        "| Input size | iters | Rust median (min–max, p95) µs | Rust MiB/s | rul Tier 0 median (min–max, p95) µs | rul MiB/s | ratio (rul / rust) | Peak RSS (MiB) | Parity |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---|");
 
-    for (label, len, iters) in [
+    for (label, len, default_iters) in [
         ("0 B (empty)", 0usize, 15usize),
         ("3 B (\"abc\")", 3, 15),
         ("64 B (1 block)", 64, 15),
         ("4 KiB chunk", 4096, 5),
     ] {
+        let iters = scale.unwrap_or(default_iters).max(3);
         let data: Vec<u8> = if label.contains("abc") {
             b"abc".to_vec()
         } else {
@@ -214,33 +305,71 @@ fn main() -> Result<(), String> {
         let mut rul_out = [0u8; 32];
         let mut t_rust = Vec::with_capacity(iters);
         let mut t_rul = Vec::with_capacity(iters);
-        for _ in 0..iters {
-            let t0 = Instant::now();
-            let d = rust_sha256(black_box(&data));
-            t_rust.push(t0.elapsed().as_secs_f64() * 1e6);
-            black_box(d);
 
-            let t1 = Instant::now();
-            let r = execute_tier0_export_call(
-                black_box(&linked.program),
-                "rul_sha256_digest",
-                &mut [
-                    Tier0ExportArg::BufRo(black_box(&data)),
-                    Tier0ExportArg::BufMut(&mut rul_out),
-                ],
-            )
-            .map_err(|e| format!("tier0 ({label}): {e:?}"))?;
-            t_rul.push(t1.elapsed().as_secs_f64() * 1e6);
-            black_box(r);
+        // Interleaved AB/BA order cancels scheduler and thermal drift.
+        for i in 0..iters {
+            if i % 2 == 0 {
+                let t0 = Instant::now();
+                let d = rust_sha256(black_box(&data));
+                t_rust.push(t0.elapsed().as_secs_f64() * 1e6);
+                black_box(d);
+
+                let t1 = Instant::now();
+                let r = execute_tier0_export_call(
+                    black_box(&linked.program),
+                    "rul_sha256_digest",
+                    &mut [
+                        Tier0ExportArg::BufRo(black_box(&data)),
+                        Tier0ExportArg::BufMut(&mut rul_out),
+                    ],
+                )
+                .map_err(|e| format!("tier0 ({label}): {e:?}"))?;
+                t_rul.push(t1.elapsed().as_secs_f64() * 1e6);
+                black_box(r);
+            } else {
+                let t1 = Instant::now();
+                let r = execute_tier0_export_call(
+                    black_box(&linked.program),
+                    "rul_sha256_digest",
+                    &mut [
+                        Tier0ExportArg::BufRo(black_box(&data)),
+                        Tier0ExportArg::BufMut(&mut rul_out),
+                    ],
+                )
+                .map_err(|e| format!("tier0 ({label}): {e:?}"))?;
+                t_rul.push(t1.elapsed().as_secs_f64() * 1e6);
+                black_box(r);
+
+                let t0 = Instant::now();
+                let d = rust_sha256(black_box(&data));
+                t_rust.push(t0.elapsed().as_secs_f64() * 1e6);
+                black_box(d);
+            }
             assert_eq!(rul_out, want, "{label}: SHA-256 mismatch");
         }
-        let mr = median_us(t_rust);
-        let mt = median_us(t_rul);
+        let sr = summarize(&t_rust);
+        let st = summarize(&t_rul);
+        let rss_mib = peak_rss_bytes()
+            .map(|b| format!("{:.2}", b as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_else(|| "n/a".to_owned());
         println!(
-            "| {label} | {iters} | {mr:.3} | {mt:.1} | {ratio:.0}× slower | PASS (exact 32 B) |",
-            ratio = mt / mr.max(0.001)
+            "| {label} | {iters} | {mr:.3} ({rlo:.3}–{rhi:.3}, p95={rp95:.3}) | {rmib} | {mt:.1} ({tlo:.1}–{thi:.1}, p95={tp95:.1}) | {tmib} | {ratio:.0}× slower | {rss_mib} | PASS (exact 32 B) |",
+            mr = sr.median_us,
+            rlo = sr.min_us,
+            rhi = sr.max_us,
+            rp95 = sr.p95_us,
+            rmib = mib_per_s(len, sr.median_us),
+            mt = st.median_us,
+            tlo = st.min_us,
+            thi = st.max_us,
+            tp95 = st.p95_us,
+            tmib = mib_per_s(len, st.median_us),
+            ratio = st.median_us / sr.median_us.max(0.001),
         );
     }
 
+    if let Some(rss) = peak_rss_bytes() {
+        println!("final_peak_rss_mib={:.2}", rss as f64 / (1024.0 * 1024.0));
+    }
     Ok(())
 }
