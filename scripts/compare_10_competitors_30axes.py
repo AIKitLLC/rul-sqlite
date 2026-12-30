@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible 10-competitor x 30 multi-level weighted axes scorecard for rul-sqlite (0.6.0+).
 
-Tracks GitHub issue #478.
+Tracks GitHub issue #478 (2026-12-29 immutable Wave 1 baseline) and #491 (2026-12-30 Wave 2 delta).
 Every cell carries:
   - score (0..=100)
   - evidence_type (MEASURED_SAME_HOST | MEASURED_CI_SNAPSHOT | SPEC_VERIFIED | ESTIMATED_DOC)
@@ -10,20 +10,29 @@ Every cell carries:
 
 Usage:
   python3 scripts/compare_10_competitors_30axes.py --validate
-  python3 scripts/compare_10_competitors_30axes.py --validate --write
+  python3 scripts/compare_10_competitors_30axes.py --validate --out-date 2026-12-30 --write
+  python3 scripts/compare_10_competitors_30axes.py --validate --out-date 2026-12-29
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-JSON_OUT = ROOT / "docs" / "competitor_matrix_30axes_2026-12-29.json"
-MD_OUT = ROOT / "docs" / "competitor_matrix_30axes_2026-12-29.md"
+BASELINE_DATE = "2026-12-29"
+DEFAULT_OUT_DATE = "2026-12-30"
+BASELINE_JSON_DEFAULT = ROOT / "docs" / f"competitor_matrix_30axes_{BASELINE_DATE}.json"
+IMMUTABLE_DATES: frozenset[str] = frozenset({BASELINE_DATE})
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+JSON_OUT = ROOT / "docs" / f"competitor_matrix_30axes_{DEFAULT_OUT_DATE}.json"
+MD_OUT = ROOT / "docs" / f"competitor_matrix_30axes_{DEFAULT_OUT_DATE}.md"
 
 EVIDENCE_TYPES: tuple[str, ...] = (
     "MEASURED_SAME_HOST",
@@ -985,7 +994,334 @@ RUL_SQLITE_HARD_LIMITS: list[str] = [
 ]
 
 
-def compute_rollups() -> dict[str, Any]:
+# Wave 1 & Wave 2 source citations (2026-12-29 / 2026-12-30)
+SRC_ZONEMAP_W1 = "docs/bench_zonemap_tdigest_2026-12-29.md (#480, 08a5a5d; load 270-320 disclosed)"
+SRC_PIT_W1 = "docs/alien_pit_report_2026-12-29.md (#481, 4c7fbe1; load 196-334 disclosed)"
+SRC_RUL_W1 = "docs/bench_rul_latest_2026-12-29.md (#482, 4310e69; load 191-337 disclosed)"
+SRC_DIGEST_W1 = "docs/bench_digest_leaf_2026-12-29.md (#483, a390045; load 189-259 disclosed)"
+SRC_MT_W1 = "docs/bench_mt_compression_2026-12-29.md (#484, bf9ca1a; load 146-301 disclosed)"
+SRC_DURAB_W1 = "commit 3e0ae84 (#485, crates/store/src/bundle.rs + crates/columns/src/codec.rs)"
+
+SRC_RUL132_W2 = "docs/bench_rul_132_fusion_2026-12-30.md (#486/PR #495, 09582b0; load 90.4-91.2 disclosed)"
+SRC_STATS_W2 = "docs/bench_stats_leaf_2026-12-30.md (#487/PR #494, dcdbb09; load 93.9-169.9 disclosed)"
+SRC_INDEX_W2 = "docs/bench_index_zonemap_topk_2026-12-30.md (#488/PR #493, f71d43d; load 89.8-232.6 disclosed)"
+SRC_SEXP_W2 = "docs/bench_sexp_leaf_2026-12-30.md (#489/PR #492, 48a0dd0; load 63.7-83.8 AB/BA disclosed)"
+SRC_PIT_W2 = "docs/alien_pit_wave2_2026-12-30.md (#490/PR #496, 8ad6384; load 34.1-302.8 disclosed)"
+
+WAVE2_BASE_COMMIT = "3e0ae84"
+WAVE2_SNAPSHOT_STATUS = "final_wave2_approved"
+WAVE2_APPROVED_PRS: list[str] = [
+    "#486 (PR #495)",
+    "#487 (PR #494)",
+    "#488 (PR #493)",
+    "#489 (PR #492)",
+    "#490 (PR #496)",
+]
+
+# Declarative delta overlay applied on top of immutable 2026-12-29 SCORES.
+# Every moved score MUST include non-empty `reason` and `pr_refs`.
+# Competitor cells are NOT modified without fresh cited measurements.
+SNAPSHOT_UPDATES_2026_12_30: dict[tuple[str, str], dict[str, Any]] = {
+    # --- Score-moving updates backed by merged/approved Wave 1 (#480-#485) & Wave 2 (#486-#490) ---
+    ("A1", "rul_sqlite"): {
+        "score": 97,
+        "evidence_type": "MEASURED_CI_SNAPSHOT",
+        "source": SRC_CI + " + " + SRC_BC25 + " + " + SRC_SCALE + " + " + SRC_RUL132_W2,
+        "rationale": (
+            "1M Q1 0.153 ms, Q2 0.246 ms (0.142 ms Azure); M1 Max 0.117/0.183 ms (~5.7-6.4x vs DuckDB t4). "
+            "#486/PR #495 (rul 679fc624, #132) fuses >=/<= and CmpLt in L1TilePlan: 1M instructions 15.11B->4.17B (3.63x, -72.4%), "
+            "Ge/Le/Lt vs Gt 3.06x-15.67x->0.99x-1.02x (min Ge 5.03x, Lt 4.30x, Le 4.96x; sorted_skip90 5.97x-7.11x; "
+            "nan_allnan 5.52x-7.02x), allocs -99.90% (64.6/46.2 KB->64/48 B)."
+        ),
+        "reason": (
+            "#486/PR #495 (rul@679fc624, #132) brought 1M Ge/Le/Lt to parity with Gt (3.06x-15.67x -> 0.99x-1.02x; "
+            "instructions retired -72.4%, user 1.27->0.37 s, alloc -99.90%), closing the non-Gt filter-agg gap."
+        ),
+        "pr_refs": ["#486", "PR #495"],
+    },
+    ("B5", "rul_sqlite"): {
+        "score": 58,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": SRC_SPILL + " + " + SRC_MT_W1 + " + " + SRC_INDEX_W2,
+        "rationale": (
+            "#420/#463 disk-spilling HashAgg (-49.6% RSS) & Grace Join (-70.3% RSS) at 1.69-2.07x SSD cost; "
+            "#484 closes 4x cross-profile max_decode_memory_bytes RULZ overshoot (4T->1T @ 4 MiB cap) & "
+            "64 MiB forged raw_len bomb (66.28->2.03 MiB RSS); #488/PR #493 bounds top-K/IVF centroid heaps "
+            "(-50%..-97.3% transient bytes). Output Vec stays in RAM; 100M/SQL spill not fully streaming."
+        ),
+        "reason": (
+            "#484 enforced decode_threads_for_window against validated RULZ frame windows (4T->1T @ 4 MiB cap) "
+            "and blocked pre-alloc 64 MiB memory bombs (66.28->2.03 MiB RSS); #488/PR #493 replaced unbounded "
+            "flatten+full-sort top-K/IVF buffers with bounded max-heaps (-50.0% to -97.3% transient bytes)."
+        ),
+        "pr_refs": ["#484", "#488", "PR #493"],
+    },
+    ("D2", "rul_sqlite"): {
+        "score": 38,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": SRC_FEAT + " + " + SRC_DURAB_W1,
+        "rationale": (
+            "STILL LOSES SEVERELY: immutable epoch commits, 1 writer/table, NO rollback/abort API, NO WAL, snapshot-rebuild UPDATE/DELETE. "
+            "#485 adds file sync_all() + parent dir fsync on RULB1 bundle publish/unpack (serial & parallel) closing torn-rename crash risk."
+        ),
+        "reason": (
+            "#485 added sync_all() + fsync_dir() on pack_store_dir_inner and BundleView::unpack (closing torn-rename "
+            "power-loss durability gap on RULB1 bundles). Score stays well below ceiling 45 because WAL/rollback/ACID OLTP remain absent."
+        ),
+        "pr_refs": ["#485"],
+    },
+    ("D4", "rul_sqlite"): {
+        "score": 72,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": SRC_FEAT + " + " + SRC_ZONEMAP_W1 + " + " + SRC_PIT_W1 + " + " + SRC_STATS_W2 + " + " + SRC_INDEX_W2 + " + " + SRC_PIT_W2,
+        "rationale": (
+            "228-stmt SQL parity, 53 seed SLT (NO upstream SLT corpus claimed!), C99 oracle, red-team, vitals_lock.json; "
+            "#480 120k+11,111 ZoneMap/TDigest parity; #487/PR #494 100k fuzz + 10k masked + 9,577 merge assoc vs 106-bit DD oracle; "
+            "#481/#490 (PR #496) alien-pit v2.0.0 .aln specs (zonemap 10000, bloom 8431, stats 82/84->84/84=10000 bps) + "
+            "Rust PITest (frames 8979->9795, bloom 8100->9600, zonemap 8750->9750, tdigest 5500->6500, crc32c 9384, sha256 8636 bps; "
+            "9/9 strict Report v3 schema + SHA-256). Honest: Lean 4 kernel check [SKIP] locally (0 sorry static only)."
+        ),
+        "reason": (
+            "Wave 1 (#480 120k+11,111 parity; #481 alien-pit zonemap 100% / bloom 84.31% / frames 97.95%) plus Wave 2 "
+            "(#487 100k fuzz vs 106-bit DD oracle; #490/PR #496 stats_spec.aln 100%, bloom +1500 bps -> 9600, zonemap +1000 -> 9750, "
+            "tdigest +1000 -> 6500, crc32c 9384, sha256 8636 bps; 9/9 strict Report v3). Still below Qdrant/Polars (76) due to Lean [SKIP] & 53 seed SLT."
+        ),
+        "pr_refs": ["#480", "#481", "#487", "#488", "#490", "PR #494", "PR #496"],
+    },
+    ("D5", "rul_sqlite"): {
+        "score": 94,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": SRC_DICT + " + " + SRC_MT_W1 + " + " + SRC_DURAB_W1 + " + " + SRC_INDEX_W2,
+        "rationale": (
+            "Mandatory SHA-256 verify-before-decode on RULB1, Castagnoli CRC32C, 256 MiB zip-bomb cap, sql_render SQLi-immune, "
+            "rusqlite isolation guard; #484 pre-validates RULZ headers (64 MiB bomb 15.022->0.005 ms, -99.9995% alloc B, "
+            "windowLog=27 & concat rejected); #485 extends validate_zstd_frame + try_reserve_exact to single-frame bundle zstd; "
+            "#488/PR #493 hardens ColumnZoneMap/PrunePred/SparsePkIndex against NaN/sNaN/inverted sentinels & ranges."
+        ),
+        "reason": (
+            "#484 pre-validated RULZ headers before alloc; #485 extended validate_zstd_frame + try_reserve_exact to "
+            "single-frame bundle zstd & build_bundle_bytes; #488/PR #493 hardened pruning/point_tile against NaN & inverted ranges (0 new unsafe)."
+        ),
+        "pr_refs": ["#484", "#485", "#488", "PR #493"],
+    },
+    ("F4", "rul_sqlite"): {
+        "score": 91,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": SRC_MCP + " + " + SRC_INTEL + " + " + SRC_SEXP_W2,
+        "rationale": (
+            "Built-in polyglot AST (Rust/TS oxc/Py/Go/C/JVM/PHP/Alien) + SCIP + Kosaraju SCC + hotspots + blast_radius "
+            "(1,793-2,858 nodes, 0.020-0.927 ms hot MCP queries [mcp_codegraph_proof]); #489/PR #492 extracts 0-ext-dep "
+            "#![forbid(unsafe_code)] iterative O(N) rulite-sexp (-488 dup lines, 8/8 AST + 4/4 graph + 4/4 perf exact, "
+            "pit_core reallocs 2,113->10 -99.5%, bytes -34.3%, deep_nested -74.3%, sexp RSS -28.0%, standalone __text -56.7% vs codegraph)."
+        ),
+        "reason": (
+            "#489/PR #492 extracted 0-dep iterative O(N) rulite-sexp from ingest_alien.rs (-488 dup lines; pit_core reallocs "
+            "-99.5%, deep_nested alloc bytes -74.3%, sexp peak RSS -28.0%, codegraph RSS +0.23%, 100% AST/graph/perf parity)."
+        ),
+        "pr_refs": ["#489", "PR #492"],
+    },
+    # --- Evidence/citation refreshes (delta = 0, no score inflation) ---
+    ("A5", "rul_sqlite"): {
+        "score": 64,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": SRC_TRAD + " + " + SRC_BC25_JSON + " + " + SRC_CHG + " + " + SRC_RUL_W1 + " + " + SRC_RUL132_W2,
+        "rationale": (
+            "Strong ASOF (408-567 M rows/s) & OHLCV (198 M ticks/s) + #466 Q2 prepare (36-83 ms @ 100M) + #486 fused Ge/Le/Lt; "
+            "LOSES on Q9 multi-pred AND (8.991 vs 5.879 ms SQLite), one-shot Q2 prepare & multi-way joins. "
+            "#482 confirmed NO-GO on replacing exec_hash_join_sum_i64 with spill_hash_join_pairs (30.6k allocs)."
+        ),
+        "reason": "Citation refresh only (#482 join audit; #486 credited under A1 without double-counting A5 since Q9/prepare tax remain).",
+        "pr_refs": ["#482", "#486", "PR #495"],
+    },
+    ("B1", "rul_sqlite"): {
+        "score": 90,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": SRC_SCALE + " + " + SRC_CI + " + " + SRC_RUL132_W2 + " + " + SRC_INDEX_W2 + " + " + SRC_SEXP_W2,
+        "rationale": (
+            "26.4 MiB peak RSS @ 1M (M1 Max); 42.8 MiB CI (147635d9). Wave 2 microbenches trimmed harness RSS "
+            "(#486 10.61->10.31 MiB; #488 vec-mt-k16k-l2 -0.71 MiB; #489 sexp -28.0%, codegraph +0.23%), "
+            "but 1M full-table RSS was not re-measured."
+        ),
+        "reason": "Citation refresh only (Wave 2 trimmed microbench RSS; full 1M-table RSS unchanged/unrerun).",
+        "pr_refs": ["#486", "#488", "#489", "PR #492", "PR #493", "PR #495"],
+    },
+    ("B2", "rul_sqlite"): {
+        "score": 52,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": SRC_SCALE + " + " + SRC_INDEX_W2,
+        "rationale": (
+            "LOSES @ 100M table RSS (2,386 MiB uncompressed 3xf64+u8 vs DuckDB 1,833-2,196 / SQLite 1,717) & 1M vec build RSS "
+            "(2,037 vs sqlite-vec 543); wins persisted .rulq dirty heap (3.57 MiB on 2.86 GiB .vec). "
+            "#488/PR #493 cut top-K/IVF query transient bytes (-50%..-97.3%), but 100M/1M build RSS was not re-measured."
+        ),
+        "reason": "Citation refresh only (#488 cuts query transient heap; 100M table & 1M vec build RSS remain unrerun).",
+        "pr_refs": ["#488", "PR #493"],
+    },
+    ("B3", "rul_sqlite"): {
+        "score": 76,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": SRC_DICT + " + " + SRC_CI + " + " + SRC_H2H21 + " + " + SRC_MT_W1 + " + " + SRC_DURAB_W1,
+        "rationale": (
+            "2.92 MiB L4 F1 @ 1M CI; per-tile Raw/Delta/DoubleDelta/Gorilla/LZ4/Zstd + RULB1 zstd (-49.8%..-53.4% @ 4,292-row bundle); "
+            "#484 cut ccol-1m-delta decode allocs -96.1% (897->35, -46.7% alloc B) & mixed -87.5% (wire sizes unchanged; tiny-col 8,192 2T-8T 8.1-13.2x); "
+            "#485 added single-frame zstd spare-capacity decode. Loses @ 100k vec disk vs LanceDB (66.4 vs 53.4 MB)."
+        ),
+        "reason": "Citation refresh only (#484 reduced decode allocs/overhead without changing on-disk compression ratios).",
+        "pr_refs": ["#484", "#485"],
+    },
+    ("C1", "rul_sqlite"): {
+        "score": 82,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": SRC_H2H22 + " + " + SRC_INDEX_W2,
+        "rationale": (
+            "1M uniform L2 sq8 1.696 ms (recall 1.000); 1M clustered sq8 4.61-6.76 ms (1.000) & HNSW ef=64 0.562-0.828 ms (0.744-0.769). "
+            "#488/PR #493 sped large-k top-K & IVF microbenches (vec-1t-k32k/k64k min 2.06-2.07x, vec-mt-k16k-l2 1.57x, ivf-p4-k16k 1.83x; load 89.8-232.6), "
+            "but 1M clustered HNSW recall@10 was not re-measured."
+        ),
+        "reason": "Citation refresh only (#488 accelerated large-k top-K/IVF; 1M recall@10 unchanged/unrerun).",
+        "pr_refs": ["#488", "PR #493"],
+    },
+    ("C2", "rul_sqlite"): {
+        "score": 92,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": SRC_H2H22 + " + " + SRC_H2H21 + " + " + SRC_INDEX_W2,
+        "rationale": (
+            "1M uniform filtered 2.41 ms L2 / 2.25 ms Cos (recall 1.000); 100k hot 0-alloc 0.183-0.210 ms (~288-323x vs sqlite-vec). "
+            "#488/PR #493 trimmed ivf-p4-k10-filt alloc bytes -42.2% (2,272->1,312 B)."
+        ),
+        "reason": "Citation refresh only (#488 trimmed filtered IVF alloc bytes; 1M filtered latency not re-measured).",
+        "pr_refs": ["#488", "PR #493"],
+    },
+    ("D1", "rul_sqlite"): {
+        "score": 94,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": SRC_VIT + " + " + SRC_ZONEMAP_W1 + " + " + SRC_DIGEST_W1 + " + " + SRC_MT_W1 + " + " + SRC_DURAB_W1 + " + " + SRC_STATS_W2 + " + " + SRC_SEXP_W2,
+        "rationale": (
+            "CI-locked unsafe_budget: 0 unsafe in compute/query/codegraph/mcp + 4 new 0-ext-dep #![forbid(unsafe_code)] leaf crates "
+            "(rulite-zonemap #480, rulite-digest #483, rulite-stats #487, rulite-sexp #489); mmap.rs=1, codec.rs=12, range_reader.rs=0 unchanged."
+        ),
+        "reason": "Citation refresh only (4 zero-unsafe leaf crates; codec.rs=12 & mmap.rs=1 unchanged; already #1 by +10).",
+        "pr_refs": ["#480", "#483", "#484", "#485", "#487", "#489", "PR #492", "PR #494"],
+    },
+    ("D3", "rul_sqlite"): {
+        "score": 94,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": SRC_H2H21 + " + " + SRC_RUL132_W2 + " + " + SRC_STATS_W2 + " + " + SRC_INDEX_W2 + " + " + SRC_SEXP_W2,
+        "rationale": (
+            "Bit-exact 1T==4T==8T==10T reductions & wave-parallel HNSW, -0.0==+0.0, exact default vector oracle. "
+            "Wave 2 adds Sterbenz-shift 1e16 exact moments (#487, max_m2_rel=7.475e-16; cross-batch 1e16 merge ULP caveat disclosed), "
+            "NaN/sentinel/inverted-range hardening + exact (dist,row) tie-break (#488), 32-combo IEEE-754 #132 parity "
+            "(6 ULP tree / 3 ULP direct across Gt/Ge/Lt/Le, #486), and 8/8 AST + 4/4 graph digests (#489)."
+        ),
+        "reason": "Citation refresh only (already #1 by +8 over SQLite; 6 ULP tree & 1e16 merge caveats remain).",
+        "pr_refs": ["#486", "#487", "#488", "#489", "PR #492", "PR #493", "PR #494", "PR #495"],
+    },
+    ("E4", "rul_sqlite"): {
+        "score": 28,
+        "evidence_type": "SPEC_VERIFIED",
+        "source": SRC_DIST + " + " + SRC_WASM + " + " + SRC_RUL_W1 + " + " + SRC_RUL132_W2 + " + " + SRC_INDEX_W2,
+        "rationale": (
+            "LOSES HARD: workspace now 18 crates (xtask check-dag: 18 crates, 69 deps); only 8/14 legacy crates live on crates.io "
+            "(6 blocked by upstream `rul 0.1.0` — re-verified in #482 & #486!), PyPI `rulite-vec` HTTP 404, MCP Registry blocked. "
+            "`rulite-digest`/`rulite-zonemap` added to publish_crates.py Wave 0 (#483/#488) but NOT yet published; "
+            "`rulite-stats`/`rulite-sexp` (#487/#489) NOT yet added to publish_crates.py Wave 0; bindings/python/Cargo.lock still pins e63c76b5."
+        ),
+        "reason": "Citation refresh only (#486 re-verified crates.io/rul still 0.1.0; 4 new leaf crates unpublished, stats/sexp not yet in publish_crates.py).",
+        "pr_refs": ["#482", "#483", "#486", "#487", "#488", "#489"],
+    },
+    ("F1", "rul_sqlite"): {
+        "score": 96,
+        "evidence_type": "MEASURED_SAME_HOST",
+        "source": SRC_WASM + " + " + SRC_HON + " + " + SRC_RUL132_W2 + " + " + SRC_STATS_W2 + " + " + SRC_SEXP_W2,
+        "rationale": (
+            "`wasm/lite` no_std C-ABI 2,801 B raw / 2,188 B gz; `pkg-web` 381,372 B raw / 128,219 B gz, `pkg-vec-web` 426,723 B raw (2026-12-24); "
+            "#486 isolated wasm32 +simd128 rul@679fc624 scratch build 412,456 B raw / 131,448 B gz9 (wasm/Cargo.lock 0 B diff due to gitignored vendor/rul-patched; "
+            "--features vec cargo-checked only); all 4 new leaf crates (digest/zonemap/stats/sexp) are wasm32-unknown-unknown clean."
+        ),
+        "reason": "Citation refresh only (all 4 leaf crates wasm32 clean; #486 scratch +simd128 412,456 B raw / 131,448 B gz9).",
+        "pr_refs": ["#486", "#487", "#489", "PR #492", "PR #494", "PR #495"],
+    },
+}
+
+# Roadmapping metadata for honest gap-to-#1 classification (never alters scores).
+AXIS_ROADMAP_META: dict[str, dict[str, str]] = {
+    "E1": {"class": "Arch/Dialect", "note": "Add runtime i64/NULL/BLOB, CTEs, subqueries, windows, outer joins, OR/LIKE/HAVING"},
+    "E3": {"class": "Ecosystem (Non-Code)", "note": "Requires external adoption, production users, and multi-language SDKs (cannot be solved by a single PR)"},
+    "E4": {"class": "External Blocker", "note": "Upstream crates.io/rul stuck at 0.1.0 (blocks 6/14 crates + MCP Registry); publish PyPI rulite-vec"},
+    "E5": {"class": "Product Scope", "note": "Single-node embedded today; Raft/sharding/replication/backup/VACUUM/cloud control plane absent"},
+    "E2": {"class": "Arch/Interchange", "note": "Native SQLite .db read/attach parity, Iceberg/Vortex/DuckLake lakehouse connectors"},
+    "D2": {"class": "Arch/Storage", "note": "Add WAL, multi-statement ACID transactions, rollback/abort API, concurrent writers"},
+    "D4": {"class": "Verification", "note": "Run Lean 4 kernel locally/CI (remove [SKIP]), expand SLT corpus beyond 53 seed stmts, DST/fuzzing"},
+    "B2": {"class": "Arch/Memory", "note": "Compressed in-RAM/mmap columnar storage to beat 2,386 MiB @ 100M & lean 1M vec build RSS"},
+    "B3": {"class": "Arch/Compression", "note": "Tighter multi-codec columnar/vector compression (FSST/ALP/PQ) to narrow gap vs DuckDB/LanceDB/chDB"},
+    "B5": {"class": "Arch/Streaming", "note": "True streaming out-of-core spilling (no materialized output Vec) across sort/window/agg/join"},
+    "A3": {"class": "Arch/Scale", "note": "Wide-table / ClickBench-scale / multi-TB throughput (narrow in-RAM 100M already fast)"},
+    "A4": {"class": "Product Scope", "note": "In-place row-level OLTP mutations & B-Tree PK point writes (snapshot-rebuild today)"},
+    "A5": {"class": "Arch/Planner", "note": "Multi-way hash joins, Q9 multi-pred AND (5.879 vs 8.991 ms), lower ad-hoc Q2 prepare tax"},
+    "C1": {"class": "Arch/Vector", "note": "Sub-2 ms & >=0.95 recall across BOTH uniform and clustered 1M (improve clustered HNSW recall/speed)"},
+    "C2": {"class": "Arch/Vector", "note": "Filterable HNSW + rich payload indexes matching Qdrant Rust server at 1M+"},
+    "C3": {"class": "Arch/Vector", "note": "Faster bulk Arrow ingest (vs LanceDB) & parallel HNSW build (139-186 s vs DuckDB 94-147 s / PiPNN)"},
+    "C4": {"class": "Arch/Vector", "note": "Add PQ / RaBitQ + RAM-quantized / disk-exact rerank sidecars"},
+    "C5": {"class": "Arch/Hybrid", "note": "Persist FTS/BM25 inverted index in snapshots + sparse vectors (SPLADE) + native RRF/DBSF fusion"},
+}
+
+
+def _apply_updates(
+    base_scores: dict[str, dict[str, dict[str, Any]]],
+    updates: dict[tuple[str, str], dict[str, Any]],
+) -> dict[str, dict[str, dict[str, Any]]]:
+    active = copy.deepcopy(base_scores)
+    ax_ids = {a["id"] for a in AXES}
+    sys_ids = set(SYSTEM_IDS)
+    for (aid, sid), patch in updates.items():
+        if aid not in ax_ids:
+            raise AssertionError(f"Update references unknown axis {aid!r}")
+        if sid not in sys_ids:
+            raise AssertionError(f"Update references unknown system {sid!r}")
+        if not isinstance(patch.get("reason"), str) or not patch["reason"].strip():
+            raise AssertionError(f"Update {aid}/{sid} must include non-empty reason")
+        pr_refs = patch.get("pr_refs")
+        if not isinstance(pr_refs, list) or not pr_refs or not all(isinstance(r, str) and r.strip() for r in pr_refs):
+            raise AssertionError(f"Update {aid}/{sid} must include non-empty pr_refs list")
+        cell = active[aid][sid]
+        for key in ("score", "evidence_type", "source", "rationale"):
+            if key in patch:
+                cell[key] = patch[key]
+    return active
+
+
+def _load_baseline_file(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise AssertionError(f"Immutable baseline JSON not found: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _verify_inline_matches_baseline_file(
+    inline_scores: dict[str, dict[str, dict[str, Any]]],
+    baseline_json: dict[str, Any],
+) -> None:
+    if baseline_json.get("generated_date") != BASELINE_DATE:
+        raise AssertionError(
+            f"Baseline JSON generated_date={baseline_json.get('generated_date')!r}, expected {BASELINE_DATE!r}"
+        )
+    file_scores = baseline_json.get("scores", {})
+    if set(file_scores.keys()) != set(inline_scores.keys()):
+        raise AssertionError("Baseline JSON axis keys diverged from inline Wave 1 SCORES")
+    for aid, row in inline_scores.items():
+        frow = file_scores[aid]
+        if set(frow.keys()) != set(row.keys()):
+            raise AssertionError(f"Baseline JSON systems diverged at axis {aid}")
+        for sid, cell in row.items():
+            fcell = frow[sid]
+            for field in ("score", "evidence_type", "source", "rationale"):
+                if fcell.get(field) != cell.get(field):
+                    raise AssertionError(
+                        f"Immutable baseline drift detected at {aid}/{sid}.{field}: "
+                        f"file={fcell.get(field)!r} != inline={cell.get(field)!r}"
+                    )
+
+
+def compute_rollups(scores_matrix: dict[str, dict[str, dict[str, Any]]]) -> dict[str, Any]:
     l1_axes: dict[str, list[dict[str, Any]]] = {c["id"]: [] for c in L1_CATEGORIES}
     for ax in AXES:
         l1_axes[ax["l1_id"]].append(ax)
@@ -998,7 +1334,7 @@ def compute_rollups() -> dict[str, Any]:
             cid = cat["id"]
             c_weight = cat["weight_pct"]
             axes_in_cat = l1_axes[cid]
-            raw_sum = sum(SCORES[ax["id"]][sid]["score"] * ax["weight_pct"] for ax in axes_in_cat)
+            raw_sum = sum(scores_matrix[ax["id"]][sid]["score"] * ax["weight_pct"] for ax in axes_in_cat)
             l1_raw_scores[sid][cid] = raw_sum / c_weight
 
     profile_results: dict[str, dict[str, Any]] = {}
@@ -1013,7 +1349,7 @@ def compute_rollups() -> dict[str, Any]:
                 cid = cat["id"]
                 scale = pw[cid] / cat["weight_pct"]
                 for ax in l1_axes[cid]:
-                    via_l2 += SCORES[ax["id"]][sid]["score"] * ((ax["weight_pct"] * scale) / 100.0)
+                    via_l2 += scores_matrix[ax["id"]][sid]["score"] * ((ax["weight_pct"] * scale) / 100.0)
             if abs(via_l1 - via_l2) > TOL:
                 raise AssertionError(f"Rollup mismatch for {pid}/{sid}: {via_l1} vs {via_l2}")
             totals[sid] = via_l1
@@ -1035,7 +1371,7 @@ def compute_rollups() -> dict[str, Any]:
 
     for ax in AXES:
         for sid in SYSTEM_IDS:
-            ev = SCORES[ax["id"]][sid]["evidence_type"]
+            ev = scores_matrix[ax["id"]][sid]["evidence_type"]
             all_counts[ev] += 1
             per_sys_counts[sid][ev] += 1
             per_l1_counts[ax["l1_id"]][ev] += 1
@@ -1065,7 +1401,333 @@ def compute_rollups() -> dict[str, Any]:
     }
 
 
-def validate() -> dict[str, Any]:
+def compute_deltas(
+    base_scores: dict[str, dict[str, dict[str, Any]]],
+    base_rollups: dict[str, Any],
+    cur_scores: dict[str, dict[str, dict[str, Any]]],
+    cur_rollups: dict[str, Any],
+    updates: dict[tuple[str, str], dict[str, Any]],
+) -> dict[str, Any]:
+    moved_axes: list[dict[str, Any]] = []
+    refreshed_only: list[dict[str, Any]] = []
+
+    for ax in AXES:
+        aid = ax["id"]
+        for sid in SYSTEM_IDS:
+            old_c = base_scores[aid][sid]
+            new_c = cur_scores[aid][sid]
+            d_score = new_c["score"] - old_c["score"]
+            ev_changed = new_c["evidence_type"] != old_c["evidence_type"]
+            src_changed = new_c["source"] != old_c["source"]
+            rat_changed = new_c["rationale"] != old_c["rationale"]
+            if d_score != 0 or ev_changed:
+                patch = updates.get((aid, sid))
+                if patch is None or not str(patch.get("reason", "")).strip():
+                    raise AssertionError(f"Score/evidence change at {aid}/{sid} lacks explicit reason")
+                moved_axes.append(
+                    {
+                        "axis_id": aid,
+                        "axis_name": ax["name"],
+                        "l1_id": ax["l1_id"],
+                        "weight_pct": ax["weight_pct"],
+                        "system_id": sid,
+                        "old_score": old_c["score"],
+                        "new_score": new_c["score"],
+                        "delta_score": d_score,
+                        "balanced_pt_impact": round(d_score * ax["weight_pct"] / 100.0, 6),
+                        "old_evidence_type": old_c["evidence_type"],
+                        "new_evidence_type": new_c["evidence_type"],
+                        "pr_refs": list(patch["pr_refs"]),
+                        "source": new_c["source"],
+                        "reason": patch["reason"],
+                    }
+                )
+            elif src_changed or rat_changed:
+                patch = updates.get((aid, sid), {})
+                refreshed_only.append(
+                    {
+                        "axis_id": aid,
+                        "axis_name": ax["name"],
+                        "l1_id": ax["l1_id"],
+                        "system_id": sid,
+                        "score": new_c["score"],
+                        "evidence_type": new_c["evidence_type"],
+                        "pr_refs": list(patch.get("pr_refs", [])),
+                        "reason": patch.get("reason", "Source/rationale refreshed."),
+                    }
+                )
+
+    per_l1: list[dict[str, Any]] = []
+    for cat in L1_CATEGORIES:
+        cid = cat["id"]
+        old_rank_list = sorted(SYSTEM_IDS, key=lambda s: (-base_rollups["l1_raw_scores"][s][cid], s))
+        new_rank_list = sorted(SYSTEM_IDS, key=lambda s: (-cur_rollups["l1_raw_scores"][s][cid], s))
+        old_val = base_rollups["l1_raw_scores"]["rul_sqlite"][cid]
+        new_val = cur_rollups["l1_raw_scores"]["rul_sqlite"][cid]
+        old_rk = old_rank_list.index("rul_sqlite") + 1
+        new_rk = new_rank_list.index("rul_sqlite") + 1
+        per_l1.append(
+            {
+                "l1_id": cid,
+                "l1_name": cat["name"],
+                "weight_pct": cat["weight_pct"],
+                "system_id": "rul_sqlite",
+                "old_raw": round(old_val, 6),
+                "new_raw": round(new_val, 6),
+                "delta_raw": round(new_val - old_val, 6),
+                "old_rank": old_rk,
+                "new_rank": new_rk,
+                "delta_rank": old_rk - new_rk,
+                "old_leader": old_rank_list[0],
+                "new_leader": new_rank_list[0],
+            }
+        )
+
+    per_profile: list[dict[str, Any]] = []
+    for pid in ("balanced", "embedded_olap", "edge_ai_agent", "vector_search"):
+        old_p = base_rollups["profiles"][pid]
+        new_p = cur_rollups["profiles"][pid]
+        old_val = old_p["scores"]["rul_sqlite"]
+        new_val = new_p["scores"]["rul_sqlite"]
+        # Verify exact reconciliation: sum of weighted axis deltas == profile delta.
+        reconciled = 0.0
+        for cat in L1_CATEGORIES:
+            cid = cat["id"]
+            scale = new_p["weights"][cid] / cat["weight_pct"]
+            for ax in AXES:
+                if ax["l1_id"] != cid:
+                    continue
+                aid = ax["id"]
+                reconciled += (cur_scores[aid]["rul_sqlite"]["score"] - base_scores[aid]["rul_sqlite"]["score"]) * (
+                    ax["weight_pct"] * scale / 100.0
+                )
+        if abs((new_val - old_val) - reconciled) > TOL:
+            raise AssertionError(
+                f"Delta reconciliation mismatch for {pid}: {(new_val - old_val)} vs {reconciled}"
+            )
+        old_rk = old_p["ranking"].index("rul_sqlite") + 1
+        new_rk = new_p["ranking"].index("rul_sqlite") + 1
+        old_leader = old_p["ranking"][0]
+        new_leader = new_p["ranking"][0]
+        old_best_comp = next(s for s in old_p["ranking"] if s != "rul_sqlite")
+        new_best_comp = next(s for s in new_p["ranking"] if s != "rul_sqlite")
+        old_gap = old_val - old_p["scores"][old_best_comp]
+        new_gap = new_val - new_p["scores"][new_best_comp]
+        per_profile.append(
+            {
+                "profile_id": pid,
+                "label": new_p["label"],
+                "old_score": round(old_val, 6),
+                "new_score": round(new_val, 6),
+                "delta_score": round(new_val - old_val, 6),
+                "old_rank": old_rk,
+                "new_rank": new_rk,
+                "delta_rank": old_rk - new_rk,
+                "old_leader": old_leader,
+                "new_leader": new_leader,
+                "old_margin_vs_best_competitor": round(old_gap, 6),
+                "new_margin_vs_best_competitor": round(new_gap, 6),
+                "delta_margin_vs_best_competitor": round(new_gap - old_gap, 6),
+            }
+        )
+
+    competitor_moved = [m for m in moved_axes if m["system_id"] != "rul_sqlite"]
+    return {
+        "from_date": BASELINE_DATE,
+        "to_date": None,  # populated by caller
+        "moved_score_count": sum(1 for m in moved_axes if m["delta_score"] != 0),
+        "evidence_changed_count": sum(1 for m in moved_axes if m["old_evidence_type"] != m["new_evidence_type"]),
+        "competitor_cells_moved": len(competitor_moved),
+        "refreshed_only_count": len(refreshed_only),
+        "moved_axes": moved_axes,
+        "refreshed_only_axes": refreshed_only,
+        "per_l1": per_l1,
+        "per_profile": per_profile,
+        "sum_balanced_pt_impact_rul": round(
+            sum(m["balanced_pt_impact"] for m in moved_axes if m["system_id"] == "rul_sqlite"), 6
+        ),
+    }
+
+
+def compute_l1_margins(
+    cur_scores: dict[str, dict[str, dict[str, Any]]],
+    cur_rollups: dict[str, Any],
+) -> list[dict[str, Any]]:
+    margins: list[dict[str, Any]] = []
+    for cat in L1_CATEGORIES:
+        cid = cat["id"]
+        ranked = sorted(SYSTEM_IDS, key=lambda s: (-cur_rollups["l1_raw_scores"][s][cid], s))
+        leader = ranked[0]
+        best_comp = next(s for s in ranked if s != "rul_sqlite")
+        rul_sc = cur_rollups["l1_raw_scores"]["rul_sqlite"][cid]
+        ldr_sc = cur_rollups["l1_raw_scores"][leader][cid]
+        comp_sc = cur_rollups["l1_raw_scores"][best_comp][cid]
+        top_deficit_axis = None
+        top_deficit_pts = 0.0
+        for ax in AXES:
+            if ax["l1_id"] != cid:
+                continue
+            diff = cur_scores[ax["id"]][best_comp]["score"] - cur_scores[ax["id"]]["rul_sqlite"]["score"]
+            l1_pts = diff * ax["weight_pct"] / cat["weight_pct"]
+            if l1_pts > top_deficit_pts:
+                top_deficit_pts = l1_pts
+                top_deficit_axis = ax["id"]
+        margins.append(
+            {
+                "l1_id": cid,
+                "l1_name": cat["name"],
+                "balanced_weight_pct": cat["weight_pct"],
+                "rul_score": round(rul_sc, 6),
+                "rul_rank": ranked.index("rul_sqlite") + 1,
+                "leader_id": leader,
+                "leader_name": _name_by_id(leader),
+                "leader_score": round(ldr_sc, 6),
+                "margin_vs_leader": round(rul_sc - ldr_sc, 6),
+                "best_competitor_id": best_comp,
+                "best_competitor_name": _name_by_id(best_comp),
+                "best_competitor_score": round(comp_sc, 6),
+                "margin_vs_best_competitor": round(rul_sc - comp_sc, 6),
+                "top_deficit_axis_vs_best_comp": top_deficit_axis,
+                "top_deficit_l1_pts": round(top_deficit_pts, 6),
+            }
+        )
+    return margins
+
+
+def _build_target_roadmap(
+    label: str,
+    target_id: str,
+    leader_id: str,
+    rul_total: float,
+    leader_total: float,
+    cur_scores: dict[str, dict[str, dict[str, Any]]],
+    axis_eff_weights: dict[str, float],
+    weight_unit_label: str,
+) -> dict[str, Any]:
+    gap = leader_total - rul_total
+    deficits: list[dict[str, Any]] = []
+    for ax in AXES:
+        aid = ax["id"]
+        eff_w = axis_eff_weights.get(aid, 0.0)
+        if eff_w <= 0.0:
+            continue
+        r_sc = cur_scores[aid]["rul_sqlite"]["score"]
+        l_sc = cur_scores[aid][leader_id]["score"]
+        if r_sc >= l_sc:
+            continue
+        diff = l_sc - r_sc
+        close_roi = diff * eff_w / 100.0
+        max_to_100 = (100.0 - r_sc) * eff_w / 100.0
+        meta = AXIS_ROADMAP_META.get(aid, {"class": "Arch", "note": ""})
+        deficits.append(
+            {
+                "axis_id": aid,
+                "axis_name": ax["name"],
+                "l1_id": ax["l1_id"],
+                "effective_weight_pct": round(eff_w, 6),
+                "rul_score": r_sc,
+                "leader_score": l_sc,
+                "axis_gap": diff,
+                "gain_to_match_leader": round(close_roi, 6),
+                "max_gain_to_100": round(max_to_100, 6),
+                "class": meta["class"],
+                "note": meta["note"],
+            }
+        )
+
+    deficits.sort(key=lambda d: (-d["gain_to_match_leader"], -d["max_gain_to_100"], d["axis_id"]))
+    cum = 0.0
+    overtake_count = None
+    for idx, item in enumerate(deficits, start=1):
+        cum += item["gain_to_match_leader"]
+        item["cumulative_match_gain"] = round(cum, 6)
+        item["closes_gap"] = cum > gap
+        if overtake_count is None and cum > gap:
+            overtake_count = idx
+
+    code_only = [d for d in deficits if d["class"] != "Ecosystem (Non-Code)"]
+    code_only_match_gain = sum(d["gain_to_match_leader"] for d in code_only)
+    code_only_to_100_gain = sum(d["max_gain_to_100"] for d in code_only)
+
+    return {
+        "target_id": target_id,
+        "label": label,
+        "weight_unit": weight_unit_label,
+        "leader_id": leader_id,
+        "leader_name": _name_by_id(leader_id),
+        "rul_score": round(rul_total, 6),
+        "leader_score": round(leader_total, 6),
+        "gap_to_leader": round(gap, 6),
+        "min_axes_matching_leader_to_overtake": overtake_count,
+        "total_deficit_axis_count": len(deficits),
+        "code_controllable_axis_count": len(code_only),
+        "has_non_code_axes": len(code_only) != len(deficits),
+        "code_controllable_match_gain_excl_e3": round(code_only_match_gain, 6),
+        "code_controllable_to_100_gain_excl_e3": round(code_only_to_100_gain, 6),
+        "can_overtake_matching_leader_excl_e3": code_only_match_gain > gap,
+        "axes_ranked_by_roi": deficits,
+    }
+
+
+def compute_gap_to_leader_roadmap(
+    cur_scores: dict[str, dict[str, dict[str, Any]]],
+    cur_rollups: dict[str, Any],
+) -> list[dict[str, Any]]:
+    roadmaps: list[dict[str, Any]] = []
+    for pid, label in (
+        ("balanced", "Balanced Profile vs DuckDB"),
+        ("embedded_olap", "Embedded OLAP Profile vs DuckDB"),
+    ):
+        p = cur_rollups["profiles"][pid]
+        pw = p["weights"]
+        eff_w: dict[str, float] = {}
+        for cat in L1_CATEGORIES:
+            cid = cat["id"]
+            scale = pw[cid] / cat["weight_pct"]
+            for ax in AXES:
+                if ax["l1_id"] == cid:
+                    eff_w[ax["id"]] = ax["weight_pct"] * scale
+        roadmaps.append(
+            _build_target_roadmap(
+                label=label,
+                target_id=pid,
+                leader_id="duckdb",
+                rul_total=p["scores"]["rul_sqlite"],
+                leader_total=p["scores"]["duckdb"],
+                cur_scores=cur_scores,
+                axis_eff_weights=eff_w,
+                weight_unit_label="profile_pts",
+            )
+        )
+
+    l1c_cat = next(c for c in L1_CATEGORIES if c["id"] == "L1-C")
+    eff_l1c = {
+        ax["id"]: (ax["weight_pct"] / l1c_cat["weight_pct"]) * 100.0
+        for ax in AXES
+        if ax["l1_id"] == "L1-C"
+    }
+    roadmaps.append(
+        _build_target_roadmap(
+            label="Raw L1-C Vector Search vs Qdrant (Rust server)",
+            target_id="raw_l1_c",
+            leader_id="qdrant",
+            rul_total=cur_rollups["l1_raw_scores"]["rul_sqlite"]["L1-C"],
+            leader_total=cur_rollups["l1_raw_scores"]["qdrant"]["L1-C"],
+            cur_scores=cur_scores,
+            axis_eff_weights=eff_l1c,
+            weight_unit_label="l1_c_raw_pts",
+        )
+    )
+    return roadmaps
+
+
+def validate(
+    scores_matrix: dict[str, dict[str, dict[str, Any]]],
+    *,
+    baseline_path: Path | None = None,
+    updates: dict[tuple[str, str], dict[str, Any]] | None = None,
+    out_date: str = DEFAULT_OUT_DATE,
+) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
     # 1. Exact counts
     if len(COMPETITORS) != 10:
         raise AssertionError(f"Expected exactly 10 competitors, got {len(COMPETITORS)}")
@@ -1115,11 +1777,11 @@ def validate() -> dict[str, Any]:
             raise AssertionError(f"Profile {pid} weights sum to {psum}, expected 100.0")
 
     # 4. Every cell present, valid score/evidence/source/rationale
-    if set(SCORES.keys()) != set(ax_ids):
-        raise AssertionError("SCORES axis keys do not exactly match AXES")
+    if set(scores_matrix.keys()) != set(ax_ids):
+        raise AssertionError("scores_matrix axis keys do not exactly match AXES")
     for ax in AXES:
         aid = ax["id"]
-        row = SCORES[aid]
+        row = scores_matrix[aid]
         if set(row.keys()) != set(SYSTEM_IDS):
             raise AssertionError(f"Axis {aid} systems mismatch: {set(row.keys()) ^ set(SYSTEM_IDS)}")
         for sid, cell in row.items():
@@ -1137,37 +1799,70 @@ def validate() -> dict[str, Any]:
 
     # 5. Honesty invariants (fail-closed against inflated self-scores or fake measurements)
     for aid, ceiling in [("A4", 40), ("D2", 45), ("E1", 35), ("E3", 25), ("E4", 40), ("E5", 25)]:
-        sc = SCORES[aid]["rul_sqlite"]["score"]
+        sc = scores_matrix[aid]["rul_sqlite"]["score"]
         if sc > ceiling:
             raise AssertionError(f"Honesty check failed: rul-sqlite {aid}={sc} exceeds ceiling {ceiling}")
     for unmeasured_sid in ("datafusion", "chdb", "chromadb"):
         for aid in ax_ids:
-            ev = SCORES[aid][unmeasured_sid]["evidence_type"]
+            ev = scores_matrix[aid][unmeasured_sid]["evidence_type"]
             if ev in ("MEASURED_SAME_HOST", "MEASURED_CI_SNAPSHOT"):
                 raise AssertionError(f"Honesty check failed: unmeasured {unmeasured_sid} {aid} marked {ev}")
     # Qdrant server-side vector/distributed axes must NOT claim MEASURED_SAME_HOST
     for aid in ("C1", "C2", "C3", "E5"):
-        ev = SCORES[aid]["qdrant"]["evidence_type"]
+        ev = scores_matrix[aid]["qdrant"]["evidence_type"]
         if ev == "MEASURED_SAME_HOST":
             raise AssertionError(f"Honesty check failed: Qdrant Rust-server axis {aid} marked MEASURED_SAME_HOST")
 
     # 6. Exact rollup computation (asserts L1 == L2 rollup within 1e-9)
-    rollups = compute_rollups()
+    rollups = compute_rollups(scores_matrix)
     # Confirm balanced profile matches base L1 weights exactly
     for cat in L1_CATEGORIES:
         if abs(PROFILES["balanced"]["weights"][cat["id"]] - cat["weight_pct"]) > TOL:
             raise AssertionError("Balanced profile diverges from base L1 weights")
 
-    return rollups
+    # 7. Immutable baseline integrity check + delta calculation
+    deltas = None
+    if baseline_path is not None:
+        base_json = _load_baseline_file(baseline_path)
+        _verify_inline_matches_baseline_file(SCORES, base_json)
+        if out_date != BASELINE_DATE:
+            base_rollups = compute_rollups(SCORES)
+            deltas = compute_deltas(SCORES, base_rollups, scores_matrix, rollups, updates or {})
+            deltas["to_date"] = out_date
+
+    l1_margins = compute_l1_margins(scores_matrix, rollups)
+    roadmap = compute_gap_to_leader_roadmap(scores_matrix, rollups)
+    return rollups, deltas, l1_margins, roadmap
 
 
-def build_json_payload(rollups: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "schema_version": 1,
-        "issue": 478,
-        "generated_date": GENERATED_DATE,
-        "base_commit": BASE_COMMIT,
-        "subject": SUBJECT,
+def build_json_payload(
+    rollups: dict[str, Any],
+    scores_matrix: dict[str, dict[str, dict[str, Any]]],
+    *,
+    out_date: str,
+    issue: int,
+    base_commit: str,
+    deltas: dict[str, Any] | None,
+    l1_margins: list[dict[str, Any]],
+    roadmap: list[dict[str, Any]],
+) -> dict[str, Any]:
+    subject = dict(SUBJECT)
+    if out_date != BASELINE_DATE:
+        subject["version"] = f"0.6.0+ (base @ {base_commit} + Wave 1 #480-#485 & Wave 2 #486-#490)"
+        subject["mode_note"] = (
+            "Measured in native Rust release (`-C target-cpu=native`), PyO3 `rulite-vec 0.3.0` "
+            "(head-to-head), Node.js `v24.24.0` WASM, and `wasm/lite` `no_std`. "
+            "Workspace now has 18 crates (`xtask check-dag`: 18 crates, 69 deps): 8/14 legacy crates live on crates.io "
+            "(6 blocked by upstream `rul 0.1.0`, re-verified in #482 & #486); `rulite-digest`/`rulite-zonemap` in "
+            "`publish_crates.py` Wave 0 (unpublished); `rulite-stats`/`rulite-sexp` not yet added to `publish_crates.py` Wave 0; "
+            "PyPI `rulite-vec` HTTP 404; npm `@aikitllc/rul-sqlite-wasm` recorded as `0.5.0` in `wasm/README.md` vs `0.4.0` in `docs/distribution_listing_pack.md`."
+        )
+    payload: dict[str, Any] = {
+        "schema_version": 1 if out_date == BASELINE_DATE else 2,
+        "issue": issue,
+        "generated_date": out_date,
+        "base_commit": base_commit,
+        "subject": subject,
         "competitors": COMPETITORS,
         "l1_categories": L1_CATEGORIES,
         "axes": AXES,
@@ -1187,10 +1882,20 @@ def build_json_payload(rollups: dict[str, Any]) -> dict[str, Any]:
         "evidence_types": list(EVIDENCE_TYPES),
         "evidence_coverage": rollups["evidence_coverage"],
         "qdrant_mode_comparison": QDRANT_MODE_COMPARISON,
-        "scores": SCORES,
+        "scores": scores_matrix,
         "where_competitors_beat_rul_sqlite": BEATS_RUL_SQLITE,
         "rul_sqlite_hard_limits": RUL_SQLITE_HARD_LIMITS,
     }
+    if out_date != BASELINE_DATE:
+        payload["snapshot_status"] = WAVE2_SNAPSHOT_STATUS
+        payload["approved_wave2_prs"] = WAVE2_APPROVED_PRS
+        payload["baseline_date"] = BASELINE_DATE
+        payload["baseline_commit"] = BASE_COMMIT
+        payload["baseline_file"] = f"docs/competitor_matrix_30axes_{BASELINE_DATE}.json"
+        payload["deltas"] = deltas
+        payload["l1_margin_vs_leader"] = l1_margins
+        payload["gap_to_leader_roadmap"] = roadmap
+    return payload
 
 
 def _name_by_id(sid: str) -> str:
@@ -1207,29 +1912,80 @@ def _short_by_id(sid: str) -> str:
     raise KeyError(sid)
 
 
-def build_markdown(rollups: dict[str, Any]) -> str:
+def _fmt_delta(val: float, digits: int = 2) -> str:
+    if abs(val) < 1e-12:
+        return f"0.{'0' * digits}"
+    return f"{val:+.{digits}f}"
+
+
+def _fmt_rank_delta(dr: int) -> str:
+    if dr == 0:
+        return "0"
+    return f"+{dr} (up)" if dr > 0 else f"{dr} (down)"
+
+
+def build_markdown(
+    rollups: dict[str, Any],
+    scores_matrix: dict[str, dict[str, dict[str, Any]]],
+    *,
+    out_date: str,
+    issue: int,
+    base_commit: str,
+    deltas: dict[str, Any] | None,
+    l1_margins: list[dict[str, Any]],
+    roadmap: list[dict[str, Any]],
+) -> str:
     lines: list[str] = []
     ev = rollups["evidence_coverage"]
     bal_order = rollups["profiles"]["balanced"]["ranking"]
+    json_name = f"competitor_matrix_30axes_{out_date}.json"
+    base_json_name = f"competitor_matrix_30axes_{BASELINE_DATE}.json"
+    base_md_name = f"competitor_matrix_30axes_{BASELINE_DATE}.md"
 
     lines.append("# 10-Competitor x 30 Multi-Level Weighted Axes Scorecard — `rul-sqlite` (0.6.0+)")
     lines.append("")
+    status_bit = (
+        f" · **Status:** `{WAVE2_SNAPSHOT_STATUS}`" if out_date != BASELINE_DATE else ""
+    )
     lines.append(
-        f"**Issue:** `#478` · **Date:** `{GENERATED_DATE}` · **Base commit:** `{BASE_COMMIT}` (`0.6.0+` post-`#470`/`#472`) · "
-        "**Generated by:** `python3 scripts/compare_10_competitors_30axes.py --validate --write` · "
-        "**Raw JSON:** [`competitor_matrix_30axes_2026-12-29.json`](competitor_matrix_30axes_2026-12-29.json)"
+        f"**Issue:** `#{issue}` · **Date:** `{out_date}` · **Base commit:** `{base_commit}` (`0.6.0+` + Wave 1 `#480`-`#485` & Wave 2 `#486`-`#490`){status_bit} · "
+        f"**Generated by:** `python3 scripts/compare_10_competitors_30axes.py --validate --out-date {out_date} --write` · "
+        f"**Raw JSON:** [`{json_name}`]({json_name})"
     )
     lines.append("")
-    lines.append(
-        "> **Honesty & Scope Notice (per [`benchmarks_honestly.md`](benchmarks_honestly.md)):** "
-        "No benchmark numbers were fabricated. Unmeasured engines (`Apache DataFusion`, `chDB`, `ChromaDB`, "
-        "and `Qdrant` Rust server) carry **zero** `MEASURED_SAME_HOST` / `MEASURED_CI_SNAPSHOT` labels. "
-        "`Q3`/`Q4` are overhead-dominated (`†`) and never scored as OLTP kernel wins. "
-        "`rul-sqlite` is scored strictly against its real gaps: `8/14` crates live on `crates.io` (`6/14` blocked by upstream `rul 0.1.0`), "
-        "PyPI `rulite-vec` `HTTP 404`, no WAL/rollback/ACID OLTP, narrow SQL subset without native runtime `i64`/`NULL`/`BLOB`, "
-        "no `.db` runtime compatibility, no server clustering, higher `100M` peak RSS (`2,386 MiB`), and offline `proofs/lean4/` "
-        "kernel check `[SKIP]` locally."
-    )
+    if out_date != BASELINE_DATE:
+        w2_note = (
+            "Approved Wave 2 PRs folded: "
+            + ", ".join(f"`{p}`" for p in WAVE2_APPROVED_PRS)
+            + " (on top of merged Wave 1 `#480`-`#485`, base `3e0ae84`)."
+            if WAVE2_APPROVED_PRS
+            else (
+                "**Wave 2 PRs (`#486`-`#490`) are NOT yet folded into this draft** — "
+                "all moved scores below come strictly from merged Wave 1 PRs (`#480`-`#485`, base `3e0ae84`)."
+            )
+        )
+        lines.append(
+            f"> **Immutable Baseline & Scope Notice (per [`benchmarks_honestly.md`](benchmarks_honestly.md)):** "
+            f"Wave 1 baseline [`{base_md_name}`]({base_md_name}) / [`{base_json_name}`]({base_json_name}) (`043d599`) is untouched. "
+            f"{w2_note} Zero benchmark numbers were fabricated and zero competitor scores changed without new same-host measurements. "
+            "`Q3`/`Q4` remain overhead-dominated (`†`). Unmeasured engines (`Apache DataFusion`, `chDB`, `ChromaDB`, `Qdrant` Rust server) "
+            "carry **zero** `MEASURED_SAME_HOST` / `MEASURED_CI_SNAPSHOT` labels. `rul-sqlite` retains every hard limit: 18-crate workspace with "
+            "`8/14` legacy crates live on `crates.io` (`6/14` blocked by upstream `rul 0.1.0`, re-verified in `#482`/`#486`; 4 new leaf crates "
+            "unpublished, `stats`/`sexp` not yet in `publish_crates.py` Wave 0), PyPI `rulite-vec` `HTTP 404`, no WAL/rollback/ACID OLTP, "
+            "narrow SQL subset without native runtime `i64`/`NULL`/`BLOB`, no `.db` runtime compat, no server clustering, "
+            "`2,386 MiB` `100M` peak RSS, `bindings/python/Cargo.lock` still pinning `e63c76b5`, and offline `proofs/lean4/` kernel check `[SKIP]` locally."
+        )
+    else:
+        lines.append(
+            "> **Honesty & Scope Notice (per [`benchmarks_honestly.md`](benchmarks_honestly.md)):** "
+            "No benchmark numbers were fabricated. Unmeasured engines (`Apache DataFusion`, `chDB`, `ChromaDB`, "
+            "and `Qdrant` Rust server) carry **zero** `MEASURED_SAME_HOST` / `MEASURED_CI_SNAPSHOT` labels. "
+            "`Q3`/`Q4` are overhead-dominated (`†`) and never scored as OLTP kernel wins. "
+            "`rul-sqlite` is scored strictly against its real gaps: `8/14` crates live on `crates.io` (`6/14` blocked by upstream `rul 0.1.0`), "
+            "PyPI `rulite-vec` `HTTP 404`, no WAL/rollback/ACID OLTP, narrow SQL subset without native runtime `i64`/`NULL`/`BLOB`, "
+            "no `.db` runtime compatibility, no server clustering, higher `100M` peak RSS (`2,386 MiB`), and offline `proofs/lean4/` "
+            "kernel check `[SKIP]` locally."
+        )
     lines.append("")
 
     # Section 1: Ranking across all 4 weight profiles
@@ -1279,8 +2035,99 @@ def build_markdown(rollups: dict[str, Any]) -> str:
         lines.append(f"| {name} | {cells[0]} | {cells[1]} | {cells[2]} | {cells[3]} |")
     lines.append("")
 
-    # Section 2: L1 Category Summary
-    lines.append("## 2. Level-1 Category Summary (0-100 Raw Category Score, Balanced Order)")
+    # Section 2: Explicit 2026-12-29 -> 2026-12-30 Delta Table
+    if deltas is not None:
+        lines.append(f"## 2. Explicit `{BASELINE_DATE}` -> `{out_date}` Delta Table")
+        lines.append("")
+        lines.append(
+            f"Moved score cells: **`{deltas['moved_score_count']}`** · "
+            f"Evidence-tag changes: **`{deltas['evidence_changed_count']}`** · "
+            f"Competitor cells moved: **`{deltas['competitor_cells_moved']}`** · "
+            f"Citation-only refreshes (`delta=0`): **`{deltas['refreshed_only_count']}`** · "
+            f"Total `rul-sqlite` Balanced impact: **`{_fmt_delta(deltas['sum_balanced_pt_impact_rul'], 3)}`** pts."
+        )
+        lines.append("")
+        lines.append("### 2A. Per-Axis Moved Scores")
+        lines.append("")
+        if deltas["moved_axes"]:
+            lines.append("| Axis | System | Old | New | Delta | Bal Wt Impact | Ev (Old->New) | PR(s) | Exact Reason |")
+            lines.append("|---|---|---:|---:|---:|---:|---|---|---|")
+            for m in deltas["moved_axes"]:
+                ev_txt = (
+                    f"{EVIDENCE_SHORT[m['old_evidence_type']]}->{EVIDENCE_SHORT[m['new_evidence_type']]}"
+                    if m["old_evidence_type"] != m["new_evidence_type"]
+                    else EVIDENCE_SHORT[m["new_evidence_type"]]
+                )
+                prs = ", ".join(m["pr_refs"])
+                lines.append(
+                    f"| **{m['axis_id']}** {m['axis_name']} | `{_short_by_id(m['system_id'])}` | "
+                    f"{m['old_score']} | **{m['new_score']}** | **{_fmt_delta(m['delta_score'], 0)}** | "
+                    f"{_fmt_delta(m['balanced_pt_impact'], 3)} | `{ev_txt}` | {prs} | {m['reason']} |"
+                )
+        else:
+            lines.append("No score or evidence-tag changes vs baseline.")
+        lines.append("")
+
+        if deltas["refreshed_only_axes"]:
+            lines.append("### 2B. Citation-Only Refreshes (`delta = 0`, No Score Inflation)")
+            lines.append("")
+            lines.append("| Axis | System | Score (Ev) | PR(s) | Reason |")
+            lines.append("|---|---|---:|---|---|")
+            for r in deltas["refreshed_only_axes"]:
+                prs = ", ".join(r["pr_refs"])
+                lines.append(
+                    f"| **{r['axis_id']}** {r['axis_name']} | `{_short_by_id(r['system_id'])}` | "
+                    f"{r['score']}({EVIDENCE_SHORT[r['evidence_type']]}) | {prs} | {r['reason']} |"
+                )
+            lines.append("")
+
+        lines.append("### 2C. Per-L1 Score & Rank Deltas (`rul-sqlite`)")
+        lines.append("")
+        lines.append("| L1 Category | Bal Wt | Old Raw | New Raw | Delta | Old Rk -> New Rk | Leader (New) |")
+        lines.append("|---|---:|---:|---:|---:|---|---|")
+        for row in deltas["per_l1"]:
+            lines.append(
+                f"| **{row['l1_id']}** {row['l1_name']} | `{row['weight_pct']:.0f}%` | "
+                f"{row['old_raw']:.2f} | **{row['new_raw']:.2f}** | **{_fmt_delta(row['delta_raw'], 2)}** | "
+                f"#{row['old_rank']} -> #{row['new_rank']} ({_fmt_rank_delta(row['delta_rank'])}) | "
+                f"{_name_by_id(row['new_leader'])} |"
+            )
+        lines.append("")
+
+        lines.append("### 2D. Per-Profile Score, Rank & Gap Deltas (`rul-sqlite`)")
+        lines.append("")
+        lines.append("| Profile | Old Score | New Score | Delta | Old Rk -> New Rk | Margin vs Best Comp (Old -> New) |")
+        lines.append("|---|---:|---:|---:|---|---|")
+        for row in deltas["per_profile"]:
+            lines.append(
+                f"| **{row['label']}** | {row['old_score']:.2f} | **{row['new_score']:.2f}** | "
+                f"**{_fmt_delta(row['delta_score'], 3)}** | "
+                f"#{row['old_rank']} -> #{row['new_rank']} ({_fmt_rank_delta(row['delta_rank'])}) | "
+                f"{_fmt_delta(row['old_margin_vs_best_competitor'], 2)} -> **{_fmt_delta(row['new_margin_vs_best_competitor'], 2)}** "
+                f"({_fmt_delta(row['delta_margin_vs_best_competitor'], 3)}) |"
+            )
+        lines.append("")
+
+        sec_l1 = "3"
+        sec_margin = "4"
+        sec_roadmap = "5"
+        sec_qdrant = "6"
+        sec_ev = "7"
+        sec_mat = "8"
+        sec_beats = "9"
+        sec_src = "10"
+    else:
+        sec_l1 = "2"
+        sec_margin = None
+        sec_roadmap = None
+        sec_qdrant = "3"
+        sec_ev = "4"
+        sec_mat = "5"
+        sec_beats = "6"
+        sec_src = "7"
+
+    # Section: L1 Category Summary
+    lines.append(f"## {sec_l1}. Level-1 Category Summary (0-100 Raw Category Score, Balanced Order)")
     lines.append("")
     hdr = "| L1 Category (Balanced Wt) | " + " | ".join(_short_by_id(s) for s in bal_order) + " |"
     sep = "|---|" + "|".join("---:" for _ in bal_order) + "|"
@@ -1293,7 +2140,6 @@ def build_markdown(rollups: dict[str, Any]) -> str:
             v = rollups["l1_raw_scores"][sid][cid]
             vals.append(f"**{v:.1f}**" if sid == "rul_sqlite" else f"{v:.1f}")
         lines.append(f"| **{cid}** {cat['name']} (`{cat['weight_pct']:.0f}%`) | " + " | ".join(vals) + " |")
-    # Weighted total row
     tot_vals = [
         f"**{rollups['profiles']['balanced']['scores'][sid]:.2f}**"
         if sid == "rul_sqlite"
@@ -1303,8 +2149,78 @@ def build_markdown(rollups: dict[str, Any]) -> str:
     lines.append("| **Weighted Total (Balanced `100.0%`)** | " + " | ".join(tot_vals) + " |")
     lines.append("")
 
-    # Section 3: Qdrant Mode Split Disclosure
-    lines.append("## 3. Critical Mode Split: `Qdrant` Local Python vs Rust Server")
+    # Section: Per-L1 Margin vs Leader & Honest Gap-to-#1 Roadmap (Wave 2+)
+    if sec_margin is not None:
+        lines.append(f"## {sec_margin}. Per-L1 Margin vs Leader (`rul-sqlite` minus #1 Engine)")
+        lines.append("")
+        lines.append(
+            "| L1 Category | Bal Wt | `rul-sqlite` (Rk) | #1 Engine (Score) | `rul - #1` | Best Competitor (Score) | `rul - Best Comp` | Top Deficit Axis |"
+        )
+        lines.append("|---|---:|---:|---|---:|---|---:|---|")
+        for m in l1_margins:
+            top_ax = (
+                f"`{m['top_deficit_axis_vs_best_comp']}` (-{m['top_deficit_l1_pts']:.1f} L1 pts)"
+                if m["top_deficit_axis_vs_best_comp"]
+                else "none (leads all)"
+            )
+            lines.append(
+                f"| **{m['l1_id']}** {m['l1_name']} | `{m['balanced_weight_pct']:.0f}%` | "
+                f"**{m['rul_score']:.2f}** (#{m['rul_rank']}) | "
+                f"{m['leader_name']} ({m['leader_score']:.2f}) | "
+                f"**{_fmt_delta(m['margin_vs_leader'], 2)}** | "
+                f"{m['best_competitor_name']} ({m['best_competitor_score']:.2f}) | "
+                f"{_fmt_delta(m['margin_vs_best_competitor'], 2)} | {top_ax} |"
+            )
+        lines.append("")
+
+    if sec_roadmap is not None:
+        lines.append(f"## {sec_roadmap}. Honest Gap-to-#1 Roadmap (Highest-Weight-ROI Axes)")
+        lines.append("")
+        lines.append(
+            "Axes are ranked strictly by `gain_to_match_leader = (leader_score - rul_score) * effective_weight_pct / 100.0`. "
+            "`E3` (adoption/maturity) is marked `Ecosystem (Non-Code)` so code-controllable headroom is shown honestly without pretending PRs create adoption."
+        )
+        lines.append("")
+        for rm in roadmap:
+            unit = "pts" if rm["weight_unit"] == "profile_pts" else "L1-C pts"
+            lines.append(f"### {rm['label']}")
+            lines.append("")
+            overtake_txt = (
+                f"minimum **`{rm['min_axes_matching_leader_to_overtake']}`** top-ROI axes matching {rm['leader_name']}"
+                if rm["min_axes_matching_leader_to_overtake"] is not None
+                else "cannot overtake merely by matching leader"
+            )
+            excl_e3_txt = "YES" if rm["can_overtake_matching_leader_excl_e3"] else "NO"
+            lines.append(
+                f"- `rul-sqlite`: **`{rm['rul_score']:.2f}`** · {rm['leader_name']}: **`{rm['leader_score']:.2f}`** · "
+                f"Gap to overtake: **`>{rm['gap_to_leader']:.2f} {unit}`** · {overtake_txt}."
+            )
+            scope_label = (
+                f"excl. `E3`, across all {rm['code_controllable_axis_count']} non-`E3` deficit axes"
+                if rm["has_non_code_axes"]
+                else f"across all {rm['code_controllable_axis_count']} deficit axes; no non-code axes in target"
+            )
+            lines.append(
+                f"- Code-controllable headroom ({scope_label}): match-leader **`+{rm['code_controllable_match_gain_excl_e3']:.2f}`** / "
+                f"score-100 **`+{rm['code_controllable_to_100_gain_excl_e3']:.2f} {unit}`** (overtake by matching leader? **`{excl_e3_txt}`**)."
+            )
+            lines.append("")
+            lines.append(
+                "| Rank | Axis | Eff Wt | `rul` | Leader | Match Gain | Cumul. | Closes? | Class | Action / Blocker |"
+            )
+            lines.append("|---:|---|---:|---:|---:|---:|---:|---|---|---|")
+            shown = rm["axes_ranked_by_roi"][:10]
+            for idx, d in enumerate(shown, start=1):
+                closes = "YES" if d["closes_gap"] else "no"
+                lines.append(
+                    f"| {idx} | **{d['axis_id']}** {d['axis_name']} | `{d['effective_weight_pct']:.2f}%` | "
+                    f"{d['rul_score']} | {d['leader_score']} | **+{d['gain_to_match_leader']:.3f}** | "
+                    f"+{d['cumulative_match_gain']:.3f} | {closes} | `{d['class']}` | {d['note']} |"
+                )
+            lines.append("")
+
+    # Section: Qdrant Mode Split Disclosure
+    lines.append(f"## {sec_qdrant}. Critical Mode Split: `Qdrant` Local Python vs Rust Server")
     lines.append("")
     lines.append("| Dimension | `qdrant-client 1.21.0` Local Python (MEASURED) | Qdrant Rust Server (NOT run here) |")
     lines.append("|---|---|---|")
@@ -1312,8 +2228,8 @@ def build_markdown(rollups: dict[str, Any]) -> str:
         lines.append(f"| **{row['dimension']}** | {row['local_python']} | {row['rust_server']} |")
     lines.append("")
 
-    # Section 4: Evidence Coverage Breakdown %
-    lines.append("## 4. Evidence Coverage Breakdown")
+    # Section: Evidence Coverage Breakdown %
+    lines.append(f"## {sec_ev}. Evidence Coverage Breakdown")
     lines.append("")
     lines.append(
         "Legend: **`MH`** = `MEASURED_SAME_HOST` · **`CI`** = `MEASURED_CI_SNAPSHOT` · "
@@ -1347,12 +2263,12 @@ def build_markdown(rollups: dict[str, Any]) -> str:
         )
     lines.append("")
 
-    # Section 5: Full 30-Axis Matrix
-    lines.append("## 5. Full 30-Axis Matrix (Score `0-100` + Evidence Tag)")
+    # Section: Full 30-Axis Matrix
+    lines.append(f"## {sec_mat}. Full 30-Axis Matrix (Score `0-100` + Evidence Tag)")
     lines.append("")
     lines.append(
         "Balanced column order. Format: `score(TAG)` where `TAG` is `MH`/`CI`/`SV`/`ED`. "
-        "Every single cell rationale and source citation lives in [`competitor_matrix_30axes_2026-12-29.json`](competitor_matrix_30axes_2026-12-29.json)."
+        f"Every single cell rationale and source citation lives in [`{json_name}`]({json_name})."
     )
     lines.append("")
     hdr30 = "| Axis (Wt) | " + " | ".join(_short_by_id(s) for s in bal_order) + " |"
@@ -1367,15 +2283,15 @@ def build_markdown(rollups: dict[str, Any]) -> str:
                 continue
             row_cells = []
             for sid in bal_order:
-                cell = SCORES[ax["id"]][sid]
+                cell = scores_matrix[ax["id"]][sid]
                 tag = EVIDENCE_SHORT[cell["evidence_type"]]
                 s_txt = f"{cell['score']}({tag})"
                 row_cells.append(f"**{s_txt}**" if sid == "rul_sqlite" else s_txt)
             lines.append(f"| **{ax['id']}** {ax['name']} (`{ax['weight_pct']:.1f}%`) | " + " | ".join(row_cells) + " |")
         lines.append("")
 
-    # Section 6: Brutal honesty section
-    lines.append("## 6. Where Each of the 10 Competitors Beats `rul-sqlite` (Brutally Honest)")
+    # Section: Brutal honesty section
+    lines.append(f"## {sec_beats}. Where Each of the 10 Competitors Beats `rul-sqlite` (Brutally Honest)")
     lines.append("")
     for item in BEATS_RUL_SQLITE:
         lines.append(f"- **{item['competitor']}:** {item['wins']}")
@@ -1386,19 +2302,34 @@ def build_markdown(rollups: dict[str, Any]) -> str:
         lines.append(f"- {limit}")
     lines.append("")
 
-    # Section 7: Reproducibility & local tool notes
-    lines.append("## 7. Competitors & Sources Evaluated")
+    # Section: Reproducibility & local tool notes
+    lines.append(f"## {sec_src}. Competitors & Sources Evaluated")
     lines.append("")
     lines.append("| System | Version / Scope | License | Mode / Benchmark Disclosure |")
     lines.append("|---|---|---|---|")
     for s in SYSTEMS:
-        lines.append(f"| **{s['name']}** | {s['version']} | {s['license']} | {s['mode_note']} |")
+        ver = (
+            f"0.6.0+ (base @ {base_commit} + Wave 1 #480-#485 & Wave 2 #486-#490)"
+            if s["id"] == "rul_sqlite" and out_date != BASELINE_DATE
+            else s["version"]
+        )
+        note = (
+            "Measured in native Rust release (`-C target-cpu=native`), PyO3 `rulite-vec 0.3.0` (head-to-head), "
+            "Node.js `v24.24.0` WASM, and `wasm/lite` `no_std`. 18 workspace crates (`xtask check-dag`: 18 crates, 69 deps); "
+            "8/14 legacy crates live on crates.io (6 blocked by upstream `rul 0.1.0`); `digest`/`zonemap` in `publish_crates.py` "
+            "Wave 0 (unpublished); `stats`/`sexp` not yet added to Wave 0; PyPI `rulite-vec` HTTP 404; "
+            "npm `@aikitllc/rul-sqlite-wasm` recorded as `0.5.0` in `wasm/README.md` vs `0.4.0` in `docs/distribution_listing_pack.md`."
+            if s["id"] == "rul_sqlite" and out_date != BASELINE_DATE
+            else s["mode_note"]
+        )
+        lines.append(f"| **{s['name']}** | {ver} | {s['license']} | {note} |")
     lines.append("")
     lines.append("### Re-run & Verify Commands")
     lines.append("")
     lines.append("```bash")
-    lines.append("python3 scripts/compare_10_competitors_30axes.py --validate")
-    lines.append("python3 scripts/compare_10_competitors_30axes.py --validate --write")
+    lines.append(f"python3 scripts/compare_10_competitors_30axes.py --validate --out-date {out_date}")
+    lines.append(f"python3 scripts/compare_10_competitors_30axes.py --validate --out-date {out_date} --write")
+    lines.append(f"python3 scripts/compare_10_competitors_30axes.py --validate --out-date {BASELINE_DATE}")
     lines.append("python3 scripts/check --guards-only")
     lines.append("```")
     lines.append("")
@@ -1412,19 +2343,61 @@ def build_markdown(rollups: dict[str, Any]) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Validate and generate 10-competitor x 30-axis scorecard (#478)")
-    ap.add_argument("--validate", action="store_true", help="Run strict schema, weight, honesty, and rollup assertions")
+    ap = argparse.ArgumentParser(
+        description="Validate and generate 10-competitor x 30-axis scorecard (#478 / #491)"
+    )
+    ap.add_argument("--validate", action="store_true", help="Run strict schema, weight, honesty, delta, and rollup assertions")
     ap.add_argument("--write", action="store_true", help="Write JSON and Markdown outputs under docs/")
+    ap.add_argument(
+        "--out-date",
+        default=DEFAULT_OUT_DATE,
+        help=f"Snapshot date YYYY-MM-DD (default: {DEFAULT_OUT_DATE}; {BASELINE_DATE} is immutable)",
+    )
+    ap.add_argument(
+        "--baseline",
+        type=Path,
+        default=BASELINE_JSON_DEFAULT,
+        help=f"Path to immutable Wave 1 baseline JSON (default: {BASELINE_JSON_DEFAULT.relative_to(ROOT)})",
+    )
     args = ap.parse_args()
 
     if not args.validate and not args.write:
         ap.error("Specify --validate and/or --write")
+    if not DATE_RE.fullmatch(args.out_date):
+        ap.error(f"Invalid --out-date {args.out_date!r}; expected YYYY-MM-DD")
 
-    rollups = validate()
+    out_date = args.out_date
+    json_out = ROOT / "docs" / f"competitor_matrix_30axes_{out_date}.json"
+    md_out = ROOT / "docs" / f"competitor_matrix_30axes_{out_date}.md"
+
+    if args.write and (out_date in IMMUTABLE_DATES or json_out.resolve() == args.baseline.resolve()):
+        raise SystemExit(
+            f"ERROR: refusing to overwrite immutable baseline snapshot {json_out.relative_to(ROOT)}"
+        )
+
+    if out_date == BASELINE_DATE:
+        scores_matrix = SCORES
+        updates: dict[tuple[str, str], dict[str, Any]] | None = None
+        issue = 478
+        base_commit = BASE_COMMIT
+    elif out_date == "2026-12-30":
+        updates = SNAPSHOT_UPDATES_2026_12_30
+        scores_matrix = _apply_updates(SCORES, updates)
+        issue = 491
+        base_commit = WAVE2_BASE_COMMIT
+    else:
+        raise SystemExit(f"ERROR: no snapshot definition registered for --out-date {out_date!r}")
+
+    rollups, deltas, l1_margins, roadmap = validate(
+        scores_matrix,
+        baseline_path=args.baseline,
+        updates=updates,
+        out_date=out_date,
+    )
     if args.validate:
         ev = rollups["evidence_coverage"]
         print(
-            f"validate: PASS (10 competitors + rul-sqlite, 6 L1 x 5 L2 = 30 axes, "
+            f"validate[{out_date}]: PASS (10 competitors + rul-sqlite, 6 L1 x 5 L2 = 30 axes, "
             f"sum=100.0%, {ev['total_cells']} cells, tol={TOL}, 4 profiles)"
         )
         print(
@@ -1435,6 +2408,13 @@ def main() -> int:
             "evidence (rul-sqlite 30): "
             + ", ".join(f"{k}={ev['subject_counts'][k]} ({ev['subject_pct'][k]:.2f}%)" for k in EVIDENCE_TYPES)
         )
+        if deltas is not None:
+            print(
+                f"deltas ({deltas['from_date']}->{deltas['to_date']}): "
+                f"moved={deltas['moved_score_count']}, ev_chg={deltas['evidence_changed_count']}, "
+                f"comp_moved={deltas['competitor_cells_moved']}, "
+                f"bal_impact={deltas['sum_balanced_pt_impact_rul']:+.3f}"
+            )
         for pid in ("balanced", "embedded_olap", "edge_ai_agent", "vector_search"):
             p = rollups["profiles"][pid]
             top3 = ", ".join(f"{_short_by_id(s)}={p['scores'][s]:.2f}" for s in p["ranking"][:3])
@@ -1442,11 +2422,32 @@ def main() -> int:
             print(f"profile[{pid:13s}]: top3=[{top3}] | rul-sqlite=#{rr} ({p['scores']['rul_sqlite']:.2f})")
 
     if args.write:
-        payload = build_json_payload(rollups)
-        JSON_OUT.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        MD_OUT.write_text(build_markdown(rollups), encoding="utf-8")
-        print(f"wrote: {JSON_OUT.relative_to(ROOT)} ({JSON_OUT.stat().st_size} B)")
-        print(f"wrote: {MD_OUT.relative_to(ROOT)} ({MD_OUT.stat().st_size} B)")
+        payload = build_json_payload(
+            rollups,
+            scores_matrix,
+            out_date=out_date,
+            issue=issue,
+            base_commit=base_commit,
+            deltas=deltas,
+            l1_margins=l1_margins,
+            roadmap=roadmap,
+        )
+        json_out.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        md_out.write_text(
+            build_markdown(
+                rollups,
+                scores_matrix,
+                out_date=out_date,
+                issue=issue,
+                base_commit=base_commit,
+                deltas=deltas,
+                l1_margins=l1_margins,
+                roadmap=roadmap,
+            ),
+            encoding="utf-8",
+        )
+        print(f"wrote: {json_out.relative_to(ROOT)} ({json_out.stat().st_size} B)")
+        print(f"wrote: {md_out.relative_to(ROOT)} ({md_out.stat().st_size} B)")
 
     return 0
 
