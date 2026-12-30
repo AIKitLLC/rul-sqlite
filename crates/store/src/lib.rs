@@ -818,7 +818,7 @@ pub struct Store {
     commit_lock: Mutex<()>,
 }
 
-fn fsync_dir(dir: &Path) -> Result<()> {
+pub(crate) fn fsync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         let f = std::fs::File::open(dir)?;
