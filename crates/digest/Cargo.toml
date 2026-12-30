@@ -1,0 +1,12 @@
+[package]
+name = "rulite-digest"
+version.workspace = true
+edition.workspace = true
+description = "rul-sqlite pure-Rust zero-dependency hashing and probabilistic filter primitives (Castagnoli CRC32C, FIPS 180-4 SHA-256, SplitBlockBloom RULP2/RULP3)."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rulite-digest"
+keywords = ["rulite", "crc32c", "sha256", "bloom-filter", "digest"]
+categories = ["algorithms", "data-structures", "encoding"]
+rust-version.workspace = true

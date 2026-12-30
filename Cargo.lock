@@ -1086,6 +1086,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rulite-digest"
+version = "0.6.0"
+
+[[package]]
 name = "rulite-engine"
 version = "0.6.0"
 dependencies = [
@@ -1166,6 +1170,7 @@ version = "0.6.0"
 dependencies = [
  "memmap2",
  "rulite-columns",
+ "rulite-digest",
  "rulite-frames",
  "rulite-index",
  "rulite-kernels",
