@@ -92,28 +92,84 @@ pub struct Neighbor {
     pub distance: f64,
 }
 
-/// (distance, row) with the total order the contract specifies:
-/// distance by `total_cmp`, then row ascending. The heap stores
-/// the REVERSE sense via `BinaryHeap`'s max-first pop: `Ord` here
-/// makes the WORST kept candidate (largest distance, then largest
-/// row) the heap maximum, so it is the one evicted.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Cand {
-    dist: f64,
-    row: u32,
+/// (distance, row) total order: distance by `total_cmp`, then row ascending.
+#[inline]
+fn cmp_neighbor(a: &Neighbor, b: &Neighbor) -> Ordering {
+    a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row))
 }
 
-impl Eq for Cand {}
-impl PartialOrd for Cand {
+#[inline]
+fn heap_sift_up(heap: &mut [Neighbor], mut idx: usize) {
+    while idx > 0 {
+        let parent = (idx - 1) >> 1;
+        if cmp_neighbor(&heap[idx], &heap[parent]) == Ordering::Greater {
+            heap.swap(idx, parent);
+            idx = parent;
+        } else {
+            break;
+        }
+    }
+}
+
+#[inline]
+fn heap_sift_down(heap: &mut [Neighbor], mut idx: usize) {
+    let len = heap.len();
+    loop {
+        let left = (idx << 1) + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let mut worst = left;
+        if right < len && cmp_neighbor(&heap[right], &heap[left]) == Ordering::Greater {
+            worst = right;
+        }
+        if cmp_neighbor(&heap[worst], &heap[idx]) == Ordering::Greater {
+            heap.swap(idx, worst);
+            idx = worst;
+        } else {
+            break;
+        }
+    }
+}
+
+#[inline]
+fn push_topk(heap: &mut Vec<Neighbor>, k: usize, nb: Neighbor) {
+    if heap.len() < k {
+        let idx = heap.len();
+        heap.push(nb);
+        heap_sift_up(heap, idx);
+    } else if cmp_neighbor(&nb, &heap[0]) == Ordering::Less {
+        heap[0] = nb;
+        heap_sift_down(heap, 0);
+    }
+}
+
+struct MergeEntry {
+    nb: Neighbor,
+    part: usize,
+    idx: usize,
+}
+
+impl PartialEq for MergeEntry {
+    fn eq(&self, other: &Self) -> bool {
+        cmp_neighbor(&self.nb, &other.nb) == Ordering::Equal
+            && self.part == other.part
+            && self.idx == other.idx
+    }
+}
+impl Eq for MergeEntry {}
+impl PartialOrd for MergeEntry {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-impl Ord for Cand {
+impl Ord for MergeEntry {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.dist
-            .total_cmp(&other.dist)
-            .then(self.row.cmp(&other.row))
+        // Reverse order so BinaryHeap pops the smallest (distance, row) first.
+        cmp_neighbor(&other.nb, &self.nb)
+            .then(other.part.cmp(&self.part))
+            .then(other.idx.cmp(&self.idx))
     }
 }
 
@@ -199,23 +255,36 @@ fn distance_l2_cutoff(row: &[f32], query: &[f32], cutoff: f64) -> Option<f64> {
 }
 
 /// Top-k over an explicit candidate row iterator (single pass,
-/// bounded heap). The shared core of the unfiltered, filtered and
-/// chunked paths.
-pub(crate) fn topk(
+/// in-place bounded max-heap over `Vec<Neighbor>` so sorting reuses
+/// the exact same buffer with zero second allocation). When an upper
+/// bound `upper <= k` is known, skips heap maintenance entirely.
+pub(crate) fn topk_with_hint(
     col: &VectorColumn,
     query: &[f32],
     metric: Metric,
     k: usize,
     rows: impl Iterator<Item = u32>,
+    upper_bound: Option<usize>,
 ) -> Vec<Neighbor> {
     if k == 0 {
         return Vec::new();
     }
-    let mut heap: BinaryHeap<Cand> =
-        BinaryHeap::with_capacity(k.min(rows.size_hint().1.unwrap_or(col.len())));
+    let upper = upper_bound.or_else(|| rows.size_hint().1);
+    let cap = k.min(upper.unwrap_or(col.len()));
+    let mut heap: Vec<Neighbor> = Vec::with_capacity(cap);
+    if upper.is_some_and(|u| k >= u) {
+        for r in rows {
+            heap.push(Neighbor {
+                row: r,
+                distance: distance(metric, col.row(r as usize), query),
+            });
+        }
+        heap.sort_unstable_by(cmp_neighbor);
+        return heap;
+    }
     for r in rows {
         let d = if metric == Metric::L2Squared && heap.len() == k {
-            let cutoff = heap.peek().expect("heap non-empty when full").dist;
+            let cutoff = heap[0].distance;
             match distance_l2_cutoff(col.row(r as usize), query, cutoff) {
                 Some(d) => d,
                 None => continue,
@@ -223,34 +292,75 @@ pub(crate) fn topk(
         } else {
             distance(metric, col.row(r as usize), query)
         };
-        let cand = Cand { dist: d, row: r };
-        if heap.len() < k {
-            heap.push(cand);
-        } else if cand < *heap.peek().expect("heap non-empty when full") {
-            heap.pop();
-            heap.push(cand);
-        }
+        push_topk(
+            &mut heap,
+            k,
+            Neighbor {
+                row: r,
+                distance: d,
+            },
+        );
     }
-    let mut out: Vec<Neighbor> = heap
-        .into_iter()
-        .map(|c| Neighbor {
-            row: c.row,
-            distance: c.dist,
-        })
-        .collect();
-    out.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
-    out
+    heap.sort_unstable_by(cmp_neighbor);
+    heap
 }
 
-/// Merge per-chunk top-k lists into the global top-k. Exact by the
-/// (distance, row) total order: a row outside its chunk's top-k
-/// has k chunk-mates at least as good, so it cannot be in the
-/// global top-k.
-fn merge_topk(parts: Vec<Vec<Neighbor>>, k: usize) -> Vec<Neighbor> {
-    let mut all: Vec<Neighbor> = parts.into_iter().flatten().collect();
-    all.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
-    all.truncate(k);
-    all
+/// Top-k over an explicit candidate row iterator (single pass, bounded heap).
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn topk(
+    col: &VectorColumn,
+    query: &[f32],
+    metric: Metric,
+    k: usize,
+    rows: impl Iterator<Item = u32>,
+) -> Vec<Neighbor> {
+    let hint = rows.size_hint().1;
+    topk_with_hint(col, query, metric, k, rows, hint)
+}
+
+/// Merge sorted per-chunk top-k lists into the global top-k using a k-way
+/// min-heap of size `parts.len()`, allocating only `k.min(total)` output
+/// slots instead of flattening and full-sorting all chunks.
+fn merge_topk(mut parts: Vec<Vec<Neighbor>>, k: usize) -> Vec<Neighbor> {
+    if k == 0 {
+        return Vec::new();
+    }
+    parts.retain(|p| !p.is_empty());
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    if parts.len() == 1 {
+        let mut only = parts.pop().expect("parts len == 1");
+        only.truncate(k);
+        return only;
+    }
+    let total: usize = parts.iter().map(Vec::len).sum();
+    let out_len = k.min(total);
+    let mut heap = BinaryHeap::with_capacity(parts.len());
+    for (pi, part) in parts.iter().enumerate() {
+        heap.push(MergeEntry {
+            nb: part[0],
+            part: pi,
+            idx: 0,
+        });
+    }
+    let mut out = Vec::with_capacity(out_len);
+    while out.len() < out_len {
+        let entry = heap
+            .pop()
+            .expect("heap non-empty while out.len() < out_len");
+        out.push(entry.nb);
+        let next = entry.idx + 1;
+        if next < parts[entry.part].len() {
+            heap.push(MergeEntry {
+                nb: parts[entry.part][next],
+                part: entry.part,
+                idx: next,
+            });
+        }
+    }
+    out
 }
 
 /// Tunable parallel exact [`NearestK`] search used by [`nearest_k`] and the
@@ -286,7 +396,15 @@ pub fn nearest_k_with_schedule(
         rows.sort_unstable();
         rows.dedup();
         if threads <= 1 || rows.len().saturating_mul(col.dim()) < 2_000_000 {
-            return Ok(topk(col, &q.query, q.metric, q.k, rows.into_iter()));
+            let count = rows.len();
+            return Ok(topk_with_hint(
+                col,
+                &q.query,
+                q.metric,
+                q.k,
+                rows.into_iter(),
+                Some(count),
+            ));
         }
         let chunk = rows.len().div_ceil(threads).min(chunk_cap).max(1_024);
         let n_chunks = rows.len().div_ceil(chunk);
@@ -305,7 +423,14 @@ pub fn nearest_k_with_schedule(
                         }
                         let lo = ci * chunk;
                         let hi = (lo + chunk).min(r.len());
-                        local.push(topk(c, query, metric, k, r[lo..hi].iter().copied()));
+                        local.push(topk_with_hint(
+                            c,
+                            query,
+                            metric,
+                            k,
+                            r[lo..hi].iter().copied(),
+                            Some(hi - lo),
+                        ));
                     }
                     merge_topk(local, k)
                 }));
@@ -316,7 +441,14 @@ pub fn nearest_k_with_schedule(
     }
     let n = col.len();
     if threads <= 1 || n.saturating_mul(col.dim()) < 2_000_000 {
-        return Ok(topk(col, &q.query, q.metric, q.k, 0..n as u32));
+        return Ok(topk_with_hint(
+            col,
+            &q.query,
+            q.metric,
+            q.k,
+            0..n as u32,
+            Some(n),
+        ));
     }
     let chunk = n.div_ceil(threads).min(chunk_cap).max(1_024);
     let n_chunks = n.div_ceil(chunk);
@@ -335,7 +467,14 @@ pub fn nearest_k_with_schedule(
                     }
                     let lo = ci * chunk;
                     let hi = (lo + chunk).min(n);
-                    local.push(topk(c, query, metric, k, lo as u32..hi as u32));
+                    local.push(topk_with_hint(
+                        c,
+                        query,
+                        metric,
+                        k,
+                        lo as u32..hi as u32,
+                        Some(hi - lo),
+                    ));
                 }
                 merge_topk(local, k)
             }));
@@ -395,17 +534,29 @@ fn topk_by_row(
     k: usize,
     rows: impl Iterator<Item = u32>,
     read_row: &(impl Fn(usize, &mut [f32]) + Sync),
+    upper_bound: Option<usize>,
 ) -> Vec<Neighbor> {
     if k == 0 {
         return Vec::new();
     }
     let mut scratch = vec![0.0f32; dim];
-    let mut heap: BinaryHeap<Cand> =
-        BinaryHeap::with_capacity(k.min(rows.size_hint().1.unwrap_or(1024)));
+    let upper = upper_bound.or_else(|| rows.size_hint().1);
+    let mut heap: Vec<Neighbor> = Vec::with_capacity(k.min(upper.unwrap_or(1024)));
+    if upper.is_some_and(|u| k >= u) {
+        for r in rows {
+            read_row(r as usize, &mut scratch);
+            heap.push(Neighbor {
+                row: r,
+                distance: distance(metric, &scratch, query),
+            });
+        }
+        heap.sort_unstable_by(cmp_neighbor);
+        return heap;
+    }
     for r in rows {
         read_row(r as usize, &mut scratch);
         let d = if metric == Metric::L2Squared && heap.len() == k {
-            let cutoff = heap.peek().expect("heap non-empty when full").dist;
+            let cutoff = heap[0].distance;
             match distance_l2_cutoff(&scratch, query, cutoff) {
                 Some(d) => d,
                 None => continue,
@@ -413,23 +564,17 @@ fn topk_by_row(
         } else {
             distance(metric, &scratch, query)
         };
-        let cand = Cand { dist: d, row: r };
-        if heap.len() < k {
-            heap.push(cand);
-        } else if cand < *heap.peek().expect("heap non-empty when full") {
-            heap.pop();
-            heap.push(cand);
-        }
+        push_topk(
+            &mut heap,
+            k,
+            Neighbor {
+                row: r,
+                distance: d,
+            },
+        );
     }
-    let mut out: Vec<Neighbor> = heap
-        .into_iter()
-        .map(|c| Neighbor {
-            row: c.row,
-            distance: c.dist,
-        })
-        .collect();
-    out.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
-    out
+    heap.sort_unstable_by(cmp_neighbor);
+    heap
 }
 
 /// Exact [`NearestK`] search over any row-addressable vector source (such as
@@ -457,6 +602,7 @@ pub fn nearest_k_by_row(
         rows.sort_unstable();
         rows.dedup();
         if threads <= 1 || rows.len().saturating_mul(dim) < 2_000_000 {
+            let count = rows.len();
             return Ok(topk_by_row(
                 dim,
                 &q.query,
@@ -464,6 +610,7 @@ pub fn nearest_k_by_row(
                 q.k,
                 rows.into_iter(),
                 &read_row,
+                Some(count),
             ));
         }
         let chunk = rows.len().div_ceil(threads).min(chunk_cap).max(1_024);
@@ -491,6 +638,7 @@ pub fn nearest_k_by_row(
                             k,
                             r[lo..hi].iter().copied(),
                             rr,
+                            Some(hi - lo),
                         ));
                     }
                     merge_topk(local, k)
@@ -509,6 +657,7 @@ pub fn nearest_k_by_row(
             q.k,
             0..rows_len as u32,
             &read_row,
+            Some(rows_len),
         ));
     }
     let chunk = rows_len.div_ceil(threads).min(chunk_cap).max(1_024);
@@ -528,7 +677,15 @@ pub fn nearest_k_by_row(
                     }
                     let lo = ci * chunk;
                     let hi = (lo + chunk).min(rows_len);
-                    local.push(topk_by_row(dim, query, metric, k, lo as u32..hi as u32, rr));
+                    local.push(topk_by_row(
+                        dim,
+                        query,
+                        metric,
+                        k,
+                        lo as u32..hi as u32,
+                        rr,
+                        Some(hi - lo),
+                    ));
                 }
                 merge_topk(local, k)
             }));
@@ -598,18 +755,31 @@ fn topk_le_bytes(
     metric: Metric,
     k: usize,
     rows: impl Iterator<Item = u32>,
+    upper_bound: Option<usize>,
 ) -> Vec<Neighbor> {
     if k == 0 {
         return Vec::new();
     }
     let row_stride = dim * 4;
-    let mut heap: BinaryHeap<Cand> =
-        BinaryHeap::with_capacity(k.min(rows.size_hint().1.unwrap_or(1024)));
+    let upper = upper_bound.or_else(|| rows.size_hint().1);
+    let mut heap: Vec<Neighbor> = Vec::with_capacity(k.min(upper.unwrap_or(1024)));
+    if upper.is_some_and(|u| k >= u) {
+        for r in rows {
+            let off = (r as usize) * row_stride;
+            let rb = &raw_bytes[off..off + row_stride];
+            heap.push(Neighbor {
+                row: r,
+                distance: distance_le_bytes(metric, rb, query),
+            });
+        }
+        heap.sort_unstable_by(cmp_neighbor);
+        return heap;
+    }
     for r in rows {
         let off = (r as usize) * row_stride;
         let rb = &raw_bytes[off..off + row_stride];
         let d = if metric == Metric::L2Squared && heap.len() == k {
-            let cutoff = heap.peek().expect("heap non-empty when full").dist;
+            let cutoff = heap[0].distance;
             match distance_l2_cutoff_le_bytes(rb, query, cutoff) {
                 Some(d) => d,
                 None => continue,
@@ -617,23 +787,17 @@ fn topk_le_bytes(
         } else {
             distance_le_bytes(metric, rb, query)
         };
-        let cand = Cand { dist: d, row: r };
-        if heap.len() < k {
-            heap.push(cand);
-        } else if cand < *heap.peek().expect("heap non-empty when full") {
-            heap.pop();
-            heap.push(cand);
-        }
+        push_topk(
+            &mut heap,
+            k,
+            Neighbor {
+                row: r,
+                distance: d,
+            },
+        );
     }
-    let mut out: Vec<Neighbor> = heap
-        .into_iter()
-        .map(|c| Neighbor {
-            row: c.row,
-            distance: c.dist,
-        })
-        .collect();
-    out.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.row.cmp(&b.row)));
-    out
+    heap.sort_unstable_by(cmp_neighbor);
+    heap
 }
 
 /// Zero-copy exact [`NearestK`] directly over packed little-endian `f32` bytes
@@ -674,6 +838,7 @@ pub fn nearest_k_le_bytes(
         rows.sort_unstable();
         rows.dedup();
         if threads <= 1 || rows.len().saturating_mul(dim) < 2_000_000 {
+            let count = rows.len();
             return Ok(topk_le_bytes(
                 raw_bytes,
                 dim,
@@ -681,6 +846,7 @@ pub fn nearest_k_le_bytes(
                 q.metric,
                 q.k,
                 rows.into_iter(),
+                Some(count),
             ));
         }
         let chunk = rows.len().div_ceil(threads).min(chunk_cap).max(1_024);
@@ -707,6 +873,7 @@ pub fn nearest_k_le_bytes(
                             metric,
                             k,
                             r[lo..hi].iter().copied(),
+                            Some(hi - lo),
                         ));
                     }
                     merge_topk(local, k)
@@ -725,6 +892,7 @@ pub fn nearest_k_le_bytes(
             q.metric,
             q.k,
             0..rows_len as u32,
+            Some(rows_len),
         ));
     }
     let chunk = rows_len.div_ceil(threads).min(chunk_cap).max(1_024);
@@ -751,6 +919,7 @@ pub fn nearest_k_le_bytes(
                         metric,
                         k,
                         lo as u32..hi as u32,
+                        Some(hi - lo),
                     ));
                 }
                 merge_topk(local, k)

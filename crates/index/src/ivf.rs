@@ -25,7 +25,7 @@
 
 use rulite_columns::VectorColumn;
 
-use crate::vector::{distance, topk, validate, Metric, NearestK, Neighbor};
+use crate::vector::{distance, topk_with_hint, validate, Metric, NearestK, Neighbor};
 use rulite_columns::VectorError;
 
 /// Build parameters. Deterministic given `seed`.
@@ -347,18 +347,62 @@ impl IvfIndex {
         }
         // Only the selected set matters. Break equal centroid distances
         // by cell id, exactly as in the exhaustive ranking.
-        let mut rank: Vec<_> = self
-            .centroids
-            .chunks_exact(self.dim)
-            .enumerate()
-            .map(|(i, c)| (distance(q.metric, c, &q.query), i))
-            .collect();
-        rank.select_nth_unstable_by(probe, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let selected = &rank[..probe];
+        let nlist = self.cells.len();
+        let mut rank: Vec<(f64, usize)>;
+        let selected: &[(f64, usize)] = if probe.saturating_mul(4) < nlist {
+            rank = Vec::with_capacity(probe);
+            for (i, c) in self.centroids.chunks_exact(self.dim).enumerate() {
+                let item = (distance(q.metric, c, &q.query), i);
+                if rank.len() < probe {
+                    rank.push(item);
+                    let mut idx = rank.len() - 1;
+                    while idx > 0 {
+                        let parent = (idx - 1) >> 1;
+                        if cmp_cell(rank[idx], rank[parent]).is_gt() {
+                            rank.swap(idx, parent);
+                            idx = parent;
+                        } else {
+                            break;
+                        }
+                    }
+                } else if cmp_cell(item, rank[0]).is_lt() {
+                    rank[0] = item;
+                    let mut idx = 0;
+                    let len = rank.len();
+                    loop {
+                        let left = (idx << 1) + 1;
+                        if left >= len {
+                            break;
+                        }
+                        let right = left + 1;
+                        let mut worst = left;
+                        if right < len && cmp_cell(rank[right], rank[left]).is_gt() {
+                            worst = right;
+                        }
+                        if cmp_cell(rank[worst], rank[idx]).is_gt() {
+                            rank.swap(idx, worst);
+                            idx = worst;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            &rank
+        } else {
+            rank = self
+                .centroids
+                .chunks_exact(self.dim)
+                .enumerate()
+                .map(|(i, c)| (distance(q.metric, c, &q.query), i))
+                .collect();
+            rank.select_nth_unstable_by(probe, |&a, &b| cmp_cell(a, b));
+            &rank[..probe]
+        };
         if let Some(filter) = &q.filter {
             // Look up cell membership for just the requested rows. Avoid
             // decoding a large candidate set to intersect a small filter.
-            let mut active = vec![false; self.cells.len()];
+            let mut active = vec![false; nlist];
             for &(_, cell) in selected {
                 active[cell] = true;
             }
@@ -369,19 +413,44 @@ impl IvfIndex {
                 .collect();
             rows.sort_unstable();
             rows.dedup();
-            return Ok(topk(col, &q.query, q.metric, q.k, rows.into_iter()));
+            let count = rows.len();
+            return Ok(topk_with_hint(
+                col,
+                &q.query,
+                q.metric,
+                q.k,
+                rows.into_iter(),
+                Some(count),
+            ));
         }
-        // Cells are disjoint and topk orders by (distance, row). Stream
-        // directly without materializing and sorting all candidate ids.
+        // Cells are disjoint and topk orders by (distance, row). Pass the
+        // exact candidate count so `flat_map`'s missing `size_hint().1` never
+        // over-allocates the heap to `k.min(col.len())`.
+        let cand_count: usize = selected
+            .iter()
+            .map(|&(_, cell)| self.cells[cell].len())
+            .sum();
         let rows = selected
             .iter()
             .flat_map(|&(_, cell)| self.cells[cell].iter().copied());
-        Ok(topk(col, &q.query, q.metric, q.k, rows))
+        Ok(topk_with_hint(
+            col,
+            &q.query,
+            q.metric,
+            q.k,
+            rows,
+            Some(cand_count),
+        ))
     }
 }
 
 /// Convenience: the metric type callers already use.
 pub type IvfMetric = Metric;
+
+#[inline]
+fn cmp_cell(a: (f64, usize), b: (f64, usize)) -> std::cmp::Ordering {
+    a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
+}
 
 #[cfg(test)]
 mod tests {

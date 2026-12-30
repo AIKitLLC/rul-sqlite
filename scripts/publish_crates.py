@@ -24,7 +24,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 # intentionally remain path-only so Cargo strips them on publish and Wave 1
 # (`rulite-index`, `rulite-store`) stays decoupled.
 READY_WAVES: list[tuple[str, list[str]]] = [
-    ("Wave 0 (leaf, no internal deps)", ["rulite-columns", "rulite-digest", "rulite-frames", "rulite-kernels"]),
+    ("Wave 0 (leaf, no internal deps)", ["rulite-columns", "rulite-digest", "rulite-frames", "rulite-kernels", "rulite-zonemap"]),
     ("Wave 1 (depends on Wave 0)", ["rulite-index", "rulite-sql", "rulite-store", "rulite-test-xray"]),
     ("Wave 2 (depends on Wave 0+1)", ["rulite-interchange"]),
 ]
