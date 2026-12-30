@@ -511,3 +511,90 @@ fn store_single_huge_ccol_parallel_tile_decode_bit_exact() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn redteam_rulz_hostile_caps_and_ccol_tiny_parity() {
+    use rulite_columns::codec::{
+        zstd_compress_chunked_parallel, zstd_decompress_chunked_parallel, CompressedColumn,
+    };
+
+    // Tiny (8K) & medium (32K) columns match bit-exactly across 1/2/4/8T (exercises serial floor).
+    for rows in [8_192usize, 32_768] {
+        let mut rng = SplitMix64(0x4760_1234 ^ rows as u64);
+        let col: Vec<f64> = (0..rows)
+            .map(|i| match (i / 1024) % 4 {
+                0 => i as f64,
+                1 => -0.0,
+                2 => (rng.next_u64() % 16) as f64,
+                _ => ((rng.next_u64() % 8192) as f64) * 0.25,
+            })
+            .collect();
+        let cc = CompressedColumn::compress_with_config(
+            &col,
+            &CompressionConfig::max_transfer().with_min_savings_bytes(0),
+        );
+        for t in [1usize, 2, 4, 8] {
+            let got =
+                cc.decode_all_parallel(&CompressionConfig::max_transfer().with_decode_threads(t));
+            assert_eq!(got.len(), col.len());
+            for (a, b) in got.iter().zip(&col) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
+    // Hostile small memory caps (1 MiB, 4 MiB, 16 MiB) + cross-profile 4 MiB chunks.
+    let raw = vec![0x33u8; 8 * 1024 * 1024 + 77];
+    let enc_4m = CompressionConfig::fast()
+        .with_window_log(22)
+        .with_parallel_chunk_bytes(4 * 1024 * 1024);
+    let packed = zstd_compress_chunked_parallel(&raw, &enc_4m).unwrap();
+    for cap_mib in [1usize, 4, 16] {
+        let cfg = CompressionConfig::fast()
+            .with_window_log(20)
+            .with_parallel_chunk_bytes(0)
+            .with_max_decode_memory_bytes(cap_mib * 1024 * 1024)
+            .with_decode_threads(8);
+        assert_eq!(
+            zstd_decompress_chunked_parallel(&packed, raw.len(), &cfg).unwrap(),
+            raw
+        );
+    }
+
+    // Forged 64 MiB bomb must fail closed.
+    let mut bomb = Vec::new();
+    bomb.extend_from_slice(b"RULZ");
+    bomb.extend_from_slice(&(4 * 1024 * 1024u32).to_le_bytes());
+    bomb.extend_from_slice(&16u32.to_le_bytes());
+    bomb.extend_from_slice(&(64 * 1024 * 1024u64).to_le_bytes());
+    bomb.extend_from_slice(&4u32.to_le_bytes());
+    for _ in 1..16 {
+        bomb.extend_from_slice(&0u32.to_le_bytes());
+    }
+    bomb.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    assert!(zstd_decompress_chunked_parallel(
+        &bomb,
+        64 * 1024 * 1024,
+        &CompressionConfig::fast().with_max_decode_memory_bytes(1024 * 1024),
+    )
+    .is_err());
+
+    // windowLog=27 (128 MiB) inside 64 KiB RULZ chunk must fail closed.
+    let hdr_block = ((65_536u32) << 3) | (1u32 << 1) | 1u32;
+    let b = hdr_block.to_le_bytes();
+    let win27 = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x88, b[0], b[1], b[2], 0x00];
+    let mut rulz_w27 = Vec::new();
+    rulz_w27.extend_from_slice(b"RULZ");
+    rulz_w27.extend_from_slice(&(65_536u32).to_le_bytes());
+    rulz_w27.extend_from_slice(&1u32.to_le_bytes());
+    rulz_w27.extend_from_slice(&65_536u64.to_le_bytes());
+    rulz_w27.extend_from_slice(&(win27.len() as u32).to_le_bytes());
+    rulz_w27.extend_from_slice(&win27);
+    assert!(zstd_decompress_chunked_parallel(
+        &rulz_w27,
+        65_536,
+        &CompressionConfig::fast().with_max_decode_memory_bytes(1024 * 1024),
+    )
+    .is_err());
+}

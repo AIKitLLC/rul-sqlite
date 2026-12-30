@@ -325,25 +325,7 @@ impl CompressionConfig {
     /// Implicitly resolved worker thread count for parallel decode, clamped by
     /// host CPU cores (`<= 8` when auto) and `max_decode_memory_bytes`.
     pub fn effective_decode_threads(&self) -> usize {
-        #[cfg(target_arch = "wasm32")]
-        {
-            1
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let cpu = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .clamp(1, DEFAULT_MAX_THREADS_2025);
-            let requested = if self.decode_threads == 0 {
-                cpu
-            } else {
-                self.decode_threads
-            };
-            let win = self.effective_chunk_window_bytes().max(64 * 1024);
-            let mem_cap = (self.max_decode_memory_bytes / win).max(1);
-            requested.min(mem_cap).max(1)
-        }
+        decode_threads_for_window(self, self.effective_chunk_window_bytes())
     }
 
     /// Implicitly resolved worker thread count for parallel chunk encoding.
@@ -382,6 +364,29 @@ impl CompressionConfig {
             return Err("parallel_chunk_bytes must be 0 or in 64 KiB..=64 MiB");
         }
         Ok(())
+    }
+}
+
+fn decode_threads_for_window(cfg: &CompressionConfig, window_bytes: usize) -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (cfg, window_bytes);
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let cpu = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, DEFAULT_MAX_THREADS_2025);
+        let requested = if cfg.decode_threads == 0 {
+            cpu
+        } else {
+            cfg.decode_threads
+        };
+        let win = window_bytes.max(64 * 1024);
+        let mem_cap = (cfg.max_decode_memory_bytes / win).max(1);
+        requested.min(mem_cap).max(1)
     }
 }
 
@@ -594,7 +599,17 @@ impl CompressedColumn {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let threads = cfg.effective_decode_threads();
-            if threads <= 1 || self.tiles.len() < 4 || self.len < 8 * TILE {
+            let all_cheap = self.tiles.iter().all(|t| {
+                matches!(
+                    t.codec,
+                    CodecId::Raw | CodecId::Delta | CodecId::DoubleDelta
+                )
+            });
+            if threads <= 1
+                || self.tiles.len() < 16
+                || self.len < 16 * TILE
+                || (all_cheap && self.len < 64 * TILE)
+            {
                 return self.decode_all();
             }
             let workers = threads.min(self.tiles.len());
@@ -1246,8 +1261,21 @@ fn try_decode_tile_inner(
         }
         CodecId::Gorilla => decode_gorilla(data, len, out)?,
         CodecId::Lz4 => {
-            let raw = lz4_flex::block::decompress(data, len.checked_mul(8)?).ok()?;
-            decode_raw_le_bytes(&raw, len, out)?;
+            let expected = len.checked_mul(8)?;
+            #[cfg(target_endian = "little")]
+            {
+                use zerocopy::IntoBytes;
+                out.resize(len, 0.0);
+                match lz4_flex::block::decompress_into(data, out.as_mut_bytes()) {
+                    Ok(n) if n == expected => {}
+                    _ => return None,
+                }
+            }
+            #[cfg(target_endian = "big")]
+            {
+                let raw = lz4_flex::block::decompress(data, expected).ok()?;
+                decode_raw_le_bytes(&raw, len, out)?;
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         CodecId::Zstd => decode_zstd(data, len, out)?,
@@ -1336,9 +1364,10 @@ mod zstd_codec {
                 None,
                 zstd::bulk::Compressor::new(ZSTD_LEVEL).expect("init configurable zstd compressor"),
             ));
-        static DECOMP: RefCell<zstd::bulk::Decompressor<'static>> = RefCell::new(
+        static DECOMP: RefCell<(Option<u32>, zstd::bulk::Decompressor<'static>)> = RefCell::new((
+            None,
             zstd::bulk::Decompressor::new().expect("init zstd decompressor"),
-        );
+        ));
     }
 
     pub(super) fn encode(src: &[u8]) -> Vec<u8> {
@@ -1396,9 +1425,46 @@ mod zstd_codec {
     }
 
     pub(super) fn decode_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+        decode_into_with_window_log(src, dst, None)
+    }
+
+    pub(super) fn decode_into_with_window_log(
+        src: &[u8],
+        dst: &mut [u8],
+        window_log_max: Option<u32>,
+    ) -> Option<usize> {
         DECOMP.with(|d| {
             let mut guard = d.borrow_mut();
-            zstd::bulk::Decompressor::decompress_to_buffer(&mut guard, src, dst).ok()
+            let (cached_log, decomp) = &mut *guard;
+            if *cached_log != window_log_max {
+                decomp
+                    .set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
+                        window_log_max.unwrap_or(0),
+                    ))
+                    .ok()?;
+                *cached_log = window_log_max;
+            }
+            zstd::bulk::Decompressor::decompress_to_buffer(decomp, src, dst).ok()
+        })
+    }
+
+    pub(super) fn decode_into_vec_with_window_log(
+        src: &[u8],
+        dst: &mut Vec<u8>,
+        window_log_max: Option<u32>,
+    ) -> Option<usize> {
+        DECOMP.with(|d| {
+            let mut guard = d.borrow_mut();
+            let (cached_log, decomp) = &mut *guard;
+            if *cached_log != window_log_max {
+                decomp
+                    .set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
+                        window_log_max.unwrap_or(0),
+                    ))
+                    .ok()?;
+                *cached_log = window_log_max;
+            }
+            zstd::bulk::Decompressor::decompress_to_buffer(decomp, src, dst).ok()
         })
     }
 }
@@ -1736,6 +1802,58 @@ pub fn zstd_decompress_chunked_parallel(
     let expected_total = usize::try_from(raw_len).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "RULZ raw_len overflow")
     })?;
+
+    // Pre-validate every chunk frame header before allocating `out` or spawning threads.
+    // This rejects forged `raw_len` bombs, trailing/concatenated frames, skippable frames,
+    // and oversized sliding-window claims with zero output allocation.
+    let window_log_max = chunked_window_log(chunk_size, ZSTD_MAX_WINDOW_LOG);
+    let max_allowed_window = 1u64 << window_log_max;
+    let mut max_frame_win = 0usize;
+    let mut remaining = expected_total;
+    for &frame in &frame_slices {
+        let expected_chunk = remaining.min(chunk_size);
+        remaining -= expected_chunk;
+        let hdr = match zstd::zstd_safe::get_frame_header(frame) {
+            Ok(zstd::zstd_safe::FrameHeaderStatus::Complete(hdr)) => hdr,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid or corrupted RULZ zstd chunk header",
+                ));
+            }
+        };
+        if hdr.frameType != zstd::zstd_safe::FrameType::ZSTD_frame {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "non-data RULZ zstd chunk frame",
+            ));
+        }
+        if hdr.frameContentSize != zstd::zstd_safe::CONTENTSIZE_UNKNOWN
+            && hdr.frameContentSize != expected_chunk as u64
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "RULZ chunk content size mismatch",
+            ));
+        }
+        if hdr.windowSize > max_allowed_window {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "RULZ chunk window exceeds chunk bound",
+            ));
+        }
+        match zstd::zstd_safe::find_frame_compressed_size(frame) {
+            Ok(sz) if sz == frame.len() => {}
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid or trailing bytes in RULZ zstd chunk",
+                ));
+            }
+        }
+        max_frame_win = max_frame_win.max(hdr.windowSize as usize);
+    }
+
     let mut out = Vec::new();
     out.try_reserve_exact(expected_total).map_err(|_| {
         std::io::Error::new(
@@ -1743,12 +1861,25 @@ pub fn zstd_decompress_chunked_parallel(
             "RULZ output allocation failed",
         )
     })?;
-    out.resize(expected_total, 0);
+    let win_opt = Some(window_log_max as u32);
+    if chunk_count == 1 {
+        // Write directly into `Vec` spare capacity without zero-filling `expected_total`.
+        return match zstd_codec::decode_into_vec_with_window_log(frame_slices[0], &mut out, win_opt)
+        {
+            Some(n) if n == expected_total => Ok(out),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid or corrupted RULZ zstd chunk",
+            )),
+        };
+    }
 
-    let threads = cfg.effective_decode_threads().min(chunk_count);
-    if threads <= 1 || chunk_count <= 1 {
+    out.resize(expected_total, 0);
+    // Clamp worker count using the stream's actual frame window bound, not only caller config.
+    let threads = decode_threads_for_window(cfg, max_frame_win).min(chunk_count);
+    if threads <= 1 {
         for (frame, dst) in frame_slices.iter().zip(out.chunks_mut(chunk_size)) {
-            match zstd_codec::decode_into(frame, dst) {
+            match zstd_codec::decode_into_with_window_log(frame, dst, win_opt) {
                 Some(n) if n == dst.len() => {}
                 _ => {
                     return Err(std::io::Error::new(
@@ -1775,7 +1906,7 @@ pub fn zstd_decompress_chunked_parallel(
             rest = tail;
             handles.push(s.spawn(move || -> std::io::Result<()> {
                 for (frame, dst) in group.iter_mut() {
-                    match zstd_codec::decode_into(frame, dst) {
+                    match zstd_codec::decode_into_with_window_log(frame, dst, win_opt) {
                         Some(n) if n == dst.len() => {}
                         _ => {
                             return Err(std::io::Error::new(
@@ -1935,21 +2066,20 @@ macro_rules! for_each_lane {
     };
 }
 
-/// Decode a Delta/DoubleDelta payload into i64 values.
-fn decode_delta_i64s(data: &[u8], len: usize, double: bool, out: &mut Vec<i64>) {
-    out.clear();
+/// Stream decoded Delta/DoubleDelta i64 values to `emit` with zero heap allocation.
+fn decode_delta_each(data: &[u8], len: usize, double: bool, mut emit: impl FnMut(i64)) {
     if len == 0 {
         return;
     }
     let first = i64::from_le_bytes(data[0..8].try_into().unwrap());
-    out.push(first);
+    emit(first);
     if len == 1 {
         return;
     }
     if double {
         let d0 = i64::from_le_bytes(data[8..16].try_into().unwrap());
         let second = first.wrapping_add(d0);
-        out.push(second);
+        emit(second);
         if len == 2 {
             return;
         }
@@ -1960,7 +2090,7 @@ fn decode_delta_i64s(data: &[u8], len: usize, double: bool, out: &mut Vec<i64>) 
             let d = prev_d.wrapping_add(min.wrapping_add(u as i64));
             prev = prev.wrapping_add(d);
             prev_d = d;
-            out.push(prev);
+            emit(prev);
         });
     } else {
         let min = i64::from_le_bytes(data[8..16].try_into().unwrap());
@@ -1979,13 +2109,13 @@ fn decode_delta_i64s(data: &[u8], len: usize, double: bool, out: &mut Vec<i64>) 
                         break;
                     }
                     prev = prev.wrapping_add(min.wrapping_add(((word >> (8 * j)) & 0xFF) as i64));
-                    out.push(prev);
+                    emit(prev);
                 }
                 i += 8;
             }
             for &b in &body[(count / 8) * 8..count] {
                 prev = prev.wrapping_add(min.wrapping_add(b as i64));
-                out.push(prev);
+                emit(prev);
             }
         } else if lane == 2 {
             let mut i = 0;
@@ -1997,7 +2127,7 @@ fn decode_delta_i64s(data: &[u8], len: usize, double: bool, out: &mut Vec<i64>) 
                     }
                     prev =
                         prev.wrapping_add(min.wrapping_add(((word >> (16 * j)) & 0xFFFF) as i64));
-                    out.push(prev);
+                    emit(prev);
                 }
                 i += 4;
             }
@@ -2008,31 +2138,41 @@ fn decode_delta_i64s(data: &[u8], len: usize, double: bool, out: &mut Vec<i64>) 
                 .take(count % 4)
             {
                 prev = prev.wrapping_add(min.wrapping_add(u16::from_le_bytes(*c) as i64));
-                out.push(prev);
+                emit(prev);
             }
         } else {
             for_each_lane!(body, lane, count, |u| {
                 prev = prev.wrapping_add(min.wrapping_add(u as i64));
-                out.push(prev);
+                emit(prev);
             });
         }
     }
+}
+
+/// Decode a Delta/DoubleDelta payload into i64 values.
+fn decode_delta_i64s(data: &[u8], len: usize, double: bool, out: &mut Vec<i64>) {
+    out.clear();
+    out.reserve(len);
+    decode_delta_each(data, len, double, |v| out.push(v));
 }
 
 /// SUM of one Delta/DoubleDelta tile without reconstructing values:
 /// for Delta, sum = n·first + Σ_k (n−k)·d_k over the stored lanes
 /// (independent per-term, unrolled 4-way; i64 accumulators when the
 /// per-tile bound provably fits, i128 otherwise). DoubleDelta's
-/// recurrence is sequential, so it reconstructs into a scratch.
+/// recurrence is sequential, so it streams straight into `i128`.
 fn delta_tile_sum(data: &[u8], len: usize, double: bool) -> i128 {
     if len == 0 {
         return 0;
     }
     let first = i64::from_le_bytes(data[0..8].try_into().unwrap());
-    if len == 1 || double {
-        let mut ibuf = Vec::with_capacity(len);
-        decode_delta_i64s(data, len, double, &mut ibuf);
-        return ibuf.iter().map(|&v| v as i128).sum();
+    if len == 1 {
+        return first as i128;
+    }
+    if double {
+        let mut sum = 0i128;
+        decode_delta_each(data, len, true, |v| sum += v as i128);
+        return sum;
     }
     let min = i64::from_le_bytes(data[8..16].try_into().unwrap());
     let lane = data[16];
@@ -2102,9 +2242,8 @@ fn delta_tile_sum(data: &[u8], len: usize, double: bool) -> i128 {
 }
 
 fn decode_delta(data: &[u8], len: usize, out: &mut Vec<f64>, double: bool) {
-    let mut ibuf = Vec::with_capacity(len);
-    decode_delta_i64s(data, len, double, &mut ibuf);
-    out.extend(ibuf.iter().map(|&v| v as f64));
+    out.reserve(len);
+    decode_delta_each(data, len, double, |v| out.push(v as f64));
 }
 
 // ---------------------------------------------------------------------------
@@ -2840,5 +2979,166 @@ mod tests {
         let last = flipped.len() - 1;
         flipped[last] ^= 0x01;
         assert!(zstd_decompress_chunked_parallel(&flipped, data.len(), &cfg).is_err());
+
+        // Red-team: forged 64 MiB raw_len bomb with 4-byte garbage chunk fails before allocation.
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(CHUNKED_ZSTD_MAGIC);
+        bomb.extend_from_slice(&(4 * 1024 * 1024u32).to_le_bytes());
+        bomb.extend_from_slice(&16u32.to_le_bytes());
+        bomb.extend_from_slice(&(64 * 1024 * 1024u64).to_le_bytes());
+        bomb.extend_from_slice(&4u32.to_le_bytes());
+        for _ in 1..16 {
+            bomb.extend_from_slice(&0u32.to_le_bytes());
+        }
+        bomb.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let err_bomb = zstd_decompress_chunked_parallel(&bomb, 64 * 1024 * 1024, &cfg).unwrap_err();
+        assert_eq!(err_bomb.kind(), std::io::ErrorKind::InvalidData);
+
+        // Red-team: valid 10-byte zstd frame declaring windowLog=27 (128 MiB) inside 64 KiB chunk.
+        let hdr_block = ((65_536u32) << 3) | (1u32 << 1) | 1u32;
+        let b = hdr_block.to_le_bytes();
+        let win27 = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x88, b[0], b[1], b[2], 0x00];
+        let mut rulz_w27 = Vec::new();
+        rulz_w27.extend_from_slice(CHUNKED_ZSTD_MAGIC);
+        rulz_w27.extend_from_slice(&(MIN_PARALLEL_CHUNK_BYTES as u32).to_le_bytes());
+        rulz_w27.extend_from_slice(&1u32.to_le_bytes());
+        rulz_w27.extend_from_slice(&(MIN_PARALLEL_CHUNK_BYTES as u64).to_le_bytes());
+        rulz_w27.extend_from_slice(&(win27.len() as u32).to_le_bytes());
+        rulz_w27.extend_from_slice(&win27);
+        let err_w27 = zstd_decompress_chunked_parallel(&rulz_w27, MIN_PARALLEL_CHUNK_BYTES, &cfg)
+            .unwrap_err();
+        assert!(err_w27.to_string().contains("window"), "got: {err_w27}");
+
+        // Red-team: skippable frame masquerading as a RULZ data chunk.
+        let skip_frame = [0x50, 0x2A, 0x4D, 0x18, 0x00, 0x00, 0x00, 0x00];
+        let mut rulz_skip = Vec::new();
+        rulz_skip.extend_from_slice(CHUNKED_ZSTD_MAGIC);
+        rulz_skip.extend_from_slice(&(MIN_PARALLEL_CHUNK_BYTES as u32).to_le_bytes());
+        rulz_skip.extend_from_slice(&1u32.to_le_bytes());
+        rulz_skip.extend_from_slice(&(MIN_PARALLEL_CHUNK_BYTES as u64).to_le_bytes());
+        rulz_skip.extend_from_slice(&(skip_frame.len() as u32).to_le_bytes());
+        rulz_skip.extend_from_slice(&skip_frame);
+        assert!(
+            zstd_decompress_chunked_parallel(&rulz_skip, MIN_PARALLEL_CHUNK_BYTES, &cfg).is_err()
+        );
+
+        // Red-team: valid frame with mismatched content size (128 B inside 64 KiB RULZ claim).
+        let tiny_frame = zstd_compress_bytes_with_config(&[7u8; 128], &cfg).unwrap();
+        let mut rulz_mismatch = Vec::new();
+        rulz_mismatch.extend_from_slice(CHUNKED_ZSTD_MAGIC);
+        rulz_mismatch.extend_from_slice(&(MIN_PARALLEL_CHUNK_BYTES as u32).to_le_bytes());
+        rulz_mismatch.extend_from_slice(&1u32.to_le_bytes());
+        rulz_mismatch.extend_from_slice(&(MIN_PARALLEL_CHUNK_BYTES as u64).to_le_bytes());
+        rulz_mismatch.extend_from_slice(&(tiny_frame.len() as u32).to_le_bytes());
+        rulz_mismatch.extend_from_slice(&tiny_frame);
+        let err_mm =
+            zstd_decompress_chunked_parallel(&rulz_mismatch, MIN_PARALLEL_CHUNK_BYTES, &cfg)
+                .unwrap_err();
+        assert!(err_mm.to_string().contains("content size"), "got: {err_mm}");
+
+        // Valid single-chunk RULZ round-trip (exercises zero-zero-fill Vec spare-capacity path).
+        let single_src = vec![42u8; 10_000];
+        let single_packed = zstd_compress_chunked_parallel(&single_src, &cfg).unwrap();
+        assert_eq!(
+            zstd_decompress_chunked_parallel(&single_packed, single_src.len(), &cfg).unwrap(),
+            single_src
+        );
+
+        // Valid streaming frame without content size (CONTENTSIZE_UNKNOWN) using RULZ-clamped
+        // window_log still decodes cleanly.
+        let mut unknown_sz_frame = Vec::new();
+        let stream_src = vec![9u8; MIN_PARALLEL_CHUNK_BYTES];
+        let stream_cfg =
+            cfg.with_window_log(chunked_window_log(MIN_PARALLEL_CHUNK_BYTES, cfg.window_log));
+        zstd_compress_reader_to_writer(
+            &mut stream_src.as_slice(),
+            &mut unknown_sz_frame,
+            &stream_cfg,
+        )
+        .unwrap();
+        let mut rulz_unk = Vec::new();
+        rulz_unk.extend_from_slice(CHUNKED_ZSTD_MAGIC);
+        rulz_unk.extend_from_slice(&(MIN_PARALLEL_CHUNK_BYTES as u32).to_le_bytes());
+        rulz_unk.extend_from_slice(&1u32.to_le_bytes());
+        rulz_unk.extend_from_slice(&(stream_src.len() as u64).to_le_bytes());
+        rulz_unk.extend_from_slice(&(unknown_sz_frame.len() as u32).to_le_bytes());
+        rulz_unk.extend_from_slice(&unknown_sz_frame);
+        assert_eq!(
+            zstd_decompress_chunked_parallel(&rulz_unk, stream_src.len(), &cfg).unwrap(),
+            stream_src
+        );
+
+        // Verify window_log=22 4 MiB chunks decode cleanly under Fast(win=1M) + 4 MiB cap.
+        let big_cfg = CompressionConfig::fast()
+            .with_window_log(22)
+            .with_parallel_chunk_bytes(4 * 1024 * 1024);
+        let big_raw = vec![0x5Au8; 4 * 1024 * 1024 + 123];
+        let big_packed = zstd_compress_chunked_parallel(&big_raw, &big_cfg).unwrap();
+        let small_reader_cfg = CompressionConfig::fast()
+            .with_window_log(20)
+            .with_parallel_chunk_bytes(0)
+            .with_max_decode_memory_bytes(4 * 1024 * 1024)
+            .with_decode_threads(8);
+        assert_eq!(
+            zstd_decompress_chunked_parallel(&big_packed, big_raw.len(), &small_reader_cfg)
+                .unwrap(),
+            big_raw
+        );
+    }
+
+    #[test]
+    fn direct_delta_double_delta_and_lz4_decode_edge_cases() {
+        // Delta len=1 & DoubleDelta len=2/3/quadratic + count_sum parity (zero-alloc path).
+        let mut out = Vec::new();
+        for vals in [
+            vec![42.0],
+            vec![10.0, 25.0],
+            vec![10.0, 12.0, 17.0],
+            (0..TILE).map(|i| (i * i) as f64).collect::<Vec<f64>>(),
+            (0..TILE)
+                .map(|i| (i as i64 * 100_000) as f64 * if i % 2 == 0 { 1.0 } else { -1.0 })
+                .collect::<Vec<f64>>(),
+        ] {
+            if let Some(d) = encode_with(CodecId::Delta, &vals) {
+                try_decode_tile(CodecId::Delta, &d, vals.len(), &mut out).unwrap();
+                assert_eq!(out, vals);
+                let got = delta_tile_sum(&d, vals.len(), false);
+                let expected: i128 = vals.iter().map(|&v| v as i128).sum();
+                assert_eq!(got, expected);
+            }
+            if let Some(dd) = encode_with(CodecId::DoubleDelta, &vals) {
+                try_decode_tile(CodecId::DoubleDelta, &dd, vals.len(), &mut out).unwrap();
+                assert_eq!(out, vals);
+                let got = delta_tile_sum(&dd, vals.len(), true);
+                let expected: i128 = vals.iter().map(|&v| v as i128).sum();
+                assert_eq!(got, expected);
+            }
+        }
+        // LZ4 direct decompress_into path preserves NaN payloads and -0.0, clears `out` on error.
+        let lz4_vals = vec![
+            f64::from_bits(0x7ff8_0000_0000_0007),
+            -0.0,
+            0.0,
+            f64::NEG_INFINITY,
+            1.25,
+            1.25,
+            1.25,
+        ];
+        let lz4_data = encode_with(CodecId::Lz4, &lz4_vals).unwrap();
+        try_decode_tile(CodecId::Lz4, &lz4_data, lz4_vals.len(), &mut out).unwrap();
+        assert_eq!(out.len(), lz4_vals.len());
+        for (a, b) in out.iter().zip(&lz4_vals) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        assert!(try_decode_tile(CodecId::Lz4, &lz4_data, lz4_vals.len() + 1, &mut out).is_none());
+        assert!(out.is_empty());
+        assert!(try_decode_tile(
+            CodecId::Lz4,
+            &lz4_data[..lz4_data.len() - 1],
+            lz4_vals.len(),
+            &mut out
+        )
+        .is_none());
+        assert!(out.is_empty());
     }
 }
