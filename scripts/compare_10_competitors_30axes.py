@@ -53,7 +53,8 @@ SUBJECT: dict[str, Any] = {
     "mode_note": (
         "Measured in native Rust release (`-C target-cpu=native`), PyO3 `rulite-vec 0.3.0` "
         "(head-to-head), Node.js `v24.24.0` WASM, and `wasm/lite` `no_std`. "
-        "8/14 crates live on crates.io (6 blocked by upstream `rul 0.1.0`); PyPI `rulite-vec` HTTP 404."
+        "8/14 crates live on crates.io (6 blocked by upstream `rul 0.1.0`); PyPI `rulite-vec` HTTP 404; "
+        "npm `@aikitllc/rul-sqlite-wasm` recorded as `0.5.0` in `wasm/README.md` vs `0.4.0` in `docs/distribution_listing_pack.md`."
     ),
 }
 
@@ -464,6 +465,7 @@ def _c(score: int, ev: str, source: str, rationale: str) -> dict[str, Any]:
 
 SRC_CI = "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows)"
 SRC_BC25 = "docs/bench_compare_2026-12-25.md (Linux x86_64 4 vCPU, 1M rows)"
+SRC_BC25_JSON = "docs/bench_compare_2026-12-25.json (Linux x86_64 4 vCPU, Q1-Q23/Q9)"
 SRC_SCALE = "docs/bench_scale_matrix_2026-12-21.md (Apple M1 Max, 1M/10M/100M)"
 SRC_H2H22 = "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)"
 SRC_H2H21 = "docs/bench_head2head_2026-12-21.md (Apple M1 Max, 100k x 128)"
@@ -479,13 +481,14 @@ SRC_LIBSQL = "examples/libsql-compare/results_2026-12-18.md (Linux 4 vCPU, 1M ro
 SRC_OLTP = "examples/sqlite-oltp/results_2026-12-18.md (Linux 4 vCPU, 2k seed + 1.5k ops)"
 SRC_GRP = "docs/sqlite_upstream_groupby_2026-12-18.md (SQLite 3.55.0 covering index)"
 SRC_MCP = "docs/mcp_codegraph_proof_2026-12-18.md (Darwin arm64, real repos)"
+SRC_WASM = "wasm/README.md (refreshed 2026-12-27; @aikitllc/rul-sqlite-wasm@0.5.0)"
 SRC_INTEL = "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)"
 SRC_HON = "docs/benchmarks_honestly.md (claim discipline & caveats)"
 
 SCORES: dict[str, dict[str, dict[str, Any]]] = {
     # ---------------- L1-A: Core Query & Analytical Speed ----------------
     "A1": {
-        "rul_sqlite": _c(96, "MEASURED_CI_SNAPSHOT", SRC_CI + " + " + SRC_BC25, "1M Q1 0.153 ms, Q2 0.246 ms (0.142 ms Azure); M1 Max 0.117/0.183 ms; ~5.7-6.4x vs DuckDB t4."),
+        "rul_sqlite": _c(96, "MEASURED_CI_SNAPSHOT", SRC_CI + " + " + SRC_BC25 + " + " + SRC_SCALE, "1M Q1 0.153 ms, Q2 0.246 ms (0.142 ms Azure); M1 Max 0.117/0.183 ms; ~5.7-6.4x vs DuckDB t4."),
         "sqlite": _c(18, "MEASURED_CI_SNAPSHOT", SRC_CI, "1M Q1 44.62 ms (~292x slower), Q2 35.76 ms (~145x slower) row-store full scan."),
         "duckdb": _c(78, "MEASURED_CI_SNAPSHOT", SRC_CI, "1M memory t4 Q1 0.871 ms, Q2 1.580 ms; Parquet t4 2.17/2.30 ms."),
         "polars": _c(70, "MEASURED_CI_SNAPSHOT", SRC_CI, "1M Parquet t4 Q1 1.861 ms, Q2 1.748 ms (lazy Arrow scan)."),
@@ -498,7 +501,7 @@ SCORES: dict[str, dict[str, dict[str, Any]]] = {
         "chromadb": _c(8, "ESTIMATED_DOC", SRC_INTEL, "Metadata/vector store (SQLite+HNSW); not a columnar scan-agg engine."),
     },
     "A2": {
-        "rul_sqlite": _c(95, "MEASURED_CI_SNAPSHOT", SRC_CI, "1M Q5 0.759 ms (~4.5x vs DuckDB t4); M1 Max 0.295 ms 4T (direct u8/u32 lanes)."),
+        "rul_sqlite": _c(95, "MEASURED_CI_SNAPSHOT", SRC_CI + " + " + SRC_SCALE, "1M Q5 0.759 ms (~4.5x vs DuckDB t4); M1 Max 0.295 ms 4T (direct u8/u32 lanes)."),
         "sqlite": _c(24, "MEASURED_CI_SNAPSHOT", SRC_CI + " + " + SRC_GRP, "Unindexed sorter 312.53 ms, but covering index (category,amount) hits 35.1 ms (SQLite 3.55.0)."),
         "duckdb": _c(76, "MEASURED_CI_SNAPSHOT", SRC_CI, "1M memory t4 Q5 3.413 ms (general hash aggregation); Parquet t4 5.42 ms."),
         "polars": _c(68, "MEASURED_CI_SNAPSHOT", SRC_CI, "1M Parquet t4 Q5 6.032 ms (5.877 ms Azure)."),
@@ -537,8 +540,8 @@ SCORES: dict[str, dict[str, dict[str, Any]]] = {
         "chromadb": _c(48, "SPEC_VERIFIED", SRC_INTEL, "Document/embedding get & upsert API; backed by SQLite metadata."),
     },
     "A5": {
-        "rul_sqlite": _c(64, "MEASURED_SAME_HOST", SRC_TRAD + " + " + SRC_BC25 + " + " + SRC_CHG, "Strong ASOF (408-567 M rows/s) & OHLCV (198 M ticks/s) + #466 Q2 prepare (36-83 ms @ 100M); LOSES on Q9 multi-pred AND (8.99 vs 5.88 ms SQLite), one-shot Q2 prepare & multi-way joins."),
-        "sqlite": _c(46, "MEASURED_CI_SNAPSHOT", SRC_BC25, "Beats rul-sqlite on Q9 multi-pred AND (5.88 vs 8.99 ms) & supports general joins, no ASOF."),
+        "rul_sqlite": _c(64, "MEASURED_SAME_HOST", SRC_TRAD + " + " + SRC_BC25_JSON + " + " + SRC_CHG, "Strong ASOF (408-567 M rows/s) & OHLCV (198 M ticks/s) + #466 Q2 prepare (36-83 ms @ 100M); LOSES on Q9 multi-pred AND (8.991 vs 5.879 ms SQLite), one-shot Q2 prepare & multi-way joins."),
+        "sqlite": _c(46, "MEASURED_CI_SNAPSHOT", SRC_BC25_JSON, "Beats rul-sqlite on Q9 multi-pred AND (5.879 vs 8.991 ms) & supports general joins, no ASOF."),
         "duckdb": _c(92, "SPEC_VERIFIED", SRC_INTEL, "Fast multi-way hash/ASOF/range joins, window functions, zero threshold-specific prepare."),
         "polars": _c(88, "SPEC_VERIFIED", SRC_INTEL, "First-class ASOF JOIN, rolling windows, expressions & cudf-polars GPU option."),
         "datafusion": _c(80, "SPEC_VERIFIED", SRC_INTEL, "Extensible planner, full join/window suite, custom UDFs & TableProviders."),
@@ -551,7 +554,7 @@ SCORES: dict[str, dict[str, dict[str, Any]]] = {
     },
     # ---------------- L1-B: Memory, Storage & Compression Footprint ----------------
     "B1": {
-        "rul_sqlite": _c(90, "MEASURED_SAME_HOST", SRC_SCALE, "26.4 MiB peak RSS @ 1M (M1 Max); 42.8 MiB CI (147635d9); 4.5-17.5 MiB codegraph."),
+        "rul_sqlite": _c(90, "MEASURED_SAME_HOST", SRC_SCALE + " + " + SRC_CI, "26.4 MiB peak RSS @ 1M (M1 Max); 42.8 MiB CI (147635d9)."),
         "sqlite": _c(94, "MEASURED_SAME_HOST", SRC_SCALE, "23.4 MiB peak RSS @ 1M (M1 Max) — lowest table RSS across all scales; 43.2 MiB CI."),
         "duckdb": _c(58, "MEASURED_CI_SNAPSHOT", SRC_CI, "114-124 MiB peak RSS @ 1M (includes Python/NumPy/PyArrow baseline)."),
         "polars": _c(56, "MEASURED_CI_SNAPSHOT", SRC_CI, "115-135 MiB peak RSS @ 1M Parquet (Python/Arrow worker process)."),
@@ -577,7 +580,7 @@ SCORES: dict[str, dict[str, dict[str, Any]]] = {
         "chromadb": _c(50, "ESTIMATED_DOC", SRC_INTEL, "In-memory HNSW graph dominates RAM on large collections."),
     },
     "B3": {
-        "rul_sqlite": _c(76, "MEASURED_SAME_HOST", SRC_DICT, "2.92 MiB L4 F1 @ 1M CI; per-tile Raw/Delta/DoubleDelta/Gorilla/LZ4/Zstd + RULB1 zstd (-49.8%..-53.4%); #470/#472 MT codecs. Loses @ 100k vec disk vs LanceDB (66.4 vs 53.4 MB)."),
+        "rul_sqlite": _c(76, "MEASURED_SAME_HOST", SRC_DICT + " + " + SRC_CI + " + " + SRC_H2H21, "2.92 MiB L4 F1 @ 1M CI; per-tile Raw/Delta/DoubleDelta/Gorilla/LZ4/Zstd + RULB1 zstd (-49.8%..-53.4% @ 4,292-row bundle, 147635d); #470/#472 MT codecs present at 043d599 (not measured in bundle_dict_364). Loses @ 100k vec disk vs LanceDB (66.4 vs 53.4 MB)."),
         "sqlite": _c(48, "MEASURED_CI_SNAPSHOT", SRC_CI, "12.33 MiB .db @ 1M CI (4.2x larger than rulite/DuckDB); no native columnar compression."),
         "duckdb": _c(86, "MEASURED_CI_SNAPSHOT", SRC_CI + " + " + SRC_H2H22, "3.01 MiB .duckdb @ 1M CI; FSST, ALP, bit-packing, dict, RLE, Zstd; 2.20 GB @ 1M vec (both metrics)."),
         "polars": _c(78, "MEASURED_CI_SNAPSHOT", SRC_CI, "Relies on Parquet (6.46 MiB @ 1M CI) / Arrow IPC compression."),
@@ -590,7 +593,7 @@ SCORES: dict[str, dict[str, dict[str, Any]]] = {
         "chromadb": _c(52, "SPEC_VERIFIED", SRC_INTEL, "SQLite metadata + HNSW segment files without advanced columnar codecs."),
     },
     "B4": {
-        "rul_sqlite": _c(90, "MEASURED_SAME_HOST", SRC_TRAD, "0.27-0.39 ms cold mmap open on 2.86 GiB 1M x 768 .rulq; 51.8-98.3% HTTP 206 bytes saved; PAR1 coalesce (#417)."),
+        "rul_sqlite": _c(90, "MEASURED_SAME_HOST", SRC_TRAD + " + " + SRC_RANGE + " + " + SRC_DICT, "0.27-0.39 ms cold mmap open on 2.86 GiB 1M x 768 .rulq [bench_trading]; Parquet HTTP 206 51.8%-93.8% bytes saved + PAR1 coalesce (#417) [bench_range_reader]; RULB1 Bloom negative prune 98.3% saved [bench_bundle_dict]."),
         "sqlite": _c(64, "SPEC_VERIFIED", SRC_INTEL, "Fast local file open (in-memory rusqlite bulk load 40.1 ms @ 100k); no native HTTP 206 Parquet/object-store pruning."),
         "duckdb": _c(86, "SPEC_VERIFIED", SRC_INTEL, "2.0 adds async S3/Parquet/CSV I/O (~3x ext.), Vortex ext, HTTP Range pushdown; VSS cold open 72.9 ms @ 1M."),
         "polars": _c(76, "SPEC_VERIFIED", SRC_INTEL, "Lazy Parquet/Iceberg scan pushdown + projection pruning over object storage."),
@@ -617,7 +620,7 @@ SCORES: dict[str, dict[str, dict[str, Any]]] = {
     },
     # ---------------- L1-C: Vector Search & Hybrid Retrieval ----------------
     "C1": {
-        "rul_sqlite": _c(90, "MEASURED_SAME_HOST", SRC_H2H22, "1M uniform L2 sq8 1.696 ms (recall 1.000); 10k clustered HNSW 0.023 ms; 1M clustered HNSW ef=64 0.562-0.828 ms (0.74-0.77 recall). Honest: bq1/sq4 drop recall on clustered 1M."),
+        "rul_sqlite": _c(82, "MEASURED_SAME_HOST", SRC_H2H22, "1M uniform L2 sq8 1.696 ms (recall 1.000); 10k clustered HNSW 0.023 ms; 1M clustered sq8 4.61-6.76 ms (1.000) & HNSW ef=64 0.562-0.828 ms (0.744-0.769 vs DuckDB ef=200 0.919-0.931). Honest: misses rubric-100 sub-2 ms & >=0.95 across both; bq1/sq4 drop recall on clustered 1M."),
         "sqlite": _c(5, "SPEC_VERIFIED", SRC_FEAT, "No built-in vector similarity search in core SQLite (requires extension like sqlite-vec)."),
         "duckdb": _c(72, "MEASURED_SAME_HOST", SRC_H2H22, "VSS 1M clustered HNSW ef=200 hits 0.919-0.931 recall @ 2.50-2.99 ms; uniform collapses to 0.05-0.26 recall."),
         "polars": _c(10, "ESTIMATED_DOC", SRC_INTEL, "No built-in ANN index; manual array math only."),
@@ -630,7 +633,7 @@ SCORES: dict[str, dict[str, dict[str, Any]]] = {
         "chromadb": _c(72, "ESTIMATED_DOC", SRC_INTEL, "Rust-backed HNSW delivers fast clustered ANN; unmeasured on same host."),
     },
     "C2": {
-        "rul_sqlite": _c(92, "MEASURED_SAME_HOST", SRC_H2H22, "1M uniform filtered 2.41 ms L2 / 2.25 ms Cos (recall 1.000); 100k hot 0-alloc 0.183-0.210 ms (~288-323x vs sqlite-vec)."),
+        "rul_sqlite": _c(92, "MEASURED_SAME_HOST", SRC_H2H22 + " + " + SRC_H2H21, "1M uniform filtered 2.41 ms L2 / 2.25 ms Cos (recall 1.000); 100k hot 0-alloc 0.183-0.210 ms (~288-323x vs sqlite-vec in h2h21)."),
         "sqlite": _c(5, "SPEC_VERIFIED", SRC_FEAT, "No native vector search or vector pre-filtering."),
         "duckdb": _c(58, "MEASURED_SAME_HOST", SRC_H2H22, "VSS SQL pre-filter exact: 26.4-34.4 ms @ 1M (recall 1.000); 14.0-17.6 ms @ 100k."),
         "polars": _c(10, "ESTIMATED_DOC", SRC_INTEL, "No built-in pre-filtered ANN index."),
@@ -649,14 +652,14 @@ SCORES: dict[str, dict[str, dict[str, Any]]] = {
         "polars": _c(10, "ESTIMATED_DOC", SRC_INTEL, "No vector index build."),
         "datafusion": _c(25, "ESTIMATED_DOC", SRC_INTEL, "No core vector index build."),
         "chdb": _c(54, "ESTIMATED_DOC", SRC_INTEL, "Fast bulk ingest, slower/experimental vector graph build."),
-        "lancedb": _c(88, "MEASURED_SAME_HOST", SRC_H2H22, "Fastest bulk Arrow ingest (0.04-0.11 s @ 100k, 1.30-1.82 s @ 1M); IVF_PQ build 11.0-16.9 s @ 1M."),
+        "lancedb": _c(88, "MEASURED_SAME_HOST", SRC_H2H21 + " + " + SRC_H2H22, "Fastest bulk Arrow ingest: 0.040-0.112 s @ 100k (h2h21; 0.130/0.979 s h2h22), 1.30-1.82 s @ 1M (h2h22); IVF_PQ build 11.0-16.9 s @ 1M."),
         "sqlite_vec": _c(52, "MEASURED_SAME_HOST", SRC_H2H22, "0 s index build (flat vec0); 6.69-6.84 s ingest @ 1M."),
         "qdrant": _c(80, "SPEC_VERIFIED", SRC_INTEL, "Rust server PiPNN/effort controls cut HNSW build times sharply; local Python TIMED OUT at 900 s on 1M ingest."),
         "turso_libsql": _c(42, "ESTIMATED_DOC", SRC_INTEL, "No measured 1M ingest/build here."),
         "chromadb": _c(64, "SPEC_VERIFIED", SRC_INTEL, "Rust rewrite yielded 3x-5x faster writes vs legacy Python Chroma."),
     },
     "C4": {
-        "rul_sqlite": _c(76, "MEASURED_SAME_HOST", SRC_H2H22, "SQ8, SQ4, BQ1 + persisted .rulq/.rulh mmap sidecars (0 B L2 dirty heap); lacks PQ/RaBitQ."),
+        "rul_sqlite": _c(76, "MEASURED_SAME_HOST", SRC_H2H22 + " + " + SRC_H2H21, "SQ8, SQ4, BQ1 + persisted .rulq/.rulh mmap sidecars (100k SQ8-only h2h21: 0 B L2 / 12.2 KiB Cos dirty heap; 1M h2h22: 512 B L2 / 367 KiB Cos sidecar heap); lacks PQ/RaBitQ."),
         "sqlite": _c(5, "SPEC_VERIFIED", SRC_FEAT, "No built-in vector quantization."),
         "duckdb": _c(48, "SPEC_VERIFIED", SRC_INTEL, "VSS HNSW float32; quantization breadth narrower than Qdrant/LanceDB."),
         "polars": _c(10, "ESTIMATED_DOC", SRC_INTEL, "No vector quantization sidecars."),
@@ -788,7 +791,7 @@ SCORES: dict[str, dict[str, dict[str, Any]]] = {
         "chromadb": _c(80, "SPEC_VERIFIED", SRC_INTEL, "Huge LangChain/LlamaIndex/AI prototyping adoption; Python/JS/Rust."),
     },
     "E4": {
-        "rul_sqlite": _c(28, "SPEC_VERIFIED", SRC_DIST, "LOSES HARD: only 8/14 crates on crates.io (6/14 blocked by upstream `rul 0.1.0`!), PyPI `rulite-vec` HTTP 404, MCP Registry blocked. Only npm `@aikitllc/rul-sqlite-wasm@0.4.0` & GH Releases live."),
+        "rul_sqlite": _c(28, "SPEC_VERIFIED", SRC_DIST + " + " + SRC_WASM, "LOSES HARD: only 8/14 crates on crates.io (6/14 blocked by upstream `rul 0.1.0`!), PyPI `rulite-vec` HTTP 404, MCP Registry blocked. Only npm `@aikitllc/rul-sqlite-wasm` (0.5.0 in wasm/README.md vs 0.4.0 in distribution_listing_pack.md) & GH Releases live."),
         "sqlite": _c(98, "SPEC_VERIFIED", SRC_INTEL, "Ships in stdlib (Python/OS/browsers), crates.io (`rusqlite`), npm, Maven, NuGet."),
         "duckdb": _c(94, "SPEC_VERIFIED", SRC_INTEL, "Live & synced on PyPI, npm, crates.io, CRAN, Maven, Go, C/C++, CLI."),
         "polars": _c(92, "SPEC_VERIFIED", SRC_INTEL, "Live on PyPI, crates.io, npm (Node), R, prebuilt wheels across platforms."),
@@ -815,7 +818,7 @@ SCORES: dict[str, dict[str, dict[str, Any]]] = {
     },
     # ---------------- L1-F: Edge/WASM, Code Intelligence & AI-Agent Readiness ----------------
     "F1": {
-        "rul_sqlite": _c(96, "MEASURED_SAME_HOST", "wasm/lite/rul_sqlite_lite.wasm (2,801 B) + " + SRC_FEAT, "`wasm/lite` no_std C-ABI is 2,801 B raw / 2,188 B gz; full web 372 KB / vec 417 KB; npm 0.4.0 live (no L4 store in browser yet)."),
+        "rul_sqlite": _c(96, "MEASURED_SAME_HOST", SRC_WASM + " + " + SRC_HON, "`wasm/lite` no_std C-ABI is 2,801 B raw / 2,188 B gz; `pkg-web` 381,372 B raw / 128,219 B gz, `pkg-vec-web` 426,723 B raw (measured 2026-12-24); npm 0.5.0 per wasm/README (0.4.0 in older listing pack); no L4 store in browser yet."),
         "sqlite": _c(78, "SPEC_VERIFIED", SRC_INTEL, "Official `@sqlite.org/sqlite-wasm` ~500-900 KB raw (~150-400 KB gz) + mature OPFS."),
         "duckdb": _c(36, "SPEC_VERIFIED", SRC_INTEL, "DuckDB-WASM is ~10-30+ MB raw (9-15+ MB compressed w/ extensions)."),
         "polars": _c(24, "ESTIMATED_DOC", SRC_INTEL, "No tiny browser/edge WASM distribution matching SQLite/rul-sqlite."),
@@ -828,7 +831,7 @@ SCORES: dict[str, dict[str, dict[str, Any]]] = {
         "chromadb": _c(54, "SPEC_VERIFIED", SRC_INTEL, "Rust core targets WASM + OPFS client-side RAG; heavier than 2.8 KB lite."),
     },
     "F2": {
-        "rul_sqlite": _c(95, "MEASURED_SAME_HOST", SRC_MCP, "Single static binary, 0 Docker, 4.5-17.5 MiB codegraph RSS, 0.27-5.6 ms cold load."),
+        "rul_sqlite": _c(95, "MEASURED_SAME_HOST", SRC_MCP + " + " + SRC_TRAD + " + " + SRC_INTEL, "Single static binary, 0 Docker; `graph_load` 1.50-5.59 ms [mcp_codegraph_proof], `RULQ1` 1M x 768 cold mmap 0.27-0.39 ms [bench_trading]; 4.5-17.5 MiB codegraph RSS cited in competitor_intel (not in mcp_codegraph_proof)."),
         "sqlite": _c(96, "SPEC_VERIFIED", SRC_INTEL, "Ubiquitous zero-daemon single-file embed, instant open."),
         "duckdb": _c(82, "SPEC_VERIFIED", SRC_INTEL, "Single embedded library, zero Docker; heavier binary/extensions than SQLite/rulite."),
         "polars": _c(74, "SPEC_VERIFIED", SRC_INTEL, "In-process Python/Rust library, zero daemon; larger wheel & runtime baseline."),
@@ -836,7 +839,7 @@ SCORES: dict[str, dict[str, dict[str, Any]]] = {
         "chdb": _c(64, "SPEC_VERIFIED", SRC_INTEL, "In-process ClickHouse without daemon, but very heavy binary footprint."),
         "lancedb": _c(78, "SPEC_VERIFIED", SRC_INTEL, "Embedded serverless library, zero daemon, fast cold open (3.6-11.4 ms @ 1M)."),
         "sqlite_vec": _c(84, "SPEC_VERIFIED", SRC_INTEL, "Zero-dep loadable C extension inside local SQLite."),
-        "qdrant": _c(32, "MEASURED_SAME_HOST", SRC_H2H22, "Rust server needs daemon/Docker; local Python warns >20k pts & timed out @ 1M."),
+        "qdrant": _c(32, "SPEC_VERIFIED", SRC_INTEL + " + " + SRC_H2H22, "Rust server requires daemon/Docker (unmeasured locally); local Python warns >20k pts & timed out at 900 s @ 1M (measured in h2h22)."),
         "turso_libsql": _c(84, "SPEC_VERIFIED", SRC_INTEL, "Local-first file embed, zero daemon, async Rust core."),
         "chromadb": _c(68, "SPEC_VERIFIED", SRC_INTEL, "Local embedded PersistentClient (Rust+SQLite), no Docker required for small-mid apps."),
     },
@@ -854,7 +857,7 @@ SCORES: dict[str, dict[str, dict[str, Any]]] = {
         "chromadb": _c(74, "SPEC_VERIFIED", SRC_INTEL, "Official/popular MCP & RAG ecosystem; flagship AI prototyping store."),
     },
     "F4": {
-        "rul_sqlite": _c(90, "MEASURED_SAME_HOST", SRC_MCP, "Built-in polyglot AST (Rust/TS oxc/Py/Go/C/JVM/PHP/Alien) + SCIP + Kosaraju SCC + hotspots + blast_radius at 4.5-17.5 MiB RSS."),
+        "rul_sqlite": _c(90, "MEASURED_SAME_HOST", SRC_MCP + " + " + SRC_INTEL, "Built-in polyglot AST (Rust/TS oxc/Py/Go/C/JVM/PHP/Alien) + SCIP + Kosaraju SCC + hotspots + blast_radius (1,793-2,858 nodes, 0.020-0.927 ms hot MCP queries [mcp_codegraph_proof]; 4.5-17.5 MiB RSS noted in competitor_intel)."),
         "sqlite": _c(28, "SPEC_VERIFIED", SRC_INTEL, "Storage backend only (e.g. `sqlitecg` fork of SpannerCG); no built-in AST/SCIP."),
         "duckdb": _c(20, "ESTIMATED_DOC", SRC_INTEL, "No built-in AST/SCIP codegraph analyzer (SQL backend only)."),
         "polars": _c(10, "ESTIMATED_DOC", SRC_INTEL, "No built-in code intelligence engine."),
@@ -888,7 +891,7 @@ BEATS_RUL_SQLITE: list[dict[str, str]] = [
         "wins": (
             "10.1 us indexed PK point lookups & full in-place ACID OLTP writes (`examples/sqlite-oltp`: 36.86 KB vs rul-sqlite 38.55 MB / ~1,046x bloat at epoch 1,052; INSERT 78.19 vs 91.61 ms, UPDATE 78.64 vs 91.41 ms); "
             "lowest peak RSS across all scales (1,717 MiB @ 100M vs rul-sqlite 2,386 MiB); "
-            "beats rul-sqlite on Q9 multi-predicate AND (5.88 vs 8.99 ms in `bench_compare_2026-12-25.md`); "
+            "beats rul-sqlite on Q9 multi-predicate AND (5.879 vs 8.991 ms in `bench_compare_2026-12-25.json`); "
             "covering-index Q5 hits 35.1 ms; full SQL + FTS5 + JSON + universal `.db` compatibility; "
             "TH3/fuzzing maturity (3.55.0 AI bugfixes) & unmatched global adoption."
         ),
@@ -931,7 +934,7 @@ BEATS_RUL_SQLITE: list[dict[str, str]] = [
     {
         "competitor": "LanceDB 0.42.1",
         "wins": (
-            "Fastest bulk Arrow ingest (0.040-0.112 s @ 100k vs rul-sqlite 0.185-0.237 s; 1.30-1.82 s @ 1M); "
+            "Fastest bulk Arrow ingest (0.040-0.112 s @ 100k in `bench_head2head_2026-12-21.md` vs rul-sqlite 0.185-0.237 s; `bench_head2head_2026-12-22.md`: 0.130/0.979 s @ 100k & 1.30-1.82 s @ 1M); "
             "smallest total 1M x 128 on-disk footprint per metric (533.6 MB incl. IVF_PQ vs rul-sqlite 744.0 MB raw+3 sidecars); "
             "broader quantization (IVF_PQ, SQ, BQ, RaBitQ); native persisted FTS (BM25) + hybrid RRF; "
             "open Lance format with S3/GCS ACID time-travel, compaction, enterprise distributed search, and live PyPI/npm/crates.io SDKs."
@@ -976,7 +979,7 @@ RUL_SQLITE_HARD_LIMITS: list[str] = [
     "**Packaging blocker (`E4`):** Only `8/14` crates live on `crates.io`; `6/14` (`rulite-rul`, `rulite-codegraph`, `rulite-engine`, `rulite-vec`, `rulite-bench`, `rulite-mcp`) are blocked by upstream `rul` still being `0.1.0` on `crates.io`. PyPI `rulite-vec` is `HTTP 404`; MCP Registry waits on `crates.io`.",
     "**OLTP / ACID (`A4`, `D2`):** Immutable epoch commits with single-writer-per-table, NO WAL, NO rollback/abort API, NO triggers/views/UNIQUE/CHECK/NOT NULL enforcement; snapshot-rebuild `UPDATE`/`DELETE` loses plainly to SQLite.",
     "**SQL dialect & types (`E1`, `E2`):** Runtime executes `f64` + dict `TEXT` + `f32` vectors only (no native runtime `i64`, `NULL`, `BLOB`). No CTE, subquery, window, outer join, `OR`, `LIKE`, `HAVING`, `IS NULL`, or scalar function library. Zero `.db` runtime compatibility (`import-sqlite` is bulk-only).",
-    "**100M RSS & ad-hoc Q2 (`B2`, `A5`):** Uncompressed `3 x f64 + u8` hits `2,386 MiB` @ 100M (behind DuckDB `1,833-2,196 MiB` & SQLite `1,717 MiB`). One-shot ad-hoc `Q2` pays `AmountGt::prepare` scan cost (`139-203 ms` pre-`#466`, `36-83 ms` after `#466`). `Q9` multi-pred `AND` loses to SQLite (`8.99 vs 5.88 ms`).",
+    "**100M RSS & ad-hoc Q2 (`B2`, `A5`):** Uncompressed `3 x f64 + u8` hits `2,386 MiB` @ 100M (behind DuckDB `1,833-2,196 MiB` & SQLite `1,717 MiB`). One-shot ad-hoc `Q2` pays `AmountGt::prepare` scan cost (`139-203 ms` pre-`#466`, `36-83 ms` after `#466`). `Q9` multi-pred `AND` loses to SQLite (`8.991 vs 5.879 ms`, `docs/bench_compare_2026-12-25.json`).",
     "**Clustering & operability (`E5`):** Single-node embedded only — no Raft, no sharding/replication, no backup/VACUUM/incremental blob I/O, no cloud control plane.",
     "**Formal verification caveat (`D4`):** Offline `proofs/lean4/` passes static checks (`0 sorry`/`0 axiom`), but Lean kernel typechecking is `[SKIP]` locally when `lean`/`lake`/`elan` are absent. No upstream SQLLogicTest corpus numbers are claimed (53 seed statements only).",
 ]
@@ -1248,11 +1251,16 @@ def build_markdown(rollups: dict[str, Any]) -> str:
             f"| **{p['label']}** | `{wstr}` | {top5[0]} | {top5[1]} | {top5[2]} | {top5[3]} | {top5[4]} | **#{rul_rank}** ({sc['rul_sqlite']:.2f}) |"
         )
     lines.append("")
+    l1c_top = sorted(SYSTEM_IDS, key=lambda s: (-rollups["l1_raw_scores"][s]["L1-C"], s))[:5]
+    l1c_leader = l1c_top[0]
+    l1c_rest = ", ".join(
+        f"`{_name_by_id(s)}` (`{rollups['l1_raw_scores'][s]['L1-C']:.1f}`)" for s in l1c_top[1:]
+    )
     lines.append(
         "> **Why DuckDB edges Qdrant in `Vector Search`:** This profile sets `L1-C = 40%` while keeping "
         "`60%` on OLAP/memory/safety/ecosystem/edge (`A=10, B=15, D=10, E=15, F=10`). "
-        "On raw `L1-C` vector capability alone, **Qdrant (Rust server) is #1 (`90.5`)**, "
-        "ahead of `rul-sqlite` (`79.1`), `LanceDB` (`78.4`), `ChromaDB` (`67.0`), and `DuckDB` (`62.5`)."
+        f"On raw `L1-C` vector capability alone, **{_name_by_id(l1c_leader)} (Rust server) is #1 "
+        f"(`{rollups['l1_raw_scores'][l1c_leader]['L1-C']:.1f}`)**, ahead of {l1c_rest}."
     )
     lines.append("")
 

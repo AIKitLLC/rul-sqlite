@@ -10,7 +10,7 @@
     "version": "0.6.0+ (main @ 043d599)",
     "category": "Embedded columnar + vector + codegraph/MCP engine (Rust)",
     "license": "MIT OR Apache-2.0",
-    "mode_note": "Measured in native Rust release (`-C target-cpu=native`), PyO3 `rulite-vec 0.3.0` (head-to-head), Node.js `v24.24.0` WASM, and `wasm/lite` `no_std`. 8/14 crates live on crates.io (6 blocked by upstream `rul 0.1.0`); PyPI `rulite-vec` HTTP 404."
+    "mode_note": "Measured in native Rust release (`-C target-cpu=native`), PyO3 `rulite-vec 0.3.0` (head-to-head), Node.js `v24.24.0` WASM, and `wasm/lite` `no_std`. 8/14 crates live on crates.io (6 blocked by upstream `rul 0.1.0`); PyPI `rulite-vec` HTTP 404; npm `@aikitllc/rul-sqlite-wasm` recorded as `0.5.0` in `wasm/README.md` vs `0.4.0` in `docs/distribution_listing_pack.md`."
   },
   "competitors": [
     {
@@ -434,7 +434,7 @@
       ],
       "scores": {
         "duckdb": 73.84,
-        "rul_sqlite": 70.05,
+        "rul_sqlite": 69.77,
         "chdb": 67.48,
         "datafusion": 61.75,
         "lancedb": 60.27,
@@ -474,7 +474,7 @@
         "chdb": 73.136667,
         "datafusion": 68.644667,
         "polars": 66.658,
-        "rul_sqlite": 65.028667,
+        "rul_sqlite": 64.935333,
         "sqlite": 60.45,
         "turso_libsql": 58.791333,
         "lancedb": 58.434,
@@ -507,7 +507,7 @@
         "polars"
       ],
       "scores": {
-        "rul_sqlite": 75.472,
+        "rul_sqlite": 75.192,
         "duckdb": 69.853333,
         "turso_libsql": 62.214667,
         "chdb": 62.023333,
@@ -532,8 +532,8 @@
       },
       "ranking": [
         "duckdb",
-        "rul_sqlite",
         "qdrant",
+        "rul_sqlite",
         "lancedb",
         "chdb",
         "turso_libsql",
@@ -545,8 +545,8 @@
       ],
       "scores": {
         "duckdb": 71.31,
-        "rul_sqlite": 70.565333,
         "qdrant": 70.172333,
+        "rul_sqlite": 69.818667,
         "lancedb": 67.897333,
         "chdb": 64.87,
         "turso_libsql": 58.671333,
@@ -562,7 +562,7 @@
     "rul_sqlite": {
       "L1-A": 72.32,
       "L1-B": 72.666667,
-      "L1-C": 79.066667,
+      "L1-C": 77.2,
       "L1-D": 74.933333,
       "L1-E": 26.666667,
       "L1-F": 93.133333
@@ -657,15 +657,15 @@
   "evidence_coverage": {
     "total_cells": 330,
     "all_counts": {
-      "MEASURED_SAME_HOST": 43,
+      "MEASURED_SAME_HOST": 42,
       "MEASURED_CI_SNAPSHOT": 14,
-      "SPEC_VERIFIED": 220,
+      "SPEC_VERIFIED": 221,
       "ESTIMATED_DOC": 53
     },
     "all_pct": {
-      "MEASURED_SAME_HOST": 13.03,
+      "MEASURED_SAME_HOST": 12.73,
       "MEASURED_CI_SNAPSHOT": 4.24,
-      "SPEC_VERIFIED": 66.67,
+      "SPEC_VERIFIED": 66.97,
       "ESTIMATED_DOC": 16.06
     },
     "subject_counts": {
@@ -681,15 +681,15 @@
       "ESTIMATED_DOC": 0.0
     },
     "competitors_counts": {
-      "MEASURED_SAME_HOST": 27,
+      "MEASURED_SAME_HOST": 26,
       "MEASURED_CI_SNAPSHOT": 12,
-      "SPEC_VERIFIED": 208,
+      "SPEC_VERIFIED": 209,
       "ESTIMATED_DOC": 53
     },
     "competitors_pct": {
-      "MEASURED_SAME_HOST": 9.0,
+      "MEASURED_SAME_HOST": 8.67,
       "MEASURED_CI_SNAPSHOT": 4.0,
-      "SPEC_VERIFIED": 69.33,
+      "SPEC_VERIFIED": 69.67,
       "ESTIMATED_DOC": 17.67
     },
     "per_system_counts": {
@@ -742,9 +742,9 @@
         "ESTIMATED_DOC": 4
       },
       "qdrant": {
-        "MEASURED_SAME_HOST": 1,
+        "MEASURED_SAME_HOST": 0,
         "MEASURED_CI_SNAPSHOT": 0,
-        "SPEC_VERIFIED": 23,
+        "SPEC_VERIFIED": 24,
         "ESTIMATED_DOC": 6
       },
       "turso_libsql": {
@@ -792,9 +792,9 @@
         "ESTIMATED_DOC": 0
       },
       "L1-F": {
-        "MEASURED_SAME_HOST": 5,
+        "MEASURED_SAME_HOST": 4,
         "MEASURED_CI_SNAPSHOT": 0,
-        "SPEC_VERIFIED": 33,
+        "SPEC_VERIFIED": 34,
         "ESTIMATED_DOC": 17
       }
     }
@@ -831,7 +831,7 @@
       "rul_sqlite": {
         "score": 96,
         "evidence_type": "MEASURED_CI_SNAPSHOT",
-        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows) + docs/bench_compare_2026-12-25.md (Linux x86_64 4 vCPU, 1M rows)",
+        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows) + docs/bench_compare_2026-12-25.md (Linux x86_64 4 vCPU, 1M rows) + docs/bench_scale_matrix_2026-12-21.md (Apple M1 Max, 1M/10M/100M)",
         "rationale": "1M Q1 0.153 ms, Q2 0.246 ms (0.142 ms Azure); M1 Max 0.117/0.183 ms; ~5.7-6.4x vs DuckDB t4."
       },
       "sqlite": {
@@ -899,7 +899,7 @@
       "rul_sqlite": {
         "score": 95,
         "evidence_type": "MEASURED_CI_SNAPSHOT",
-        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows)",
+        "source": "docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows) + docs/bench_scale_matrix_2026-12-21.md (Apple M1 Max, 1M/10M/100M)",
         "rationale": "1M Q5 0.759 ms (~4.5x vs DuckDB t4); M1 Max 0.295 ms 4T (direct u8/u32 lanes)."
       },
       "sqlite": {
@@ -1103,14 +1103,14 @@
       "rul_sqlite": {
         "score": 64,
         "evidence_type": "MEASURED_SAME_HOST",
-        "source": "docs/bench_trading_2026-12-21.md (Apple M1 Max, 1M x 768 + ASOF/OHLCV) + docs/bench_compare_2026-12-25.md (Linux x86_64 4 vCPU, 1M rows) + CHANGELOG.md (v0.6.0, 2026-12-28)",
-        "rationale": "Strong ASOF (408-567 M rows/s) & OHLCV (198 M ticks/s) + #466 Q2 prepare (36-83 ms @ 100M); LOSES on Q9 multi-pred AND (8.99 vs 5.88 ms SQLite), one-shot Q2 prepare & multi-way joins."
+        "source": "docs/bench_trading_2026-12-21.md (Apple M1 Max, 1M x 768 + ASOF/OHLCV) + docs/bench_compare_2026-12-25.json (Linux x86_64 4 vCPU, Q1-Q23/Q9) + CHANGELOG.md (v0.6.0, 2026-12-28)",
+        "rationale": "Strong ASOF (408-567 M rows/s) & OHLCV (198 M ticks/s) + #466 Q2 prepare (36-83 ms @ 100M); LOSES on Q9 multi-pred AND (8.991 vs 5.879 ms SQLite), one-shot Q2 prepare & multi-way joins."
       },
       "sqlite": {
         "score": 46,
         "evidence_type": "MEASURED_CI_SNAPSHOT",
-        "source": "docs/bench_compare_2026-12-25.md (Linux x86_64 4 vCPU, 1M rows)",
-        "rationale": "Beats rul-sqlite on Q9 multi-pred AND (5.88 vs 8.99 ms) & supports general joins, no ASOF."
+        "source": "docs/bench_compare_2026-12-25.json (Linux x86_64 4 vCPU, Q1-Q23/Q9)",
+        "rationale": "Beats rul-sqlite on Q9 multi-pred AND (5.879 vs 8.991 ms) & supports general joins, no ASOF."
       },
       "duckdb": {
         "score": 92,
@@ -1171,8 +1171,8 @@
       "rul_sqlite": {
         "score": 90,
         "evidence_type": "MEASURED_SAME_HOST",
-        "source": "docs/bench_scale_matrix_2026-12-21.md (Apple M1 Max, 1M/10M/100M)",
-        "rationale": "26.4 MiB peak RSS @ 1M (M1 Max); 42.8 MiB CI (147635d9); 4.5-17.5 MiB codegraph."
+        "source": "docs/bench_scale_matrix_2026-12-21.md (Apple M1 Max, 1M/10M/100M) + docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows)",
+        "rationale": "26.4 MiB peak RSS @ 1M (M1 Max); 42.8 MiB CI (147635d9)."
       },
       "sqlite": {
         "score": 94,
@@ -1307,8 +1307,8 @@
       "rul_sqlite": {
         "score": 76,
         "evidence_type": "MEASURED_SAME_HOST",
-        "source": "docs/bench_bundle_dict_364.md (Apple M1 Max, RULB1/RULP2/CRC32C)",
-        "rationale": "2.92 MiB L4 F1 @ 1M CI; per-tile Raw/Delta/DoubleDelta/Gorilla/LZ4/Zstd + RULB1 zstd (-49.8%..-53.4%); #470/#472 MT codecs. Loses @ 100k vec disk vs LanceDB (66.4 vs 53.4 MB)."
+        "source": "docs/bench_bundle_dict_364.md (Apple M1 Max, RULB1/RULP2/CRC32C) + docs/benchmark.json (147635d9, AMD EPYC 7763, 4 vCPU, 1M rows) + docs/bench_head2head_2026-12-21.md (Apple M1 Max, 100k x 128)",
+        "rationale": "2.92 MiB L4 F1 @ 1M CI; per-tile Raw/Delta/DoubleDelta/Gorilla/LZ4/Zstd + RULB1 zstd (-49.8%..-53.4% @ 4,292-row bundle, 147635d); #470/#472 MT codecs present at 043d599 (not measured in bundle_dict_364). Loses @ 100k vec disk vs LanceDB (66.4 vs 53.4 MB)."
       },
       "sqlite": {
         "score": 48,
@@ -1375,8 +1375,8 @@
       "rul_sqlite": {
         "score": 90,
         "evidence_type": "MEASURED_SAME_HOST",
-        "source": "docs/bench_trading_2026-12-21.md (Apple M1 Max, 1M x 768 + ASOF/OHLCV)",
-        "rationale": "0.27-0.39 ms cold mmap open on 2.86 GiB 1M x 768 .rulq; 51.8-98.3% HTTP 206 bytes saved; PAR1 coalesce (#417)."
+        "source": "docs/bench_trading_2026-12-21.md (Apple M1 Max, 1M x 768 + ASOF/OHLCV) + docs/bench_range_reader_229.md (Apple M1 Max, Parquet 60.2 HTTP 206) + docs/bench_bundle_dict_364.md (Apple M1 Max, RULB1/RULP2/CRC32C)",
+        "rationale": "0.27-0.39 ms cold mmap open on 2.86 GiB 1M x 768 .rulq [bench_trading]; Parquet HTTP 206 51.8%-93.8% bytes saved + PAR1 coalesce (#417) [bench_range_reader]; RULB1 Bloom negative prune 98.3% saved [bench_bundle_dict]."
       },
       "sqlite": {
         "score": 64,
@@ -1509,10 +1509,10 @@
     },
     "C1": {
       "rul_sqlite": {
-        "score": 90,
+        "score": 82,
         "evidence_type": "MEASURED_SAME_HOST",
         "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
-        "rationale": "1M uniform L2 sq8 1.696 ms (recall 1.000); 10k clustered HNSW 0.023 ms; 1M clustered HNSW ef=64 0.562-0.828 ms (0.74-0.77 recall). Honest: bq1/sq4 drop recall on clustered 1M."
+        "rationale": "1M uniform L2 sq8 1.696 ms (recall 1.000); 10k clustered HNSW 0.023 ms; 1M clustered sq8 4.61-6.76 ms (1.000) & HNSW ef=64 0.562-0.828 ms (0.744-0.769 vs DuckDB ef=200 0.919-0.931). Honest: misses rubric-100 sub-2 ms & >=0.95 across both; bq1/sq4 drop recall on clustered 1M."
       },
       "sqlite": {
         "score": 5,
@@ -1579,8 +1579,8 @@
       "rul_sqlite": {
         "score": 92,
         "evidence_type": "MEASURED_SAME_HOST",
-        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
-        "rationale": "1M uniform filtered 2.41 ms L2 / 2.25 ms Cos (recall 1.000); 100k hot 0-alloc 0.183-0.210 ms (~288-323x vs sqlite-vec)."
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M) + docs/bench_head2head_2026-12-21.md (Apple M1 Max, 100k x 128)",
+        "rationale": "1M uniform filtered 2.41 ms L2 / 2.25 ms Cos (recall 1.000); 100k hot 0-alloc 0.183-0.210 ms (~288-323x vs sqlite-vec in h2h21)."
       },
       "sqlite": {
         "score": 5,
@@ -1683,8 +1683,8 @@
       "lancedb": {
         "score": 88,
         "evidence_type": "MEASURED_SAME_HOST",
-        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
-        "rationale": "Fastest bulk Arrow ingest (0.04-0.11 s @ 100k, 1.30-1.82 s @ 1M); IVF_PQ build 11.0-16.9 s @ 1M."
+        "source": "docs/bench_head2head_2026-12-21.md (Apple M1 Max, 100k x 128) + docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "Fastest bulk Arrow ingest: 0.040-0.112 s @ 100k (h2h21; 0.130/0.979 s h2h22), 1.30-1.82 s @ 1M (h2h22); IVF_PQ build 11.0-16.9 s @ 1M."
       },
       "sqlite_vec": {
         "score": 52,
@@ -1715,8 +1715,8 @@
       "rul_sqlite": {
         "score": 76,
         "evidence_type": "MEASURED_SAME_HOST",
-        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
-        "rationale": "SQ8, SQ4, BQ1 + persisted .rulq/.rulh mmap sidecars (0 B L2 dirty heap); lacks PQ/RaBitQ."
+        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M) + docs/bench_head2head_2026-12-21.md (Apple M1 Max, 100k x 128)",
+        "rationale": "SQ8, SQ4, BQ1 + persisted .rulq/.rulh mmap sidecars (100k SQ8-only h2h21: 0 B L2 / 12.2 KiB Cos dirty heap; 1M h2h22: 512 B L2 / 367 KiB Cos sidecar heap); lacks PQ/RaBitQ."
       },
       "sqlite": {
         "score": 5,
@@ -2395,8 +2395,8 @@
       "rul_sqlite": {
         "score": 28,
         "evidence_type": "SPEC_VERIFIED",
-        "source": "docs/distribution_listing_pack.md (crates.io/npm/PyPI status)",
-        "rationale": "LOSES HARD: only 8/14 crates on crates.io (6/14 blocked by upstream `rul 0.1.0`!), PyPI `rulite-vec` HTTP 404, MCP Registry blocked. Only npm `@aikitllc/rul-sqlite-wasm@0.4.0` & GH Releases live."
+        "source": "docs/distribution_listing_pack.md (crates.io/npm/PyPI status) + wasm/README.md (refreshed 2026-12-27; @aikitllc/rul-sqlite-wasm@0.5.0)",
+        "rationale": "LOSES HARD: only 8/14 crates on crates.io (6/14 blocked by upstream `rul 0.1.0`!), PyPI `rulite-vec` HTTP 404, MCP Registry blocked. Only npm `@aikitllc/rul-sqlite-wasm` (0.5.0 in wasm/README.md vs 0.4.0 in distribution_listing_pack.md) & GH Releases live."
       },
       "sqlite": {
         "score": 98,
@@ -2531,8 +2531,8 @@
       "rul_sqlite": {
         "score": 96,
         "evidence_type": "MEASURED_SAME_HOST",
-        "source": "wasm/lite/rul_sqlite_lite.wasm (2,801 B) + docs/feature_matrix_sqlite_2026-12-09.md (refreshed 2026-12-24)",
-        "rationale": "`wasm/lite` no_std C-ABI is 2,801 B raw / 2,188 B gz; full web 372 KB / vec 417 KB; npm 0.4.0 live (no L4 store in browser yet)."
+        "source": "wasm/README.md (refreshed 2026-12-27; @aikitllc/rul-sqlite-wasm@0.5.0) + docs/benchmarks_honestly.md (claim discipline & caveats)",
+        "rationale": "`wasm/lite` no_std C-ABI is 2,801 B raw / 2,188 B gz; `pkg-web` 381,372 B raw / 128,219 B gz, `pkg-vec-web` 426,723 B raw (measured 2026-12-24); npm 0.5.0 per wasm/README (0.4.0 in older listing pack); no L4 store in browser yet."
       },
       "sqlite": {
         "score": 78,
@@ -2599,8 +2599,8 @@
       "rul_sqlite": {
         "score": 95,
         "evidence_type": "MEASURED_SAME_HOST",
-        "source": "docs/mcp_codegraph_proof_2026-12-18.md (Darwin arm64, real repos)",
-        "rationale": "Single static binary, 0 Docker, 4.5-17.5 MiB codegraph RSS, 0.27-5.6 ms cold load."
+        "source": "docs/mcp_codegraph_proof_2026-12-18.md (Darwin arm64, real repos) + docs/bench_trading_2026-12-21.md (Apple M1 Max, 1M x 768 + ASOF/OHLCV) + competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Single static binary, 0 Docker; `graph_load` 1.50-5.59 ms [mcp_codegraph_proof], `RULQ1` 1M x 768 cold mmap 0.27-0.39 ms [bench_trading]; 4.5-17.5 MiB codegraph RSS cited in competitor_intel (not in mcp_codegraph_proof)."
       },
       "sqlite": {
         "score": 96,
@@ -2646,9 +2646,9 @@
       },
       "qdrant": {
         "score": 32,
-        "evidence_type": "MEASURED_SAME_HOST",
-        "source": "docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
-        "rationale": "Rust server needs daemon/Docker; local Python warns >20k pts & timed out @ 1M."
+        "evidence_type": "SPEC_VERIFIED",
+        "source": "competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals) + docs/bench_head2head_2026-12-22.md (Apple M1 Max, Python 3.12, 10k/100k/1M)",
+        "rationale": "Rust server requires daemon/Docker (unmeasured locally); local Python warns >20k pts & timed out at 900 s @ 1M (measured in h2h22)."
       },
       "turso_libsql": {
         "score": 84,
@@ -2735,8 +2735,8 @@
       "rul_sqlite": {
         "score": 90,
         "evidence_type": "MEASURED_SAME_HOST",
-        "source": "docs/mcp_codegraph_proof_2026-12-18.md (Darwin arm64, real repos)",
-        "rationale": "Built-in polyglot AST (Rust/TS oxc/Py/Go/C/JVM/PHP/Alien) + SCIP + Kosaraju SCC + hotspots + blast_radius at 4.5-17.5 MiB RSS."
+        "source": "docs/mcp_codegraph_proof_2026-12-18.md (Darwin arm64, real repos) + competitor_intel_2026-12-25.md (Q4 2026 intel & HN signals)",
+        "rationale": "Built-in polyglot AST (Rust/TS oxc/Py/Go/C/JVM/PHP/Alien) + SCIP + Kosaraju SCC + hotspots + blast_radius (1,793-2,858 nodes, 0.020-0.927 ms hot MCP queries [mcp_codegraph_proof]; 4.5-17.5 MiB RSS noted in competitor_intel)."
       },
       "sqlite": {
         "score": 28,
@@ -2871,7 +2871,7 @@
   "where_competitors_beat_rul_sqlite": [
     {
       "competitor": "SQLite 3.55.0",
-      "wins": "10.1 us indexed PK point lookups & full in-place ACID OLTP writes (`examples/sqlite-oltp`: 36.86 KB vs rul-sqlite 38.55 MB / ~1,046x bloat at epoch 1,052; INSERT 78.19 vs 91.61 ms, UPDATE 78.64 vs 91.41 ms); lowest peak RSS across all scales (1,717 MiB @ 100M vs rul-sqlite 2,386 MiB); beats rul-sqlite on Q9 multi-predicate AND (5.88 vs 8.99 ms in `bench_compare_2026-12-25.md`); covering-index Q5 hits 35.1 ms; full SQL + FTS5 + JSON + universal `.db` compatibility; TH3/fuzzing maturity (3.55.0 AI bugfixes) & unmatched global adoption."
+      "wins": "10.1 us indexed PK point lookups & full in-place ACID OLTP writes (`examples/sqlite-oltp`: 36.86 KB vs rul-sqlite 38.55 MB / ~1,046x bloat at epoch 1,052; INSERT 78.19 vs 91.61 ms, UPDATE 78.64 vs 91.41 ms); lowest peak RSS across all scales (1,717 MiB @ 100M vs rul-sqlite 2,386 MiB); beats rul-sqlite on Q9 multi-predicate AND (5.879 vs 8.991 ms in `bench_compare_2026-12-25.json`); covering-index Q5 hits 35.1 ms; full SQL + FTS5 + JSON + universal `.db` compatibility; TH3/fuzzing maturity (3.55.0 AI bugfixes) & unmatched global adoption."
     },
     {
       "competitor": "DuckDB 2.0.1 LTS (+ VSS)",
@@ -2891,7 +2891,7 @@
     },
     {
       "competitor": "LanceDB 0.42.1",
-      "wins": "Fastest bulk Arrow ingest (0.040-0.112 s @ 100k vs rul-sqlite 0.185-0.237 s; 1.30-1.82 s @ 1M); smallest total 1M x 128 on-disk footprint per metric (533.6 MB incl. IVF_PQ vs rul-sqlite 744.0 MB raw+3 sidecars); broader quantization (IVF_PQ, SQ, BQ, RaBitQ); native persisted FTS (BM25) + hybrid RRF; open Lance format with S3/GCS ACID time-travel, compaction, enterprise distributed search, and live PyPI/npm/crates.io SDKs."
+      "wins": "Fastest bulk Arrow ingest (0.040-0.112 s @ 100k in `bench_head2head_2026-12-21.md` vs rul-sqlite 0.185-0.237 s; `bench_head2head_2026-12-22.md`: 0.130/0.979 s @ 100k & 1.30-1.82 s @ 1M); smallest total 1M x 128 on-disk footprint per metric (533.6 MB incl. IVF_PQ vs rul-sqlite 744.0 MB raw+3 sidecars); broader quantization (IVF_PQ, SQ, BQ, RaBitQ); native persisted FTS (BM25) + hybrid RRF; open Lance format with S3/GCS ACID time-travel, compaction, enterprise distributed search, and live PyPI/npm/crates.io SDKs."
     },
     {
       "competitor": "sqlite-vec 0.1.9",
@@ -2914,7 +2914,7 @@
     "**Packaging blocker (`E4`):** Only `8/14` crates live on `crates.io`; `6/14` (`rulite-rul`, `rulite-codegraph`, `rulite-engine`, `rulite-vec`, `rulite-bench`, `rulite-mcp`) are blocked by upstream `rul` still being `0.1.0` on `crates.io`. PyPI `rulite-vec` is `HTTP 404`; MCP Registry waits on `crates.io`.",
     "**OLTP / ACID (`A4`, `D2`):** Immutable epoch commits with single-writer-per-table, NO WAL, NO rollback/abort API, NO triggers/views/UNIQUE/CHECK/NOT NULL enforcement; snapshot-rebuild `UPDATE`/`DELETE` loses plainly to SQLite.",
     "**SQL dialect & types (`E1`, `E2`):** Runtime executes `f64` + dict `TEXT` + `f32` vectors only (no native runtime `i64`, `NULL`, `BLOB`). No CTE, subquery, window, outer join, `OR`, `LIKE`, `HAVING`, `IS NULL`, or scalar function library. Zero `.db` runtime compatibility (`import-sqlite` is bulk-only).",
-    "**100M RSS & ad-hoc Q2 (`B2`, `A5`):** Uncompressed `3 x f64 + u8` hits `2,386 MiB` @ 100M (behind DuckDB `1,833-2,196 MiB` & SQLite `1,717 MiB`). One-shot ad-hoc `Q2` pays `AmountGt::prepare` scan cost (`139-203 ms` pre-`#466`, `36-83 ms` after `#466`). `Q9` multi-pred `AND` loses to SQLite (`8.99 vs 5.88 ms`).",
+    "**100M RSS & ad-hoc Q2 (`B2`, `A5`):** Uncompressed `3 x f64 + u8` hits `2,386 MiB` @ 100M (behind DuckDB `1,833-2,196 MiB` & SQLite `1,717 MiB`). One-shot ad-hoc `Q2` pays `AmountGt::prepare` scan cost (`139-203 ms` pre-`#466`, `36-83 ms` after `#466`). `Q9` multi-pred `AND` loses to SQLite (`8.991 vs 5.879 ms`, `docs/bench_compare_2026-12-25.json`).",
     "**Clustering & operability (`E5`):** Single-node embedded only — no Raft, no sharding/replication, no backup/VACUUM/incremental blob I/O, no cloud control plane.",
     "**Formal verification caveat (`D4`):** Offline `proofs/lean4/` passes static checks (`0 sorry`/`0 axiom`), but Lean kernel typechecking is `[SKIP]` locally when `lean`/`lake`/`elan` are absent. No upstream SQLLogicTest corpus numbers are claimed (53 seed statements only)."
   ]

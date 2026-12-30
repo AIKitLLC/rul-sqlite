@@ -8,24 +8,24 @@
 
 | Profile | L1 Weights (A / B / C / D / E / F) | #1 | #2 | #3 | #4 | #5 | `rul-sqlite` Rank & Score |
 |---|---|---|---|---|---|---|---|
-| **Balanced (Default)** | `25/15/15/15/15/15` | DuckDB (73.8) | rulite (70.0) | chDB (67.5) | DataFus (61.8) | LanceDB (60.3) | **#2** (70.05) |
-| **Embedded OLAP** | `35/20/5/15/20/5` | DuckDB (78.4) | chDB (73.1) | DataFus (68.6) | Polars (66.7) | rulite (65.0) | **#5** (65.03) |
-| **Edge / AI-Agent MCP** | `10/20/15/15/10/30` | rulite (75.5) | DuckDB (69.9) | Turso (62.2) | chDB (62.0) | SQLite (61.7) | **#1** (75.47) |
-| **Vector Search** | `10/15/40/10/15/10` | DuckDB (71.3) | rulite (70.6) | Qdrant (70.2) | LanceDB (67.9) | chDB (64.9) | **#2** (70.57) |
+| **Balanced (Default)** | `25/15/15/15/15/15` | DuckDB (73.8) | rulite (69.8) | chDB (67.5) | DataFus (61.8) | LanceDB (60.3) | **#2** (69.77) |
+| **Embedded OLAP** | `35/20/5/15/20/5` | DuckDB (78.4) | chDB (73.1) | DataFus (68.6) | Polars (66.7) | rulite (64.9) | **#5** (64.94) |
+| **Edge / AI-Agent MCP** | `10/20/15/15/10/30` | rulite (75.2) | DuckDB (69.9) | Turso (62.2) | chDB (62.0) | SQLite (61.7) | **#1** (75.19) |
+| **Vector Search** | `10/15/40/10/15/10` | DuckDB (71.3) | Qdrant (70.2) | rulite (69.8) | LanceDB (67.9) | chDB (64.9) | **#3** (69.82) |
 
-> **Why DuckDB edges Qdrant in `Vector Search`:** This profile sets `L1-C = 40%` while keeping `60%` on OLAP/memory/safety/ecosystem/edge (`A=10, B=15, D=10, E=15, F=10`). On raw `L1-C` vector capability alone, **Qdrant (Rust server) is #1 (`90.5`)**, ahead of `rul-sqlite` (`79.1`), `LanceDB` (`78.4`), `ChromaDB` (`67.0`), and `DuckDB` (`62.5`).
+> **Why DuckDB edges Qdrant in `Vector Search`:** This profile sets `L1-C = 40%` while keeping `60%` on OLAP/memory/safety/ecosystem/edge (`A=10, B=15, D=10, E=15, F=10`). On raw `L1-C` vector capability alone, **Qdrant (Rust server) is #1 (`90.5`)**, ahead of `LanceDB` (`78.4`), `rul-sqlite` (`77.2`), `ChromaDB` (`67.0`), `DuckDB` (`62.5`).
 
 ### Full 11-System Score & Rank Table (All 4 Profiles)
 
 | System | Balanced (Rk) | Embedded OLAP (Rk) | Edge / AI-Agent (Rk) | Vector Search (Rk) |
 |---|---:|---:|---:|---:|
 | DuckDB | 73.84 (#1) | 78.38 (#1) | 69.85 (#2) | 71.31 (#1) |
-| **rul-sqlite** | 70.05 (#2) | 65.03 (#5) | 75.47 (#1) | 70.57 (#2) |
+| **rul-sqlite** | 69.77 (#2) | 64.94 (#5) | 75.19 (#1) | 69.82 (#3) |
 | ClickHouse (chDB) | 67.48 (#3) | 73.14 (#2) | 62.02 (#4) | 64.87 (#5) |
 | Apache DataFusion | 61.75 (#4) | 68.64 (#3) | 58.30 (#8) | 54.13 (#8) |
 | LanceDB | 60.27 (#5) | 58.43 (#8) | 61.25 (#6) | 67.90 (#4) |
 | Turso / libSQL | 58.74 (#6) | 58.79 (#7) | 62.21 (#3) | 58.67 (#6) |
-| Qdrant | 57.52 (#7) | 53.58 (#9) | 59.46 (#7) | 70.17 (#3) |
+| Qdrant | 57.52 (#7) | 53.58 (#9) | 59.46 (#7) | 70.17 (#2) |
 | SQLite | 57.32 (#8) | 60.45 (#6) | 61.70 (#5) | 48.30 (#10) |
 | Polars | 57.05 (#9) | 66.66 (#4) | 52.21 (#11) | 44.61 (#11) |
 | sqlite-vec | 50.34 (#10) | 49.47 (#10) | 55.45 (#9) | 50.09 (#9) |
@@ -37,11 +37,11 @@
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **L1-A** Core Query & Analytical Speed (`25%`) | 77.6 | **72.3** | 75.6 | 64.9 | 39.8 | 31.7 | 27.4 | 35.6 | 67.7 | 25.1 | 19.5 |
 | **L1-B** Memory, Storage & Compression Footprint (`15%`) | 79.4 | **72.7** | 74.7 | 75.7 | 65.6 | 68.8 | 63.5 | 74.0 | 73.9 | 65.4 | 49.0 |
-| **L1-C** Vector Search & Hybrid Retrieval (`15%`) | 62.5 | **79.1** | 56.3 | 31.1 | 78.4 | 47.1 | 90.5 | 15.2 | 11.2 | 39.5 | 67.0 |
+| **L1-C** Vector Search & Hybrid Retrieval (`15%`) | 62.5 | **77.2** | 56.3 | 31.1 | 78.4 | 47.1 | 90.5 | 15.2 | 11.2 | 39.5 | 67.0 |
 | **L1-D** Safety, Determinism, Verification & Testing (`15%`) | 75.3 | **74.9** | 64.1 | 68.6 | 71.6 | 83.1 | 75.3 | 81.4 | 64.1 | 69.1 | 65.5 |
 | **L1-E** Ecosystem, SQL/Interchange & Operability (`15%`) | 90.9 | **26.7** | 85.8 | 83.7 | 71.5 | 80.9 | 66.9 | 84.1 | 80.6 | 61.8 | 58.9 |
 | **L1-F** Edge/WASM, Code Intelligence & AI-Agent Readiness (`15%`) | 54.9 | **93.1** | 42.9 | 44.5 | 48.3 | 58.9 | 41.5 | 68.1 | 37.7 | 58.0 | 53.7 |
-| **Weighted Total (Balanced `100.0%`)** | 73.84 | **70.05** | 67.48 | 61.75 | 60.27 | 58.74 | 57.52 | 57.32 | 57.05 | 50.34 | 49.00 |
+| **Weighted Total (Balanced `100.0%`)** | 73.84 | **69.77** | 67.48 | 61.75 | 60.27 | 58.74 | 57.52 | 57.32 | 57.05 | 50.34 | 49.00 |
 
 ## 3. Critical Mode Split: `Qdrant` Local Python vs Rust Server
 
@@ -59,9 +59,9 @@ Legend: **`MH`** = `MEASURED_SAME_HOST` · **`CI`** = `MEASURED_CI_SNAPSHOT` · 
 
 | Slice | Total Cells | `MEASURED_SAME_HOST` | `MEASURED_CI_SNAPSHOT` | `SPEC_VERIFIED` | `ESTIMATED_DOC` |
 |---|---:|---:|---:|---:|---:|
-| **All 11 systems** | 330 | 43 (13.0%) | 14 (4.2%) | 220 (66.7%) | 53 (16.1%) |
+| **All 11 systems** | 330 | 42 (12.7%) | 14 (4.2%) | 221 (67.0%) | 53 (16.1%) |
 | `rul-sqlite` (subject) | 30 | 16 (53.3%) | 2 (6.7%) | 12 (40.0%) | 0 (0.0%) |
-| 10 competitors combined | 300 | 27 (9.0%) | 12 (4.0%) | 208 (69.3%) | 53 (17.7%) |
+| 10 competitors combined | 300 | 26 (8.7%) | 12 (4.0%) | 209 (69.7%) | 53 (17.7%) |
 
 | System | `MH` | `CI` | `SV` | `ED` | Empirical (`MH+CI`) % |
 |---|---:|---:|---:|---:|---:|
@@ -71,7 +71,7 @@ Legend: **`MH`** = `MEASURED_SAME_HOST` · **`CI`** = `MEASURED_CI_SNAPSHOT` · 
 | Apache DataFusion | 0 | 0 | 22 | 8 | 0.0% |
 | LanceDB | 7 | 0 | 18 | 5 | 23.3% |
 | Turso / libSQL | 3 | 0 | 22 | 5 | 10.0% |
-| Qdrant | 1 | 0 | 23 | 6 | 3.3% |
+| Qdrant | 0 | 0 | 24 | 6 | 0.0% |
 | SQLite | 4 | 4 | 22 | 0 | 26.7% |
 | Polars | 0 | 4 | 16 | 10 | 13.3% |
 | sqlite-vec | 7 | 0 | 19 | 4 | 23.3% |
@@ -105,7 +105,7 @@ Balanced column order. Format: `score(TAG)` where `TAG` is `MH`/`CI`/`SV`/`ED`. 
 
 | Axis (Wt) | DuckDB | rulite | chDB | DataFus | LanceDB | Turso | Qdrant | SQLite | Polars | sq-vec | Chroma |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **C1** Unfiltered Vector Latency & Recall@10 (Uniform + Clustered) (`3.5%`) | 72(MH) | **90(MH)** | 58(SV) | 35(SV) | 68(MH) | 46(SV) | 88(ED) | 5(SV) | 10(ED) | 38(MH) | 72(ED) |
+| **C1** Unfiltered Vector Latency & Recall@10 (Uniform + Clustered) (`3.5%`) | 72(MH) | **82(MH)** | 58(SV) | 35(SV) | 68(MH) | 46(SV) | 88(ED) | 5(SV) | 10(ED) | 38(MH) | 72(ED) |
 | **C2** Pre-Filtered Vector Search & Metadata Filter Speed (`3.5%`) | 58(MH) | **92(MH)** | 52(SV) | 35(SV) | 64(MH) | 40(ED) | 94(SV) | 5(SV) | 10(ED) | 18(MH) | 66(SV) |
 | **C3** Vector Ingest & Index Build Speed (`2.5%`) | 68(MH) | **74(MH)** | 54(ED) | 25(ED) | 88(MH) | 42(ED) | 80(SV) | 5(SV) | 10(ED) | 52(MH) | 64(SV) |
 | **C4** Quantization Breadth (SQ8/SQ4/BQ1/PQ/RaBitQ) & Sidecars (`2.5%`) | 48(SV) | **76(MH)** | 58(SV) | 25(SV) | 92(SV) | 46(SV) | 94(SV) | 5(SV) | 10(ED) | 44(SV) | 56(SV) |
@@ -136,19 +136,19 @@ Balanced column order. Format: `score(TAG)` where `TAG` is `MH`/`CI`/`SV`/`ED`. 
 | Axis (Wt) | DuckDB | rulite | chDB | DataFus | LanceDB | Turso | Qdrant | SQLite | Polars | sq-vec | Chroma |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **F1** WASM / Browser / Edge Binary Footprint (`3.5%`) | 36(SV) | **96(MH)** | 28(SV) | 38(SV) | 26(ED) | 68(SV) | 18(ED) | 78(SV) | 24(ED) | 64(SV) | 54(SV) |
-| **F2** Zero-Daemon Local-First Portability & Cold-Start Embed (`3.0%`) | 82(SV) | **95(MH)** | 64(SV) | 78(SV) | 78(SV) | 84(SV) | 32(MH) | 96(SV) | 74(SV) | 84(SV) | 68(SV) |
+| **F2** Zero-Daemon Local-First Portability & Cold-Start Embed (`3.0%`) | 82(SV) | **95(MH)** | 64(SV) | 78(SV) | 78(SV) | 84(SV) | 32(SV) | 96(SV) | 74(SV) | 84(SV) | 68(SV) |
 | **F3** Native AI-Agent / MCP Integration & Token Efficiency (`3.0%`) | 72(SV) | **92(MH)** | 58(SV) | 32(ED) | 68(SV) | 56(SV) | 76(SV) | 64(SV) | 38(ED) | 58(SV) | 74(SV) |
 | **F4** Built-In Code Intelligence / Polyglot AST / SCIP Graph (`3.0%`) | 20(ED) | **90(MH)** | 15(ED) | 15(ED) | 22(ED) | 20(ED) | 22(ED) | 28(SV) | 10(ED) | 20(ED) | 22(ED) |
 | **F5** Deterministic Verifiable Agent Execution & Sandboxing (`2.5%`) | 70(SV) | **92(SV)** | 54(SV) | 64(SV) | 52(ED) | 66(SV) | 68(SV) | 74(SV) | 46(ED) | 64(SV) | 50(ED) |
 
 ## 6. Where Each of the 10 Competitors Beats `rul-sqlite` (Brutally Honest)
 
-- **SQLite 3.55.0:** 10.1 us indexed PK point lookups & full in-place ACID OLTP writes (`examples/sqlite-oltp`: 36.86 KB vs rul-sqlite 38.55 MB / ~1,046x bloat at epoch 1,052; INSERT 78.19 vs 91.61 ms, UPDATE 78.64 vs 91.41 ms); lowest peak RSS across all scales (1,717 MiB @ 100M vs rul-sqlite 2,386 MiB); beats rul-sqlite on Q9 multi-predicate AND (5.88 vs 8.99 ms in `bench_compare_2026-12-25.md`); covering-index Q5 hits 35.1 ms; full SQL + FTS5 + JSON + universal `.db` compatibility; TH3/fuzzing maturity (3.55.0 AI bugfixes) & unmatched global adoption.
+- **SQLite 3.55.0:** 10.1 us indexed PK point lookups & full in-place ACID OLTP writes (`examples/sqlite-oltp`: 36.86 KB vs rul-sqlite 38.55 MB / ~1,046x bloat at epoch 1,052; INSERT 78.19 vs 91.61 ms, UPDATE 78.64 vs 91.41 ms); lowest peak RSS across all scales (1,717 MiB @ 100M vs rul-sqlite 2,386 MiB); beats rul-sqlite on Q9 multi-predicate AND (5.879 vs 8.991 ms in `bench_compare_2026-12-25.json`); covering-index Q5 hits 35.1 ms; full SQL + FTS5 + JSON + universal `.db` compatibility; TH3/fuzzing maturity (3.55.0 AI bugfixes) & unmatched global adoption.
 - **DuckDB 2.0.1 LTS (+ VSS):** Full analytical SQL (recursive CTEs ~90x in 2.0, windows, outer joins, NULL, i64, VARIANT, triggers); lower peak RSS @ 100M rows (1,833-2,196 MiB vs 2,386 MiB); faster one-shot ad-hoc Q2 threshold queries (no 139-203 ms / #466 36-83 ms prepare tax); faster 1M clustered HNSW build (94.3/146.7 s vs 139.5/186.5 s) & higher clustered recall at ef=200 (0.919-0.931); mature out-of-core spilling, Quack client-server, Vortex/DuckLake/Iceberg/S3 async I/O, direct SQLite `.db` attach, and registry completeness.
 - **Polars 2.2.0:** Best-in-class Python/Rust DataFrame UX & expression library; streaming default with out-of-core disk spilling across sorts, windows, group-by & joins (memory grant system); Polars 2.2 SQL DML (`INSERT`/`UPDATE`/`DELETE`/`COPY`) + Iceberg maintenance + `WITH RECURSIVE` + `ASOF JOIN`; optional GPU execution (`cudf-polars`); Polars Cloud & huge quant/data-science adoption.
 - **Apache DataFusion:** Complete extensible PostgreSQL-flavored SQL planner/optimizer (`ExprPlanner`, `TableProvider`, `ObjectStore`, UDFs); foundation for distributed engines (Ballista/Comet/etc.); mature Apache sqllogictest suite, ASF governance, full Arrow/Parquet/Iceberg/Vortex interoperability, and complete crates.io + PyPI packaging.
 - **ClickHouse (chDB):** ClickBench-scale / wide-table / multi-TB OLAP dominance and 70+ input/output formats (Parquet/ORC/Arrow/S3/SQLite); industry-leading MergeTree compression codecs (Delta/DoubleDelta/Gorilla/T64/LZ4/Zstd/GCD); full ClickHouse SQL & function library; seamless path to distributed ClickHouse Server/Cloud clustering & replication.
-- **LanceDB 0.42.1:** Fastest bulk Arrow ingest (0.040-0.112 s @ 100k vs rul-sqlite 0.185-0.237 s; 1.30-1.82 s @ 1M); smallest total 1M x 128 on-disk footprint per metric (533.6 MB incl. IVF_PQ vs rul-sqlite 744.0 MB raw+3 sidecars); broader quantization (IVF_PQ, SQ, BQ, RaBitQ); native persisted FTS (BM25) + hybrid RRF; open Lance format with S3/GCS ACID time-travel, compaction, enterprise distributed search, and live PyPI/npm/crates.io SDKs.
+- **LanceDB 0.42.1:** Fastest bulk Arrow ingest (0.040-0.112 s @ 100k in `bench_head2head_2026-12-21.md` vs rul-sqlite 0.185-0.237 s; `bench_head2head_2026-12-22.md`: 0.130/0.979 s @ 100k & 1.30-1.82 s @ 1M); smallest total 1M x 128 on-disk footprint per metric (533.6 MB incl. IVF_PQ vs rul-sqlite 744.0 MB raw+3 sidecars); broader quantization (IVF_PQ, SQ, BQ, RaBitQ); native persisted FTS (BM25) + hybrid RRF; open Lance format with S3/GCS ACID time-travel, compaction, enterprise distributed search, and live PyPI/npm/crates.io SDKs.
 - **sqlite-vec 0.1.9:** Lowest peak RSS across all 3 measured vector scales (60.4 MiB @ 10k, 107.4 MiB @ 100k, 543.0 MiB @ 1M vs rul-sqlite 2,036.5 MiB build+persist); drop-in single-file `.sqlite` compatibility with full SQLite ACID/WAL/OLTP transactions; zero index build time (`vec0`) and easy composition with SQLite FTS5 across ubiquitous languages & live PyPI/npm wheels.
 - **Qdrant (Rust server; NOT local Python):** Production Rust server wins on filterable HNSW + PiPNN fast build + rich JSON keyword/int/geo/tenant payload indexes; native dense + sparse (BM25/SPLADE) + prefetch + RRF/DBSF hybrid fusion; SQ/BQ/PQ with RAM-quantized + disk-exact rerank; Raft consensus, horizontal sharding, dynamic resharding, RBAC/TLS, Qdrant Cloud, and official `mcp-server-qdrant` + broad SDKs. (Caveat: `qdrant-client 1.21.0` local Python mode LOST badly on M1 Max: 511-651 ms @ 100k filtered, timed out at 900 s on 1M ingest.)
 - **Turso / libSQL:** Native SQLite `.db` file compatibility, full ACID OLTP + `BEGIN CONCURRENT` MVCC multi-writer & `io_uring` async I/O in Rust rewrite; Antithesis Deterministic Simulation Testing (DST) + custom syscall fault-injection simulator; Hrana HTTP/WS, embedded replicas, tantivy FTS, experimental Postgres frontend, and Supabase-backed cloud ecosystem.
@@ -159,7 +159,7 @@ Balanced column order. Format: `score(TAG)` where `TAG` is `MH`/`CI`/`SV`/`ED`. 
 - **Packaging blocker (`E4`):** Only `8/14` crates live on `crates.io`; `6/14` (`rulite-rul`, `rulite-codegraph`, `rulite-engine`, `rulite-vec`, `rulite-bench`, `rulite-mcp`) are blocked by upstream `rul` still being `0.1.0` on `crates.io`. PyPI `rulite-vec` is `HTTP 404`; MCP Registry waits on `crates.io`.
 - **OLTP / ACID (`A4`, `D2`):** Immutable epoch commits with single-writer-per-table, NO WAL, NO rollback/abort API, NO triggers/views/UNIQUE/CHECK/NOT NULL enforcement; snapshot-rebuild `UPDATE`/`DELETE` loses plainly to SQLite.
 - **SQL dialect & types (`E1`, `E2`):** Runtime executes `f64` + dict `TEXT` + `f32` vectors only (no native runtime `i64`, `NULL`, `BLOB`). No CTE, subquery, window, outer join, `OR`, `LIKE`, `HAVING`, `IS NULL`, or scalar function library. Zero `.db` runtime compatibility (`import-sqlite` is bulk-only).
-- **100M RSS & ad-hoc Q2 (`B2`, `A5`):** Uncompressed `3 x f64 + u8` hits `2,386 MiB` @ 100M (behind DuckDB `1,833-2,196 MiB` & SQLite `1,717 MiB`). One-shot ad-hoc `Q2` pays `AmountGt::prepare` scan cost (`139-203 ms` pre-`#466`, `36-83 ms` after `#466`). `Q9` multi-pred `AND` loses to SQLite (`8.99 vs 5.88 ms`).
+- **100M RSS & ad-hoc Q2 (`B2`, `A5`):** Uncompressed `3 x f64 + u8` hits `2,386 MiB` @ 100M (behind DuckDB `1,833-2,196 MiB` & SQLite `1,717 MiB`). One-shot ad-hoc `Q2` pays `AmountGt::prepare` scan cost (`139-203 ms` pre-`#466`, `36-83 ms` after `#466`). `Q9` multi-pred `AND` loses to SQLite (`8.991 vs 5.879 ms`, `docs/bench_compare_2026-12-25.json`).
 - **Clustering & operability (`E5`):** Single-node embedded only — no Raft, no sharding/replication, no backup/VACUUM/incremental blob I/O, no cloud control plane.
 - **Formal verification caveat (`D4`):** Offline `proofs/lean4/` passes static checks (`0 sorry`/`0 axiom`), but Lean kernel typechecking is `[SKIP]` locally when `lean`/`lake`/`elan` are absent. No upstream SQLLogicTest corpus numbers are claimed (53 seed statements only).
 
@@ -167,7 +167,7 @@ Balanced column order. Format: `score(TAG)` where `TAG` is `MH`/`CI`/`SV`/`ED`. 
 
 | System | Version / Scope | License | Mode / Benchmark Disclosure |
 |---|---|---|---|
-| **rul-sqlite** | 0.6.0+ (main @ 043d599) | MIT OR Apache-2.0 | Measured in native Rust release (`-C target-cpu=native`), PyO3 `rulite-vec 0.3.0` (head-to-head), Node.js `v24.24.0` WASM, and `wasm/lite` `no_std`. 8/14 crates live on crates.io (6 blocked by upstream `rul 0.1.0`); PyPI `rulite-vec` HTTP 404. |
+| **rul-sqlite** | 0.6.0+ (main @ 043d599) | MIT OR Apache-2.0 | Measured in native Rust release (`-C target-cpu=native`), PyO3 `rulite-vec 0.3.0` (head-to-head), Node.js `v24.24.0` WASM, and `wasm/lite` `no_std`. 8/14 crates live on crates.io (6 blocked by upstream `rul 0.1.0`); PyPI `rulite-vec` HTTP 404; npm `@aikitllc/rul-sqlite-wasm` recorded as `0.5.0` in `wasm/README.md` vs `0.4.0` in `docs/distribution_listing_pack.md`. |
 | **SQLite** | 3.55.0 (rusqlite 0.44; 3.54.1 in h2h) | Public Domain | Single-file ACID row store; SQLite AI joined Akamai (2026-12-23). |
 | **DuckDB** | 2.0.1 LTS (+ VSS ext) | MIT | Measured via Python API (native `:memory:`, Parquet, VSS HNSW); Quack server & DuckLake/Vortex in 2.0. |
 | **Polars** | 2.2.0 | MIT | Measured via lazy Parquet scan in CI snapshot (`147635d9`); streaming default + spill in 2.0-2.2. |
