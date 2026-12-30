@@ -1,0 +1,140 @@
+;;; tests/alien_pit/zonemap_spec.aln
+;;; Pure-Alien (--caps none --strict-types, 0 imports) leaf spec mirroring
+;;; rul-sqlite's IEEE-754 zone-map pruning invariants:
+;;;   - finiteness via (let ((d (f64- x x))) (f64= d d))
+;;;   - -0.0 detection & normalization
+;;;   - NaN / empty sentinel (+inf, -inf)
+;;;   - conservative skips_gt / skips_ge / skips_lt / skips_le / skips_eq / skips_range
+;;;   - covers_gt / covers_lt duals & NaN-poisoning observe
+
+(module zonemap_spec
+  (export
+    Zone make-zone zone-min zone-max
+    zm-pos-inf zm-neg-inf zm-nan zm-empty
+    zm-nan? zm-finite? zm-neg-zero? zm-canon-zero
+    zm-empty-sentinel? zm-valid-bounds?
+    zm-observe zm-merge
+    zm-skips-gt zm-skips-ge zm-skips-lt zm-skips-le zm-skips-eq zm-skips-range
+    zm-covers-gt zm-covers-lt)
+
+  (struct Zone (min f64) (max f64))
+
+  (def- zm-pos-inf () -> f64
+    (f64/ 1.0 0.0))
+
+  (def- zm-neg-inf () -> f64
+    (f64/ -1.0 0.0))
+
+  (def- zm-nan () -> f64
+    (f64/ 0.0 0.0))
+
+  (def- zm-empty () -> Zone
+    (make-zone (zm-pos-inf) (zm-neg-inf)))
+
+  (def- zm-nan? ((x f64)) -> bool
+    (not (f64= x x)))
+
+  ;; True iff x is finite (neither NaN nor +/-Inf).
+  ;; IEEE-754: x - x is 0.0 for finite x, NaN for NaN and +/-Inf.
+  (def- zm-finite? ((x f64)) -> bool
+    (let ((d (f64- x x)))
+      (f64= d d)))
+
+  ;; True iff x is -0.0 (distinguished via 1.0 / -0.0 = -inf < 0.0).
+  (def- zm-neg-zero? ((x f64)) -> bool
+    (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)))
+
+  ;; Normalize -0.0 to +0.0 while keeping all other values unchanged.
+  (def- zm-canon-zero ((x f64)) -> f64
+    (if (zm-neg-zero? x) 0.0 x))
+
+  ;; True iff z is the exact (+inf, -inf) empty/NaN sentinel.
+  (def- zm-empty-sentinel? ((z Zone)) -> bool
+    (let ((lo (zone-min z))
+          (hi (zone-max z)))
+      (and (not (zm-finite? lo))
+           (not (zm-finite? hi))
+           (f64> lo hi))))
+
+  ;; True iff bounds are finite and ordered (lo <= hi).
+  (def- zm-valid-bounds? ((z Zone)) -> bool
+    (let ((lo (zone-min z))
+          (hi (zone-max z)))
+      (and (zm-finite? lo)
+           (zm-finite? hi)
+           (or (f64< lo hi) (f64= lo hi)))))
+
+  ;; Fold one observation into z; NaN poisons to (+inf, -inf) sentinel.
+  ;; First finite value replaces an unpoisoned empty zone; callers track
+  ;; NaN explicitly or treat non-finite bounds conservatively as unprunable.
+  (def- zm-observe ((z Zone) (x f64)) -> Zone
+    (if (zm-nan? x)
+      (zm-empty)
+      (let ((cx (zm-canon-zero x))
+            (lo (zone-min z))
+            (hi (zone-max z)))
+        (let ((nlo (if (f64< cx lo) cx lo))
+              (nhi (if (f64> cx hi) cx hi)))
+          (make-zone nlo nhi)))))
+
+  ;; Merge two zones conservatively; any non-finite or inverted zone poisons.
+  (def- zm-merge ((a Zone) (b Zone)) -> Zone
+    (if (or (not (zm-valid-bounds? a)) (not (zm-valid-bounds? b)))
+      (zm-empty)
+      (let ((nlo (if (f64< (zone-min a) (zone-min b)) (zone-min a) (zone-min b)))
+            (nhi (if (f64> (zone-max a) (zone-max b)) (zone-max a) (zone-max b))))
+        (make-zone nlo nhi))))
+
+  ;; Skip predicate: v > thr cannot match any row iff max <= thr.
+  (def- zm-skips-gt ((z Zone) (thr f64)) -> bool
+    (and (zm-valid-bounds? z)
+         (zm-finite? thr)
+         (let ((hi (zone-max z)))
+           (or (f64< hi thr) (f64= hi thr)))))
+
+  ;; Skip predicate: v >= thr cannot match any row iff max < thr.
+  (def- zm-skips-ge ((z Zone) (thr f64)) -> bool
+    (and (zm-valid-bounds? z)
+         (zm-finite? thr)
+         (f64< (zone-max z) thr)))
+
+  ;; Skip predicate: v < thr cannot match any row iff min >= thr.
+  (def- zm-skips-lt ((z Zone) (thr f64)) -> bool
+    (and (zm-valid-bounds? z)
+         (zm-finite? thr)
+         (let ((lo (zone-min z)))
+           (or (f64> lo thr) (f64= lo thr)))))
+
+  ;; Skip predicate: v <= thr cannot match any row iff min > thr.
+  (def- zm-skips-le ((z Zone) (thr f64)) -> bool
+    (and (zm-valid-bounds? z)
+         (zm-finite? thr)
+         (f64> (zone-min z) thr)))
+
+  ;; Skip predicate: v == thr cannot match iff thr < min or thr > max.
+  (def- zm-skips-eq ((z Zone) (thr f64)) -> bool
+    (and (zm-valid-bounds? z)
+         (zm-finite? thr)
+         (or (f64< thr (zone-min z))
+             (f64> thr (zone-max z)))))
+
+  ;; Skip predicate: lo <= v < hi cannot match iff max < lo or min >= hi.
+  (def- zm-skips-range ((z Zone) (qlo f64) (qhi f64)) -> bool
+    (and (zm-valid-bounds? z)
+         (zm-finite? qlo)
+         (zm-finite? qhi)
+         (or (f64< (zone-max z) qlo)
+             (f64> (zone-min z) qhi)
+             (f64= (zone-min z) qhi))))
+
+  ;; Full-tile cover dual: every v in [min, max] satisfies v > thr iff min > thr.
+  (def- zm-covers-gt ((z Zone) (thr f64)) -> bool
+    (and (zm-valid-bounds? z)
+         (zm-finite? thr)
+         (f64> (zone-min z) thr)))
+
+  ;; Full-tile cover dual: every v in [min, max] satisfies v < thr iff max < thr.
+  (def- zm-covers-lt ((z Zone) (thr f64)) -> bool
+    (and (zm-valid-bounds? z)
+         (zm-finite? thr)
+         (f64< (zone-max z) thr))))
