@@ -306,8 +306,11 @@ pub fn build_bundle_bytes(
         .and_then(|n| n.checked_add(BUNDLE_TRAILER_LEN))
         .ok_or_else(|| BundleError::CorruptIndex("bundle total size overflow".into()))?;
 
-    // Single output allocation: avoid buffering all payloads twice in RAM.
-    let mut bundle = Vec::with_capacity(total_len);
+    // Single fallible allocation: avoid panicking on OOM or buffering payloads twice.
+    let mut bundle = Vec::new();
+    bundle
+        .try_reserve_exact(total_len)
+        .map_err(|e| BundleError::Io(format!("bundle output allocation failed: {e}")))?;
     for (_, _, data) in &entries {
         bundle.extend_from_slice(data);
     }
@@ -442,18 +445,15 @@ pub(crate) fn decode_entry_payload_with_config(
                 raw_len,
                 limit: max_bytes,
             })?;
-        let mut out = vec![0u8; expected];
-        match rulite_columns::codec::zstd_decompress_into(&verified_raw[8..], &mut out) {
-            Some(n) if n == expected => Ok(out),
-            Some(n) => Err(BundleError::DecompressFailed {
-                name: entry.name.clone(),
-                reason: format!("expected {expected} bytes, got {n}"),
-            }),
-            None => Err(BundleError::DecompressFailed {
-                name: entry.name.clone(),
-                reason: "invalid or corrupted zstd frame".into(),
-            }),
-        }
+        rulite_columns::codec::zstd_decompress_frame_checked(
+            &verified_raw[8..],
+            expected,
+            rulite_columns::codec::ZSTD_MAX_WINDOW_LOG,
+        )
+        .map_err(|e| BundleError::DecompressFailed {
+            name: entry.name.clone(),
+            reason: e.to_string(),
+        })
     }
 }
 
@@ -973,9 +973,12 @@ fn pack_store_dir_inner(
     let file = writer
         .into_inner()
         .map_err(|e| BundleError::Io(e.to_string()))?;
+    file.sync_all()
+        .map_err(|e| BundleError::Io(e.to_string()))?;
     drop(file);
     fs::rename(&tmp_path, out_path).map_err(|e| BundleError::Io(e.to_string()))?;
     guard.active = false;
+    crate::fsync_dir(parent).map_err(|e| BundleError::Io(e.to_string()))?;
     stats.wire_payload_bytes = offset;
     stats.bundle_total_bytes = offset
         .checked_add(index_bytes.len() as u64)
@@ -1358,7 +1361,15 @@ impl<'a> BundleView<'a> {
                 path: &tmp,
                 active: true,
             };
-            fs::write(&tmp, &data).map_err(|e| BundleError::Io(e.to_string()))?;
+            let mut tmp_file =
+                fs::File::create(&tmp).map_err(|e| BundleError::Io(e.to_string()))?;
+            tmp_file
+                .write_all(&data)
+                .map_err(|e| BundleError::Io(e.to_string()))?;
+            tmp_file
+                .sync_all()
+                .map_err(|e| BundleError::Io(e.to_string()))?;
+            drop(tmp_file);
             fs::rename(&tmp, &target).map_err(|e| BundleError::Io(e.to_string()))?;
             guard.active = false;
             Ok(())
@@ -1378,6 +1389,7 @@ impl<'a> BundleView<'a> {
                 for &name in &names {
                     write_one(name, cfg)?;
                 }
+                crate::fsync_dir(out_dir).map_err(|e| BundleError::Io(e.to_string()))?;
                 return Ok(names.len());
             }
             let inner_cfg = cfg.with_decode_threads((total_threads / outer_threads).max(1));
@@ -1399,6 +1411,7 @@ impl<'a> BundleView<'a> {
             for r in results {
                 r?;
             }
+            crate::fsync_dir(out_dir).map_err(|e| BundleError::Io(e.to_string()))?;
             Ok(names.len())
         }
     }

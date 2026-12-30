@@ -1740,6 +1740,93 @@ pub fn parse_chunked_zstd_header(src: &[u8]) -> std::io::Result<(usize, usize, u
     Ok((chunk_size, chunk_count, raw_len))
 }
 
+/// Validates a single Zstd frame header and exact compressed boundary before
+/// allocating any output buffer. Returns the declared `windowSize`.
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_zstd_frame(
+    frame: &[u8],
+    expected_len: usize,
+    max_window_log: u8,
+    label: &str,
+) -> std::io::Result<usize> {
+    if max_window_log > ZSTD_MAX_WINDOW_LOG {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{label} max_window_log {max_window_log} exceeds {ZSTD_MAX_WINDOW_LOG}"),
+        ));
+    }
+    let max_allowed_window = 1u64 << max_window_log;
+    let hdr = match zstd::zstd_safe::get_frame_header(frame) {
+        Ok(zstd::zstd_safe::FrameHeaderStatus::Complete(hdr)) => hdr,
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid or corrupted {label} zstd frame header"),
+            ));
+        }
+    };
+    if hdr.frameType != zstd::zstd_safe::FrameType::ZSTD_frame {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("non-data {label} zstd frame"),
+        ));
+    }
+    if hdr.frameContentSize != zstd::zstd_safe::CONTENTSIZE_UNKNOWN
+        && hdr.frameContentSize != expected_len as u64
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{label} content size mismatch"),
+        ));
+    }
+    if hdr.windowSize > max_allowed_window {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{label} window exceeds bound"),
+        ));
+    }
+    match zstd::zstd_safe::find_frame_compressed_size(frame) {
+        Ok(sz) if sz == frame.len() => {}
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid or trailing bytes in {label} zstd frame"),
+            ));
+        }
+    }
+    Ok(hdr.windowSize as usize)
+}
+
+/// Pre-validates a single Zstd frame header (`ZSTD_frame`, content size, window
+/// bound, exact frame length) before reserving `expected_len` via
+/// `try_reserve_exact`, then decompresses directly into spare capacity without
+/// zero-filling (`0 unsafe`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn zstd_decompress_frame_checked(
+    src: &[u8],
+    expected_len: usize,
+    max_window_log: u8,
+) -> std::io::Result<Vec<u8>> {
+    validate_zstd_frame(src, expected_len, max_window_log, "zstd")?;
+    if expected_len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(expected_len).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            "zstd output allocation failed",
+        )
+    })?;
+    match zstd_codec::decode_into_vec_with_window_log(src, &mut out, Some(max_window_log as u32)) {
+        Some(n) if n == expected_len => Ok(out),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid or corrupted zstd frame",
+        )),
+    }
+}
+
 /// Decompress a `RULZ` chunked parallel zstd frame fail-closed (`0 unsafe`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn zstd_decompress_chunked_parallel(
@@ -1807,51 +1894,13 @@ pub fn zstd_decompress_chunked_parallel(
     // This rejects forged `raw_len` bombs, trailing/concatenated frames, skippable frames,
     // and oversized sliding-window claims with zero output allocation.
     let window_log_max = chunked_window_log(chunk_size, ZSTD_MAX_WINDOW_LOG);
-    let max_allowed_window = 1u64 << window_log_max;
     let mut max_frame_win = 0usize;
     let mut remaining = expected_total;
     for &frame in &frame_slices {
         let expected_chunk = remaining.min(chunk_size);
         remaining -= expected_chunk;
-        let hdr = match zstd::zstd_safe::get_frame_header(frame) {
-            Ok(zstd::zstd_safe::FrameHeaderStatus::Complete(hdr)) => hdr,
-            _ => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid or corrupted RULZ zstd chunk header",
-                ));
-            }
-        };
-        if hdr.frameType != zstd::zstd_safe::FrameType::ZSTD_frame {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "non-data RULZ zstd chunk frame",
-            ));
-        }
-        if hdr.frameContentSize != zstd::zstd_safe::CONTENTSIZE_UNKNOWN
-            && hdr.frameContentSize != expected_chunk as u64
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "RULZ chunk content size mismatch",
-            ));
-        }
-        if hdr.windowSize > max_allowed_window {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "RULZ chunk window exceeds chunk bound",
-            ));
-        }
-        match zstd::zstd_safe::find_frame_compressed_size(frame) {
-            Ok(sz) if sz == frame.len() => {}
-            _ => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid or trailing bytes in RULZ zstd chunk",
-                ));
-            }
-        }
-        max_frame_win = max_frame_win.max(hdr.windowSize as usize);
+        let frame_win = validate_zstd_frame(frame, expected_chunk, window_log_max, "RULZ chunk")?;
+        max_frame_win = max_frame_win.max(frame_win);
     }
 
     let mut out = Vec::new();
