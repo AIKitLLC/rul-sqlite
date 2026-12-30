@@ -124,10 +124,11 @@ pub use bundle_range::{
     build_bundle_with_prune_meta_v3, build_bundle_with_prune_meta_v3_with_config,
     build_bundle_with_prune_meta_v3_zstd, build_bundle_with_prune_meta_with_config,
     build_bundle_with_prune_meta_zstd, decode_prune_index, decode_prune_index_any,
-    decode_prune_index_v2, encode_prune_index, encode_prune_index_v2, BundleBloom,
-    BundleRangeSource, PrefixBounds, PruneIndex, RangeBundleClient, RangeReadMetrics,
-    SliceBundleRangeSource, SplitBlockBloom, SubGroupPruneEntry, SubGroupPruneEntryV2,
-    PRUNE_INDEX_ENTRY, PRUNE_INDEX_MAGIC, PRUNE_INDEX_V2_MAGIC, SBBF_BLOCK_BYTES, SBBF_SALT,
+    decode_prune_index_v2, decode_prune_index_v3, encode_prune_index, encode_prune_index_v2,
+    encode_prune_index_v3, BundleBloom, BundleRangeSource, PrefixBounds, PruneIndex,
+    RangeBundleClient, RangeReadMetrics, SliceBundleRangeSource, SplitBlockBloom,
+    SubGroupPruneEntry, SubGroupPruneEntryV2, SubGroupPruneEntryV3, PRUNE_INDEX_ENTRY,
+    PRUNE_INDEX_MAGIC, PRUNE_INDEX_V2_MAGIC, PRUNE_INDEX_V3_MAGIC, SBBF_BLOCK_BYTES, SBBF_SALT,
 };
 pub use ccol_tiles::{CcolTileEntry, CcolTileIndex};
 use f_small::{eval_generated_range, parse_gen_tokens, render_gen_line, validate_generated_expr};

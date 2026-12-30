@@ -20,31 +20,15 @@ use crate::bundle::{
     MAX_DECOMPRESSED_ENTRY_BYTES,
 };
 
+use rulite_digest::{fnv1a_64, splitmix64, validate_sbbf_block_count};
+pub use rulite_digest::{
+    MAX_SBBF_BLOCKS, PRUNE_INDEX_V2_MAGIC, PRUNE_INDEX_V3_MAGIC, SBBF_BLOCK_BYTES, SBBF_SALT,
+};
+
 /// Canonical entry name for SHA-256-verified sub-row-group pruning metadata inside `RULB1`.
 pub const PRUNE_INDEX_ENTRY: &str = "__prune_meta.bin";
 /// 8-byte magic header for the legacy v1 binary pruning metadata payload (`BundleBloom`).
 pub const PRUNE_INDEX_MAGIC: &[u8; 8] = b"RULP1\0\0\0";
-/// 8-byte magic header for the additive v2 binary pruning metadata payload (`SplitBlockBloom`, FNV-1a+SplitMix64).
-pub const PRUNE_INDEX_V2_MAGIC: &[u8; 8] = b"RULP2\0\0\0";
-/// 8-byte magic header for the additive v3 binary pruning metadata payload (`SplitBlockBloom`, word-mixing `mum_xor`).
-pub const PRUNE_INDEX_V3_MAGIC: &[u8; 8] = b"RULP3\0\0\0";
-/// Bytes per Parquet-compatible Split-Block Bloom Filter block (256 bits = 8 × `u32`).
-pub const SBBF_BLOCK_BYTES: usize = 32;
-/// Standard Apache Parquet Split-Block Bloom Filter `SALT` constants.
-pub const SBBF_SALT: [u32; 8] = [
-    0x47b6_137b,
-    0x4497_4d91,
-    0x8824_ad5b,
-    0xa2b7_289d,
-    0x7054_95c7,
-    0x2df1_424b,
-    0x9efc_4947,
-    0x5c6b_fb31,
-];
-
-/// Hard upper bound on blocks in a single `SplitBlockBloom` (1M blocks = 32 MiB)
-/// to reject malformed `block_count` declarations fail-closed on 32-bit/64-bit targets.
-const MAX_SBBF_BLOCKS: usize = 1 << 20;
 
 /// Default Bloom probe count (`k = 7`).
 const DEFAULT_BLOOM_K: u8 = 7;
@@ -116,283 +100,133 @@ impl BundleBloom {
     }
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
 fn bloom_hashes(key: &[u8]) -> (u64, u64) {
     let h1 = splitmix64(fnv1a_64(key));
     let h2 = splitmix64(h1 ^ (key.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95)) | 1;
     (h1, h2)
 }
 
-const SBBF_H0: u64 = 0xa076_1d64_78bd_642f;
-const SBBF_H1: u64 = 0xe703_7ed1_a0b4_28db;
-const SBBF_H2: u64 = 0x8ebc_6af0_9c88_c6e3;
-const SBBF_H3: u64 = 0x5899_65cc_7537_4cc3;
-
-#[inline(always)]
-fn read_u32_le(bytes: &[u8]) -> u32 {
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-}
-
-#[inline(always)]
-fn read_u64_le(bytes: &[u8]) -> u64 {
-    u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ])
-}
-
-#[inline(always)]
-fn mum_xor(a: u64, b: u64) -> u64 {
-    let p = u128::from(a).wrapping_mul(u128::from(b));
-    (p as u64) ^ ((p >> 64) as u64)
-}
-
-/// Fast pure-Rust 64-bit word-mixing hash with 128-bit multiply-XOR avalanche
-/// (zero `unsafe`, zero external crates, endian-independent).
-#[inline]
-fn sbbf_hash_bytes(key: &[u8]) -> u64 {
-    let len = key.len();
-    let len_u64 = len as u64;
-    let (a, b) = if len <= 16 {
-        if len >= 8 {
-            (read_u64_le(&key[..8]), read_u64_le(&key[len - 8..]))
-        } else if len >= 4 {
-            (
-                u64::from(read_u32_le(&key[..4])),
-                u64::from(read_u32_le(&key[len - 4..])),
-            )
-        } else if len > 0 {
-            let v = (u64::from(key[0]) << 16)
-                | (u64::from(key[len >> 1]) << 8)
-                | u64::from(key[len - 1]);
-            (v, 0)
-        } else {
-            (0, 0)
-        }
-    } else if len <= 32 {
-        let head = &key[..16];
-        let tail = &key[len - 16..];
-        let r0 = mum_xor(
-            read_u64_le(&head[..8]) ^ SBBF_H0,
-            read_u64_le(&head[8..16]) ^ SBBF_H1,
-        );
-        let r1 = mum_xor(
-            read_u64_le(&tail[..8]) ^ SBBF_H2,
-            read_u64_le(&tail[8..16]) ^ SBBF_H3,
-        );
-        return mum_xor(r0 ^ len_u64, r1 ^ SBBF_H0);
-    } else {
-        let mut s0 = SBBF_H0 ^ len_u64;
-        let mut s1 = SBBF_H1;
-        let (chunks, _) = key.as_chunks::<32>();
-        for c in chunks {
-            s0 = mum_xor(read_u64_le(&c[..8]) ^ s0, read_u64_le(&c[8..16]) ^ SBBF_H2);
-            s1 = mum_xor(
-                read_u64_le(&c[16..24]) ^ s1,
-                read_u64_le(&c[24..32]) ^ SBBF_H3,
-            );
-        }
-        let tail = &key[len - 32..];
-        let r0 = mum_xor(
-            read_u64_le(&tail[..8]) ^ s0,
-            read_u64_le(&tail[8..16]) ^ SBBF_H1,
-        );
-        let r1 = mum_xor(
-            read_u64_le(&tail[16..24]) ^ s1,
-            read_u64_le(&tail[24..32]) ^ SBBF_H2,
-        );
-        return mum_xor(r0 ^ SBBF_H0, r1 ^ len_u64);
-    };
-    mum_xor(a ^ SBBF_H0 ^ len_u64, b ^ SBBF_H1)
-}
-
-#[inline(always)]
-fn sbbf_block_index(hash: u64, num_blocks: usize) -> usize {
-    // Parquet SBBF block selection: ((uint64_t)(uint32_t)(hash >> 32) * num_blocks) >> 32
-    ((hash >> 32).wrapping_mul(num_blocks as u64) >> 32) as usize
-}
-
 // ---------------------------------------------------------------------------
-// Parquet-compatible 256-bit Split-Block Bloom Filter (0 deps, 0 unsafe, WASM-safe)
+// Parquet-compatible 256-bit Split-Block Bloom Filter (via rulite-digest)
 // ---------------------------------------------------------------------------
 
 /// Parquet-compatible 256-bit (8 × `u32` LE) Split-Block Bloom Filter.
 ///
-/// Each key touches exactly one 32-byte block (fitting inside a single 64-byte
-/// CPU cache line) and sets/checks 1 bit per 32-bit lane using [`SBBF_SALT`],
-/// matching the Apache Parquet Split-Block Bloom Filter specification.
-/// Callers with precomputed XXH64 hashes may use [`Self::insert_hash`] and
-/// [`Self::may_contain_hash`] directly for wire compatibility with Parquet.
+/// Thin `#[repr(transparent)]` wrapper around [`rulite_digest::SplitBlockBloom`]
+/// preserving `rulite-store`'s exact public API and [`BundleError`] return type.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SplitBlockBloom {
-    bytes: Vec<u8>,
+#[repr(transparent)]
+pub struct SplitBlockBloom(rulite_digest::SplitBlockBloom);
+
+impl From<rulite_digest::SplitBlockBloom> for SplitBlockBloom {
+    #[inline]
+    fn from(inner: rulite_digest::SplitBlockBloom) -> Self {
+        Self(inner)
+    }
+}
+
+impl From<SplitBlockBloom> for rulite_digest::SplitBlockBloom {
+    #[inline]
+    fn from(wrapper: SplitBlockBloom) -> Self {
+        wrapper.0
+    }
+}
+
+impl AsRef<rulite_digest::SplitBlockBloom> for SplitBlockBloom {
+    #[inline]
+    fn as_ref(&self) -> &rulite_digest::SplitBlockBloom {
+        &self.0
+    }
 }
 
 impl SplitBlockBloom {
     /// Deterministic sizing targeting ~10 bits/item with a power-of-2 block count `>= 1`.
+    #[inline]
     pub fn for_items(expected_items: usize) -> Self {
-        let target_bits = expected_items.saturating_mul(10);
-        let min_blocks = target_bits.div_ceil(256).max(1);
-        let blocks = min_blocks
-            .checked_next_power_of_two()
-            .unwrap_or(MAX_SBBF_BLOCKS)
-            .min(MAX_SBBF_BLOCKS);
-        Self {
-            bytes: vec![0u8; blocks * SBBF_BLOCK_BYTES],
-        }
+        Self(rulite_digest::SplitBlockBloom::for_items(expected_items))
     }
 
     /// Wraps raw little-endian 256-bit block bytes, enforcing non-empty,
     /// 32-byte-multiple, power-of-2 block count `<= MAX_SBBF_BLOCKS`.
+    #[inline]
     pub fn from_raw(bytes: Vec<u8>) -> Result<Self, BundleError> {
-        if bytes.is_empty() || !bytes.len().is_multiple_of(SBBF_BLOCK_BYTES) {
-            return Err(BundleError::CorruptIndex(
-                "invalid SBBF byte length (must be non-empty multiple of 32)".into(),
-            ));
-        }
-        let blocks = bytes.len() / SBBF_BLOCK_BYTES;
-        if !blocks.is_power_of_two() || blocks > MAX_SBBF_BLOCKS {
-            return Err(BundleError::CorruptIndex(format!(
-                "invalid SBBF block count {blocks} (must be power of 2 in 1..={MAX_SBBF_BLOCKS})"
-            )));
-        }
-        Ok(Self { bytes })
+        rulite_digest::SplitBlockBloom::from_raw(bytes)
+            .map(Self)
+            .map_err(|e| BundleError::CorruptIndex(e.0))
+    }
+
+    /// Borrows the underlying [`rulite_digest::SplitBlockBloom`].
+    #[inline]
+    pub fn as_inner(&self) -> &rulite_digest::SplitBlockBloom {
+        &self.0
     }
 
     /// Number of 256-bit (32-byte) blocks in this filter.
     #[inline]
     pub fn block_count(&self) -> usize {
-        self.bytes.len() / SBBF_BLOCK_BYTES
+        self.0.block_count()
     }
 
     /// Total serialized byte length (`block_count() * 32`).
     #[inline]
     pub fn byte_len(&self) -> usize {
-        self.bytes.len()
+        self.0.byte_len()
     }
 
     /// Raw little-endian 256-bit block bytes (Parquet wire layout).
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        self.0.as_bytes()
     }
 
     /// Inserts a precomputed 64-bit hash into the single selected 256-bit block.
     #[inline]
     pub fn insert_hash(&mut self, hash: u64) {
-        let (blocks, _) = self.bytes.as_chunks_mut::<SBBF_BLOCK_BYTES>();
-        let idx = sbbf_block_index(hash, blocks.len());
-        let Some(block) = blocks.get_mut(idx) else {
-            return;
-        };
-        let key = hash as u32;
-        let (words, _) = block.as_chunks_mut::<4>();
-        let [w0, w1, w2, w3, w4, w5, w6, w7] = words else {
-            return;
-        };
-        *w0 = (u32::from_le_bytes(*w0) | (1u32 << (key.wrapping_mul(SBBF_SALT[0]) >> 27)))
-            .to_le_bytes();
-        *w1 = (u32::from_le_bytes(*w1) | (1u32 << (key.wrapping_mul(SBBF_SALT[1]) >> 27)))
-            .to_le_bytes();
-        *w2 = (u32::from_le_bytes(*w2) | (1u32 << (key.wrapping_mul(SBBF_SALT[2]) >> 27)))
-            .to_le_bytes();
-        *w3 = (u32::from_le_bytes(*w3) | (1u32 << (key.wrapping_mul(SBBF_SALT[3]) >> 27)))
-            .to_le_bytes();
-        *w4 = (u32::from_le_bytes(*w4) | (1u32 << (key.wrapping_mul(SBBF_SALT[4]) >> 27)))
-            .to_le_bytes();
-        *w5 = (u32::from_le_bytes(*w5) | (1u32 << (key.wrapping_mul(SBBF_SALT[5]) >> 27)))
-            .to_le_bytes();
-        *w6 = (u32::from_le_bytes(*w6) | (1u32 << (key.wrapping_mul(SBBF_SALT[6]) >> 27)))
-            .to_le_bytes();
-        *w7 = (u32::from_le_bytes(*w7) | (1u32 << (key.wrapping_mul(SBBF_SALT[7]) >> 27)))
-            .to_le_bytes();
+        self.0.insert_hash(hash);
     }
 
     /// Returns `false` iff `hash` is provably absent from this filter (zero false negatives).
-    ///
-    /// Branchless single-pass check across all 8 lanes in the selected 32-byte block
-    /// to avoid data-dependent branch mispredictions on negative probes.
     #[inline]
     pub fn may_contain_hash(&self, hash: u64) -> bool {
-        let (blocks, _) = self.bytes.as_chunks::<SBBF_BLOCK_BYTES>();
-        let idx = sbbf_block_index(hash, blocks.len());
-        let Some(block) = blocks.get(idx) else {
-            return false;
-        };
-        let key = hash as u32;
-        let (words, _) = block.as_chunks::<4>();
-        let [w0, w1, w2, w3, w4, w5, w6, w7] = words else {
-            return false;
-        };
-        let b0 = key.wrapping_mul(SBBF_SALT[0]) >> 27;
-        let b1 = key.wrapping_mul(SBBF_SALT[1]) >> 27;
-        let b2 = key.wrapping_mul(SBBF_SALT[2]) >> 27;
-        let b3 = key.wrapping_mul(SBBF_SALT[3]) >> 27;
-        let b4 = key.wrapping_mul(SBBF_SALT[4]) >> 27;
-        let b5 = key.wrapping_mul(SBBF_SALT[5]) >> 27;
-        let b6 = key.wrapping_mul(SBBF_SALT[6]) >> 27;
-        let b7 = key.wrapping_mul(SBBF_SALT[7]) >> 27;
-        let hit = (u32::from_le_bytes(*w0) >> b0)
-            & (u32::from_le_bytes(*w1) >> b1)
-            & (u32::from_le_bytes(*w2) >> b2)
-            & (u32::from_le_bytes(*w3) >> b3)
-            & (u32::from_le_bytes(*w4) >> b4)
-            & (u32::from_le_bytes(*w5) >> b5)
-            & (u32::from_le_bytes(*w6) >> b6)
-            & (u32::from_le_bytes(*w7) >> b7);
-        (hit & 1) != 0
+        self.0.may_contain_hash(hash)
     }
 
     /// Computes the legacy `RULP2` (`v0.5.0`) 64-bit hash used by [`Self::insert_bytes`]
     /// and [`Self::may_contain_bytes`] (FNV-1a 64 mixed with SplitMix64 for full avalanche).
     #[inline]
     pub fn hash_bytes(key: &[u8]) -> u64 {
-        splitmix64(fnv1a_64(key))
+        rulite_digest::SplitBlockBloom::hash_bytes(key)
     }
 
     /// Computes the fast `RULP3` pure-Rust 64-bit hash used by [`Self::insert_bytes_v3`]
     /// and [`Self::may_contain_bytes_v3`] (word-at-a-time 128-bit multiply-XOR mixing).
     #[inline]
     pub fn hash_bytes_v3(key: &[u8]) -> u64 {
-        sbbf_hash_bytes(key)
+        rulite_digest::SplitBlockBloom::hash_bytes_v3(key)
     }
 
     /// Inserts `key` in `O(1)` time using the legacy `RULP2` (`v0.5.0`) hash.
     #[inline]
     pub fn insert_bytes(&mut self, key: &[u8]) {
-        self.insert_hash(Self::hash_bytes(key));
+        self.0.insert_bytes(key);
     }
 
     /// Returns `false` iff `key` is provably absent using the legacy `RULP2` (`v0.5.0`) hash.
     #[inline]
     pub fn may_contain_bytes(&self, key: &[u8]) -> bool {
-        self.may_contain_hash(Self::hash_bytes(key))
+        self.0.may_contain_bytes(key)
     }
 
     /// Inserts `key` in `O(1)` time using the fast `RULP3` word-mixing hash.
     #[inline]
     pub fn insert_bytes_v3(&mut self, key: &[u8]) {
-        self.insert_hash(Self::hash_bytes_v3(key));
+        self.0.insert_bytes_v3(key);
     }
 
     /// Returns `false` iff `key` is provably absent using the fast `RULP3` word-mixing hash.
     #[inline]
     pub fn may_contain_bytes_v3(&self, key: &[u8]) -> bool {
-        self.may_contain_hash(Self::hash_bytes_v3(key))
+        self.0.may_contain_bytes_v3(key)
     }
 }
 
@@ -869,11 +703,7 @@ fn decode_prune_index_sbbf(
                 .map_err(|_| BundleError::CorruptIndex("bad sbbf block_count".into()))?,
         ) as usize;
         pos += 4;
-        if block_count == 0 || !block_count.is_power_of_two() || block_count > MAX_SBBF_BLOCKS {
-            return Err(BundleError::CorruptIndex(format!(
-                "invalid SBBF block count {block_count}"
-            )));
-        }
+        validate_sbbf_block_count(block_count).map_err(|e| BundleError::CorruptIndex(e.0))?;
         let bloom_len = block_count
             .checked_mul(SBBF_BLOCK_BYTES)
             .ok_or_else(|| BundleError::CorruptIndex("sbbf length overflow".into()))?;
