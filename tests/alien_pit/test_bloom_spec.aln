@@ -1,0 +1,77 @@
+;;; tests/alien_pit/test_bloom_spec.aln
+;;; Unit test driver for bloom_spec.aln (exercised by alien-pit v2.0.0).
+
+(import bloom_spec :as bs)
+
+(def- chk ((name str) (ok bool) (fails i64)) -> i64 !io
+  (if ok
+    fails
+    (progn
+      (print (cat "FAIL: " name))
+      (fx+ fails 1))))
+
+(def- main () -> i64 !io
+  (let* ((f0 0)
+         ;; Constants & SALT[0..8]
+         (f1 (chk "max-blocks" (fx= (bs/sbbf-max-blocks) 1048576) f0))
+         (f2 (chk "block-bytes" (fx= (bs/sbbf-block-bytes) 32) f1))
+         (f3 (chk "salt0" (fx= (bs/sbbf-salt 0) 1203114875) f2))
+         (f4 (chk "salt1" (fx= (bs/sbbf-salt 1) 1150766481) f3))
+         (f5 (chk "salt2" (fx= (bs/sbbf-salt 2) 2284105051) f4))
+         (f6 (chk "salt3" (fx= (bs/sbbf-salt 3) 2729912477) f5))
+         (f7 (chk "salt4" (fx= (bs/sbbf-salt 4) 1884591559) f6))
+         (f8 (chk "salt5" (fx= (bs/sbbf-salt 5) 770785867) f7))
+         (f9 (chk "salt6" (fx= (bs/sbbf-salt 6) 2667333959) f8))
+         (f10 (chk "salt7" (fx= (bs/sbbf-salt 7) 1550580529) f9))
+         ;; u32-mask & mul32-mod
+         (f11 (chk "u32-mask trims high bits" (fx= (bs/u32-mask 4294967297) 1) f10))
+         (f12 (chk "u32-mask preserves max" (fx= (bs/u32-mask 4294967295) 4294967295) f11))
+         (f13 (chk "mul32-mod 0x10001 * 0x10001" (fx= (bs/mul32-mod 65537 65537) 131073) f12))
+         (f14 (chk "mul32-mod 0xffffffff * 0xffffffff == 1" (fx= (bs/mul32-mod 4294967295 4294967295) 1) f13))
+         (f15 (chk "mul32-mod known salt0" (fx= (bs/mul32-mod 305419896 1203114875) 1658876840) f14))
+         ;; Valid block counts
+         (f16 (chk "valid 1" (bs/sbbf-valid-blocks? 1) f15))
+         (f17 (chk "valid 64" (bs/sbbf-valid-blocks? 64) f16))
+         (f18 (chk "valid max" (bs/sbbf-valid-blocks? 1048576) f17))
+         (f19 (chk "invalid 0" (not (bs/sbbf-valid-blocks? 0)) f18))
+         (f20 (chk "invalid -1" (not (bs/sbbf-valid-blocks? -1)) f19))
+         (f21 (chk "invalid 3" (not (bs/sbbf-valid-blocks? 3)) f20))
+         (f22 (chk "invalid 2097152" (not (bs/sbbf-valid-blocks? 2097152)) f21))
+         ;; next-pow2 & for-items-blocks
+         (f23 (chk "pow2 0" (fx= (bs/sbbf-next-pow2 0) 1) f22))
+         (f24 (chk "pow2 1" (fx= (bs/sbbf-next-pow2 1) 1) f23))
+         (f25 (chk "pow2 2" (fx= (bs/sbbf-next-pow2 2) 2) f24))
+         (f26 (chk "pow2 3" (fx= (bs/sbbf-next-pow2 3) 4) f25))
+         (f27 (chk "pow2 17" (fx= (bs/sbbf-next-pow2 17) 32) f26))
+         (f28 (chk "pow2 cap" (fx= (bs/sbbf-next-pow2 2000000) 1048576) f27))
+         (f29 (chk "for-items 0" (fx= (bs/sbbf-for-items-blocks 0) 1) f28))
+         (f30 (chk "for-items -5" (fx= (bs/sbbf-for-items-blocks -5) 1) f29))
+         (f31 (chk "for-items 25" (fx= (bs/sbbf-for-items-blocks 25) 1) f30))
+         (f32 (chk "for-items 26" (fx= (bs/sbbf-for-items-blocks 26) 2) f31))
+         (f33 (chk "for-items 100" (fx= (bs/sbbf-for-items-blocks 100) 4) f32))
+         (f34 (chk "for-items 1000" (fx= (bs/sbbf-for-items-blocks 1000) 64) f33))
+         ;; Block selection (Parquet SBBF rule)
+         (f35 (chk "blkidx 0 of 16" (fx= (bs/sbbf-block-index 0 16) 0) f34))
+         (f36 (chk "blkidx half of 16" (fx= (bs/sbbf-block-index 2147483648 16) 8) f35))
+         (f37 (chk "blkidx max of 16" (fx= (bs/sbbf-block-index 4294967295 16) 15) f36))
+         (f38 (chk "blkidx invalid blocks -> 0" (fx= (bs/sbbf-block-index 2147483648 3) 0) f37))
+         (f39 (chk "blkidx trims hi" (fx= (bs/sbbf-block-index 6442450944 16) 8) f38))
+         ;; Lane bit & mask (0x12345678 * salt0 = 0x64b526a8 -> >>27 = 12)
+         (f40 (chk "lane-bit 0" (fx= (bs/sbbf-lane-bit 305419896 0) 12) f39))
+         (f41 (chk "lane-bit wrap lane 8 == 0" (fx= (bs/sbbf-lane-bit 305419896 8) 12) f40))
+         (f42 (chk "lane-mask 0" (fx= (bs/sbbf-lane-mask 305419896 0) 4096) f41))
+         (f43 (chk "lane-bit max u32 lane 7" (fx= (bs/sbbf-lane-bit 4294967295 7) 20) f42))
+         ;; Insert & check word invariants
+         (f44 (chk "insert into 0 sets exact mask" (fx= (bs/sbbf-insert-word 0 305419896 0) 4096) f43))
+         (f45 (chk "insert preserves existing bits" (fx= (bs/sbbf-insert-word 5 305419896 0) 4101) f44))
+         (f46 (chk "check absent false" (not (bs/sbbf-check-word 0 305419896 0)) f45))
+         (f47 (chk "check wrong bit false" (not (bs/sbbf-check-word 2048 305419896 0)) f46))
+         (f48 (chk "check present true" (bs/sbbf-check-word 4101 305419896 0) f47))
+         (f49 (chk "in-bounds valid" (bs/sbbf-word-select-in-bounds? 3735928559 256) f48))
+         (f49b (chk "in-bounds zero hash" (bs/sbbf-word-select-in-bounds? 0 256) f49))
+         (f50 (chk "in-bounds invalid blocks false" (not (bs/sbbf-word-select-in-bounds? 100 5)) f49b))
+         (f51 (chk "insert idempotent" (bs/sbbf-block-insert-idempotent? 17 305419896 3) f50))
+         (f52 (chk "insert idempotent zero word" (bs/sbbf-block-insert-idempotent? 0 4294967295 7) f51)))
+    (if (fx= f52 0)
+      0
+      1)))

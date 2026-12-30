@@ -1,0 +1,110 @@
+;;; tests/alien_pit/bloom_spec.aln
+;;; Pure-Alien (--caps none --strict-types, 0 imports) leaf spec mirroring
+;;; rul-sqlite's RULP3 SplitBlockBloom word-select & bitmask invariants
+;;; (crates/store/src/bundle_range.rs, Apache Parquet SBBF layout).
+;;; All 32-bit intermediates stay <= 2^48 (exact inside 61-bit Alien fixnums).
+
+(module bloom_spec
+  (export
+    sbbf-max-blocks sbbf-block-bytes sbbf-salt
+    u32-mask mul32-mod
+    sbbf-valid-blocks? sbbf-next-pow2 sbbf-for-items-blocks
+    sbbf-block-index sbbf-lane-bit sbbf-lane-mask
+    sbbf-insert-word sbbf-check-word
+    sbbf-word-select-in-bounds? sbbf-block-insert-idempotent?)
+
+  (def- sbbf-max-blocks () -> i64
+    1048576)
+
+  (def- sbbf-block-bytes () -> i64
+    32)
+
+  ;; Exact Apache Parquet Split-Block Bloom Filter SALT[0..8].
+  (def- sbbf-salt ((lane i64)) -> i64
+    (cond
+      ((fx= lane 0) 1203114875) ;; 0x47b6137b
+      ((fx= lane 1) 1150766481) ;; 0x44974d91
+      ((fx= lane 2) 2284105051) ;; 0x8824ad5b
+      ((fx= lane 3) 2729912477) ;; 0xa2b7289d
+      ((fx= lane 4) 1884591559) ;; 0x705495c7
+      ((fx= lane 5) 770785867)  ;; 0x2df1424b
+      ((fx= lane 6) 2667333959) ;; 0x9efc4947
+      (t 1550580529)))          ;; 0x5c6bfb31
+
+  (def- u32-mask ((x i64)) -> i64
+    (fxand x 4294967295))
+
+  ;; Exact unsigned 32-bit wrapping multiplication using 16-bit halves
+  ;; so every intermediate fits strictly inside 61-bit Alien fixnums.
+  (def- mul32-mod ((a i64) (b i64)) -> i64
+    (let ((ua (u32-mask a))
+          (ub (u32-mask b)))
+      (let ((a-lo (fxand ua 65535))
+            (a-hi (fxshr ua 16))
+            (b-lo (fxand ub 65535))
+            (b-hi (fxshr ub 16)))
+        (let ((ll (fx* a-lo b-lo))
+              (cross (fx+ (fx* a-lo b-hi) (fx* a-hi b-lo))))
+          (u32-mask (fx+ ll (fxshl (fxand cross 65535) 16)))))))
+
+  ;; Power-of-two block count in [1, MAX_SBBF_BLOCKS].
+  (def- sbbf-valid-blocks? ((n i64)) -> bool
+    (and (fx> n 0)
+         (fx<= n (sbbf-max-blocks))
+         (fx= (fxand n (fx- n 1)) 0)))
+
+  ;; Smallest power of 2 >= x, capped at MAX_SBBF_BLOCKS.
+  (def- sbbf-next-pow2-loop ((p i64) (x i64)) -> i64
+    (cond
+      ((fx>= p (sbbf-max-blocks)) (sbbf-max-blocks))
+      ((fx>= p x) p)
+      (t (sbbf-next-pow2-loop (fxshl p 1) x))))
+
+  (def- sbbf-next-pow2 ((x i64)) -> i64
+    (if (fx<= x 1)
+      1
+      (sbbf-next-pow2-loop 1 x)))
+
+  ;; Mirrors SplitBlockBloom::for_items: ~10 bits/item, min 1 block, pow2, capped.
+  (def- sbbf-for-items-blocks ((expected-items i64)) -> i64
+    (if (fx<= expected-items 0)
+      1
+      (let ((bits (fx* expected-items 10)))
+        (let ((min-blocks (fxshr (fx+ bits 255) 8)))
+          (sbbf-next-pow2 min-blocks)))))
+
+  ;; Parquet SBBF block select: ((uint64_t)(hash >> 32) * num_blocks) >> 32.
+  ;; Valid for power-of-2 num_blocks <= 1,048,576 (product < 2^52 < 2^60).
+  (def- sbbf-block-index ((hash-hi i64) (num-blocks i64)) -> i64
+    (if (sbbf-valid-blocks? num-blocks)
+      (fxshr (fx* (u32-mask hash-hi) num-blocks) 32)
+      0))
+
+  ;; 5-bit lane shift: (hash_lo.wrapping_mul(SBBF_SALT[lane]) >> 27).
+  (def- sbbf-lane-bit ((hash-lo i64) (lane i64)) -> i64
+    (fxshr (mul32-mod hash-lo (sbbf-salt (fxand lane 7))) 27))
+
+  ;; Single-bit u32 mask for the selected lane bit.
+  (def- sbbf-lane-mask ((hash-lo i64) (lane i64)) -> i64
+    (fxshl 1 (sbbf-lane-bit hash-lo lane)))
+
+  ;; Insert one lane's bit into a 32-bit block word.
+  (def- sbbf-insert-word ((word i64) (hash-lo i64) (lane i64)) -> i64
+    (fxor (u32-mask word) (sbbf-lane-mask hash-lo lane)))
+
+  ;; Check one lane's bit in a 32-bit block word.
+  (def- sbbf-check-word ((word i64) (hash-lo i64) (lane i64)) -> bool
+    (not (fx= (fxand (u32-mask word) (sbbf-lane-mask hash-lo lane)) 0)))
+
+  ;; Invariant: selected block index is strictly inside [0, num_blocks).
+  (def- sbbf-word-select-in-bounds? ((hash-hi i64) (num-blocks i64)) -> bool
+    (and (sbbf-valid-blocks? num-blocks)
+         (let ((idx (sbbf-block-index hash-hi num-blocks)))
+           (and (fx>= idx 0) (fx< idx num-blocks)))))
+
+  ;; Invariant: inserting a lane bit twice is idempotent and always checks true.
+  (def- sbbf-block-insert-idempotent? ((word i64) (hash-lo i64) (lane i64)) -> bool
+    (let ((once (sbbf-insert-word word hash-lo lane))
+          (twice (sbbf-insert-word (sbbf-insert-word word hash-lo lane) hash-lo lane)))
+      (and (fx= once twice)
+           (sbbf-check-word once hash-lo lane)))))
