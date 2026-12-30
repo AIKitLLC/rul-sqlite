@@ -1171,6 +1171,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rulite-stats"
+version = "0.6.0"
+
+[[package]]
 name = "rulite-store"
 version = "0.6.0"
 dependencies = [

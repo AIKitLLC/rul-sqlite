@@ -1,0 +1,12 @@
+[package]
+name = "rulite-stats"
+version.workspace = true
+edition.workspace = true
+description = "Zero-dependency IEEE-754 Sterbenz-shift exact streaming central moments (mean, M2, M3, M4, variance, stddev, skewness, excess kurtosis, Chan/Pebay merge) for F64/F32 with optional NULL masks."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rulite-stats"
+keywords = ["rulite", "stats", "moments", "welford", "sterbenz"]
+categories = ["algorithms", "mathematics", "science"]
+rust-version.workspace = true

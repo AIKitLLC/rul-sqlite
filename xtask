@@ -5,7 +5,7 @@ import subprocess
 import sys
 
 LAYERS = [
-    "columns digest frames kernels sexp zonemap",
+    "columns digest frames kernels sexp stats zonemap",
     "index rul test-xray sql",
     "store",
     "codegraph engine interchange vec",
