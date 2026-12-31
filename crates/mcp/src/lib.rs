@@ -404,6 +404,28 @@ impl McpServer {
                 ),
             ])));
         }
+        // A fragment of a damaged message, or a request merged with a
+        // response, must not run as a request (#468).
+        let invalid = if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            Some("jsonrpc must be \"2.0\"")
+        } else if req.get("result").is_some() || req.get("error").is_some() {
+            Some("a request cannot carry result or error")
+        } else {
+            None
+        };
+        if let Some(msg) = invalid {
+            return Some(json::stringify(&json::obj(vec![
+                ("jsonrpc", Value::Str("2.0".into())),
+                ("id", id),
+                (
+                    "error",
+                    json::obj(vec![
+                        ("code", json::num(-32600.0)),
+                        ("message", Value::Str(msg.into())),
+                    ]),
+                ),
+            ])));
+        }
         const MODERN: &str = "2026-07-28";
         const LEGACY: &str = "2024-11-05";
         let meta = req.get("params").and_then(|params| params.get("_meta"));
@@ -569,6 +591,7 @@ impl McpServer {
         // Everything else is an unknown tool.
         let out: Result<catalog::Dispatch, String> = match name {
             "rulite.search" => (|| {
+                reject_unknown_fields(name, args, &["query", "channel", "limit"])?;
                 let query = channels::arg_str(args, "query")?;
                 let channel = match args.get("channel") {
                     None => None,
@@ -589,6 +612,7 @@ impl McpServer {
                 ])))
             })(),
             "rulite.execute" => (|| {
+                reject_unknown_fields(name, args, &["op", "arguments"])?;
                 let op = channels::arg_str(args, "op")?;
                 let op_args = args.get("arguments").unwrap_or(&empty);
                 catalog::execute(self, op, op_args)
@@ -973,6 +997,21 @@ fn wrap_tool_error(msg: String) -> Value {
         ),
         ("isError", Value::Bool(true)),
     ])
+}
+
+/// Fails closed on a meta-tool field that is not in its schema. Ignoring one would
+/// run the call with defaults and report success (#468).
+fn reject_unknown_fields(tool: &str, args: &Value, allowed: &[&str]) -> Result<(), String> {
+    let Value::Obj(fields) = args else {
+        return Err("arguments must be an object".to_string());
+    };
+    match fields.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
+        Some((k, _)) => Err(format!(
+            "unknown argument {k:?} for tool {tool:?} (allowed: {})",
+            allowed.join(", ")
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Base `tools/list`: the two meta-tools (`rulite.search` and `rulite.execute`).
