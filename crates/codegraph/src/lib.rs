@@ -62,6 +62,7 @@ use rulite_index::{nearest_k, NearestK, Neighbor, VectorMetric};
 pub mod arcade;
 pub mod atlas_export;
 pub mod bm25;
+mod chunks;
 pub mod complexity;
 pub mod conformance;
 pub mod context;
@@ -90,7 +91,10 @@ pub mod recover;
 pub mod rul_host;
 pub mod smells;
 pub mod store_bridge;
+mod tokens;
 mod unit_cache;
+use tokens::Tokens;
+
 pub use arcade::{build_report, canonical_fqn, canonical_fqn_scoped, module_of_path, Report};
 pub use complexity::FnComplexity;
 
@@ -527,12 +531,17 @@ pub fn tokenize(text: &str) -> Vec<String> {
     out
 }
 
+const FNV_START: u64 = 0xcbf2_9ce4_8422_2325 ^ EMBED_SEED;
+
 fn fnv1a(token: &str) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ EMBED_SEED;
-    for &b in token.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
-    }
+    fnv1a_finish(token.bytes().fold(FNV_START, fnv1a_step))
+}
+
+fn fnv1a_step(h: u64, b: u8) -> u64 {
+    (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3)
+}
+
+fn fnv1a_finish(mut h: u64) -> u64 {
     // splitmix64 finaliser — spreads sequential hashes over dims
     h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -546,10 +555,17 @@ pub fn embed_tokens_into(tokens: &[String], out: &mut [f32]) {
     out.fill(0.0);
     for t in tokens {
         let h = fnv1a(t);
-        let idx = (h % EMBED_DIM as u64) as usize;
-        let sign = if (h >> 63) == 1 { -1.0f32 } else { 1.0f32 };
-        out[idx] += sign;
+        add_vote(out, (h % EMBED_DIM as u64) as usize, (h >> 63) == 1);
     }
+    normalise(out);
+}
+
+fn add_vote(out: &mut [f32], idx: usize, negative: bool) {
+    out[idx] += if negative { -1.0f32 } else { 1.0f32 };
+}
+
+/// Scale `out` to length 1, unless it is zero.
+fn normalise(out: &mut [f32]) {
     let norm = out
         .iter()
         .map(|&x| (x as f64) * (x as f64))
@@ -586,7 +602,7 @@ pub(crate) type NodeKey = (String, NodeKind, String, String);
 
 #[derive(Clone)]
 pub(crate) struct RawNode {
-    pub(crate) tokens: Vec<String>,
+    pub(crate) tokens: Tokens,
     pub(crate) line: u32,
     pub(crate) complexity: FnComplexity,
 }
@@ -1051,7 +1067,7 @@ pub(crate) fn assemble_graph_with_resolution(
                             .iter()
                             .zip(emb_chunk.as_chunks_mut::<EMBED_DIM>().0)
                         {
-                            embed_tokens_into(&rn.tokens, slot);
+                            rn.tokens.embed_into(slot);
                         }
                     });
                 }
@@ -1061,7 +1077,7 @@ pub(crate) fn assemble_graph_with_resolution(
                 .iter()
                 .zip(flat_emb.as_chunks_mut::<EMBED_DIM>().0)
             {
-                embed_tokens_into(&rn.tokens, slot);
+                rn.tokens.embed_into(slot);
             }
         }
     }
@@ -1071,7 +1087,7 @@ pub(crate) fn assemble_graph_with_resolution(
             .iter()
             .zip(flat_emb.as_chunks_mut::<EMBED_DIM>().0)
         {
-            embed_tokens_into(&rn.tokens, slot);
+            rn.tokens.embed_into(slot);
         }
     }
     let meta: Vec<(u32, FnComplexity)> = raw_nodes

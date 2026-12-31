@@ -18,9 +18,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::complexity::complexity_for_source_span;
-use crate::{
-    assemble_graph, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode,
-};
+use crate::tokens::Tokens;
+use crate::{assemble_graph, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode};
 
 // SCIP SymbolRole bitmask (official scip.proto).
 const ROLE_DEFINITION: i32 = 0x1;
@@ -516,7 +515,7 @@ fn intern_node(
     key_to_id.insert(key.clone(), id);
     node_keys.push(key);
     node_data.push(RawNode {
-        tokens: Vec::new(),
+        tokens: Tokens::default(),
         line: 0,
         complexity: FnComplexity::default(),
     });
@@ -559,7 +558,7 @@ fn build_graph_from_indices<'a>(
             let (fid, is_new) =
                 intern_node(&mut node_keys, &mut node_data, &mut key_to_id, file_key);
             if is_new {
-                node_data[fid as usize].tokens.extend(tokenize(&rel));
+                node_data[fid as usize].tokens.add(&rel);
             }
             Some(fid)
         } else {
@@ -613,10 +612,10 @@ fn build_graph_from_indices<'a>(
                 }
             }
             if is_new {
-                entry.tokens.extend(tokenize(&node_keys[id as usize].2));
+                entry.tokens.add(&node_keys[id as usize].2);
                 if let Some(i) = info {
                     for d in &i.documentation {
-                        entry.tokens.extend(tokenize(d));
+                        entry.tokens.add(d);
                     }
                 }
             }
@@ -666,9 +665,9 @@ fn build_graph_from_indices<'a>(
                 let (id, is_new) = intern_node(&mut node_keys, &mut node_data, &mut key_to_id, k);
                 if is_new {
                     let entry = &mut node_data[id as usize];
-                    entry.tokens.extend(tokenize(&node_keys[id as usize].2));
+                    entry.tokens.add(&node_keys[id as usize].2);
                     for d in &ext_info.documentation {
-                        entry.tokens.extend(tokenize(d));
+                        entry.tokens.add(d);
                     }
                 }
                 symbol_to_id.entry(rel.symbol).or_insert(id);

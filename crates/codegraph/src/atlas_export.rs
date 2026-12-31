@@ -751,7 +751,7 @@ mod tests {
         raw.insert(
             (rel.clone(), NodeKind::File, rel.clone(), String::new()),
             crate::RawNode {
-                tokens: vec![],
+                tokens: crate::tokens::Tokens::default(),
                 line: 0,
                 complexity: crate::FnComplexity::default(),
             },
@@ -764,7 +764,7 @@ mod tests {
                 String::new(),
             ),
             crate::RawNode {
-                tokens: vec!["alpha".to_string()],
+                tokens: crate::tokens::Tokens::of("alpha"),
                 line: 2,
                 complexity: crate::FnComplexity::default(),
             },
@@ -777,7 +777,7 @@ mod tests {
                 String::new(),
             ),
             crate::RawNode {
-                tokens: vec!["beta".to_string()],
+                tokens: crate::tokens::Tokens::of("beta"),
                 line: 5,
                 complexity: crate::FnComplexity::default(),
             },
@@ -790,7 +790,7 @@ mod tests {
                 String::new(),
             ),
             crate::RawNode {
-                tokens: vec!["alpha".to_string(), "save".to_string()],
+                tokens: crate::tokens::Tokens::of("alpha save"),
                 line: 10,
                 complexity: crate::FnComplexity::default(),
             },
@@ -803,7 +803,7 @@ mod tests {
                 String::new(),
             ),
             crate::RawNode {
-                tokens: vec!["alpha".to_string(), "load".to_string()],
+                tokens: crate::tokens::Tokens::of("alpha load"),
                 line: 12,
                 complexity: crate::FnComplexity::default(),
             },

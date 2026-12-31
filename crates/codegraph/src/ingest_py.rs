@@ -15,11 +15,13 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::chunks::parse_chunks;
 use crate::complexity::PyFnTracker;
 use crate::lexical::{is_ident, leading_ident, param_list, split_top_level, Binding, Lexical};
+use crate::tokens::Tokens;
 use crate::{
-    assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
-    NodeKey, NodeKind, RawNode, ResolvedCall,
+    assemble_graph_with_resolution, CallTarget, CodeGraph, EdgeKind, FnComplexity, NodeKey,
+    NodeKind, RawNode, ResolvedCall,
 };
 
 const SKIP_DIRS: &[&str] = &[
@@ -190,6 +192,34 @@ fn blank_py_strings(line: &str) -> Cow<'_, str> {
     Cow::Owned(line.chars().map(blank).collect())
 }
 
+/// What one pass over a line of code, its strings blanked, finds.
+#[derive(Default)]
+struct LineScan {
+    /// It has a ` = `.
+    assigns: bool,
+    /// It has a ` for `.
+    loops: bool,
+}
+
+/// Scan `code` and keep `open_brackets`, the brackets open so far, up to date.
+fn scan_py_line(code: &str, open_brackets: &mut i32) -> LineScan {
+    let bytes = code.as_bytes();
+    let mut found = LineScan::default();
+    for (at, b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => *open_brackets += 1,
+            b')' | b']' | b'}' => *open_brackets = (*open_brackets - 1).max(0),
+            b' ' => match bytes.get(at + 1) {
+                Some(b'=') => found.assigns |= bytes.get(at + 2) == Some(&b' '),
+                Some(b'f') => found.loops |= bytes[at..].starts_with(b" for "),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    found
+}
+
 fn leading_indent(line: &str) -> usize {
     let mut n = 0usize;
     for b in line.bytes() {
@@ -338,7 +368,13 @@ fn py_target_names(target: &str) -> Option<Vec<&str>> {
 /// Record what one line of a function body binds: `=` (with spaces around it, as keyword
 /// arguments have none), `for`, `as`, `global` and `nonlocal`. Python scopes a name to
 /// the whole function. `scope` is the type around the function.
-fn bind_py_line(lexical: &mut Lexical, line: &str, scope: &str, imported: &BTreeSet<String>) {
+fn bind_py_line(
+    lexical: &mut Lexical,
+    line: &str,
+    assigns: bool,
+    scope: &str,
+    imported: &BTreeSet<String>,
+) {
     for kw in ["global ", "nonlocal "] {
         if let Some(names) = line.strip_prefix(kw) {
             for name in names.split(',') {
@@ -347,6 +383,29 @@ fn bind_py_line(lexical: &mut Lexical, line: &str, scope: &str, imported: &BTree
             return;
         }
     }
+    if assigns {
+        bind_py_targets(lexical, line, scope, imported);
+    }
+    let has_as = ["with ", "async with ", "except "]
+        .iter()
+        .any(|kw| line.starts_with(kw));
+    if has_as {
+        for name in line.split(" as ").skip(1).map(leading_ident) {
+            if is_ident(name) {
+                lexical.bind(name, Binding::Opaque);
+            }
+        }
+    }
+    let loop_line = line.strip_prefix("async ").unwrap_or(line);
+    if let Some(after_for) = loop_line.strip_prefix("for ") {
+        for name in py_loop_names(after_for) {
+            lexical.bind(name, Binding::Opaque);
+        }
+    }
+}
+
+/// Bind the names in `a = b, c = value`.
+fn bind_py_targets(lexical: &mut Lexical, line: &str, scope: &str, imported: &BTreeSet<String>) {
     let mut targets: Vec<&str> = Vec::new();
     let mut value = line;
     while let Some((left, rest)) = value.split_once(" = ") {
@@ -373,23 +432,6 @@ fn bind_py_line(lexical: &mut Lexical, line: &str, scope: &str, imported: &BTree
             Some((module, f)) if f == name && imported.contains(module) => {}
             _ => lexical.bind(name, Binding::Opaque),
         }
-    }
-    let has_as = ["with ", "async with ", "except "]
-        .iter()
-        .any(|kw| line.starts_with(kw));
-    let as_names = line
-        .split(" as ")
-        .skip(1)
-        .filter(|_| has_as)
-        .map(leading_ident);
-    let loop_vars = line
-        .strip_prefix("async ")
-        .unwrap_or(line)
-        .strip_prefix("for ")
-        .into_iter()
-        .flat_map(py_loop_names);
-    for name in as_names.chain(loop_vars).filter(|n| is_ident(n)) {
-        lexical.bind(name, Binding::Opaque);
     }
 }
 
@@ -557,28 +599,32 @@ pub fn ingest_py_dir(root: &Path) -> std::io::Result<CodeGraph> {
     Ok(ingest_py_files(&loaded))
 }
 
-/// Pure in-memory, WASM-safe Python ingest over `(relative_path, source_text)` pairs.
-pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
-    let mut raw: BTreeMap<NodeKey, RawNode> = BTreeMap::new();
-    let mut pending_calls: Vec<(NodeKey, ResolvedCall)> = Vec::new();
-    let mut pending_imports: Vec<(NodeKey, String)> = Vec::new();
-    let mut pending_inherits: Vec<(NodeKey, String)> = Vec::new();
+/// What the files of one chunk declare and refer to.
+#[derive(Default)]
+struct PyChunkParsed {
+    raw: BTreeMap<NodeKey, RawNode>,
+    pending_calls: Vec<(NodeKey, ResolvedCall)>,
+    pending_imports: Vec<(NodeKey, String)>,
+    pending_inherits: Vec<(NodeKey, String)>,
+}
 
-    let mut ordered: Vec<(String, &str)> = files
-        .iter()
-        .map(|(p, text)| (p.replace('\\', "/"), text.as_str()))
-        .collect();
-    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+fn parse_py_slice(ordered: &[(String, &str)]) -> PyChunkParsed {
+    let PyChunkParsed {
+        mut raw,
+        mut pending_calls,
+        mut pending_imports,
+        mut pending_inherits,
+    } = PyChunkParsed::default();
 
     for (rel, src) in ordered {
         let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone(), String::new());
         raw.entry(file_key.clone()).or_insert_with(|| RawNode {
-            tokens: tokenize(&rel),
+            tokens: Tokens::of(rel),
             line: 0,
             complexity: FnComplexity::default(),
         });
 
-        let rel_path = Path::new(&rel);
+        let rel_path = Path::new(rel);
         if rel_path.file_name().is_some_and(|n| n == "__init__.py") {
             if let Some(pkg) = rel_path
                 .parent()
@@ -589,7 +635,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                     let mod_key: NodeKey =
                         (rel.clone(), NodeKind::Module, pkg.clone(), String::new());
                     raw.entry(mod_key).or_insert_with(|| RawNode {
-                        tokens: tokenize(&pkg),
+                        tokens: Tokens::of(&pkg),
                         line: 1,
                         complexity: FnComplexity::default(),
                     });
@@ -706,7 +752,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                 open_brackets = 0;
                 let key: NodeKey = (rel.clone(), NodeKind::Type, cls_name.clone(), String::new());
                 raw.entry(key.clone()).or_insert_with(|| RawNode {
-                    tokens: tokenize(&cls_name),
+                    tokens: Tokens::of(&cls_name),
                     line: line_no,
                     complexity: FnComplexity::default(),
                 });
@@ -732,7 +778,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                     }
                 }
                 raw.entry(key.clone()).or_insert_with(|| RawNode {
-                    tokens: tokenize(&fn_name),
+                    tokens: Tokens::of(&fn_name),
                     line: line_no,
                     complexity: FnComplexity::default(),
                 });
@@ -743,7 +789,7 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                         if node.complexity.loc == 0 {
                             node.complexity = tracker.finish();
                         }
-                        node.tokens.extend(tokenize(body));
+                        node.tokens.add(body);
                     }
                     lexical.enter(pending_calls.len(), true);
                     bind_py_params(&mut lexical, param_list(trimmed));
@@ -768,34 +814,31 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
             }
 
             let code = blank_py_strings(trimmed);
+            let starts_statement = open_brackets == 0;
+            let found = scan_py_line(&code, &mut open_brackets);
             if let Some((top, _)) = scope_stack.last() {
-                if top.1 == NodeKind::Function && open_brackets == 0 {
-                    bind_py_line(&mut lexical, &code, &top.3, &imported);
-                }
-            }
-            for b in code.bytes() {
-                match b {
-                    b'(' | b'[' | b'{' => open_brackets += 1,
-                    b')' | b']' | b'}' => open_brackets = (open_brackets - 1).max(0),
-                    _ => {}
+                if top.1 == NodeKind::Function && starts_statement {
+                    bind_py_line(&mut lexical, &code, found.assigns, &top.3, &imported);
                 }
             }
             let current_fn = scope_stack
                 .iter()
                 .rev()
-                .find(|(k, _)| k.1 == NodeKind::Function)
-                .map(|(k, _)| k.clone());
-            if let Some(caller) = current_fn {
+                .find(|(k, _)| k.1 == NodeKind::Function);
+            if let Some((caller, _)) = current_fn {
                 // The variables of a comprehension live on its line only.
-                let mut inner = code
-                    .split(" for ")
-                    .skip(1)
-                    .flat_map(py_loop_names)
-                    .peekable();
-                let has_inner = inner.peek().is_some();
+                let inner: Vec<&str> = if found.loops {
+                    let loops = code.split(" for ").skip(1);
+                    loops.flat_map(py_loop_names).collect()
+                } else {
+                    Vec::new()
+                };
+                let has_inner = !inner.is_empty();
                 if has_inner {
                     lexical.enter(pending_calls.len(), false);
-                    inner.for_each(|name| lexical.bind(name, Binding::Opaque));
+                    for name in inner {
+                        lexical.bind(name, Binding::Opaque);
+                    }
                 }
                 for callee in py_calls(trimmed) {
                     pending_calls.push((caller.clone(), callee));
@@ -803,12 +846,12 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
                 if has_inner {
                     lexical.leave(pending_calls.len());
                 }
-                if let Some(node) = raw.get_mut(&caller) {
-                    node.tokens.extend(tokenize(trimmed));
+                if let Some(node) = raw.get_mut(caller) {
+                    node.tokens.add(trimmed);
                 }
-            } else if let Some((top, _)) = scope_stack.last().cloned() {
-                if let Some(node) = raw.get_mut(&top) {
-                    node.tokens.extend(tokenize(trimmed));
+            } else if let Some((top, _)) = scope_stack.last() {
+                if let Some(node) = raw.get_mut(top) {
+                    node.tokens.add(trimmed);
                 }
             }
         }
@@ -823,6 +866,35 @@ pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
             (caller, call)
         });
     }
+    PyChunkParsed {
+        raw,
+        pending_calls,
+        pending_imports,
+        pending_inherits,
+    }
+}
+
+/// Pure in-memory, WASM-safe Python ingest over `(relative_path, source_text)` pairs.
+pub fn ingest_py_files(files: &[(String, String)]) -> CodeGraph {
+    let mut ordered: Vec<(String, &str)> = files
+        .iter()
+        .map(|(p, text)| (p.replace('\\', "/"), text.as_str()))
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut parsed = PyChunkParsed::default();
+    for part in parse_chunks(&ordered, parse_py_slice) {
+        parsed.raw.extend(part.raw);
+        parsed.pending_calls.extend(part.pending_calls);
+        parsed.pending_imports.extend(part.pending_imports);
+        parsed.pending_inherits.extend(part.pending_inherits);
+    }
+    let PyChunkParsed {
+        raw,
+        pending_calls,
+        pending_imports,
+        pending_inherits,
+    } = parsed;
 
     // Resolve class inheritance against declared Type nodes (same-file preferred, else first).
     let mut type_by_name: BTreeMap<String, Vec<NodeKey>> = BTreeMap::new();
