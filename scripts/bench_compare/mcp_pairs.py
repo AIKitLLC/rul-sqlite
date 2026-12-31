@@ -42,7 +42,14 @@ def check(row, name, code):
     valid = (response["id"] == 1 and response["jsonrpc"] == "2.0"
              and result["isError"] is (code is not None))
     if code:
-        valid = valid and payload["code"] == code and payload["message"] == text
+        # The text is the message, then one "name: value" line per recovery field.
+        advice = "".join(
+            f"\n{key}: " + (value if isinstance(value, str) else json.dumps(
+                value, ensure_ascii=False, separators=(",", ":")))
+            for key, value in payload.get("recovery", {}).items())
+        valid = valid and payload["code"] == code and payload["message"] + advice == text
+        if name == "missing":
+            valid = valid and "source" in payload["recovery"]["expected"]
         if name == "reject":
             valid = valid and "CAP_NONE" in text
     else:
