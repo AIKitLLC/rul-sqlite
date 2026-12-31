@@ -233,6 +233,22 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    /// Read exactly four ASCII hex digits of a `\u` escape.
+    fn parse_hex4(&mut self) -> Result<u32, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("json: truncated \\u escape".to_string());
+        }
+        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| "json: invalid utf8 in \\u escape".to_string())?;
+        // `from_str_radix` alone would also accept a leading '+'.
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("json: invalid \\u{hex}"));
+        }
+        let code = u32::from_str_radix(hex, 16).map_err(|_| format!("json: invalid \\u{hex}"))?;
+        self.pos += 4;
+        Ok(code)
+    }
+
     fn parse_str(&mut self) -> Result<String, String> {
         self.skip_ws();
         if self.bytes.get(self.pos) != Some(&b'"') {
@@ -261,17 +277,21 @@ impl<'a> JsonParser<'a> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            if self.pos + 4 > self.bytes.len() {
-                                return Err("json: truncated \\u escape".to_string());
+                            let mut code = self.parse_hex4()?;
+                            // A high surrogate is only valid with a low one right after it.
+                            if (0xD800..0xDC00).contains(&code)
+                                && self.bytes[self.pos..].starts_with(b"\\u")
+                            {
+                                self.pos += 2;
+                                let lo = self.parse_hex4()?;
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return Err(format!("json: invalid codepoint {code}"));
+                                }
+                                code = 0x1_0000 + ((code - 0xD800) << 10) + (lo - 0xDC00);
                             }
-                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|_| "json: invalid utf8 in \\u escape".to_string())?;
-                            let code = u32::from_str_radix(hex, 16)
-                                .map_err(|_| format!("json: invalid \\u{hex}"))?;
                             let ch = char::from_u32(code)
                                 .ok_or_else(|| format!("json: invalid codepoint {code}"))?;
                             out.push(ch);
-                            self.pos += 4;
                         }
                         other => {
                             return Err(format!("json: unsupported escape \\{}", other as char))

@@ -255,6 +255,74 @@ fn jsonl_missing_field_is_error_with_row() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn jsonl_unicode_escape_decodes_surrogate_pairs() {
+    let dir = tmpdir("jsonl-surrogate-pair");
+    let store = Store::open(&dir).unwrap();
+    // First, last and a common supplementary code point; BMP escapes on both
+    // sides of the surrogate range.
+    let jsonl = concat!(
+        r#"{"t": "a\ud83d\ude00b"}"#,
+        "\n",
+        r#"{"t": "\uD800\uDC00\uDBFF\uDFFF"}"#,
+        "\n",
+        r#"{"t": "\u0041\ud7ff\ue000"}"#,
+        "\n",
+    );
+    ingest_jsonl_str(&store, 1, "e", jsonl).unwrap();
+    let table = store.reader().table(1).unwrap();
+    let Column::Text(text) = &table.columns[0] else {
+        panic!("expected a TEXT column");
+    };
+    assert_eq!(text.value_at(0), "a😀b");
+    assert_eq!(text.value_at(1), "\u{10000}\u{10FFFF}");
+    assert_eq!(text.value_at(2), "A\u{D7FF}\u{E000}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jsonl_unicode_escape_requires_four_hex_digits() {
+    let dir = tmpdir("jsonl-hex4");
+    let store = Store::open(&dir).unwrap();
+    for bad in [
+        r"\u+041",
+        r"\u-041",
+        r"\u 041",
+        r"\u004g",
+        r"\u041",
+        r"\ud83d\u+e00",
+    ] {
+        let jsonl = format!("{{\"t\": \"ok\"}}\n{{\"t\": \"{bad}\"}}\n");
+        let err = ingest_jsonl_str(&store, 1, "e", &jsonl)
+            .expect_err(bad)
+            .to_string();
+        assert!(err.contains("row 2"), "{bad}: got {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jsonl_unicode_escape_rejects_lone_surrogates() {
+    let dir = tmpdir("jsonl-lone-surrogate");
+    let store = Store::open(&dir).unwrap();
+    for bad in [
+        r"\ud83d",
+        r"\ude00",
+        r"\ud83dx",
+        r"\ud83d\n",
+        r"\ud83d\u0041",
+        r"\ud83d\ud83d",
+        r"\ude00\ud83d",
+    ] {
+        let jsonl = format!("{{\"t\": \"ok\"}}\n{{\"t\": \"{bad}\"}}\n");
+        let err = ingest_jsonl_str(&store, 1, "e", &jsonl)
+            .expect_err(bad)
+            .to_string();
+        assert!(err.contains("row 2"), "{bad}: got {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // (c) -----------------------------------------------------------------
 #[cfg(feature = "arrow-parquet")]
 #[test]
