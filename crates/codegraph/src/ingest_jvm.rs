@@ -19,9 +19,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
+use crate::tokens::Tokens;
 use crate::{
-    assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
-    NodeKey, NodeKind, RawNode, ResolvedCall,
+    assemble_graph_with_resolution, CallTarget, CodeGraph, EdgeKind, FnComplexity, NodeKey,
+    NodeKind, RawNode, ResolvedCall,
 };
 
 /// Collect `.kt` and `.java` files under `root`. `target`, `build`, and
@@ -649,7 +650,7 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
 
     let ensure = |raw: &mut BTreeMap<NodeKey, RawNode>, key: NodeKey| {
         raw.entry(key).or_insert_with(|| RawNode {
-            tokens: Vec::new(),
+            tokens: Tokens::default(),
             line: 0,
             complexity: FnComplexity::default(),
         });
@@ -670,7 +671,7 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
         let mut stack: Vec<(NodeKey, i64)> = Vec::new();
         let mut fn_trackers: Vec<(NodeKey, CStyleFnTracker)> = Vec::new();
         let mut pending_fn: Option<(NodeKey, u32)> = None;
-        let mut pending_doc: Vec<String> = Vec::new();
+        let mut pending_doc = Tokens::default();
         let mut in_block_comment = false;
         let mut type_field_types: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         let empty_fields: BTreeMap<String, String> = BTreeMap::new();
@@ -680,24 +681,24 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
             let trimmed_raw = line.trim();
             if in_block_comment {
                 if let Some(end) = trimmed_raw.find("*/") {
-                    pending_doc.extend(tokenize(&trimmed_raw[..end]));
+                    pending_doc.add(&trimmed_raw[..end]);
                     in_block_comment = false;
                 } else {
-                    pending_doc.extend(tokenize(trimmed_raw));
+                    pending_doc.add(trimmed_raw);
                 }
                 continue;
             }
             if let Some(rest) = trimmed_raw.strip_prefix("/*") {
                 if let Some(end) = rest.find("*/") {
-                    pending_doc.extend(tokenize(&rest[..end]));
+                    pending_doc.add(&rest[..end]);
                 } else {
-                    pending_doc.extend(tokenize(rest));
+                    pending_doc.add(rest);
                     in_block_comment = true;
                 }
                 continue;
             }
             if let Some(doc) = trimmed_raw.strip_prefix("//") {
-                pending_doc.extend(tokenize(doc));
+                pending_doc.add(doc);
                 continue;
             }
 
@@ -777,7 +778,7 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                         node.line = line_no;
                     }
                     node.tokens.append(&mut pending_doc);
-                    node.tokens.extend(tokenize(&src.2));
+                    node.tokens.add(&src.2);
                 }
                 if opens > closes {
                     let close_depth = depth + opens - closes;
@@ -804,7 +805,7 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                             pending_calls.push((src.clone(), callee));
                         }
                         if let Some(node) = raw.get_mut(&src) {
-                            node.tokens.extend(tokenize(body));
+                            node.tokens.add(body);
                         }
                     }
                     pending_fn = None;
@@ -816,7 +817,7 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                             pending_calls.push((src.clone(), callee));
                         }
                         if let Some(node) = raw.get_mut(&src) {
-                            node.tokens.extend(tokenize(expr));
+                            node.tokens.add(expr);
                         }
                     }
                     pending_fn = None;
@@ -850,7 +851,7 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                                 pending_calls.push((key.clone(), callee));
                             }
                             if let Some(node) = raw.get_mut(&key) {
-                                node.tokens.extend(tokenize(body));
+                                node.tokens.add(body);
                             }
                         }
                     } else if is_kotlin && trimmed.contains('=') {
@@ -886,7 +887,7 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                     }
                 }
                 if let Some(node) = raw.get_mut(&caller) {
-                    node.tokens.extend(tokenize(trimmed));
+                    node.tokens.add(trimmed);
                 }
             } else if let Some((top, _)) = stack.last().cloned() {
                 if matches!(top.1, NodeKind::Type | NodeKind::Trait) && declared.is_none() {
@@ -898,10 +899,10 @@ pub fn ingest_jvm_files(files: &[(String, String)]) -> CodeGraph {
                     }
                 }
                 if let Some(node) = raw.get_mut(&top) {
-                    node.tokens.extend(tokenize(trimmed));
+                    node.tokens.add(trimmed);
                 }
             } else if let Some(file_node) = raw.get_mut(&file_key) {
-                file_node.tokens.extend(tokenize(trimmed));
+                file_node.tokens.add(trimmed);
             }
 
             depth += opens - closes;

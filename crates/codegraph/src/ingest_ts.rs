@@ -39,10 +39,10 @@ use oxc_syntax::operator::LogicalOperator;
 use oxc_syntax::scope::{ScopeFlags, ScopeId};
 
 use crate::lexical::{Binding, Lexical};
+use crate::tokens::Tokens;
 use crate::{
-    assemble_graph_from_parts, assemble_graph_with_resolution, embed_tokens_into, tokenize,
-    CallTarget, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode, ResolvedCall,
-    UnitNode, EMBED_DIM,
+    assemble_graph_from_parts, assemble_graph_with_resolution, CallTarget, CodeGraph, EdgeKind,
+    FnComplexity, NodeKey, NodeKind, RawNode, ResolvedCall, UnitNode, EMBED_DIM,
 };
 
 const MAX_NODE_SLICE_BYTES: usize = 8 * 1024;
@@ -365,14 +365,14 @@ fn recover_declarations_on_panicked_file(
         if let Some((kind, name)) = decl {
             let key = (rel.to_string(), kind, name.clone(), String::new());
             let entry = raw.entry(key).or_insert_with(|| RawNode {
-                tokens: Vec::new(),
+                tokens: Tokens::default(),
                 line: 0,
                 complexity: FnComplexity::default(),
             });
             if entry.line == 0 {
                 entry.line = (idx + 1) as u32;
             }
-            entry.tokens.extend(tokenize(&name));
+            entry.tokens.add(&name);
         }
     }
 }
@@ -422,14 +422,14 @@ impl<'s, 'g> TsFileVisitor<'s, 'g> {
     fn register_node(&mut self, key: NodeKey, decl_offset: u32, body_span: Span) {
         let line_no = self.lines.line_at(decl_offset);
         let entry = self.raw.entry(key.clone()).or_insert_with(|| RawNode {
-            tokens: Vec::new(),
+            tokens: Tokens::default(),
             line: 0,
             complexity: FnComplexity::default(),
         });
         if entry.line == 0 {
             entry.line = line_no;
         }
-        entry.tokens.extend(tokenize(&key.2));
+        entry.tokens.add(&key.2);
 
         // Attach leading comments bound either to this declaration directly or
         // to its enclosing `export` / `const` statement.
@@ -443,14 +443,14 @@ impl<'s, 'g> TsFileVisitor<'s, 'g> {
         {
             if let Some(comments) = self.leading_comments.remove(&off) {
                 for c in comments {
-                    entry.tokens.extend(tokenize(c));
+                    entry.tokens.add(c);
                 }
             }
         }
 
         let snippet = bounded_slice(self.source, body_span);
         if !snippet.is_empty() {
-            entry.tokens.extend(tokenize(snippet));
+            entry.tokens.add(snippet);
         }
     }
 
@@ -1504,7 +1504,7 @@ fn parse_ts_single(rel: &str, source: &str, allocator: &mut Allocator) -> TsFile
         .into_iter()
         .map(|(key, rn)| {
             let mut embedding = [0.0f32; EMBED_DIM];
-            embed_tokens_into(&rn.tokens, &mut embedding);
+            rn.tokens.embed_into(&mut embedding);
             UnitNode {
                 key,
                 line: rn.line,
@@ -1779,11 +1779,11 @@ fn parse_ts_slice(slice: &[(String, &str)], allocator: &mut Allocator, out: &mut
     for (rel, source) in slice {
         let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone(), String::new());
         let file_entry = out.raw.entry(file_key.clone()).or_insert_with(|| RawNode {
-            tokens: Vec::new(),
+            tokens: Tokens::default(),
             line: 0,
             complexity: FnComplexity::default(),
         });
-        file_entry.tokens.extend(tokenize(rel));
+        file_entry.tokens.add(rel);
 
         let source_type =
             SourceType::from_path(Path::new(rel)).unwrap_or_else(|_| SourceType::ts());

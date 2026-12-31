@@ -32,9 +32,9 @@ use std::path::{Path, PathBuf};
 use rulite_sexp::{collect_unquote_exprs, parse_sexps, Sexp};
 
 use crate::complexity::FnComplexity;
+use crate::tokens::Tokens;
 use crate::{
-    assemble_graph_with_resolution, tokenize, walk_files, CodeGraph, EdgeKind, NodeKey, NodeKind,
-    RawNode,
+    assemble_graph_with_resolution, walk_files, CodeGraph, EdgeKind, NodeKey, NodeKind, RawNode,
 };
 
 const SKIP_DIRS: &[&str] = &[
@@ -553,11 +553,11 @@ impl<'a> ComplexityAcc<'a> {
 fn ensure_node(raw: &mut BTreeMap<NodeKey, RawNode>, key: NodeKey, line: u32) -> &mut RawNode {
     let entry = raw.entry(key.clone()).or_insert_with(|| {
         let mut rn = RawNode {
-            tokens: tokenize(&key.2),
+            tokens: Tokens::of(&key.2),
             line,
             complexity: FnComplexity::default(),
         };
-        rn.tokens.extend(tokenize(&key.0));
+        rn.tokens.add(&key.0);
         rn
     });
     if entry.line == 0 && line > 0 {
@@ -904,7 +904,7 @@ fn record_call_symbol(
     });
 }
 
-fn collect_tokens_from_sexp(sexp: &Sexp<'_>, tokens: &mut Vec<String>) {
+fn collect_tokens_from_sexp(sexp: &Sexp<'_>, tokens: &mut Tokens) {
     match sexp {
         Sexp::Atom {
             text,
@@ -912,7 +912,7 @@ fn collect_tokens_from_sexp(sexp: &Sexp<'_>, tokens: &mut Vec<String>) {
             ..
         } => {
             if tokens.len() < 512 {
-                tokens.extend(tokenize(text.as_ref()));
+                tokens.add(text.as_ref());
             }
         }
         Sexp::List { items, .. } => {

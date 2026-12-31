@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
 use crate::lexical::{is_ident, leading_ident, param_list, split_top_level, Binding, BraceScopes};
+use crate::tokens::Tokens;
 use crate::{
-    assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
-    NodeKey, NodeKind, RawNode, ResolvedCall,
+    assemble_graph_with_resolution, CallTarget, CodeGraph, EdgeKind, FnComplexity, NodeKey,
+    NodeKind, RawNode, ResolvedCall,
 };
 
 const SKIP_DIRS: &[&str] = &["vendor", "node_modules", "target", "dist", "build"];
@@ -474,7 +475,7 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
     for (rel, src) in ordered {
         let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone(), String::new());
         raw.entry(file_key.clone()).or_insert_with(|| RawNode {
-            tokens: tokenize(&rel),
+            tokens: Tokens::of(&rel),
             line: 0,
             complexity: FnComplexity::default(),
         });
@@ -529,7 +530,7 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                         String::new(),
                     );
                     raw.entry(mod_key).or_insert_with(|| RawNode {
-                        tokens: tokenize(pkg),
+                        tokens: Tokens::of(pkg),
                         line: line_no,
                         complexity: FnComplexity::default(),
                     });
@@ -546,7 +547,7 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                         fn_recv_vars.insert(key.clone(), recv_var.clone());
                     }
                     raw.entry(key.clone()).or_insert_with(|| RawNode {
-                        tokens: tokenize(&fn_name),
+                        tokens: Tokens::of(&fn_name),
                         line: line_no,
                         complexity: FnComplexity::default(),
                     });
@@ -574,7 +575,7 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                             }
                             scopes.leave_fn(pending_calls.len());
                             if let Some(node) = raw.get_mut(&key) {
-                                node.tokens.extend(tokenize(body));
+                                node.tokens.add(body);
                             }
                         }
                     }
@@ -584,7 +585,7 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                 if let Some((ty_name, kind)) = parse_go_type(trimmed) {
                     let key: NodeKey = (rel.clone(), kind, ty_name.clone(), String::new());
                     raw.entry(key.clone()).or_insert_with(|| RawNode {
-                        tokens: tokenize(&ty_name),
+                        tokens: Tokens::of(&ty_name),
                         line: line_no,
                         complexity: FnComplexity::default(),
                     });
@@ -628,11 +629,11 @@ pub fn ingest_go_files(files: &[(String, String)]) -> CodeGraph {
                     pending_calls.push((caller.clone(), callee));
                 }
                 if let Some(node) = raw.get_mut(&caller) {
-                    node.tokens.extend(tokenize(trimmed));
+                    node.tokens.add(trimmed);
                 }
             } else if let Some((top, _)) = stack.last().cloned() {
                 if let Some(node) = raw.get_mut(&top) {
-                    node.tokens.extend(tokenize(trimmed));
+                    node.tokens.add(trimmed);
                 }
             }
 

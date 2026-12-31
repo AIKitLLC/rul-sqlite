@@ -23,12 +23,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::arcade::module_of_path;
+use crate::chunks::parse_chunks;
 use crate::complexity::{CStyleFnTracker, LangFlavor};
 use crate::lexical::{is_ident, leading_ident, param_list, split_top_level, Binding, BraceScopes};
+use crate::tokens::Tokens;
 use crate::{
-    assemble_graph_from_parts, assemble_graph_with_resolution, embed_tokens_into, tokenize,
-    CallTarget, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode, ResolutionContext,
-    ResolvedCall, UnitNode, EMBED_DIM,
+    assemble_graph_from_parts, assemble_graph_with_resolution, CallTarget, CodeGraph, EdgeKind,
+    FnComplexity, NodeKey, NodeKind, RawNode, ResolutionContext, ResolvedCall, UnitNode, EMBED_DIM,
 };
 
 /// Result of lexically sanitizing one Rust source file.
@@ -37,7 +38,7 @@ pub(crate) struct SanitizedRust {
     /// Line count and `\n` positions match the original source 1-for-1.
     pub(crate) code: String,
     /// Doc comment tokens (`///` / `//!`) captured on each 0-based line.
-    pub(crate) doc_tokens: Vec<Vec<String>>,
+    pub(crate) doc_tokens: Vec<Tokens>,
     /// Raw `#[path = "..."]` attribute targets captured on each 0-based line.
     pub(crate) path_attrs: Vec<Option<String>>,
 }
@@ -49,7 +50,7 @@ pub(crate) fn sanitize_rust_source(src: &str) -> SanitizedRust {
     let len = bytes.len();
     let line_count = bytes.iter().filter(|&&b| b == b'\n').count() + 1;
     let mut out = vec![b' '; len];
-    let mut doc_tokens: Vec<Vec<String>> = vec![Vec::new(); line_count];
+    let mut doc_tokens = vec![Tokens::default(); line_count];
     let mut path_attrs: Vec<Option<String>> = vec![None; line_count];
 
     // Pre-scan raw lines for doc comments and `#[path = "..."]` attributes.
@@ -60,7 +61,7 @@ pub(crate) fn sanitize_rust_source(src: &str) -> SanitizedRust {
             .or_else(|| trimmed.strip_prefix("//!"))
         {
             if !doc.starts_with('/') && idx < doc_tokens.len() {
-                doc_tokens[idx] = tokenize(doc);
+                doc_tokens[idx] = Tokens::of(doc);
             }
         }
         if let Some(target) = extract_path_attr(trimmed) {
@@ -1276,7 +1277,7 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
 
     let ensure = |raw: &mut BTreeMap<NodeKey, RawNode>, key: NodeKey| {
         raw.entry(key).or_insert_with(|| RawNode {
-            tokens: Vec::new(),
+            tokens: Tokens::default(),
             line: 0,
             complexity: FnComplexity::default(),
         });
@@ -1288,7 +1289,7 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
         let file_key: NodeKey = (rel.clone(), NodeKind::File, rel.clone(), String::new());
         ensure(&mut raw, file_key.clone());
 
-        let sanitized = sanitize_rust_source(text);
+        let mut sanitized = sanitize_rust_source(text);
         let mut depth: i64 = 0;
         let mut stack: Vec<(NodeKey, i64, Option<CStyleFnTracker>)> = Vec::new();
         let mut impl_scopes: Vec<(String, i64)> = Vec::new();
@@ -1296,7 +1297,7 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
         // (multi-line signature, #246): remember `(key, decl_line)` so the
         // opening-brace line can push it onto the scope & complexity stacks.
         let mut pending_fn: Option<(NodeKey, u32, String)> = None;
-        let mut pending_doc: Vec<String> = Vec::new();
+        let mut pending_doc = Tokens::default();
         let mut pending_cfg_test = false;
         let mut test_skip_depth: Option<i64> = None;
         let mut use_buf = String::new();
@@ -1321,9 +1322,9 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
             }
 
             // Capture doc tokens from this line if present.
-            if let Some(doc) = sanitized.doc_tokens.get(line_idx) {
-                if !doc.is_empty() && test_skip_depth.is_none() {
-                    pending_doc.extend(doc.iter().cloned());
+            if let Some(doc) = sanitized.doc_tokens.get_mut(line_idx) {
+                if test_skip_depth.is_none() {
+                    pending_doc.append(doc);
                 }
             }
 
@@ -1574,7 +1575,7 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                                     if node.line == 0 {
                                         node.line = line_no;
                                     }
-                                    node.tokens.extend(tokenize(&mkey.2));
+                                    node.tokens.add(&mkey.2);
                                 }
                                 if let Some(mbody_off) = after_impl_brace.find('{') {
                                     let msig = &after_impl_brace[..mbody_off];
@@ -1592,7 +1593,7 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                                     }
                                     scopes.leave_fn(pending_calls.len());
                                     if let Some(node) = raw.get_mut(&mkey) {
-                                        node.tokens.extend(tokenize(mbody));
+                                        node.tokens.add(mbody);
                                     }
                                 }
                             }
@@ -1610,7 +1611,7 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                         node.line = line_no;
                     }
                     node.tokens.append(&mut pending_doc);
-                    node.tokens.extend(tokenize(&key.2));
+                    node.tokens.add(&key.2);
                 }
                 if opens > closes {
                     let close_depth = depth + opens - closes;
@@ -1658,7 +1659,7 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                         }
                         scopes.leave_fn(pending_calls.len());
                         if let Some(node) = raw.get_mut(&key) {
-                            node.tokens.extend(tokenize(body));
+                            node.tokens.add(body);
                         }
                     }
                     pending_fn = None;
@@ -1716,7 +1717,7 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                             }
                             scopes.leave_fn(pending_calls.len());
                             if let Some(node) = raw.get_mut(&key) {
-                                node.tokens.extend(tokenize(body));
+                                node.tokens.add(body);
                             }
                         }
                     } else if trimmed.ends_with(';') || trimmed.starts_with('}') {
@@ -1747,23 +1748,22 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
             let current_fn = stack
                 .iter()
                 .rev()
-                .find(|(k, _, _)| k.1 == NodeKind::Function)
-                .map(|(k, _, _)| k.clone());
+                .find(|(k, _, _)| k.1 == NodeKind::Function);
             let mut bindings = (Vec::new(), false);
-            if let Some(caller) = current_fn {
+            if let Some((caller, _, _)) = current_fn {
                 bindings = rust_bindings(trimmed, &caller.3);
                 // Do not treat the function's own declaration line as a self-call.
-                if declared.as_ref() != Some(&caller) {
+                if declared.as_ref() != Some(caller) {
                     for (recv, call) in extract_rust_calls(trimmed) {
                         pending_calls.push((caller.clone(), recv, call));
                     }
                 }
-                if let Some(node) = raw.get_mut(&caller) {
-                    node.tokens.extend(tokenize(trimmed));
+                if let Some(node) = raw.get_mut(caller) {
+                    node.tokens.add(trimmed);
                 }
-            } else if let Some((top, _, _)) = stack.last().cloned() {
-                if let Some(node) = raw.get_mut(&top) {
-                    node.tokens.extend(tokenize(trimmed));
+            } else if let Some((top, _, _)) = stack.last() {
+                if let Some(node) = raw.get_mut(top) {
+                    node.tokens.add(trimmed);
                 }
             }
 
@@ -1844,7 +1844,7 @@ fn parse_rust_single(rel: &str, text: &str) -> RustFileUnit {
         .into_iter()
         .map(|(key, rn)| {
             let mut embedding = [0.0f32; EMBED_DIM];
-            embed_tokens_into(&rn.tokens, &mut embedding);
+            rn.tokens.embed_into(&mut embedding);
             UnitNode {
                 key,
                 line: rn.line,
@@ -2181,69 +2181,17 @@ pub(crate) fn ingest_rust_files_with_deps(
 
     let known_files: BTreeSet<String> = ordered.iter().map(|(rel, _)| rel.clone()).collect();
 
-    let parsed = {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            use std::sync::Mutex;
-
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .clamp(1, 8);
-            if ordered.len() >= 16 && workers > 1 {
-                let mut ranges: Vec<(usize, usize)> = Vec::new();
-                let mut start = 0usize;
-                while start < ordered.len() {
-                    let mut end = (start + 8).min(ordered.len());
-                    while end < ordered.len() && ordered[end].0 == ordered[end - 1].0 {
-                        end += 1;
-                    }
-                    ranges.push((start, end));
-                    start = end;
-                }
-                let slots: Vec<Mutex<Option<RustChunkParsed>>> =
-                    (0..ranges.len()).map(|_| Mutex::new(None)).collect();
-                let next = AtomicUsize::new(0);
-                std::thread::scope(|s| {
-                    for _ in 0..workers.min(ranges.len()) {
-                        let ordered_ref = &ordered;
-                        let ranges_ref = &ranges;
-                        let slots_ref = &slots;
-                        let next_ref = &next;
-                        s.spawn(move || loop {
-                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if idx >= ranges_ref.len() {
-                                break;
-                            }
-                            let (lo, hi) = ranges_ref[idx];
-                            let part = parse_rust_slice(&ordered_ref[lo..hi]);
-                            *slots_ref[idx].lock().unwrap() = Some(part);
-                        });
-                    }
-                });
-                let mut merged = RustChunkParsed::default();
-                for slot in slots {
-                    let part = slot.into_inner().unwrap().expect("rust chunk filled");
-                    merged.raw.extend(part.raw);
-                    merged.pending_calls.extend(part.pending_calls);
-                    merged.fn_param_types.extend(part.fn_param_types);
-                    merged.pending_imports.extend(part.pending_imports);
-                    merged
-                        .pending_inherits_named
-                        .extend(part.pending_inherits_named);
-                    merged.pending_path_attrs.extend(part.pending_path_attrs);
-                }
-                merged
-            } else {
-                parse_rust_slice(&ordered)
-            }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            parse_rust_slice(&ordered)
-        }
-    };
+    let mut parsed = RustChunkParsed::default();
+    for part in parse_chunks(&ordered, parse_rust_slice) {
+        parsed.raw.extend(part.raw);
+        parsed.pending_calls.extend(part.pending_calls);
+        parsed.fn_param_types.extend(part.fn_param_types);
+        parsed.pending_imports.extend(part.pending_imports);
+        parsed
+            .pending_inherits_named
+            .extend(part.pending_inherits_named);
+        parsed.pending_path_attrs.extend(part.pending_path_attrs);
+    }
 
     assemble_rust_parsed(parsed, &known_files, workspace_deps)
 }

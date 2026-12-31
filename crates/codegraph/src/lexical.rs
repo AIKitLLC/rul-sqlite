@@ -278,17 +278,22 @@ impl BraceScopes {
         names: Vec<(String, Binding)>,
         ends_stmt: bool,
     ) {
-        let (mut now, mut low, mut parens) = (depth, depth, 0i64);
-        for b in line.bytes() {
-            match b {
-                b'{' => now += 1,
-                b'}' => {
-                    now -= 1;
-                    low = low.min(now);
+        if self.ends.is_empty() {
+            self.pending.clear();
+            return;
+        }
+        let (mut now, mut low) = (depth, depth);
+        // Most lines have no brace; counting is much cheaper than following the depth.
+        if line.bytes().filter(|b| matches!(b, b'{' | b'}')).count() > 0 {
+            for b in line.bytes() {
+                match b {
+                    b'{' => now += 1,
+                    b'}' => {
+                        now -= 1;
+                        low = low.min(now);
+                    }
+                    _ => {}
                 }
-                b'(' | b'[' => parens += 1,
-                b')' | b']' => parens -= 1,
-                _ => {}
             }
         }
         let is_case = line.starts_with("case ") || line.starts_with("default:");
@@ -310,7 +315,10 @@ impl BraceScopes {
             });
         }
         if let Some(statement) = self.pending.last_mut() {
-            statement.parens += parens;
+            for b in line.bytes() {
+                statement.parens +=
+                    i64::from(matches!(b, b'(' | b'[')) - i64::from(matches!(b, b')' | b']'));
+            }
             if ends_stmt && now <= statement.depth && statement.parens <= 0 {
                 let names = self.pending.pop().map(|s| s.names).unwrap_or_default();
                 self.open_scope(calls, 2 * now + 1, names);

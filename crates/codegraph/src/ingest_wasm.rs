@@ -20,9 +20,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::tokens::Tokens;
 use crate::{
-    assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
-    NodeKey, NodeKind, RawNode, ResolvedCall,
+    assemble_graph_with_resolution, CallTarget, CodeGraph, EdgeKind, FnComplexity, NodeKey,
+    NodeKind, RawNode, ResolvedCall,
 };
 
 const SKIP_DIRS: &[&str] = &["target", "node_modules", "vendor", "build", "dist", ".git"];
@@ -211,7 +212,7 @@ fn parse_wit_file(
         String::new(),
     );
     raw.entry(file_key.clone()).or_insert_with(|| RawNode {
-        tokens: tokenize(rel),
+        tokens: Tokens::of(rel),
         line: 1,
         complexity: FnComplexity::default(),
     });
@@ -253,7 +254,7 @@ fn parse_wit_file(
                     String::new(),
                 );
                 raw.entry(key).or_insert_with(|| RawNode {
-                    tokens: tokenize(pkg),
+                    tokens: Tokens::of(pkg),
                     line: line_no,
                     complexity: FnComplexity::default(),
                 });
@@ -271,7 +272,7 @@ fn parse_wit_file(
                     current_scope.clone(),
                 );
                 raw.entry(key.clone()).or_insert_with(|| RawNode {
-                    tokens: tokenize(name),
+                    tokens: Tokens::of(name),
                     line: line_no,
                     complexity: FnComplexity::default(),
                 });
@@ -297,7 +298,7 @@ fn parse_wit_file(
                     current_scope.clone(),
                 );
                 raw.entry(key.clone()).or_insert_with(|| RawNode {
-                    tokens: tokenize(name),
+                    tokens: Tokens::of(name),
                     line: line_no,
                     complexity: FnComplexity::default(),
                 });
@@ -330,7 +331,7 @@ fn parse_wit_file(
                     current_scope.clone(),
                 );
                 raw.entry(key.clone()).or_insert_with(|| RawNode {
-                    tokens: tokenize(name),
+                    tokens: Tokens::of(name),
                     line: line_no,
                     complexity: FnComplexity::default(),
                 });
@@ -360,7 +361,7 @@ fn parse_wit_file(
                         current_scope.clone(),
                     );
                     raw.entry(key).or_insert_with(|| RawNode {
-                        tokens: tokenize(trimmed),
+                        tokens: Tokens::of(trimmed),
                         line: line_no,
                         complexity: FnComplexity {
                             cyclomatic: 1,
@@ -389,7 +390,7 @@ fn parse_wit_file(
                         current_scope.clone(),
                     );
                     raw.entry(key).or_insert_with(|| RawNode {
-                        tokens: tokenize(trimmed),
+                        tokens: Tokens::of(trimmed),
                         line: line_no,
                         complexity: FnComplexity {
                             cyclomatic: 1,
@@ -417,7 +418,7 @@ fn parse_wit_file(
                     current_scope.clone(),
                 );
                 raw.entry(key).or_insert_with(|| RawNode {
-                    tokens: tokenize(trimmed),
+                    tokens: Tokens::of(trimmed),
                     line: line_no,
                     complexity: FnComplexity {
                         cyclomatic: 1,
@@ -435,7 +436,7 @@ fn parse_wit_file(
                 current_scope.clone(),
             );
             raw.entry(key).or_insert_with(|| RawNode {
-                tokens: tokenize(trimmed),
+                tokens: Tokens::of(trimmed),
                 line: line_no,
                 complexity: FnComplexity {
                     cyclomatic: 1,
@@ -471,7 +472,7 @@ fn parse_wat_file(
         String::new(),
     );
     raw.entry(file_key.clone()).or_insert_with(|| RawNode {
-        tokens: tokenize(rel),
+        tokens: Tokens::of(rel),
         line: 1,
         complexity: FnComplexity::default(),
     });
@@ -505,7 +506,7 @@ fn parse_wat_file(
                     String::new(),
                 );
                 raw.entry(key).or_insert_with(|| RawNode {
-                    tokens: tokenize(ident),
+                    tokens: Tokens::of(ident),
                     line: line_no,
                     complexity: FnComplexity::default(),
                 });
@@ -535,7 +536,7 @@ fn parse_wat_file(
                 );
                 local_fns.insert(ident.to_string());
                 raw.entry(key.clone()).or_insert_with(|| RawNode {
-                    tokens: tokenize(trimmed),
+                    tokens: Tokens::of(trimmed),
                     line: line_no,
                     complexity: FnComplexity::default(),
                 });
@@ -577,7 +578,7 @@ fn parse_wat_file(
         )) = active_fn
         {
             if let Some(node) = raw.get_mut(fkey) {
-                node.tokens.extend(tokenize(trimmed));
+                node.tokens.add(trimmed);
             }
             for tok in trimmed.split(|c: char| c.is_whitespace() || c == '(' || c == ')') {
                 match tok {

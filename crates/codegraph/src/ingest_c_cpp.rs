@@ -23,9 +23,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
+use crate::tokens::Tokens;
 use crate::{
-    assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
-    NodeKey, NodeKind, RawNode, ResolvedCall,
+    assemble_graph_with_resolution, CallTarget, CodeGraph, EdgeKind, FnComplexity, NodeKey,
+    NodeKind, RawNode, ResolvedCall,
 };
 
 const C_EXTS: &[&str] = &["c", "h"];
@@ -122,10 +123,10 @@ fn strip_line_comments_and_strings(
     line: &str,
     in_block_comment: &mut bool,
     raw_string_end: &mut Option<String>,
-) -> (String, Vec<String>) {
+) -> (String, Tokens) {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
-    let mut doc_tokens = Vec::new();
+    let mut doc_tokens = Tokens::default();
     let mut i = 0usize;
     let mut in_str: Option<u8> = None;
 
@@ -162,7 +163,7 @@ fn strip_line_comments_and_strings(
                     i += 1;
                 }
                 if let Ok(s) = std::str::from_utf8(&bytes[start..i]) {
-                    doc_tokens.extend(tokenize(s));
+                    doc_tokens.add(s);
                 }
             }
             continue;
@@ -180,7 +181,7 @@ fn strip_line_comments_and_strings(
         }
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             if let Ok(s) = std::str::from_utf8(&bytes[i + 2..]) {
-                doc_tokens.extend(tokenize(s));
+                doc_tokens.add(s);
             }
             break;
         }
@@ -600,7 +601,7 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
 
     let ensure = |raw: &mut BTreeMap<NodeKey, RawNode>, key: NodeKey| {
         raw.entry(key).or_insert_with(|| RawNode {
-            tokens: Vec::new(),
+            tokens: Tokens::default(),
             line: 0,
             complexity: FnComplexity::default(),
         });
@@ -634,18 +635,18 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
         let mut depth: i64 = 0;
         let mut stack: Vec<(NodeKey, i64)> = Vec::new();
         let mut fn_trackers: Vec<(NodeKey, CStyleFnTracker)> = Vec::new();
-        let mut pending_doc: Vec<String> = Vec::new();
+        let mut pending_doc = Tokens::default();
         let mut in_block_comment = false;
         let mut raw_string_end: Option<String> = None;
         let mut pending_typedef_depth: Option<i64> = None;
 
         for (idx, line) in lines.iter().enumerate() {
             let line_no = (idx + 1) as u32;
-            let (clean, doc) =
+            let (clean, mut doc) =
                 strip_line_comments_and_strings(line, &mut in_block_comment, &mut raw_string_end);
             let trimmed = clean.trim();
             if trimmed.is_empty() {
-                pending_doc.extend(doc);
+                pending_doc.append(&mut doc);
                 continue;
             }
             if let Some(inc) = parse_include(trimmed) {
@@ -722,7 +723,7 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
                         node.line = line_no;
                     }
                     node.tokens.append(&mut pending_doc);
-                    node.tokens.extend(tokenize(&src.2));
+                    node.tokens.add(&src.2);
                 }
                 if opens > closes {
                     let close_depth = depth + opens - closes;
@@ -747,7 +748,7 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
                             pending_calls.push((src.clone(), callee));
                         }
                         if let Some(node) = raw.get_mut(&src) {
-                            node.tokens.extend(tokenize(body));
+                            node.tokens.add(body);
                         }
                     }
                 } else if next_starts_with_brace {
@@ -783,14 +784,14 @@ pub fn ingest_c_cpp_files(files: &[(String, String)]) -> CodeGraph {
                     }
                 }
                 if let Some(node) = raw.get_mut(&caller) {
-                    node.tokens.extend(tokenize(trimmed));
+                    node.tokens.add(trimmed);
                 }
             } else if let Some((top, _)) = stack.last().cloned() {
                 if let Some(node) = raw.get_mut(&top) {
-                    node.tokens.extend(tokenize(trimmed));
+                    node.tokens.add(trimmed);
                 }
             } else if let Some(file_node) = raw.get_mut(&file_key) {
-                file_node.tokens.extend(tokenize(trimmed));
+                file_node.tokens.add(trimmed);
             }
 
             depth += opens - closes;

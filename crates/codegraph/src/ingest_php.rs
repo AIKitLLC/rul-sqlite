@@ -23,9 +23,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
+use crate::tokens::Tokens;
 use crate::{
-    assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
-    NodeKey, NodeKind, RawNode, ResolvedCall,
+    assemble_graph_with_resolution, CallTarget, CodeGraph, EdgeKind, FnComplexity, NodeKey,
+    NodeKind, RawNode, ResolvedCall,
 };
 
 const NOT_CALLS: &[&str] = &[
@@ -125,10 +126,7 @@ fn normalize_rel_path(path: &str) -> String {
 
 /// Strip PHP comments (`/* */`, `//`, `#` excluding PHP 8 `#[Attribute]`) and
 /// string literals while keeping `require`/`include` lines readable.
-fn strip_php_line(
-    line: &str,
-    in_block_comment: &mut bool,
-) -> (String, Vec<String>, Option<String>) {
+fn strip_php_line(line: &str, in_block_comment: &mut bool) -> (String, Tokens, Option<String>) {
     let mut req_path = None;
     if !*in_block_comment {
         req_path = extract_require_path(line);
@@ -136,7 +134,7 @@ fn strip_php_line(
 
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
-    let mut doc = Vec::new();
+    let mut doc = Tokens::default();
     let mut i = 0usize;
     let mut in_str: Option<u8> = None;
 
@@ -154,7 +152,7 @@ fn strip_php_line(
                     i += 1;
                 }
                 if let Ok(s) = std::str::from_utf8(&bytes[start..i]) {
-                    doc.extend(tokenize(s));
+                    doc.add(s);
                 }
             }
             continue;
@@ -172,13 +170,13 @@ fn strip_php_line(
         }
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             if let Ok(s) = std::str::from_utf8(&bytes[i + 2..]) {
-                doc.extend(tokenize(s));
+                doc.add(s);
             }
             break;
         }
         if bytes[i] == b'#' && !(i + 1 < bytes.len() && bytes[i + 1] == b'[') {
             if let Ok(s) = std::str::from_utf8(&bytes[i + 1..]) {
-                doc.extend(tokenize(s));
+                doc.add(s);
             }
             break;
         }
@@ -508,7 +506,7 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
 
     let ensure = |raw: &mut BTreeMap<NodeKey, RawNode>, key: NodeKey| {
         raw.entry(key).or_insert_with(|| RawNode {
-            tokens: Vec::new(),
+            tokens: Tokens::default(),
             line: 0,
             complexity: FnComplexity::default(),
         });
@@ -542,7 +540,7 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
         let mut fn_trackers: Vec<(NodeKey, CStyleFnTracker)> = Vec::new();
         let mut pending_decl: Option<(NodeKey, u32)> = None;
         let mut heredoc_label: Option<String> = None;
-        let mut pending_doc: Vec<String> = Vec::new();
+        let mut pending_doc = Tokens::default();
         let mut in_block_comment = false;
 
         for (idx, line) in text.lines().enumerate() {
@@ -558,13 +556,13 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                 }
                 continue;
             }
-            let (clean, doc, req_path) = strip_php_line(line, &mut in_block_comment);
+            let (clean, mut doc, req_path) = strip_php_line(line, &mut in_block_comment);
             if let Some(rp) = req_path {
                 pending_requires.push((file_key.clone(), rel.clone(), rp));
             }
             let trimmed = clean.trim();
             if trimmed.is_empty() || trimmed == "<?php" || trimmed == "?>" {
-                pending_doc.extend(doc);
+                pending_doc.append(&mut doc);
                 continue;
             }
             if let Some(label) = detect_php_heredoc_start(trimmed) {
@@ -657,7 +655,7 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                                 if mnode.line == 0 {
                                     mnode.line = line_no;
                                 }
-                                mnode.tokens.extend(tokenize(&mkey.2));
+                                mnode.tokens.add(&mkey.2);
                             }
                             if let Some(mb_off) = inner.find('{') {
                                 let mbody = &inner[mb_off + 1..];
@@ -669,7 +667,7 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                                     pending_uses.push((mkey.clone(), u));
                                 }
                                 if let Some(mnode) = raw.get_mut(&mkey) {
-                                    mnode.tokens.extend(tokenize(mbody));
+                                    mnode.tokens.add(mbody);
                                 }
                             }
                         }
@@ -681,7 +679,7 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                         node.line = line_no;
                     }
                     node.tokens.append(&mut pending_doc);
-                    node.tokens.extend(tokenize(&src.2));
+                    node.tokens.add(&src.2);
                 }
                 if opens > closes {
                     let close_depth = depth + opens - closes;
@@ -711,7 +709,7 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                             pending_uses.push((src.clone(), u));
                         }
                         if let Some(node) = raw.get_mut(&src) {
-                            node.tokens.extend(tokenize(body));
+                            node.tokens.add(body);
                         }
                     }
                     pending_decl = None;
@@ -779,7 +777,7 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                     }
                 }
                 if let Some(node) = raw.get_mut(&caller) {
-                    node.tokens.extend(tokenize(trimmed));
+                    node.tokens.add(trimmed);
                 }
             } else {
                 for u in uses {
@@ -787,10 +785,10 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                 }
                 if let Some((top, _)) = stack.last().cloned() {
                     if let Some(node) = raw.get_mut(&top) {
-                        node.tokens.extend(tokenize(trimmed));
+                        node.tokens.add(trimmed);
                     }
                 } else if let Some(file_node) = raw.get_mut(&file_key) {
-                    file_node.tokens.extend(tokenize(trimmed));
+                    file_node.tokens.add(trimmed);
                 }
             }
 
