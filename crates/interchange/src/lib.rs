@@ -536,6 +536,19 @@ impl<'a> JParser<'a> {
             Err(self.err(&format!("expected '{}'", c as char)))
         }
     }
+    /// Read exactly four ASCII hex digits of a `\u` escape.
+    fn hex4(&mut self) -> Result<u32> {
+        let hex = self
+            .b
+            .get(self.i..self.i + 4)
+            // `from_str_radix` alone would also accept a leading '+'.
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .ok_or_else(|| self.err("bad \\u escape"))?;
+        let cp = u32::from_str_radix(hex, 16).map_err(|_| self.err("bad \\u escape"))?;
+        self.i += 4;
+        Ok(cp)
+    }
     fn string(&mut self) -> Result<String> {
         self.ws();
         if self.peek() != Some(b'"') {
@@ -564,16 +577,18 @@ impl<'a> JParser<'a> {
                         b'b' => out.push('\u{8}'),
                         b'f' => out.push('\u{c}'),
                         b'u' => {
-                            let hex = self
-                                .b
-                                .get(self.i..self.i + 4)
-                                .ok_or_else(|| self.err("bad \\u escape"))?;
-                            let cp = u32::from_str_radix(
-                                std::str::from_utf8(hex).map_err(|_| self.err("bad \\u escape"))?,
-                                16,
-                            )
-                            .map_err(|_| self.err("bad \\u escape"))?;
-                            self.i += 4;
+                            let mut cp = self.hex4()?;
+                            // A high surrogate is only valid with a low one right after it.
+                            if (0xD800..0xDC00).contains(&cp)
+                                && self.b[self.i..].starts_with(b"\\u")
+                            {
+                                self.i += 2;
+                                let lo = self.hex4()?;
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return Err(self.err("bad \\u codepoint"));
+                                }
+                                cp = 0x1_0000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            }
                             out.push(
                                 char::from_u32(cp).ok_or_else(|| self.err("bad \\u codepoint"))?,
                             );
