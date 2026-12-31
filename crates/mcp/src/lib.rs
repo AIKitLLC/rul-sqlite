@@ -50,6 +50,7 @@ pub mod catalog;
 pub mod channels;
 pub mod json;
 pub mod packs;
+pub mod principles;
 pub mod sha256;
 
 /// Short Git SHA embedded at build time (or `"unknown"` outside a git checkout).
@@ -93,6 +94,8 @@ pub const MAX_FRAMES_B64_LEN: usize = (MAX_FRAMES_PER_CALL * 16).div_ceil(3) * 4
 pub const MAX_RUL_SOURCE_BYTES: usize = 256 * 1024;
 /// Maximum column bindings accepted by `run_rul` before allocation.
 const MAX_RUL_COLUMNS: usize = 64;
+/// Maximum MCP Resource URI length accepted by `resources/read`.
+pub const MAX_RESOURCE_URI_BYTES: usize = 256;
 
 pub struct McpServer {
     engine: OnceCell<Engine>,
@@ -413,7 +416,12 @@ impl McpServer {
                 ("version", Value::Str(server_version())),
             ])
         };
-        let capabilities = || json::obj(vec![("tools", json::obj(vec![]))]);
+        let capabilities = || {
+            json::obj(vec![
+                ("tools", json::obj(vec![])),
+                ("resources", json::obj(vec![])),
+            ])
+        };
         // Negotiate on each line. Never apply a previous caller's version.
         if let Some(requested) = version.and_then(Value::as_str) {
             if requested != MODERN {
@@ -460,6 +468,10 @@ impl McpServer {
             "server/discover" => Ok(json::obj(vec![
                 ("supportedVersions", versions()),
                 ("capabilities", capabilities()),
+                (
+                    "instructions",
+                    Value::Str(principles::instructions().into()),
+                ),
             ])),
             "initialize" if !modern => {
                 let requested = req
@@ -471,11 +483,17 @@ impl McpServer {
                     ("protocolVersion", Value::Str(negotiated.into())),
                     ("capabilities", capabilities()),
                     ("serverInfo", info()),
+                    (
+                        "instructions",
+                        Value::Str(principles::instructions().into()),
+                    ),
                 ]))
             }
             "ping" if !modern => Ok(json::obj(vec![])),
             "tools/list" => Ok(json::obj(vec![("tools", Value::Arr(self.tool_defs()))])),
             "tools/call" => self.tools_call(req.get("params")),
+            "resources/list" => self.resources_list(req.get("params")),
+            "resources/read" => self.resources_read(req.get("params")),
             _ => Err((-32601.0, format!("method not found: {method}"))),
         }
         .map(|mut value| {
@@ -485,7 +503,7 @@ impl McpServer {
                     "_meta".into(),
                     json::obj(vec![("io.modelcontextprotocol/serverInfo", info())]),
                 ));
-                if matches!(method, "tools/list" | "server/discover") {
+                if matches!(method, "tools/list" | "resources/list" | "server/discover") {
                     fields.push(("ttlMs".into(), json::num(0.0)));
                     fields.push(("cacheScope".into(), Value::Str("private".into())));
                 }
@@ -606,6 +624,177 @@ impl McpServer {
             Err(msg) => wrap_tool_error(msg),
         })
     }
+    /// Compact JSON summary served at `rulite://catalog/summary` for
+    /// zero-extra-turn agent discovery. Never materializes the demo engine
+    /// and never exposes filesystem paths.
+    pub fn catalog_summary_json(&self) -> String {
+        let stats = static_catalog_stats();
+        let (mode_name, exposed_direct) = match self.direct_tools {
+            catalog::DirectToolsMode::Off => ("off", 0usize),
+            catalog::DirectToolsMode::Codegraph => ("codegraph", stats.direct_codegraph_count),
+            catalog::DirectToolsMode::All => ("all", stats.builtin_op_count),
+        };
+        let mut channels_json: Vec<Value> = stats
+            .channel_counts
+            .iter()
+            .map(|&(name, count)| {
+                json::obj(vec![
+                    ("name", Value::Str(name.into())),
+                    ("ops", json::num(count as f64)),
+                ])
+            })
+            .collect();
+        let pack_ops_count = if self.packs.is_empty() {
+            0usize
+        } else {
+            let items = self.pack_search_items();
+            for ch in self.pack_channels() {
+                let count = items.iter().filter(|it| it.channel == ch).count();
+                channels_json.push(json::obj(vec![
+                    ("name", Value::Str(ch)),
+                    ("ops", json::num(count as f64)),
+                ]));
+            }
+            items.len()
+        };
+        json::stringify(&json::obj(vec![
+            ("server", Value::Str("rulite-mcp".into())),
+            ("version", Value::Str(server_version())),
+            ("git_sha", Value::Str(GIT_SHA.into())),
+            ("rul_rev", Value::Str(RUL_REV.into())),
+            ("principles_version", Value::Str(principles::VERSION.into())),
+            (
+                "principles_anchor",
+                Value::Str(principles::ANCHOR_URL.into()),
+            ),
+            (
+                "principles_uri",
+                Value::Str(principles::CORE_PRINCIPLES_URI.into()),
+            ),
+            (
+                "principles_sha256",
+                Value::Str(principles::sha256_digest().into()),
+            ),
+            (
+                "meta_tools",
+                Value::Arr(vec![
+                    Value::Str("rulite.search".into()),
+                    Value::Str("rulite.execute".into()),
+                ]),
+            ),
+            ("direct_tools_mode", Value::Str(mode_name.into())),
+            (
+                "exposed_tools_count",
+                json::num((2 + exposed_direct) as f64),
+            ),
+            (
+                "builtin_ops_count",
+                json::num(stats.builtin_op_count as f64),
+            ),
+            ("pack_count", json::num(self.packs.len() as f64)),
+            ("pack_ops_count", json::num(pack_ops_count as f64)),
+            ("channels", Value::Arr(channels_json)),
+            (
+                "snapshot",
+                json::obj(vec![
+                    ("table", Value::Str(TABLE_NAME.into())),
+                    ("rows", json::num(self.rows as f64)),
+                    (
+                        "columns",
+                        Value::Arr(
+                            COLUMN_NAMES
+                                .iter()
+                                .map(|c| Value::Str((*c).into()))
+                                .collect(),
+                        ),
+                    ),
+                    ("materialized", Value::Bool(self.engine.get().is_some())),
+                ]),
+            ),
+            (
+                "read_only_resources",
+                Value::Arr(vec![
+                    Value::Str(principles::CORE_PRINCIPLES_URI.into()),
+                    Value::Str(principles::CATALOG_SUMMARY_URI.into()),
+                ]),
+            ),
+        ]))
+    }
+
+    /// MCP `resources/list` handler: advertises the two read-only static resources.
+    pub fn resources_list(&self, params: Option<&Value>) -> Result<Value, (f64, String)> {
+        if !matches!(params, None | Some(Value::Null) | Some(Value::Obj(_))) {
+            return Err((-32602.0, "invalid params".into()));
+        }
+        let core_len = principles::core_principles_json().len();
+        let summary_len = self.catalog_summary_json().len();
+        Ok(json::obj(vec![(
+            "resources",
+            Value::Arr(vec![
+                json::obj(vec![
+                    ("uri", Value::Str(principles::CORE_PRINCIPLES_URI.into())),
+                    ("name", Value::Str("core-principles".into())),
+                    (
+                        "description",
+                        Value::Str(format!(
+                            "Core Principles v{} Single Source of Truth ({}) with FIPS 180-4 SHA-256 digest.",
+                            principles::VERSION,
+                            principles::ANCHOR_URL
+                        )),
+                    ),
+                    ("mimeType", Value::Str("application/json".into())),
+                    ("size", json::num(core_len as f64)),
+                ]),
+                json::obj(vec![
+                    ("uri", Value::Str(principles::CATALOG_SUMMARY_URI.into())),
+                    ("name", Value::Str("catalog-summary".into())),
+                    (
+                        "description",
+                        Value::Str(
+                            "Compact capability, channel, operation count, and tool mode summary for zero-extra-turn discovery."
+                                .into(),
+                        ),
+                    ),
+                    ("mimeType", Value::Str("application/json".into())),
+                    ("size", json::num(summary_len as f64)),
+                ]),
+            ]),
+        )]))
+    }
+
+    /// MCP `resources/read` handler: serves read-only in-memory JSON resources and
+    /// fails closed with `-32602` (invalid/oversized/traversal/scheme) or `-32002`
+    /// (unknown `rulite://` URI). Zero filesystem reads, zero panics.
+    pub fn resources_read(&self, params: Option<&Value>) -> Result<Value, (f64, String)> {
+        let params = match params {
+            Some(v @ Value::Obj(_)) => v,
+            _ => return Err((-32602.0, "missing or invalid params".into())),
+        };
+        let uri = match params.get("uri") {
+            Some(Value::Str(s)) => s.as_str(),
+            _ => return Err((-32602.0, "missing or invalid resource uri".into())),
+        };
+        validate_resource_uri(uri)?;
+        let text = match uri {
+            principles::CORE_PRINCIPLES_URI => principles::core_principles_json().to_string(),
+            principles::CATALOG_SUMMARY_URI => self.catalog_summary_json(),
+            _ => {
+                return Err((
+                    -32002.0,
+                    format!("resource not found: {}", truncate_requested_version(uri)),
+                ));
+            }
+        };
+        Ok(json::obj(vec![(
+            "contents",
+            Value::Arr(vec![json::obj(vec![
+                ("uri", Value::Str(uri.into())),
+                ("mimeType", Value::Str("application/json".into())),
+                ("text", Value::Str(text)),
+            ])]),
+        )]))
+    }
+
     fn tool_defs(&self) -> Vec<Value> {
         let mut defs = meta_tool_defs();
         for op in self.direct_tools.direct_ops() {
@@ -651,6 +840,78 @@ fn negotiate_legacy_protocol_version(requested: Option<&str>) -> &'static str {
 /// 64 Unicode scalar values so untrusted requests cannot force oversized error echoes.
 fn truncate_requested_version(requested: &str) -> String {
     requested.chars().take(MAX_ECHOED_VERSION_CHARS).collect()
+}
+
+struct StaticCatalogStats {
+    builtin_op_count: usize,
+    channel_counts: Vec<(&'static str, usize)>,
+    direct_codegraph_count: usize,
+}
+
+fn static_catalog_stats() -> &'static StaticCatalogStats {
+    use std::sync::OnceLock;
+    static STATS: OnceLock<StaticCatalogStats> = OnceLock::new();
+    STATS.get_or_init(|| {
+        let ops = catalog::catalog();
+        let channel_counts = catalog::CHANNELS
+            .iter()
+            .map(|&ch| (ch, ops.iter().filter(|op| op.channel == ch).count()))
+            .collect();
+        let direct_codegraph_count = ops
+            .iter()
+            .filter(|op| catalog::DIRECT_CODEGRAPH_OPS.contains(&op.name))
+            .count();
+        StaticCatalogStats {
+            builtin_op_count: ops.len(),
+            channel_counts,
+            direct_codegraph_count,
+        }
+    })
+}
+
+/// Fail-closed validation for MCP `resources/read` URIs: only bounded `rulite://`
+/// static URIs without traversal, control bytes, whitespace, backslashes, percent
+/// escapes, query strings, or fragments pass through to the static match arm.
+fn validate_resource_uri(uri: &str) -> Result<(), (f64, String)> {
+    if uri.is_empty() {
+        return Err((-32602.0, "empty resource uri".into()));
+    }
+    if uri.len() > MAX_RESOURCE_URI_BYTES {
+        return Err((
+            -32602.0,
+            format!("resource uri exceeds cap of {MAX_RESOURCE_URI_BYTES} bytes"),
+        ));
+    }
+    if uri
+        .bytes()
+        .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'\\' | b'%' | b'?' | b'#'))
+    {
+        return Err((
+            -32602.0,
+            format!("invalid resource uri: {}", truncate_requested_version(uri)),
+        ));
+    }
+    let Some(rest) = uri.strip_prefix("rulite://") else {
+        return Err((
+            -32602.0,
+            format!(
+                "unsupported resource scheme: {}",
+                truncate_requested_version(uri)
+            ),
+        ));
+    };
+    if rest.is_empty()
+        || rest.starts_with('/')
+        || rest
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err((
+            -32602.0,
+            format!("invalid resource uri: {}", truncate_requested_version(uri)),
+        ));
+    }
+    Ok(())
 }
 
 /// Fail-closed `annotations.readOnlyHint` classification (cf. `rul#121`).

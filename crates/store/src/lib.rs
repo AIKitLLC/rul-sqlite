@@ -98,7 +98,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rulite_columns::codec::{compress_tile, try_decode_tile, CodecId, TILE};
+use rulite_columns::codec::{
+    compress_tile, compress_tile_with_config, try_decode_tile, CodecId, TILE,
+};
+pub use rulite_columns::codec::{AdaptiveTransferPolicy, CompressionConfig, CompressionProfile};
 use rulite_columns::{Dictionary, TextColumn, VectorColumn};
 use rulite_frames::Pred;
 use rulite_kernels::HyperLogLog;
@@ -110,18 +113,22 @@ pub mod f_small;
 pub mod mmap;
 
 pub use bundle::{
-    build_bundle_bytes, build_bundle_bytes_zstd, crc32c_bytes, crc32c_update, digest_to_hex,
-    pack_store_dir_to_bundle, pack_store_dir_to_bundle_zstd, sha256_bytes, BundleEntry,
-    BundleEntryKind, BundleError, BundleView, BUNDLE_MAGIC, BUNDLE_TRAILER_LEN,
-    MAX_DECOMPRESSED_ENTRY_BYTES,
+    build_bundle_bytes, build_bundle_bytes_with_config, build_bundle_bytes_zstd, crc32c_bytes,
+    crc32c_update, digest_to_hex, pack_store_dir_to_bundle, pack_store_dir_to_bundle_with_config,
+    pack_store_dir_to_bundle_zstd, sha256_bytes, BundleEntry, BundleEntryKind, BundleError,
+    BundlePackStats, BundleView, BUNDLE_MAGIC, BUNDLE_TRAILER_LEN, MAX_DECOMPRESSED_ENTRY_BYTES,
 };
 pub use bundle_range::{
     build_bundle_with_prune_meta, build_bundle_with_prune_meta_v2,
-    build_bundle_with_prune_meta_v2_zstd, build_bundle_with_prune_meta_zstd, decode_prune_index,
-    decode_prune_index_any, decode_prune_index_v2, encode_prune_index, encode_prune_index_v2,
-    BundleBloom, BundleRangeSource, PrefixBounds, PruneIndex, RangeBundleClient, RangeReadMetrics,
-    SliceBundleRangeSource, SplitBlockBloom, SubGroupPruneEntry, SubGroupPruneEntryV2,
-    PRUNE_INDEX_ENTRY, PRUNE_INDEX_MAGIC, PRUNE_INDEX_V2_MAGIC, SBBF_BLOCK_BYTES, SBBF_SALT,
+    build_bundle_with_prune_meta_v2_with_config, build_bundle_with_prune_meta_v2_zstd,
+    build_bundle_with_prune_meta_v3, build_bundle_with_prune_meta_v3_with_config,
+    build_bundle_with_prune_meta_v3_zstd, build_bundle_with_prune_meta_with_config,
+    build_bundle_with_prune_meta_zstd, decode_prune_index, decode_prune_index_any,
+    decode_prune_index_v2, decode_prune_index_v3, encode_prune_index, encode_prune_index_v2,
+    encode_prune_index_v3, BundleBloom, BundleRangeSource, PrefixBounds, PruneIndex,
+    RangeBundleClient, RangeReadMetrics, SliceBundleRangeSource, SplitBlockBloom,
+    SubGroupPruneEntry, SubGroupPruneEntryV2, SubGroupPruneEntryV3, PRUNE_INDEX_ENTRY,
+    PRUNE_INDEX_MAGIC, PRUNE_INDEX_V2_MAGIC, PRUNE_INDEX_V3_MAGIC, SBBF_BLOCK_BYTES, SBBF_SALT,
 };
 pub use ccol_tiles::{CcolTileEntry, CcolTileIndex};
 use f_small::{eval_generated_range, parse_gen_tokens, render_gen_line, validate_generated_expr};
@@ -796,9 +803,8 @@ struct State {
 
 pub struct Store {
     dir: PathBuf,
-    /// F1: when true, commits write F64 columns (and TEXT code
-    /// columns) as per-tile compressed `.ccol` sidecar files.
-    compress: bool,
+    /// F1 / transfer compression configuration applied on subsequent commits.
+    compression: CompressionConfig,
     /// F-small (#13): optional deterministic clock override in ms (0 = wall clock).
     clock_override_ms: AtomicU64,
     state: RwLock<State>,
@@ -812,7 +818,7 @@ pub struct Store {
     commit_lock: Mutex<()>,
 }
 
-fn fsync_dir(dir: &Path) -> Result<()> {
+pub(crate) fn fsync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         let f = std::fs::File::open(dir)?;
@@ -842,6 +848,52 @@ fn write_ccol(writer: impl Write, col: &[f64]) -> Result<u64> {
     let checksum = write_ccol_to_writer(&mut bw, col)?;
     bw.flush()?;
     Ok(checksum)
+}
+
+fn write_ccol_with_config(writer: impl Write, col: &[f64], cfg: &CompressionConfig) -> Result<u64> {
+    let mut bw = BufWriter::with_capacity(64 * 1024, writer);
+    let checksum = write_ccol_to_writer_with_config(&mut bw, col, cfg)?;
+    bw.flush()?;
+    Ok(checksum)
+}
+
+/// Streams a `RULC1` `.ccol` column into an already-buffered writer using an
+/// explicit [`CompressionConfig`], returning the FNV-1a checksum over the
+/// encoded `f64` values (no inner `BufWriter`).
+pub(crate) fn write_ccol_to_writer_with_config(
+    bw: &mut impl Write,
+    col: &[f64],
+    cfg: &CompressionConfig,
+) -> Result<u64> {
+    let n_tiles = u32::try_from(col.len().div_ceil(TILE))
+        .map_err(|_| StoreError::Schema("ccol tile count exceeds u32".into()))?;
+    let mut header = [0u8; 21];
+    header[0..5].copy_from_slice(b"RULC1");
+    header[5..13].copy_from_slice(&(col.len() as u64).to_le_bytes());
+    header[13..17].copy_from_slice(&(TILE as u32).to_le_bytes());
+    header[17..21].copy_from_slice(&n_tiles.to_le_bytes());
+    bw.write_all(&header)?;
+    let mut h = Fnv::new();
+    for chunk in col.chunks(TILE) {
+        h.write_f64s(chunk);
+        let t = if cfg.profile == CompressionProfile::Balanced
+            && cfg.zstd_level == rulite_columns::codec::ZSTD_LEVEL
+            && !cfg.allow_zstd_over_delta
+            && cfg.min_savings_bytes == 0
+        {
+            compress_tile(chunk)
+        } else {
+            compress_tile_with_config(chunk, cfg)
+        };
+        let plen = u32::try_from(t.data.len())
+            .map_err(|_| StoreError::Schema("ccol tile payload exceeds u32".into()))?;
+        let mut th = [0u8; 5];
+        th[0] = t.codec as u8;
+        th[1..5].copy_from_slice(&plen.to_le_bytes());
+        bw.write_all(&th)?;
+        bw.write_all(&t.data)?;
+    }
+    Ok(h.0)
 }
 
 /// Streams a `RULC1` `.ccol` column into an already-buffered writer, returning
@@ -877,10 +929,33 @@ fn ccol_bytes(col: &[f64]) -> Vec<u8> {
     buf
 }
 
+#[cfg(test)]
 fn read_ccol_from_reader(
     reader: impl Read,
     file_len: u64,
     expected_rows: Option<usize>,
+) -> Result<(Vec<f64>, Fnv)> {
+    read_ccol_from_reader_with_threads(reader, file_len, expected_rows, 1)
+}
+
+/// Multi-threaded `.ccol` decode helper for in-memory buffers (`0 unsafe`).
+pub fn read_ccol_bytes_parallel(bytes: &[u8], cfg: &CompressionConfig) -> Result<Vec<f64>> {
+    cfg.validate()
+        .map_err(|m| StoreError::Schema(format!("invalid compression config: {m}")))?;
+    read_ccol_from_reader_with_threads(
+        std::io::Cursor::new(bytes),
+        bytes.len() as u64,
+        None,
+        cfg.effective_decode_threads(),
+    )
+    .map(|(v, _)| v)
+}
+
+fn read_ccol_from_reader_with_threads(
+    reader: impl Read,
+    file_len: u64,
+    expected_rows: Option<usize>,
+    decode_threads: usize,
 ) -> Result<(Vec<f64>, Fnv)> {
     if file_len < 21 {
         return Err(StoreError::Corrupt("bad ccol header".into()));
@@ -910,39 +985,132 @@ fn read_ccol_from_reader(
     values
         .try_reserve_exact(rows)
         .map_err(std::io::Error::other)?;
-    let mut raw_tile = Vec::<u8>::new();
-    let mut scratch = Vec::<f64>::with_capacity(tile_size);
     let mut h = Fnv::new();
     let mut remaining_rows = rows;
     let mut th = [0u8; 5];
-    for _ in 0..n_tiles {
-        if remaining_bytes < 5 {
-            return Err(StoreError::Corrupt("ccol truncated tile header".into()));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let use_parallel = decode_threads > 1 && n_tiles >= 8;
+    #[cfg(target_arch = "wasm32")]
+    let use_parallel = {
+        let _ = decode_threads;
+        false
+    };
+
+    if use_parallel {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            const BATCH_TILES: usize = 64;
+            type EncodedTile = (CodecId, usize, Vec<u8>);
+            let mut tiles_left = n_tiles;
+            let mut batch: Vec<EncodedTile> = Vec::with_capacity(BATCH_TILES);
+            let mut batch_out: Vec<f64> = Vec::with_capacity(BATCH_TILES * tile_size);
+
+            while tiles_left > 0 {
+                batch.clear();
+                let take = tiles_left.min(BATCH_TILES);
+                let mut batch_rows = 0usize;
+                for _ in 0..take {
+                    if remaining_bytes < 5 {
+                        return Err(StoreError::Corrupt("ccol truncated tile header".into()));
+                    }
+                    br.read_exact(&mut th)?;
+                    remaining_bytes -= 5;
+                    let codec = CodecId::from_u8(th[0])
+                        .ok_or_else(|| StoreError::Corrupt("ccol bad codec id".into()))?;
+                    let plen_u64 = u32::from_le_bytes(th[1..5].try_into().unwrap()) as u64;
+                    if plen_u64 > remaining_bytes {
+                        return Err(StoreError::Corrupt("ccol truncated tile payload".into()));
+                    }
+                    let plen = usize::try_from(plen_u64)
+                        .map_err(|_| StoreError::Corrupt("ccol tile payload overflow".into()))?;
+                    let mut raw_tile = Vec::new();
+                    raw_tile
+                        .try_reserve_exact(plen)
+                        .map_err(std::io::Error::other)?;
+                    raw_tile.resize(plen, 0);
+                    br.read_exact(&mut raw_tile)?;
+                    remaining_bytes -= plen_u64;
+                    let len = remaining_rows.min(tile_size);
+                    remaining_rows -= len;
+                    batch_rows += len;
+                    batch.push((codec, len, raw_tile));
+                }
+                tiles_left -= take;
+
+                batch_out.resize(batch_rows, 0.0);
+                let workers = decode_threads.min(batch.len());
+                let per_worker = batch.len().div_ceil(workers);
+                let mut jobs: Vec<(&[EncodedTile], &mut [f64])> = Vec::with_capacity(workers);
+                let mut rest = batch_out.as_mut_slice();
+                for group in batch.chunks(per_worker) {
+                    let g_rows: usize = group.iter().map(|t| t.1).sum();
+                    let (head, tail) = rest.split_at_mut(g_rows);
+                    rest = tail;
+                    jobs.push((group, head));
+                }
+                debug_assert!(rest.is_empty());
+
+                let results: Vec<Result<()>> = std::thread::scope(|s| {
+                    let handles: Vec<_> = jobs
+                        .into_iter()
+                        .map(|(group, dst)| {
+                            s.spawn(move || -> Result<()> {
+                                let mut scratch = Vec::with_capacity(tile_size);
+                                let mut off = 0usize;
+                                for (codec, len, raw_tile) in group {
+                                    try_decode_tile(*codec, raw_tile, *len, &mut scratch)
+                                        .ok_or_else(|| {
+                                            StoreError::Corrupt("invalid ccol tile".into())
+                                        })?;
+                                    dst[off..off + *len].copy_from_slice(&scratch);
+                                    off += *len;
+                                }
+                                Ok(())
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|jh| jh.join().unwrap()).collect()
+                });
+                for r in results {
+                    r?;
+                }
+                h.write_f64s(&batch_out);
+                values.extend_from_slice(&batch_out);
+            }
         }
-        br.read_exact(&mut th)?;
-        remaining_bytes -= 5;
-        let codec = CodecId::from_u8(th[0])
-            .ok_or_else(|| StoreError::Corrupt("ccol bad codec id".into()))?;
-        let plen_u64 = u32::from_le_bytes(th[1..5].try_into().unwrap()) as u64;
-        if plen_u64 > remaining_bytes {
-            return Err(StoreError::Corrupt("ccol truncated tile payload".into()));
+    } else {
+        let mut raw_tile = Vec::<u8>::new();
+        let mut scratch = Vec::<f64>::with_capacity(tile_size);
+        for _ in 0..n_tiles {
+            if remaining_bytes < 5 {
+                return Err(StoreError::Corrupt("ccol truncated tile header".into()));
+            }
+            br.read_exact(&mut th)?;
+            remaining_bytes -= 5;
+            let codec = CodecId::from_u8(th[0])
+                .ok_or_else(|| StoreError::Corrupt("ccol bad codec id".into()))?;
+            let plen_u64 = u32::from_le_bytes(th[1..5].try_into().unwrap()) as u64;
+            if plen_u64 > remaining_bytes {
+                return Err(StoreError::Corrupt("ccol truncated tile payload".into()));
+            }
+            let plen = usize::try_from(plen_u64)
+                .map_err(|_| StoreError::Corrupt("ccol tile payload overflow".into()))?;
+            if raw_tile.len() < plen {
+                raw_tile
+                    .try_reserve(plen - raw_tile.len())
+                    .map_err(std::io::Error::other)?;
+            }
+            raw_tile.resize(plen, 0);
+            br.read_exact(&mut raw_tile)?;
+            remaining_bytes -= plen_u64;
+            let len = remaining_rows.min(tile_size);
+            try_decode_tile(codec, &raw_tile, len, &mut scratch)
+                .ok_or_else(|| StoreError::Corrupt("invalid ccol tile".into()))?;
+            h.write_f64s(&scratch);
+            values.extend_from_slice(&scratch);
+            remaining_rows -= len;
         }
-        let plen = usize::try_from(plen_u64)
-            .map_err(|_| StoreError::Corrupt("ccol tile payload overflow".into()))?;
-        if raw_tile.len() < plen {
-            raw_tile
-                .try_reserve(plen - raw_tile.len())
-                .map_err(std::io::Error::other)?;
-        }
-        raw_tile.resize(plen, 0);
-        br.read_exact(&mut raw_tile)?;
-        remaining_bytes -= plen_u64;
-        let len = remaining_rows.min(tile_size);
-        try_decode_tile(codec, &raw_tile, len, &mut scratch)
-            .ok_or_else(|| StoreError::Corrupt("invalid ccol tile".into()))?;
-        h.write_f64s(&scratch);
-        values.extend_from_slice(&scratch);
-        remaining_rows -= len;
     }
     if remaining_bytes != 0 || remaining_rows != 0 {
         return Err(StoreError::Corrupt("trailing ccol bytes".into()));
@@ -1287,6 +1455,14 @@ pub struct NumericProjection {
 }
 
 fn read_values(dir: &Path, cm: &ColMeta) -> Result<(Vec<f64>, u64, Fnv)> {
+    read_values_with_threads(dir, cm, 1)
+}
+
+fn read_values_with_threads(
+    dir: &Path,
+    cm: &ColMeta,
+    tile_threads: usize,
+) -> Result<(Vec<f64>, u64, Fnv)> {
     let path = dir.join(&cm.file);
     match cm.enc {
         0 => {
@@ -1325,7 +1501,8 @@ fn read_values(dir: &Path, cm: &ColMeta) -> Result<(Vec<f64>, u64, Fnv)> {
         1 => {
             let file = std::fs::File::open(&path)?;
             let file_len = file.metadata()?.len();
-            let (values, h) = read_ccol_from_reader(file, file_len, Some(cm.rows))?;
+            let (values, h) =
+                read_ccol_from_reader_with_threads(file, file_len, Some(cm.rows), tile_threads)?;
             Ok((values, file_len, h))
         }
         _ => Err(StoreError::Corrupt("unknown column encoding".into())),
@@ -1456,7 +1633,7 @@ impl Store {
     /// Open (or create) a store directory. Verifies every file the
     /// manifest references (row count + checksum).
     pub fn open(dir: &Path) -> Result<Store> {
-        Self::open_inner(dir, false)
+        Self::open_inner(dir, CompressionConfig::none())
     }
 
     /// Open an existing store directory read-only with memory-mapped raw
@@ -1474,10 +1651,24 @@ impl Store {
     /// manifest), so compressed and raw stores both open through
     /// either constructor; this flag only steers the write path.
     pub fn open_compressed(dir: &Path) -> Result<Store> {
-        Self::open_inner(dir, true)
+        Self::open_inner(dir, CompressionConfig::balanced())
     }
 
-    fn open_inner(dir: &Path, compress: bool) -> Result<Store> {
+    /// Open with an explicit, validated [`CompressionConfig`] steering
+    /// subsequent commits (`None` writes raw `.col`/`.vec`, enabled presets
+    /// write `.ccol`/`.cvec` with the configured zstd profile).
+    pub fn open_with_compression(dir: &Path, cfg: CompressionConfig) -> Result<Store> {
+        cfg.validate()
+            .map_err(|m| StoreError::Schema(format!("invalid compression config: {m}")))?;
+        Self::open_inner(dir, cfg)
+    }
+
+    /// Returns the active [`CompressionConfig`] used on subsequent commits.
+    pub fn compression_config(&self) -> &CompressionConfig {
+        &self.compression
+    }
+
+    fn open_inner(dir: &Path, compression: CompressionConfig) -> Result<Store> {
         std::fs::create_dir_all(dir)?;
         let mpath = dir.join("MANIFEST");
         let text = if mpath.try_exists()? {
@@ -1485,18 +1676,24 @@ impl Store {
         } else {
             None
         };
-        Self::from_manifest(dir, compress, text.as_deref())
+        Self::from_manifest(dir, compression, text.as_deref())
     }
 
     /// Load immutable tables from the exact manifest bytes verified by a caller.
     /// Never create a store, reopen MANIFEST or expose a writer.
     pub fn read_snapshot(dir: &Path, manifest: &str) -> Result<(u64, Vec<Arc<TableData>>)> {
-        let store = Self::from_manifest(dir, false, Some(manifest))?;
+        let store = Self::from_manifest(dir, CompressionConfig::none(), Some(manifest))?;
         let state = store.state.read().unwrap();
         Ok((state.epoch, state.tables.values().cloned().collect()))
     }
 
-    fn load_manifest_column(dir: &Path, table_id: u64, ci: usize, cm: &ColMeta) -> Result<Column> {
+    fn load_manifest_column(
+        dir: &Path,
+        table_id: u64,
+        ci: usize,
+        cm: &ColMeta,
+        tile_threads: usize,
+    ) -> Result<Column> {
         let (col, checksum) = match cm.kind {
             ColKind::Vector(dim) => {
                 let vc = match cm.enc {
@@ -1517,7 +1714,7 @@ impl Store {
                 (Column::Vector(vc), cm.checksum)
             }
             _ => {
-                let (vals, _, mut h) = read_values(dir, cm)?;
+                let (vals, _, mut h) = read_values_with_threads(dir, cm, tile_threads)?;
                 match cm.kind {
                     ColKind::F64 => (Column::F64(vals), h.0),
                     ColKind::Text => {
@@ -1550,7 +1747,11 @@ impl Store {
         Ok(col)
     }
 
-    fn from_manifest(dir: &Path, compress: bool, manifest: Option<&str>) -> Result<Store> {
+    fn from_manifest(
+        dir: &Path,
+        compression: CompressionConfig,
+        manifest: Option<&str>,
+    ) -> Result<Store> {
         let (epoch, tables, metas, snapshot_ttl_ms, generated, table_ttls) = if let Some(text) =
             manifest
         {
@@ -1595,7 +1796,7 @@ impl Store {
                                         break;
                                     }
                                     let (tid, ci, cm) = jobs[idx];
-                                    let res = Self::load_manifest_column(dir, tid, ci, cm);
+                                    let res = Self::load_manifest_column(dir, tid, ci, cm, 1);
                                     *slots_ref[idx].lock().unwrap() = Some(res);
                                 });
                             }
@@ -1605,9 +1806,16 @@ impl Store {
                             .map(|slot| slot.into_inner().unwrap().expect("slot filled"))
                             .collect()
                     } else {
+                        let tile_threads = if compression.is_enabled() {
+                            compression.effective_decode_threads()
+                        } else {
+                            CompressionConfig::balanced().effective_decode_threads()
+                        };
                         col_jobs
                             .iter()
-                            .map(|&(tid, ci, cm)| Self::load_manifest_column(dir, tid, ci, cm))
+                            .map(|&(tid, ci, cm)| {
+                                Self::load_manifest_column(dir, tid, ci, cm, tile_threads)
+                            })
                             .collect()
                     }
                 }
@@ -1615,7 +1823,7 @@ impl Store {
                 {
                     col_jobs
                         .iter()
-                        .map(|&(tid, ci, cm)| Self::load_manifest_column(dir, tid, ci, cm))
+                        .map(|&(tid, ci, cm)| Self::load_manifest_column(dir, tid, ci, cm, 1))
                         .collect()
                 }
             };
@@ -1695,7 +1903,7 @@ impl Store {
         epoch_timestamps.insert(epoch, wall_clock_ms());
         Ok(Store {
             dir: dir.to_path_buf(),
-            compress,
+            compression,
             clock_override_ms: AtomicU64::new(0),
             published_epoch: AtomicU64::new(epoch),
             changed: Condvar::new(),
@@ -2142,7 +2350,19 @@ impl Store {
     /// best-effort unlinks superseded files strictly AFTER the new `MANIFEST`
     /// is durably published and synced so repeated refreshes keep O(1) disk.
     pub fn replace_all_compressed(dir: &Path, news: Vec<TableData>) -> Result<u64> {
-        Self::replace_all_inner(dir, true, true, news)
+        Self::replace_all_inner(dir, &CompressionConfig::balanced(), true, news)
+    }
+
+    /// Atomically replace ALL tables in `dir` with `news` using an explicit,
+    /// validated [`CompressionConfig`].
+    pub fn replace_all_with_compression(
+        dir: &Path,
+        cfg: CompressionConfig,
+        news: Vec<TableData>,
+    ) -> Result<u64> {
+        cfg.validate()
+            .map_err(|m| StoreError::Schema(format!("invalid compression config: {m}")))?;
+        Self::replace_all_inner(dir, &cfg, true, news)
     }
 
     /// Derived-cache variant of [`Store::replace_all_compressed`] that keeps
@@ -2153,12 +2373,12 @@ impl Store {
     /// primary durable tables MUST use [`Store::commit_tables`] or
     /// [`Store::replace_all_compressed`].
     pub fn replace_all_cache_compressed(dir: &Path, news: Vec<TableData>) -> Result<u64> {
-        Self::replace_all_inner(dir, true, false, news)
+        Self::replace_all_inner(dir, &CompressionConfig::balanced(), false, news)
     }
 
     fn replace_all_inner(
         dir: &Path,
-        compress: bool,
+        compression: &CompressionConfig,
         durable_sync: bool,
         news: Vec<TableData>,
     ) -> Result<u64> {
@@ -2200,7 +2420,7 @@ impl Store {
         let new_epoch = cur_epoch + 1;
         let metas = Self::write_commit_tables(
             dir,
-            compress,
+            compression,
             durable_sync,
             new_epoch,
             &news,
@@ -2256,13 +2476,14 @@ impl Store {
 
     fn write_commit_column(
         dir: &Path,
-        compress: bool,
+        compression: &CompressionConfig,
         durable_sync: bool,
         table_id: u64,
         ci: usize,
         new_epoch: u64,
         col: &Column,
     ) -> Result<ColMeta> {
+        let compress = compression.is_enabled();
         let (ext, enc) = match col {
             Column::Vector(_) if compress => ("cvec", 1),
             Column::Vector(_) => ("vec", 0),
@@ -2277,7 +2498,7 @@ impl Store {
                 Column::Vector(vc) if compress => write_cvec(&mut f, vc)?,
                 Column::Vector(vc) => write_vec(&mut f, vc)?,
                 _ if compress => {
-                    let csum = write_ccol(&mut f, col.as_f64())?;
+                    let csum = write_ccol_with_config(&mut f, col.as_f64(), compression)?;
                     if let Column::Text(tc) = col {
                         let mut h = Fnv(csum);
                         for s in tc.dict.values() {
@@ -2336,7 +2557,7 @@ impl Store {
 
     fn write_commit_tables(
         dir: &Path,
-        compress: bool,
+        compression: &CompressionConfig,
         durable_sync: bool,
         new_epoch: u64,
         news: &[Arc<TableData>],
@@ -2375,7 +2596,7 @@ impl Store {
                                 let (tid, ci, col) = jobs[idx];
                                 let res = Self::write_commit_column(
                                     dir,
-                                    compress,
+                                    compression,
                                     durable_sync,
                                     tid,
                                     ci,
@@ -2396,7 +2617,7 @@ impl Store {
                         .map(|&(tid, ci, col)| {
                             Self::write_commit_column(
                                 dir,
-                                compress,
+                                compression,
                                 durable_sync,
                                 tid,
                                 ci,
@@ -2414,7 +2635,7 @@ impl Store {
                     .map(|&(tid, ci, col)| {
                         Self::write_commit_column(
                             dir,
-                            compress,
+                            compression,
                             durable_sync,
                             tid,
                             ci,
@@ -2551,7 +2772,7 @@ impl Store {
         // Steps 2–3: write + fsync new column files (in parallel on native), fsync dir.
         let metas = Self::write_commit_tables(
             &self.dir,
-            self.compress,
+            &self.compression,
             true,
             new_epoch,
             &news,
@@ -2649,9 +2870,9 @@ fn check_fks(post: &BTreeMap<u64, Arc<TableData>>) -> Result<()> {
                     fk.column, t.id
                 ))
             })?;
-            if matches!(src_def.kind, ColKind::Vector(_)) {
+            if src_def.kind != ColKind::F64 {
                 return Err(StoreError::Schema(format!(
-                    "FK column {} on table {} cannot be a vector column",
+                    "FK column {} on table {} must be an f64 column",
                     fk.column, t.id
                 )));
             }
@@ -2661,9 +2882,9 @@ fn check_fks(post: &BTreeMap<u64, Arc<TableData>>) -> Result<()> {
                     fk.ref_column, fk.ref_table
                 ))
             })?;
-            if matches!(ref_def.kind, ColKind::Vector(_)) {
+            if ref_def.kind != ColKind::F64 {
                 return Err(StoreError::Schema(format!(
-                    "FK ref_column {} on table {} cannot be a vector column",
+                    "FK ref_column {} on table {} must be an f64 column",
                     fk.ref_column, fk.ref_table
                 )));
             }

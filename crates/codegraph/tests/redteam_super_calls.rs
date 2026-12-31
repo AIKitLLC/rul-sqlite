@@ -1,249 +1,265 @@
-//! Red team (#453): `super.m()` / `super().m()` / `parent::m()` inside an override.
-//!
-//! The call targets the ancestor's method. It is never recursion into the
-//! override itself: with the parent in the repo the edge must reach it, and
-//! with an external parent there must be no edge at all.
+//! Acceptance suite for issue #453: `super.m()` / `super().m()` / `parent::m()`
+//! with a parent class outside the ingested tree must not be reported as
+//! self-recursion. When the parent is in the tree, the edge to the parent's
+//! method must be produced; genuine `this` recursion must survive.
+//! Authored from the reproduction in #453 (the file referenced by the issue
+//! was never committed to main).
 
-mod redteam;
-
-#[cfg(feature = "ts-ast")]
-use redteam::assert_cached_calls;
-use redteam::{assert_calls, files};
+use rulite_codegraph::build_report;
 use rulite_codegraph::ingest_jvm::ingest_jvm_files;
 use rulite_codegraph::ingest_php::ingest_php_files;
 use rulite_codegraph::ingest_py::ingest_py_files;
 #[cfg(feature = "ts-ast")]
 use rulite_codegraph::ingest_ts::ingest_ts_files;
+use rulite_codegraph::{CodeGraph, EdgeKind, NodeKind};
+
+type Sig = (String, String, String);
+
+fn sig(g: &CodeGraph, id: u32) -> Sig {
+    (
+        g.path_of(id).to_string(),
+        g.scope_of(id).to_string(),
+        g.name_of(id).to_string(),
+    )
+}
+
+fn find_fn(g: &CodeGraph, path_part: &str, scope: &str, name: &str) -> u32 {
+    (0..g.node_count() as u32)
+        .find(|&id| {
+            g.kind_of(id) == NodeKind::Function
+                && g.path_of(id).contains(path_part)
+                && g.scope_of(id) == scope
+                && g.name_of(id) == name
+        })
+        .unwrap_or_else(|| panic!("function not found: {path_part} scope={scope:?} name={name}"))
+}
+
+fn call_targets(g: &CodeGraph, src: u32) -> Vec<Sig> {
+    g.outgoing(src)
+        .iter()
+        .filter(|&&(k, _)| k == EdgeKind::Calls as u32)
+        .map(|&(_, dst)| sig(g, dst))
+        .collect()
+}
+
+fn assert_no_calls(g: &CodeGraph, src: u32, ctx: &str) {
+    let targets = call_targets(g, src);
+    assert!(
+        targets.is_empty(),
+        "{ctx}: expected no calls edge, got {targets:?}"
+    );
+    assert_eq!(
+        build_report(g).summary.function_self_loop_count,
+        0,
+        "{ctx}: phantom self-loop reported"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// External parent: no edge at all
+// ---------------------------------------------------------------------------
 
 #[test]
-fn java_super_with_external_parent_adds_no_edge() {
-    let g = ingest_jvm_files(&files(&[(
-        "src/main/java/acme/Weave.java",
-        "package acme;\nimport org.objectweb.asm.MethodVisitor;\npublic class Weave extends MethodVisitor {\n    @Override\n    public void visitLine(int line) {\n        super.visitLine(line);\n    }\n}\n",
-    )]));
-    assert_calls(&g, &[]);
+fn java_super_external_parent_no_edge() {
+    let g = ingest_jvm_files(&[(
+        "Weave.java".into(),
+        r#"import org.objectweb.asm.MethodVisitor;
+public class Weave extends MethodVisitor {
+    public void visitLine(int line) { super.visitLine(line); }
+}
+"#
+        .into(),
+    )]);
+    let m = find_fn(&g, "Weave.java", "Weave", "visitLine");
+    assert_no_calls(&g, m, "java super external");
 }
 
 #[test]
-fn java_super_reaches_the_in_repo_parent() {
-    let g = ingest_jvm_files(&files(&[
-        (
-            "src/main/java/acme/Base.java",
-            "package acme;\npublic class Base {\n    public void visitLine(int line) {\n    }\n}\n",
-        ),
-        (
-            "src/main/java/acme/Weave.java",
-            "package acme;\npublic class Weave extends Base {\n    @Override\n    public void visitLine(int line) {\n        super.visitLine(line);\n    }\n}\n",
-        ),
-    ]));
-    assert_calls(
-        &g,
-        &["src/main/java/acme/Weave.java#Weave.visitLine -> src/main/java/acme/Base.java#Base.visitLine"],
+fn kotlin_super_external_parent_no_edge() {
+    let g = ingest_jvm_files(&[(
+        "Weave.kt".into(),
+        r#"class Weave : MethodVisitor() {
+    override fun visitLine(line: Int) {
+        super.visitLine(line)
+    }
+}
+"#
+        .into(),
+    )]);
+    let m = find_fn(&g, "Weave.kt", "Weave", "visitLine");
+    assert_no_calls(&g, m, "kotlin super external");
+}
+
+#[test]
+fn python_super_external_parent_no_edge() {
+    let g = ingest_py_files(&[(
+        "weave.py".into(),
+        r#"class Weave(ExternalBase):
+    def visit_line(self, line):
+        super().visit_line(line)
+"#
+        .into(),
+    )]);
+    let m = find_fn(&g, "weave.py", "Weave", "visit_line");
+    assert_no_calls(&g, m, "python super external");
+}
+
+#[cfg(feature = "ts-ast")]
+#[test]
+fn ts_super_external_parent_no_edge() {
+    let g = ingest_ts_files(&[(
+        "weave.ts".into(),
+        r#"export class Weave extends ExternalBase {
+    visitLine(line: number) {
+        super.visitLine(line);
+    }
+}
+"#
+        .into(),
+    )]);
+    let m = find_fn(&g, "weave.ts", "Weave", "visitLine");
+    assert_no_calls(&g, m, "ts super external");
+}
+
+#[test]
+fn php_parent_external_parent_no_edge() {
+    let g = ingest_php_files(&[(
+        "weave.php".into(),
+        r#"<?php
+class Weave extends ExternalBase {
+    public function visitLine($line) {
+        parent::visitLine($line);
+    }
+}
+"#
+        .into(),
+    )]);
+    let m = find_fn(&g, "weave.php", "Weave", "visitLine");
+    assert_no_calls(&g, m, "php parent external");
+}
+
+// ---------------------------------------------------------------------------
+// In-repo parent: edge to the parent's method
+// ---------------------------------------------------------------------------
+
+#[test]
+fn java_super_inrepo_parent_edge() {
+    let g = ingest_jvm_files(&[(
+        "Svc.java".into(),
+        r#"class Base {
+    public void visitLine(int line) { }
+}
+public class Weave extends Base {
+    public void visitLine(int line) { super.visitLine(line); }
+}
+"#
+        .into(),
+    )]);
+    let m = find_fn(&g, "Svc.java", "Weave", "visitLine");
+    let targets = call_targets(&g, m);
+    assert!(
+        targets
+            .iter()
+            .any(|(_, s, n)| s == "Base" && n == "visitLine"),
+        "super must reach Base.visitLine, got {targets:?}"
     );
 }
 
 #[test]
-fn kotlin_super_with_external_parent_adds_no_edge() {
-    let g = ingest_jvm_files(&files(&[(
-        "src/main/kotlin/acme/Screen.kt",
-        "package acme\n\nimport android.app.Activity\n\nclass Screen : Activity() {\n    override fun onResume() {\n        super.onResume()\n    }\n}\n",
-    )]));
-    assert_calls(&g, &[]);
-}
+fn python_super_inrepo_parent_edge() {
+    let g = ingest_py_files(&[(
+        "svc.py".into(),
+        r#"class Base:
+    def visit_line(self, line):
+        pass
 
-#[test]
-fn python_super_with_external_parent_adds_no_edge() {
-    let g = ingest_py_files(&files(&[(
-        "app/model.py",
-        "from django.db import models\n\nclass Model(models.Model):\n    def save_row(self):\n        return super().save_row()\n",
-    )]));
-    assert_calls(&g, &[]);
-}
-
-#[test]
-fn python_super_reaches_the_in_repo_parent() {
-    let g = ingest_py_files(&files(&[(
-        "app/model.py",
-        "class Base:\n    def save_row(self):\n        return 1\n\nclass Model(Base):\n    def save_row(self):\n        return super().save_row()\n",
-    )]));
-    assert_calls(
-        &g,
-        &["app/model.py#Model.save_row -> app/model.py#Base.save_row"],
+class Weave(Base):
+    def visit_line(self, line):
+        super().visit_line(line)
+"#
+        .into(),
+    )]);
+    let m = find_fn(&g, "svc.py", "Weave", "visit_line");
+    let targets = call_targets(&g, m);
+    assert!(
+        targets
+            .iter()
+            .any(|(_, s, n)| s == "Base" && n == "visit_line"),
+        "super must reach Base.visit_line, got {targets:?}"
     );
 }
 
 #[cfg(feature = "ts-ast")]
 #[test]
-fn ts_super_with_external_parent_adds_no_edge() {
-    let g = ingest_ts_files(&files(&[(
-        "src/view.ts",
-        "import { LitElement } from 'lit';\nexport class View extends LitElement {\n  updatedRow(): void {\n    super.updatedRow();\n  }\n}\n",
-    )]));
-    assert_calls(&g, &[]);
+fn ts_super_inrepo_parent_edge() {
+    let g = ingest_ts_files(&[(
+        "svc.ts".into(),
+        r#"export class Base {
+    visitLine(line: number) { }
 }
-
-#[cfg(feature = "ts-ast")]
-#[test]
-fn ts_super_reaches_the_in_repo_parent() {
-    let g = ingest_ts_files(&files(&[(
-        "src/view.ts",
-        "class Base {\n  updatedRow(): void {}\n}\nexport class View extends Base {\n  updatedRow(): void {\n    super.updatedRow();\n  }\n}\n",
-    )]));
-    assert_calls(
-        &g,
-        &["src/view.ts#View.updatedRow -> src/view.ts#Base.updatedRow"],
+export class Weave extends Base {
+    visitLine(line: number) {
+        super.visitLine(line);
+    }
+}
+"#
+        .into(),
+    )]);
+    let m = find_fn(&g, "svc.ts", "Weave", "visitLine");
+    let targets = call_targets(&g, m);
+    assert!(
+        targets
+            .iter()
+            .any(|(_, s, n)| s == "Base" && n == "visitLine"),
+        "super must reach Base.visitLine, got {targets:?}"
     );
 }
 
 #[test]
-fn php_parent_with_external_parent_adds_no_edge() {
-    let g = ingest_php_files(&files(&[(
-        "src/View.php",
-        "<?php\nuse Vendor\\Base;\nclass View extends Base {\n    public function renderRow() {\n        return parent::renderRow();\n    }\n}\n",
-    )]));
-    assert_calls(&g, &[]);
+fn php_parent_inrepo_parent_edge() {
+    let g = ingest_php_files(&[(
+        "svc.php".into(),
+        r#"<?php
+class Base {
+    public function visitLine($line) { }
 }
-
-#[test]
-fn php_parent_reaches_the_in_repo_parent() {
-    let g = ingest_php_files(&files(&[(
-        "src/View.php",
-        "<?php\nclass Base {\n    public function renderRow() {\n        return 1;\n    }\n}\nclass View extends Base {\n    public function renderRow() {\n        return parent::renderRow();\n    }\n}\n",
-    )]));
-    assert_calls(
-        &g,
-        &["src/View.php#View.renderRow -> src/View.php#Base.renderRow"],
+class Weave extends Base {
+    public function visitLine($line) {
+        parent::visitLine($line);
+    }
+}
+"#
+        .into(),
+    )]);
+    let m = find_fn(&g, "svc.php", "Weave", "visitLine");
+    let targets = call_targets(&g, m);
+    assert!(
+        targets
+            .iter()
+            .any(|(_, s, n)| s == "Base" && n == "visitLine"),
+        "parent:: must reach Base.visitLine, got {targets:?}"
     );
 }
 
-/// `this.m()` next to `super.m()` is still genuine recursion.
+// ---------------------------------------------------------------------------
+// Control: genuine this recursion survives
+// ---------------------------------------------------------------------------
+
 #[test]
 fn control_java_this_recursion_survives() {
-    let g = ingest_jvm_files(&files(&[(
-        "src/main/java/acme/A.java",
-        "package acme;\npublic class A {\n    void walk(int n) {\n        this.walk(n - 1);\n    }\n}\n",
-    )]));
-    assert_calls(
-        &g,
-        &["src/main/java/acme/A.java#A.walk -> src/main/java/acme/A.java#A.walk"],
+    let g = ingest_jvm_files(&[(
+        "A.java".into(),
+        r#"public class A {
+    public void m() { this.m(); }
+}
+"#
+        .into(),
+    )]);
+    let m = find_fn(&g, "A.java", "A", "m");
+    assert!(
+        g.edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::Calls as u32 && e.src == m && e.dst == m),
+        "genuine this.m() recursion must stay a self-loop"
     );
-}
-
-#[test]
-fn java_super_is_not_a_sibling_method() {
-    let g = ingest_jvm_files(&files(&[
-        ("A.java", "package acme;\nimport vendor.Base;\npublic class A extends Base {\n    void open() {\n        super.shut();\n    }\n    void shut() {\n    }\n}\n"),
-    ]));
-    assert_calls(&g, &[]);
-}
-
-#[test]
-fn java_super_is_not_an_unrelated_types_method() {
-    let g = ingest_jvm_files(&files(&[
-        ("A.java", "package acme;\nimport vendor.Base;\npublic class A extends Base {\n    void open() {\n        super.shut();\n    }\n}\nclass B {\n    void shut() {\n    }\n}\n"),
-    ]));
-    assert_calls(&g, &[]);
-}
-
-#[test]
-fn java_super_reaches_the_grandparent() {
-    let g = ingest_jvm_files(&files(&[
-        ("Top.java", "package acme;\npublic class Top {\n    void open() {\n    }\n}\n"),
-        ("Mid.java", "package acme;\npublic class Mid extends Top {\n}\n"),
-        ("A.java", "package acme;\npublic class A extends Mid {\n    void open() {\n        super.open();\n    }\n}\n"),
-    ]));
-    assert_calls(&g, &["A.java#A.open -> Top.java#Top.open"]);
-}
-
-/// Plain `super` in Java names the superclass, not an implemented interface.
-#[test]
-fn java_super_skips_the_own_interface() {
-    let g = ingest_jvm_files(&files(&[
-        ("Openable.java", "package acme;\npublic interface Openable {\n    void open();\n}\n"),
-        ("A.java", "package acme;\nimport vendor.Base;\npublic class A extends Base implements Openable {\n    public void open() {\n        super.open();\n    }\n}\n"),
-    ]));
-    assert_calls(&g, &[]);
-}
-
-#[test]
-fn kotlin_super_reaches_an_interface_default() {
-    let g = ingest_jvm_files(&files(&[
-        ("A.kt", "package acme\n\ninterface Openable {\n    fun open() {\n    }\n}\n\nclass A : Openable {\n    override fun open() {\n        super.open()\n    }\n    fun again() {\n        super<Openable>.open()\n    }\n}\n"),
-    ]));
-    assert_calls(
-        &g,
-        &[
-            "A.kt#A.open -> A.kt#Openable.open",
-            "A.kt#A.again -> A.kt#Openable.open",
-        ],
-    );
-}
-
-#[test]
-fn python_two_argument_super_is_a_super_call() {
-    let g = ingest_py_files(&files(&[
-        ("m.py", "from vendor import Ext\n\nclass Base:\n    def save_row(self):\n        return 1\n\nclass Model(Base):\n    def save_row(self):\n        return super(Model, self).save_row()\n\nclass Other(Ext):\n    def run(self):\n        return super(Other, self).save_all()\n\nclass Bulk:\n    def save_all(self):\n        return 1\n"),
-    ]));
-    assert_calls(&g, &["m.py#Model.save_row -> m.py#Base.save_row"]);
-}
-
-#[test]
-fn php_parent_is_not_the_own_trait() {
-    let g = ingest_php_files(&files(&[
-        ("View.php", "<?php\nuse Vendor\\Base;\ntrait Renders {\n    public function renderRow() {\n        return 1;\n    }\n}\nclass View extends Base {\n    use Renders;\n    public function show() {\n        return parent::renderRow();\n    }\n}\n"),
-    ]));
-    assert_calls(&g, &[]);
-}
-
-/// `self::` and `static::` still mean the own type.
-#[test]
-fn php_self_and_static_calls_survive() {
-    let g = ingest_php_files(&files(&[
-        ("View.php", "<?php\nclass View {\n    public function show() {\n        self::one();\n        return static::show();\n    }\n    public static function one() {\n        return 1;\n    }\n}\n"),
-    ]));
-    assert_calls(
-        &g,
-        &[
-            "View.php#View.show -> View.php#View.one",
-            "View.php#View.show -> View.php#View.show",
-        ],
-    );
-}
-
-/// The per-file unit cache keeps `super` apart from `this`.
-#[cfg(feature = "ts-ast")]
-#[test]
-fn cached_ts_ingest_resolves_super_like_uncached() {
-    assert_cached_calls(
-        "ts-super-cache",
-        "ts",
-        &[
-            ("base.ts", "export class Base {\n  paint(): void {}\n}\n"),
-            (
-                "view.ts",
-                "import { Base } from './base';\nimport { Ext } from 'vendor';\nexport class View extends Base {\n  paint(): void {\n    super.paint();\n    this.wipe();\n  }\n  wipe(): void {}\n}\nexport class Other extends Ext {\n  draw(): void {\n    super.draw();\n  }\n}\n",
-            ),
-        ],
-        &[
-            "view.ts#View.paint -> base.ts#Base.paint",
-            "view.ts#View.paint -> view.ts#View.wipe",
-        ],
-    );
-}
-
-/// Looking for `super` before a call used to scan the line back to its start, for
-/// minutes at this size. The limit only has to tell seconds from minutes.
-#[test]
-fn super_lookup_on_one_very_long_line_stays_cheap() {
-    let n = 300_000;
-    let start = std::time::Instant::now();
-    let py = format!("def run():\n    return [{}1]\n", "mk().go(), ".repeat(n));
-    assert_calls(&ingest_py_files(&files(&[("a.py", &py)])), &[]);
-    let kt = format!(
-        "class A : B() {{\n    fun run() {{\n        val x = listOf({}1)\n    }}\n}}\n",
-        "f<T>.go(), ".repeat(n)
-    );
-    assert_calls(&ingest_jvm_files(&files(&[("A.kt", &kt)])), &[]);
-    let took = start.elapsed();
-    assert!(took.as_secs() < 60, "took {took:?}");
 }

@@ -572,6 +572,29 @@ fn crafted_manifest_corruption_and_fk_bounds_fail_closed() {
         ),
         Err(StoreError::Schema(_))
     ));
+    let fk_text_defs = vec![
+        ColumnDef {
+            name: "id".into(),
+            kind: ColKind::F64,
+        },
+        ColumnDef {
+            name: "label".into(),
+            kind: ColKind::Text,
+        },
+    ];
+    assert!(matches!(
+        s.create_table(
+            3,
+            "bad_fk_text",
+            fk_text_defs,
+            vec![ForeignKey {
+                column: 0,
+                ref_table: 3,
+                ref_column: 1,
+            }],
+        ),
+        Err(StoreError::Schema(_))
+    ));
 
     // Generated column targeting non-f64 column or duplicate col_index in MANIFEST v5.
     let v5_bad_target = orig_manifest

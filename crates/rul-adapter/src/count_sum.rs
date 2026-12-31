@@ -11,9 +11,12 @@ use super::{
 use rul::engine::L1_TILE_LEN;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 const LIMIT: u64 = 1 << 53;
+const LIMIT_F64: f64 = LIMIT as f64;
 const PACKED_BLOCK_LEN: usize = 256 * L1_TILE_LEN;
+const AUTO_PAR_MIN_ROWS: usize = 4_000_000;
 
 #[derive(Clone, Copy)]
 struct Encoding {
@@ -21,39 +24,265 @@ struct Encoding {
     radix: u64,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct BlockInspect {
+    bounds: Vec<(f64, f64)>,
+    any_nan: bool,
+    eligible: bool,
+    max_val: u64,
+}
+
+/// Exact fallback tile inspection for any tile containing `-0.0`, negative,
+/// fractional, subnormal, non-finite, or `> 2^53` values.
+///
+/// Accumulates `err += (x - x.trunc()).abs()` strictly in `f64`:
+/// - finite integers yield exact `+0.0`,
+/// - any non-integer (incl. subnormals) adds a strictly positive exact residual
+///   (non-negative monotonic `f64` sum cannot cancel or underflow back to `0.0`),
+/// - any `NaN` or `±inf` (`inf - inf = NaN`) poisons `err` to `NaN` (`!= 0.0`).
+#[inline(never)]
+fn inspect_tile_fallback(tile: &[f64]) -> ((f64, f64), bool, bool, u64) {
+    let mut lo = [f64::INFINITY; 4];
+    let mut hi = [f64::NEG_INFINITY; 4];
+    let mut err = [0.0f64; 4];
+    let (chunks, rem) = tile.as_chunks::<4>();
+    for c in chunks {
+        for j in 0..4 {
+            let x = c[j];
+            if x < lo[j] {
+                lo[j] = x;
+            }
+            if x > hi[j] {
+                hi[j] = x;
+            }
+            err[j] += (x - x.trunc()).abs();
+        }
+    }
+    let mut lo_v = lo[0];
+    let mut hi_v = hi[0];
+    let mut err_v = err[0];
+    for j in 1..4 {
+        if lo[j] < lo_v {
+            lo_v = lo[j];
+        }
+        if hi[j] > hi_v {
+            hi_v = hi[j];
+        }
+        err_v += err[j];
+    }
+    for &x in rem {
+        if x < lo_v {
+            lo_v = x;
+        }
+        if x > hi_v {
+            hi_v = x;
+        }
+        err_v += (x - x.trunc()).abs();
+    }
+    let tile_bad = err_v != 0.0;
+    let has_nan = if tile_bad {
+        tile.iter().any(|x| x.is_nan())
+    } else {
+        false
+    };
+    let eligible = !tile_bad && lo_v >= 0.0 && hi_v <= LIMIT_F64;
+    let tile_max = if eligible && hi_v >= 0.0 {
+        hi_v as u64
+    } else {
+        0
+    };
+    ((lo_v, hi_v), has_nan, eligible, tile_max)
+}
+
+/// Fast branchless tile inspection returning `((min, max), has_nan, eligible, tile_max)`.
+///
+/// For non-negative integers in `[0, 2^53]` (excluding `-0.0`), the saturating
+/// round-trip `((x as u64) as f64).to_bits() ^ x.to_bits()` is identically `0`.
+/// Any `NaN`, `±inf`, negative value, `-0.0`, fractional value, or subnormal
+/// produces a non-zero XOR bit; values `> 2^53` fail `hi_v <= LIMIT`. On any
+/// such tile we fall back to [`inspect_tile_fallback`] on the L1-resident tile.
+#[inline]
+fn inspect_tile(tile: &[f64]) -> ((f64, f64), bool, bool, u64) {
+    if tile.is_empty() {
+        return ((f64::INFINITY, f64::NEG_INFINITY), false, true, 0);
+    }
+    let mut lo = [u64::MAX; 4];
+    let mut hi = [0u64; 4];
+    let mut bad = [0u64; 4];
+    let (chunks, rem) = tile.as_chunks::<4>();
+    for c in chunks {
+        for j in 0..4 {
+            let x = c[j];
+            let u = x as u64;
+            let xf = u as f64;
+            if u < lo[j] {
+                lo[j] = u;
+            }
+            if u > hi[j] {
+                hi[j] = u;
+            }
+            bad[j] |= xf.to_bits() ^ x.to_bits();
+        }
+    }
+    let mut lo_v = lo[0];
+    let mut hi_v = hi[0];
+    let mut bad_v = bad[0];
+    for j in 1..4 {
+        if lo[j] < lo_v {
+            lo_v = lo[j];
+        }
+        if hi[j] > hi_v {
+            hi_v = hi[j];
+        }
+        bad_v |= bad[j];
+    }
+    for &x in rem {
+        let u = x as u64;
+        let xf = u as f64;
+        if u < lo_v {
+            lo_v = u;
+        }
+        if u > hi_v {
+            hi_v = u;
+        }
+        bad_v |= xf.to_bits() ^ x.to_bits();
+    }
+    if bad_v == 0 && hi_v <= LIMIT {
+        return ((lo_v as f64, hi_v as f64), false, true, hi_v);
+    }
+    inspect_tile_fallback(tile)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn inspect_block(slice: &[f64]) -> BlockInspect {
+    let mut bounds = Vec::with_capacity(slice.len().div_ceil(L1_TILE_LEN));
+    let mut any_nan = false;
+    let mut eligible = true;
+    let mut max_val = 0u64;
+    for tile in slice.chunks(L1_TILE_LEN) {
+        let (b, t_nan, t_elig, t_max) = inspect_tile(tile);
+        bounds.push(b);
+        any_nan |= t_nan;
+        eligible &= t_elig;
+        max_val = max_val.max(t_max);
+    }
+    BlockInspect {
+        bounds,
+        any_nan,
+        eligible,
+        max_val,
+    }
+}
+
+fn auto_prepare_workers(n: usize) -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    if n >= AUTO_PAR_MIN_ROWS {
+        return std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1);
+    }
+    let _ = n;
+    1
+}
+
 // Check the integer domain while building the same Rul tile metadata the
 // original two programs use. No extra column pass or threshold-specific index.
+#[cfg(test)]
 fn inspect(values: &[f64]) -> (ArenaZoneMap, Option<u64>) {
-    let mut tile_bounds = Vec::with_capacity(values.len().div_ceil(L1_TILE_LEN));
+    let (zones, max, _) = inspect_workers(values, 1);
+    (zones, max)
+}
+
+fn inspect_workers(
+    values: &[f64],
+    workers: usize,
+) -> (ArenaZoneMap, Option<u64>, Option<Vec<BlockInspect>>) {
+    let num_tiles = values.len().div_ceil(L1_TILE_LEN);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let num_blocks = values.len().div_ceil(PACKED_BLOCK_LEN);
+        let w = workers.max(1).min(num_blocks);
+        if w > 1 && num_blocks > 1 {
+            let next = AtomicUsize::new(0);
+            let worker_chunks: Vec<Vec<(usize, BlockInspect)>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(w - 1);
+                for _ in 1..w {
+                    handles.push(scope.spawn(|| {
+                        let mut local = Vec::with_capacity(num_blocks / w + 4);
+                        loop {
+                            let b = next.fetch_add(1, Ordering::Relaxed);
+                            if b >= num_blocks {
+                                break;
+                            }
+                            let lo = b * PACKED_BLOCK_LEN;
+                            let hi = (lo + PACKED_BLOCK_LEN).min(values.len());
+                            local.push((b, inspect_block(&values[lo..hi])));
+                        }
+                        local
+                    }));
+                }
+                let mut main_local = Vec::with_capacity(num_blocks / w + 4);
+                loop {
+                    let b = next.fetch_add(1, Ordering::Relaxed);
+                    if b >= num_blocks {
+                        break;
+                    }
+                    let lo = b * PACKED_BLOCK_LEN;
+                    let hi = (lo + PACKED_BLOCK_LEN).min(values.len());
+                    main_local.push((b, inspect_block(&values[lo..hi])));
+                }
+                let mut all = Vec::with_capacity(w);
+                all.push(main_local);
+                for h in handles {
+                    all.push(h.join().unwrap());
+                }
+                all
+            });
+            let mut ordered: Vec<Option<BlockInspect>> = (0..num_blocks).map(|_| None).collect();
+            for chunk in worker_chunks {
+                for (b, bs) in chunk {
+                    ordered[b] = Some(bs);
+                }
+            }
+            let mut tile_bounds = Vec::with_capacity(num_tiles);
+            let mut any_nan = false;
+            let mut eligible = true;
+            let mut max_val = 0u64;
+            let mut blocks = Vec::with_capacity(num_blocks);
+            for slot in ordered {
+                let bs = slot.expect("every inspect block evaluated");
+                any_nan |= bs.any_nan;
+                eligible &= bs.eligible;
+                max_val = max_val.max(bs.max_val);
+                tile_bounds.extend_from_slice(&bs.bounds);
+                blocks.push(bs);
+            }
+            let zm = if any_nan {
+                ArenaZoneMap::from_tile_bounds(tile_bounds)
+            } else {
+                ArenaZoneMap::from_tile_bounds_no_nan(tile_bounds)
+            };
+            return (zm, eligible.then_some(max_val), Some(blocks));
+        }
+    }
+    let _ = workers;
+    let mut tile_bounds = Vec::with_capacity(num_tiles);
     let mut eligible = true;
     let mut any_nan = false;
     let mut max = 0u64;
     for tile in values.chunks(L1_TILE_LEN) {
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for &x in tile {
-            if x.is_nan() {
-                any_nan = true;
-                eligible = false;
-            } else {
-                eligible &= x.trunc() == x;
-                if x < lo {
-                    lo = x;
-                }
-                if x > hi {
-                    hi = x;
-                }
-            }
-        }
-        eligible &= lo >= 0. && hi <= LIMIT as f64;
-        max = max.max(hi as u64);
-        tile_bounds.push((lo, hi));
+        let (b, t_nan, t_elig, t_max) = inspect_tile(tile);
+        any_nan |= t_nan;
+        eligible &= t_elig;
+        max = max.max(t_max);
+        tile_bounds.push(b);
     }
     let zm = if any_nan {
         ArenaZoneMap::from_tile_bounds(tile_bounds)
     } else {
         ArenaZoneMap::from_tile_bounds_no_nan(tile_bounds)
     };
-    (zm, eligible.then_some(max))
+    (zm, eligible.then_some(max), None)
 }
 
 fn encoding(n: u64, max: u64, threshold: f64) -> Option<Encoding> {
@@ -137,72 +366,157 @@ enum Plan {
         full_handle: Box<VerifiedHandle>,
         tail_handle: Option<Box<VerifiedHandle>>,
         enc: Encoding,
-        block_zones: Vec<ArenaZoneMap>,
+        block_zones: Arc<Vec<ArenaZoneMap>>,
     },
     Pair(Box<VerifiedHandle>, Box<VerifiedHandle>),
     Empty,
+}
+
+fn plan_from_stats(
+    values: &[f64],
+    zones: &ArenaZoneMap,
+    max_int: Option<u64>,
+    threshold: f64,
+    pre_blocks: Option<Vec<BlockInspect>>,
+    reusable_block_zones: Option<(usize, &Arc<Vec<ArenaZoneMap>>)>,
+) -> Result<Plan, String> {
+    let packed = max_int.and_then(|m| block_encoding(values.len(), m, threshold));
+    if values.is_empty() {
+        Ok(Plan::Empty)
+    } else if let Some((block_len, enc)) = packed {
+        if block_len == values.len() {
+            Ok(Plan::Packed(
+                Box::new(assemble_packed(values.len(), threshold, enc)?),
+                enc,
+            ))
+        } else {
+            let full_handle = Box::new(assemble_packed(block_len, threshold, enc)?);
+            let rem = values.len() % block_len;
+            let tail_handle = if rem > 0 {
+                Some(Box::new(assemble_packed(rem, threshold, enc)?))
+            } else {
+                None
+            };
+            let block_zones = if let Some((prev_len, prev_zones)) = reusable_block_zones {
+                if prev_len == block_len {
+                    Arc::clone(prev_zones)
+                } else {
+                    Arc::new(slice_block_zones(zones, values.len(), block_len))
+                }
+            } else if block_len == PACKED_BLOCK_LEN {
+                if let Some(blocks) = pre_blocks {
+                    Arc::new(
+                        blocks
+                            .into_iter()
+                            .map(|bs| {
+                                debug_assert!(!bs.any_nan);
+                                ArenaZoneMap::from_tile_bounds_no_nan(bs.bounds)
+                            })
+                            .collect(),
+                    )
+                } else {
+                    Arc::new(slice_block_zones(zones, values.len(), block_len))
+                }
+            } else {
+                Arc::new(slice_block_zones(zones, values.len(), block_len))
+            };
+            Ok(Plan::BlockPacked {
+                block_len,
+                full_handle,
+                tail_handle,
+                enc,
+                block_zones,
+            })
+        }
+    } else {
+        let q = |count| Query::FilterAgg {
+            filter_col: 2,
+            pred: Pred::Gt,
+            thr: threshold,
+            count,
+        };
+        let count = Box::new(VerifiedHandle::prepare(
+            build_program(values.len(), &q(true), false).1.unwrap(),
+        )?);
+        let sum = Box::new(VerifiedHandle::prepare(
+            build_program(values.len(), &q(false), false).0.unwrap(),
+        )?);
+        Ok(Plan::Pair(count, sum))
+    }
 }
 
 /// Prepared COUNT and SUM over amount > threshold. The immutable borrow
 /// keeps both the integer proof and zone map tied to the original data.
 pub struct AmountGt<'a> {
     values: &'a [f64],
-    zones: ArenaZoneMap,
+    zones: Arc<ArenaZoneMap>,
+    max_int: Option<u64>,
     plan: Plan,
 }
 
 impl<'a> AmountGt<'a> {
+    /// Prepare COUNT and SUM over `values > threshold`.
+    ///
+    /// For large columns (`values.len() >= 4_000_000` on native targets), tile
+    /// inspection automatically parallelizes across available CPU cores while
+    /// preserving identical zone maps and exactness proofs.
     pub fn prepare(values: &'a [f64], threshold: f64) -> Result<Self, String> {
+        Self::prepare_workers(values, threshold, auto_prepare_workers(values.len()))
+    }
+
+    /// Prepare COUNT and SUM over `values > threshold` using `workers` threads
+    /// (clamped to `>= 1`) for the column inspection pass.
+    pub fn prepare_workers(
+        values: &'a [f64],
+        threshold: f64,
+        workers: usize,
+    ) -> Result<Self, String> {
         if values.len() > u32::MAX as usize {
             return Err("amount column exceeds Rul arena length".into());
         }
-        let (zones, max) = inspect(values);
-        let packed = max.and_then(|m| block_encoding(values.len(), m, threshold));
-        let plan = if values.is_empty() {
-            Plan::Empty
-        } else if let Some((block_len, enc)) = packed {
-            if block_len == values.len() {
-                Plan::Packed(
-                    Box::new(assemble_packed(values.len(), threshold, enc)?),
-                    enc,
-                )
-            } else {
-                let full_handle = Box::new(assemble_packed(block_len, threshold, enc)?);
-                let rem = values.len() % block_len;
-                let tail_handle = if rem > 0 {
-                    Some(Box::new(assemble_packed(rem, threshold, enc)?))
-                } else {
-                    None
-                };
-                let block_zones = slice_block_zones(&zones, values.len(), block_len);
-                Plan::BlockPacked {
-                    block_len,
-                    full_handle,
-                    tail_handle,
-                    enc,
-                    block_zones,
-                }
-            }
-        } else {
-            let q = |count| Query::FilterAgg {
-                filter_col: 2,
-                pred: Pred::Gt,
-                thr: threshold,
-                count,
-            };
-            let count = Box::new(VerifiedHandle::prepare(
-                build_program(values.len(), &q(true), false).1.unwrap(),
-            )?);
-            let sum = Box::new(VerifiedHandle::prepare(
-                build_program(values.len(), &q(false), false).0.unwrap(),
-            )?);
-            Plan::Pair(count, sum)
-        };
+        let (zones, max_int, pre_blocks) = inspect_workers(values, workers.max(1));
+        let plan = plan_from_stats(values, &zones, max_int, threshold, pre_blocks, None)?;
         Ok(Self {
             values,
-            zones,
+            zones: Arc::new(zones),
+            max_int,
             plan,
         })
+    }
+
+    /// Re-prepare for a new `threshold` without re-scanning `self.values`.
+    ///
+    /// Reuses the cached tile zone map, exact non-negative integer domain
+    /// proof, and (when block size matches) sliced per-block zone maps.
+    pub fn with_threshold(&self, threshold: f64) -> Result<Self, String> {
+        let reusable_block_zones = match &self.plan {
+            Plan::BlockPacked {
+                block_len,
+                block_zones,
+                ..
+            } => Some((*block_len, block_zones)),
+            _ => None,
+        };
+        let plan = plan_from_stats(
+            self.values,
+            &self.zones,
+            self.max_int,
+            threshold,
+            None,
+            reusable_block_zones,
+        )?;
+        Ok(Self {
+            values: self.values,
+            zones: Arc::clone(&self.zones),
+            max_int: self.max_int,
+            plan,
+        })
+    }
+
+    /// Maximum integer value proved across the column when all elements are
+    /// finite non-negative integers `<= 2^53`; `None` otherwise.
+    pub fn max_int(&self) -> Option<u64> {
+        self.max_int
     }
 
     pub fn is_packed(&self) -> bool {
@@ -439,5 +753,109 @@ mod tests {
         assert!(block_encoding(100_000_000, 10_000, 0.0).is_some());
         // Overflow guard: max * total_n > 2^53 must STILL return None.
         assert!(block_encoding(100_000_000, 100_000_000, 0.0).is_none());
+    }
+
+    #[test]
+    fn parallel_prepare_and_with_threshold_match_single_thread_bit_exact() {
+        let n = PACKED_BLOCK_LEN * 2 + 12_345;
+        let values: Vec<f64> = (0..n).map(|i| ((i * 104729) % 10_000 + 1) as f64).collect();
+        let base = AmountGt::prepare_workers(&values, 9900.0, 1).unwrap();
+        let (want_cnt, want_sum) = base.execute();
+        for pw in [0, 1, 2, 4, 8, 10] {
+            let p = AmountGt::prepare_workers(&values, 9900.0, pw).unwrap();
+            assert_eq!(p.max_int(), base.max_int(), "pw={pw}");
+            assert_eq!(p.zones.tile_bounds, base.zones.tile_bounds, "pw={pw}");
+            assert_eq!(p.is_packed(), base.is_packed(), "pw={pw}");
+            for ew in [1, 2, 4, 8, 10] {
+                let (c, s) = p.execute_workers(ew);
+                assert_eq!(c, want_cnt, "pw={pw} ew={ew}");
+                assert_eq!(s.to_bits(), want_sum.to_bits(), "pw={pw} ew={ew}");
+            }
+        }
+        // Retargeting skips rescan and shares zones + matching block_zones via Arc.
+        let base_zones_ptr = Arc::as_ptr(&base.zones);
+        let base_bz_ptr = match &base.plan {
+            Plan::BlockPacked { block_zones, .. } => Some(Arc::as_ptr(block_zones)),
+            _ => None,
+        }
+        .expect("expected BlockPacked");
+        for thr in [
+            -1.0,
+            -0.0,
+            0.5,
+            5000.0,
+            9999.0,
+            10_000.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            let retargeted = base.with_threshold(thr).unwrap();
+            assert_eq!(Arc::as_ptr(&retargeted.zones), base_zones_ptr);
+            assert_eq!(retargeted.max_int(), base.max_int());
+            if let Plan::BlockPacked {
+                block_zones,
+                block_len,
+                ..
+            } = &retargeted.plan
+            {
+                if *block_len == PACKED_BLOCK_LEN {
+                    assert_eq!(Arc::as_ptr(block_zones), base_bz_ptr);
+                }
+            }
+            let fresh = AmountGt::prepare_workers(&values, thr, 1).unwrap();
+            assert_eq!(retargeted.is_packed(), fresh.is_packed(), "thr={thr}");
+            let (rc, rs) = retargeted.execute_workers(4);
+            let (fc, fs) = fresh.execute_workers(1);
+            assert_eq!(rc, fc, "thr={thr}");
+            assert_eq!(rs.to_bits(), fs.to_bits(), "thr={thr}");
+        }
+        // Retargeting from a fallback (non-finite threshold) back to packed works cleanly.
+        let pair = base.with_threshold(f64::NAN).unwrap();
+        assert!(!pair.is_packed());
+        let repacked = pair.with_threshold(9900.0).unwrap();
+        assert!(repacked.is_packed());
+        assert_eq!(repacked.execute_workers(4), (want_cnt, want_sum));
+
+        // Parallel prepare on ineligible data (NaN / Inf / negative / subnormal / > LIMIT).
+        let mut dirty = values.clone();
+        dirty[PACKED_BLOCK_LEN + 7] = f64::NAN;
+        dirty[PACKED_BLOCK_LEN * 2 + 5] = f64::from_bits(1);
+        dirty[3] = -0.0;
+        let d1 = AmountGt::prepare_workers(&dirty, 5000.0, 1).unwrap();
+        let d4 = AmountGt::prepare_workers(&dirty, 5000.0, 4).unwrap();
+        assert_eq!(d1.max_int(), None);
+        assert_eq!(d4.max_int(), None);
+        assert_eq!(d1.zones, d4.zones);
+        assert_eq!(d1.execute_workers(1), d4.execute_workers(4));
+    }
+
+    #[test]
+    fn inspect_tile_special_values() {
+        assert_eq!(
+            inspect_tile(&[f64::NAN; 17]),
+            ((f64::INFINITY, f64::NEG_INFINITY), true, false, 0)
+        );
+        let neg_nan = f64::from_bits(0xfff8_0000_0000_0001);
+        let ((lo, hi), nan, elig, mx) = inspect_tile(&[neg_nan, 3.0, 1.0, 5.0]);
+        assert_eq!((lo, hi, nan, elig, mx), (1.0, 5.0, true, false, 0));
+        let ((lo, hi), nan, elig, mx) = inspect_tile(&[-0.0; 10]);
+        assert!(lo == 0.0 && hi == 0.0 && !nan && elig && mx == 0);
+        let ((lo, hi), nan, elig, mx) = inspect_tile(&[0.0, LIMIT_F64]);
+        assert_eq!(
+            (lo, hi, nan, elig, mx),
+            (0.0, LIMIT_F64, false, true, LIMIT)
+        );
+        let (_, nan, elig, _) = inspect_tile(&[LIMIT_F64 + 2.0]);
+        assert!(!nan && !elig);
+        let (_, nan, elig, _) = inspect_tile(&[f64::from_bits(1)]);
+        assert!(!nan && !elig);
+        let (_, nan, elig, _) = inspect_tile(&[f64::INFINITY]);
+        assert!(!nan && !elig);
+        let (_, nan, elig, _) = inspect_tile(&[f64::NEG_INFINITY]);
+        assert!(!nan && !elig);
+        let (_, nan, elig, _) = inspect_tile(&[-1.0, 2.0]);
+        assert!(!nan && !elig);
+        let (_, nan, elig, _) = inspect_tile(&[f64::MAX]);
+        assert!(!nan && !elig);
     }
 }

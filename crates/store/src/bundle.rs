@@ -17,7 +17,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rulite_columns::codec::CompressionConfig;
 
 /// 8-byte trailer magic identifying a `rulite-store` partition bundle.
 pub const BUNDLE_MAGIC: &[u8; 8] = b"RULB1\0\0\0";
@@ -37,6 +41,9 @@ pub enum BundleEntryKind {
     DictionaryZstd = 5,
     ColumnDataZstd = 6,
     VectorDataZstd = 7,
+    DictionaryZstdChunked = 8,
+    ColumnDataZstdChunked = 9,
+    VectorDataZstdChunked = 10,
     Other = 255,
 }
 
@@ -50,6 +57,9 @@ impl BundleEntryKind {
             5 => Ok(Self::DictionaryZstd),
             6 => Ok(Self::ColumnDataZstd),
             7 => Ok(Self::VectorDataZstd),
+            8 => Ok(Self::DictionaryZstdChunked),
+            9 => Ok(Self::ColumnDataZstdChunked),
+            10 => Ok(Self::VectorDataZstdChunked),
             255 => Ok(Self::Other),
             other => Err(BundleError::CorruptIndex(format!(
                 "unknown entry kind {other}"
@@ -57,20 +67,34 @@ impl BundleEntryKind {
         }
     }
 
-    /// Returns `true` when the stored entry payload is `raw_len (u64 LE) || zstd_frame`.
+    /// Returns `true` when the stored entry payload is compressed with zstd
+    /// (single-frame `raw_len || zstd_frame` or chunked `RULZ`).
     pub fn is_zstd(self) -> bool {
         matches!(
             self,
-            Self::DictionaryZstd | Self::ColumnDataZstd | Self::VectorDataZstd
+            Self::DictionaryZstd
+                | Self::ColumnDataZstd
+                | Self::VectorDataZstd
+                | Self::DictionaryZstdChunked
+                | Self::ColumnDataZstdChunked
+                | Self::VectorDataZstdChunked
+        )
+    }
+
+    /// Returns `true` when the stored entry payload is a `RULZ` chunked parallel zstd stream.
+    pub fn is_zstd_chunked(self) -> bool {
+        matches!(
+            self,
+            Self::DictionaryZstdChunked | Self::ColumnDataZstdChunked | Self::VectorDataZstdChunked
         )
     }
 
     /// Returns the base uncompressed entry kind corresponding to `self`.
     pub fn uncompressed_kind(self) -> Self {
         match self {
-            Self::DictionaryZstd => Self::Dictionary,
-            Self::ColumnDataZstd => Self::ColumnData,
-            Self::VectorDataZstd => Self::VectorData,
+            Self::DictionaryZstd | Self::DictionaryZstdChunked => Self::Dictionary,
+            Self::ColumnDataZstd | Self::ColumnDataZstdChunked => Self::ColumnData,
+            Self::VectorDataZstd | Self::VectorDataZstdChunked => Self::VectorData,
             other => other,
         }
     }
@@ -81,6 +105,16 @@ impl BundleEntryKind {
             Self::Dictionary => Some(Self::DictionaryZstd),
             Self::ColumnData => Some(Self::ColumnDataZstd),
             Self::VectorData => Some(Self::VectorDataZstd),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn to_zstd_chunked(self) -> Option<Self> {
+        match self {
+            Self::Dictionary => Some(Self::DictionaryZstdChunked),
+            Self::ColumnData => Some(Self::ColumnDataZstdChunked),
+            Self::VectorData => Some(Self::VectorDataZstdChunked),
             _ => None,
         }
     }
@@ -137,6 +171,7 @@ pub enum BundleError {
         name: String,
         reason: String,
     },
+    InvalidConfig(String),
     Io(String),
 }
 
@@ -177,193 +212,58 @@ impl fmt::Display for BundleError {
             Self::DecompressFailed { name, reason } => {
                 write!(f, "bundle entry {name:?} decompression failed: {reason}")
             }
+            Self::InvalidConfig(m) => write!(f, "invalid compression config: {m}"),
             Self::Io(m) => write!(f, "bundle io error: {m}"),
         }
     }
 }
 
+/// Summary statistics returned by [`pack_store_dir_to_bundle_with_config`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BundlePackStats {
+    pub entries_total: usize,
+    pub entries_compressed: usize,
+    pub entries_raw: usize,
+    pub entries_streamed: usize,
+    pub raw_payload_bytes: u64,
+    pub wire_payload_bytes: u64,
+    pub bundle_total_bytes: u64,
+    pub decoder_window_bytes: usize,
+}
+
+impl BundlePackStats {
+    /// Raw payload bytes divided by stored wire payload bytes (`1.0` when empty).
+    pub fn compression_ratio(&self) -> f64 {
+        if self.wire_payload_bytes == 0 {
+            1.0
+        } else {
+            self.raw_payload_bytes as f64 / self.wire_payload_bytes as f64
+        }
+    }
+
+    /// Percentage reduction from raw payload bytes to wire payload bytes.
+    pub fn savings_pct(&self) -> f64 {
+        if self.raw_payload_bytes == 0 {
+            0.0
+        } else {
+            (1.0 - (self.wire_payload_bytes as f64 / self.raw_payload_bytes as f64)) * 100.0
+        }
+    }
+}
+
+fn validate_bundle_config(cfg: &CompressionConfig) -> Result<(), BundleError> {
+    cfg.validate()
+        .map_err(|m| BundleError::InvalidConfig(m.to_string()))
+}
+
 impl std::error::Error for BundleError {}
 
 // ---------------------------------------------------------------------------
-// Pure-Rust FIPS 180-4 SHA-256 (0 external crates, 0 unsafe)
+// Pure-Rust FIPS 180-4 SHA-256 & Castagnoli CRC32C (from rulite-digest)
 // ---------------------------------------------------------------------------
 
-const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
-/// Computes the exact FIPS 180-4 SHA-256 digest of `data`.
-pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut full = data.as_chunks::<64>().0;
-    let tail = data.as_chunks::<64>().1;
-
-    let mut compress = |block: &[u8; 64]| {
-        let mut w = [0u32; 64];
-        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*chunk);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    };
-
-    for blk in full {
-        compress(blk);
-    }
-    full = &[];
-    let _ = full;
-
-    let mut pad = [0u8; 128];
-    pad[..tail.len()].copy_from_slice(tail);
-    pad[tail.len()] = 0x80;
-    let total_pad = if tail.len() < 56 { 64 } else { 128 };
-    pad[total_pad - 8..total_pad].copy_from_slice(&bit_len.to_be_bytes());
-    let first: &[u8; 64] = (&pad[..64]).try_into().unwrap_or(&[0u8; 64]);
-    compress(first);
-    if total_pad == 128 {
-        let second: &[u8; 64] = (&pad[64..128]).try_into().unwrap_or(&[0u8; 64]);
-        compress(second);
-    }
-
-    let mut digest = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    digest
-}
-
-/// Formats a SHA-256 digest as lowercase 64-character hex.
-pub fn digest_to_hex(digest: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(64);
-    for &b in digest {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    s
-}
-
-// ---------------------------------------------------------------------------
-// Pure-Rust Castagnoli CRC32C (polynomial 0x82F6_3B78, 0 external crates, 0 unsafe)
-// ---------------------------------------------------------------------------
-
-/// Reflected Castagnoli polynomial used by RFC 3720 / iSCSI / Parquet / LevelDB.
-const CRC32C_POLY: u32 = 0x82F6_3B78;
-
-/// Compile-time slice-by-8 lookup tables (8 KiB `.rodata`, zero runtime init).
-const CRC32C_TABLES: [[u32; 256]; 8] = {
-    let mut t = [[0u32; 256]; 8];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            crc = if (crc & 1) != 0 {
-                (crc >> 1) ^ CRC32C_POLY
-            } else {
-                crc >> 1
-            };
-            j += 1;
-        }
-        t[0][i] = crc;
-        i += 1;
-    }
-    let mut k = 1;
-    while k < 8 {
-        let mut i = 0;
-        while i < 256 {
-            let prev = t[k - 1][i];
-            t[k][i] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
-            i += 1;
-        }
-        k += 1;
-    }
-    t
-};
-
-/// Incrementally updates a Castagnoli CRC32C checksum (polynomial `0x82F6_3B78`).
-///
-/// Pass `0` as the initial `crc`. Intended for fast **local** tile/entry integrity
-/// checks only; remote `RULB1` verification keeps FIPS 180-4 [`sha256_bytes`] mandatory.
-#[inline]
-pub fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
-    crc = !crc;
-    let (chunks, tail) = data.as_chunks::<8>();
-    for chunk in chunks {
-        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
-        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        crc = CRC32C_TABLES[7][(lo & 0xff) as usize]
-            ^ CRC32C_TABLES[6][((lo >> 8) & 0xff) as usize]
-            ^ CRC32C_TABLES[5][((lo >> 16) & 0xff) as usize]
-            ^ CRC32C_TABLES[4][((lo >> 24) & 0xff) as usize]
-            ^ CRC32C_TABLES[3][(hi & 0xff) as usize]
-            ^ CRC32C_TABLES[2][((hi >> 8) & 0xff) as usize]
-            ^ CRC32C_TABLES[1][((hi >> 16) & 0xff) as usize]
-            ^ CRC32C_TABLES[0][((hi >> 24) & 0xff) as usize];
-    }
-    for &b in tail {
-        crc = (crc >> 8) ^ CRC32C_TABLES[0][((crc ^ u32::from(b)) & 0xff) as usize];
-    }
-    !crc
-}
-
-/// Computes the Castagnoli CRC32C checksum (polynomial `0x82F6_3B78`) of `data`.
-///
-/// Pure Rust, zero external crates, zero `unsafe`, WASM-safe.
-/// Intended for fast **local** tile/entry integrity checks only; remote `RULB1`
-/// verification keeps FIPS 180-4 [`sha256_bytes`] mandatory.
-#[inline]
-pub fn crc32c_bytes(data: &[u8]) -> u32 {
-    crc32c_update(0, data)
-}
+use rulite_digest::Sha256;
+pub use rulite_digest::{crc32c_bytes, crc32c_update, digest_to_hex, sha256_bytes};
 
 // ---------------------------------------------------------------------------
 // Bundle builder (canonical sorted entry order -> deterministic output bytes)
@@ -406,8 +306,11 @@ pub fn build_bundle_bytes(
         .and_then(|n| n.checked_add(BUNDLE_TRAILER_LEN))
         .ok_or_else(|| BundleError::CorruptIndex("bundle total size overflow".into()))?;
 
-    // Single output allocation: avoid buffering all payloads twice in RAM.
-    let mut bundle = Vec::with_capacity(total_len);
+    // Single fallible allocation: avoid panicking on OOM or buffering payloads twice.
+    let mut bundle = Vec::new();
+    bundle
+        .try_reserve_exact(total_len)
+        .map_err(|e| BundleError::Io(format!("bundle output allocation failed: {e}")))?;
     for (_, _, data) in &entries {
         bundle.extend_from_slice(data);
     }
@@ -419,36 +322,94 @@ pub fn build_bundle_bytes(
 }
 
 /// Size-gated zstd compression for `Dictionary`, `ColumnData`, and `VectorData`
-/// entries. Keeps raw bytes whenever `8 + compressed.len() >= data.len()`.
-pub(crate) fn maybe_compress_entry(
+/// entries using [`CompressionConfig`]. Uses `RULZ` chunked parallel zstd when
+/// `cfg.parallel_chunk_bytes > 0 && data.len() >= 2 * cfg.parallel_chunk_bytes`;
+/// otherwise uses a single standard zstd frame. Keeps raw bytes whenever
+/// compression is disabled or fails to beat `cfg.min_savings_bytes`.
+pub(crate) fn maybe_compress_entry_with_config(
     kind: BundleEntryKind,
     data: Vec<u8>,
-) -> (BundleEntryKind, Vec<u8>) {
+    cfg: &CompressionConfig,
+) -> Result<(BundleEntryKind, Vec<u8>, bool), BundleError> {
+    validate_bundle_config(cfg)?;
+    if !cfg.is_enabled() {
+        return Ok((kind, data, false));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        if cfg.parallel_chunk_bytes > 0 && data.len() >= cfg.parallel_chunk_bytes.saturating_mul(2)
+        {
+            if let Some(ckind) = kind.to_zstd_chunked() {
+                let compressed = rulite_columns::codec::zstd_compress_chunked_parallel(&data, cfg)
+                    .map_err(|e| BundleError::InvalidConfig(e.to_string()))?;
+                if compressed.len().saturating_add(cfg.min_savings_bytes) < data.len() {
+                    return Ok((ckind, compressed, true));
+                }
+                return Ok((kind, data, false));
+            }
+        }
         if let Some(zkind) = kind.to_zstd() {
-            let compressed = rulite_columns::codec::zstd_compress_bytes(&data);
-            if 8usize.saturating_add(compressed.len()) < data.len() {
+            let compressed = rulite_columns::codec::zstd_compress_bytes_with_config(&data, cfg)
+                .map_err(|e| BundleError::InvalidConfig(e.to_string()))?;
+            if 8usize
+                .saturating_add(compressed.len())
+                .saturating_add(cfg.min_savings_bytes)
+                < data.len()
+            {
                 let mut framed = Vec::with_capacity(8 + compressed.len());
                 framed.extend_from_slice(&(data.len() as u64).to_le_bytes());
                 framed.extend_from_slice(&compressed);
-                return (zkind, framed);
+                return Ok((zkind, framed, true));
             }
         }
     }
-    (kind, data)
+    Ok((kind, data, false))
 }
 
 /// Decodes a bundle entry payload that has **already passed SHA-256 verification**
-/// against `entry.sha256`. Rejects oversized uncompressed declarations (`max_bytes`)
-/// and length mismatches fail-closed.
-pub(crate) fn decode_entry_payload(
+/// against `entry.sha256`, using `cfg` for multi-threaded `RULZ` decode and
+/// rejecting oversized uncompressed declarations (`max_bytes`) fail-closed.
+pub(crate) fn decode_entry_payload_with_config(
     entry: &BundleEntry,
     verified_raw: &[u8],
     max_bytes: usize,
+    cfg: &CompressionConfig,
 ) -> Result<Vec<u8>, BundleError> {
     if !entry.kind.is_zstd() {
         return Ok(verified_raw.to_vec());
+    }
+    if entry.kind.is_zstd_chunked() {
+        let (_, _, raw_len) = rulite_columns::codec::parse_chunked_zstd_header(verified_raw)
+            .map_err(|e| BundleError::DecompressFailed {
+                name: entry.name.clone(),
+                reason: e.to_string(),
+            })?;
+        if raw_len > max_bytes as u64 {
+            return Err(BundleError::DecompressedSizeLimit {
+                name: entry.name.clone(),
+                raw_len,
+                limit: max_bytes,
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cfg;
+            return Err(BundleError::UnsupportedCompression {
+                name: entry.name.clone(),
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            return rulite_columns::codec::zstd_decompress_chunked_parallel(
+                verified_raw,
+                max_bytes,
+                cfg,
+            )
+            .map_err(|e| BundleError::DecompressFailed {
+                name: entry.name.clone(),
+                reason: e.to_string(),
+            });
+        }
     }
     if verified_raw.len() < 8 {
         return Err(BundleError::DecompressFailed {
@@ -484,19 +445,51 @@ pub(crate) fn decode_entry_payload(
                 raw_len,
                 limit: max_bytes,
             })?;
-        let mut out = vec![0u8; expected];
-        match rulite_columns::codec::zstd_decompress_into(&verified_raw[8..], &mut out) {
-            Some(n) if n == expected => Ok(out),
-            Some(n) => Err(BundleError::DecompressFailed {
-                name: entry.name.clone(),
-                reason: format!("expected {expected} bytes, got {n}"),
-            }),
-            None => Err(BundleError::DecompressFailed {
-                name: entry.name.clone(),
-                reason: "invalid or corrupted zstd frame".into(),
-            }),
-        }
+        rulite_columns::codec::zstd_decompress_frame_checked(
+            &verified_raw[8..],
+            expected,
+            rulite_columns::codec::ZSTD_MAX_WINDOW_LOG,
+        )
+        .map_err(|e| BundleError::DecompressFailed {
+            name: entry.name.clone(),
+            reason: e.to_string(),
+        })
     }
+}
+
+/// Decodes a bundle entry payload that has **already passed SHA-256 verification**
+/// against `entry.sha256` using [`CompressionConfig::balanced`].
+#[allow(dead_code)]
+pub(crate) fn decode_entry_payload(
+    entry: &BundleEntry,
+    verified_raw: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, BundleError> {
+    decode_entry_payload_with_config(
+        entry,
+        verified_raw,
+        max_bytes,
+        &CompressionConfig::balanced(),
+    )
+}
+
+/// Encodes entries deterministically into a `RULB1` bundle using an explicit
+/// [`CompressionConfig`]. Each entry's SHA-256 digest covers the **stored**
+/// (possibly compressed) bytes, so tamper verification runs before decompression.
+pub fn build_bundle_bytes_with_config(
+    entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
+    cfg: &CompressionConfig,
+) -> Result<Vec<u8>, BundleError> {
+    validate_bundle_config(cfg)?;
+    if !cfg.is_enabled() {
+        return build_bundle_bytes(entries);
+    }
+    let mut compressed = Vec::with_capacity(entries.len());
+    for (name, kind, data) in entries {
+        let (out_kind, out_data, _) = maybe_compress_entry_with_config(kind, data, cfg)?;
+        compressed.push((name, out_kind, out_data));
+    }
+    build_bundle_bytes(compressed)
 }
 
 /// Encodes entries deterministically into a `RULB1` bundle, applying size-gated
@@ -506,14 +499,21 @@ pub(crate) fn decode_entry_payload(
 pub fn build_bundle_bytes_zstd(
     entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
 ) -> Result<Vec<u8>, BundleError> {
-    let compressed = entries
-        .into_iter()
-        .map(|(name, kind, data)| {
-            let (out_kind, out_data) = maybe_compress_entry(kind, data);
-            (name, out_kind, out_data)
-        })
-        .collect();
-    build_bundle_bytes(compressed)
+    build_bundle_bytes_with_config(entries, &CompressionConfig::balanced())
+}
+
+/// Packs `MANIFEST`, `.ccol`, `.col`, `.dict`, and `.vec` files from `store_dir`
+/// into a single deterministic `RULB1` bundle using an explicit [`CompressionConfig`].
+/// Entries larger than `cfg.max_entry_buffer_bytes` stream through a bounded-buffer
+/// temporary file so peak RAM stays `O(max_entry_buffer_bytes)` while producing
+/// tamper-evident SHA-256 digests and returning [`BundlePackStats`].
+pub fn pack_store_dir_to_bundle_with_config(
+    store_dir: &Path,
+    out_path: &Path,
+    cfg: &CompressionConfig,
+) -> Result<(Vec<BundleEntry>, BundlePackStats), BundleError> {
+    validate_bundle_config(cfg)?;
+    pack_store_dir_inner(store_dir, out_path, cfg)
 }
 
 /// Packs `MANIFEST`, `.ccol`, `.col`, `.dict`, and `.vec` files from `store_dir`
@@ -523,7 +523,8 @@ pub fn pack_store_dir_to_bundle_zstd(
     store_dir: &Path,
     out_path: &Path,
 ) -> Result<Vec<BundleEntry>, BundleError> {
-    pack_store_dir_inner(store_dir, out_path, true)
+    let (entries, _) = pack_store_dir_inner(store_dir, out_path, &CompressionConfig::balanced())?;
+    Ok(entries)
 }
 
 /// Packs `MANIFEST`, `.ccol`, `.col`, `.dict`, and `.vec` files from `store_dir`
@@ -532,37 +533,458 @@ pub fn pack_store_dir_to_bundle(
     store_dir: &Path,
     out_path: &Path,
 ) -> Result<Vec<BundleEntry>, BundleError> {
-    pack_store_dir_inner(store_dir, out_path, false)
+    let (entries, _) = pack_store_dir_inner(store_dir, out_path, &CompressionConfig::none())?;
+    Ok(entries)
+}
+
+struct TempFileGuard<'a> {
+    path: &'a Path,
+    active: bool,
+}
+
+impl Drop for TempFileGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    written: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            written: 0,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(data)?;
+        self.hasher.update(&data[..n]);
+        self.written = self.written.checked_add(n as u64).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bundle entry size overflow",
+            )
+        })?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn stream_file_hashed(
+    path: &Path,
+    writer: &mut impl Write,
+    buf: &mut [u8],
+) -> Result<(u64, [u8; 32]), BundleError> {
+    let mut file = fs::File::open(path).map_err(|e| BundleError::Io(e.to_string()))?;
+    let mut hasher = Sha256::new();
+    let mut len = 0u64;
+    loop {
+        let n = file.read(buf).map_err(|e| BundleError::Io(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| BundleError::Io(e.to_string()))?;
+        len = len
+            .checked_add(n as u64)
+            .ok_or_else(|| BundleError::CorruptIndex("bundle entry size overflow".into()))?;
+    }
+    Ok((len, hasher.finalize()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stream_file_copy(
+    path: &Path,
+    writer: &mut impl Write,
+    buf: &mut [u8],
+) -> Result<u64, BundleError> {
+    let mut file = fs::File::open(path).map_err(|e| BundleError::Io(e.to_string()))?;
+    let mut len = 0u64;
+    loop {
+        let n = file.read(buf).map_err(|e| BundleError::Io(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| BundleError::Io(e.to_string()))?;
+        len = len
+            .checked_add(n as u64)
+            .ok_or_else(|| BundleError::CorruptIndex("bundle entry size overflow".into()))?;
+    }
+    Ok(len)
 }
 
 fn pack_store_dir_inner(
     store_dir: &Path,
     out_path: &Path,
-    use_zstd: bool,
-) -> Result<Vec<BundleEntry>, BundleError> {
-    let mut entries = Vec::new();
+    cfg: &CompressionConfig,
+) -> Result<(Vec<BundleEntry>, BundlePackStats), BundleError> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    // Pass 1: collect metadata only (zero file bytes held in RAM).
+    let mut sources = Vec::new();
     let dir_entries = fs::read_dir(store_dir).map_err(|e| BundleError::Io(e.to_string()))?;
     for entry in dir_entries {
         let entry = entry.map_err(|e| BundleError::Io(e.to_string()))?;
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.contains(".tmp-") || !entry.path().is_file() {
+        let path = entry.path();
+        if name.contains(".tmp-") || !path.is_file() {
             continue;
         }
         let kind = BundleEntryKind::from_file_name(&name);
         if kind == BundleEntryKind::Other {
             continue;
         }
-        let data = fs::read(entry.path()).map_err(|e| BundleError::Io(e.to_string()))?;
-        entries.push((name, kind, data));
+        let raw_len = entry
+            .metadata()
+            .map_err(|e| BundleError::Io(e.to_string()))?
+            .len();
+        sources.push((name, kind, path, raw_len));
     }
-    let bytes = if use_zstd {
-        build_bundle_bytes_zstd(entries)?
-    } else {
-        build_bundle_bytes(entries)?
+    sources.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut prev_name: Option<&str> = None;
+    for (name, _, _, _) in &sources {
+        if prev_name == Some(name.as_str()) {
+            return Err(BundleError::DuplicateEntry(name.clone()));
+        }
+        prev_name = Some(name.as_str());
+    }
+
+    let file_name = out_path
+        .file_name()
+        .ok_or_else(|| BundleError::Io("invalid bundle output path".into()))?
+        .to_string_lossy();
+    let parent = match out_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     };
-    fs::write(out_path, &bytes).map_err(|e| BundleError::Io(e.to_string()))?;
-    let reader = BundleView::open(&bytes)?;
-    Ok(reader.entries().cloned().collect())
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!("{file_name}.tmp-{}-{seq}", std::process::id()));
+    let tmp_file = fs::File::create(&tmp_path).map_err(|e| BundleError::Io(e.to_string()))?;
+    let mut guard = TempFileGuard {
+        path: &tmp_path,
+        active: true,
+    };
+    let mut writer = BufWriter::with_capacity(64 * 1024, tmp_file);
+
+    // Pass 2: stream entries one at a time in canonical sorted order.
+    let mut offset = 0u64;
+    let mut index_entries = Vec::with_capacity(sources.len());
+    let mut stats = BundlePackStats {
+        entries_total: sources.len(),
+        decoder_window_bytes: cfg.estimated_decoder_window_bytes(),
+        ..BundlePackStats::default()
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+
+    for (name, kind, path, raw_len) in sources {
+        stats.raw_payload_bytes = stats
+            .raw_payload_bytes
+            .checked_add(raw_len)
+            .ok_or_else(|| BundleError::CorruptIndex("bundle raw payload overflow".into()))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let zkind_opt = if cfg.is_enabled() {
+            kind.to_zstd()
+        } else {
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
+        let zkind_opt: Option<BundleEntryKind> = None;
+
+        let (out_kind, len, sha256) = if let Some(zkind) = zkind_opt {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let use_chunked = cfg.parallel_chunk_bytes > 0
+                    && raw_len >= (cfg.parallel_chunk_bytes as u64).saturating_mul(2)
+                    && kind.to_zstd_chunked().is_some();
+                if raw_len > cfg.max_entry_buffer_bytes as u64 && use_chunked {
+                    // Streaming bounded-RAM chunked parallel `RULZ` encode
+                    // (byte-identical to `zstd_compress_chunked_parallel`).
+                    stats.entries_streamed += 1;
+                    let ckind = kind.to_zstd_chunked().unwrap();
+                    let chunk_size = cfg.parallel_chunk_bytes;
+                    let chunk_cfg = cfg.with_window_log(rulite_columns::codec::chunked_window_log(
+                        chunk_size,
+                        cfg.window_log,
+                    ));
+                    let encode_threads = cfg.effective_encode_threads();
+                    let batch_chunks = (cfg.max_entry_buffer_bytes / chunk_size)
+                        .max(1)
+                        .min(encode_threads);
+                    let cseq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let body_tmp_path = parent.join(format!(
+                        "{file_name}.tmp-rulz-{}-{cseq}",
+                        std::process::id()
+                    ));
+                    let body_tmp_file = fs::File::create(&body_tmp_path)
+                        .map_err(|e| BundleError::Io(e.to_string()))?;
+                    let body_guard = TempFileGuard {
+                        path: &body_tmp_path,
+                        active: true,
+                    };
+                    let mut body_writer = BufWriter::with_capacity(64 * 1024, body_tmp_file);
+                    let mut src_file =
+                        fs::File::open(&path).map_err(|e| BundleError::Io(e.to_string()))?;
+                    let mut comp_lens: Vec<u32> = Vec::new();
+                    let mut body_len = 0u64;
+                    let mut total_read = 0u64;
+                    let mut eof = false;
+
+                    while !eof {
+                        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(batch_chunks);
+                        for _ in 0..batch_chunks {
+                            let mut chunk_buf = Vec::with_capacity(chunk_size);
+                            let mut take = (&mut src_file).take(chunk_size as u64);
+                            let n = take
+                                .read_to_end(&mut chunk_buf)
+                                .map_err(|e| BundleError::Io(e.to_string()))?;
+                            if n == 0 {
+                                eof = true;
+                                break;
+                            }
+                            total_read = total_read.checked_add(n as u64).ok_or_else(|| {
+                                BundleError::CorruptIndex("bundle entry size overflow".into())
+                            })?;
+                            batch.push(chunk_buf);
+                            if n < chunk_size {
+                                eof = true;
+                                break;
+                            }
+                        }
+                        if batch.is_empty() {
+                            break;
+                        }
+                        let frames: Vec<Vec<u8>> = if batch.len() == 1 || encode_threads <= 1 {
+                            let mut out = Vec::with_capacity(batch.len());
+                            for b in &batch {
+                                out.push(
+                                    rulite_columns::codec::zstd_compress_bytes_with_config(
+                                        b, &chunk_cfg,
+                                    )
+                                    .map_err(|e| BundleError::Io(e.to_string()))?,
+                                );
+                            }
+                            out
+                        } else {
+                            let res: Vec<std::io::Result<Vec<u8>>> = std::thread::scope(|s| {
+                                let handles: Vec<_> = batch
+                                    .iter()
+                                    .map(|b| {
+                                        s.spawn(move || {
+                                            rulite_columns::codec::zstd_compress_bytes_with_config(
+                                                b, &chunk_cfg,
+                                            )
+                                        })
+                                    })
+                                    .collect();
+                                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                            });
+                            let mut out = Vec::with_capacity(res.len());
+                            for r in res {
+                                out.push(r.map_err(|e| BundleError::Io(e.to_string()))?);
+                            }
+                            out
+                        };
+                        for f in frames {
+                            let flen = u32::try_from(f.len()).map_err(|_| {
+                                BundleError::CorruptIndex("compressed chunk exceeds u32".into())
+                            })?;
+                            comp_lens.push(flen);
+                            body_writer
+                                .write_all(&f)
+                                .map_err(|e| BundleError::Io(e.to_string()))?;
+                            body_len = body_len.checked_add(f.len() as u64).ok_or_else(|| {
+                                BundleError::CorruptIndex("RULZ body overflow".into())
+                            })?;
+                        }
+                    }
+                    if total_read != raw_len {
+                        return Err(BundleError::Io(format!(
+                            "entry {name:?} changed size during chunked streaming pack ({total_read} != {raw_len})"
+                        )));
+                    }
+                    body_writer
+                        .flush()
+                        .map_err(|e| BundleError::Io(e.to_string()))?;
+                    drop(body_writer);
+
+                    let header_len = 20u64.saturating_add((comp_lens.len() as u64) * 4);
+                    let comp_total_len = header_len.saturating_add(body_len);
+                    let result =
+                        if comp_total_len.saturating_add(cfg.min_savings_bytes as u64) < raw_len {
+                            let mut hw = HashingWriter::new(&mut writer);
+                            hw.write_all(rulite_columns::codec::CHUNKED_ZSTD_MAGIC)
+                                .map_err(|e| BundleError::Io(e.to_string()))?;
+                            hw.write_all(&(chunk_size as u32).to_le_bytes())
+                                .map_err(|e| BundleError::Io(e.to_string()))?;
+                            hw.write_all(&(comp_lens.len() as u32).to_le_bytes())
+                                .map_err(|e| BundleError::Io(e.to_string()))?;
+                            hw.write_all(&raw_len.to_le_bytes())
+                                .map_err(|e| BundleError::Io(e.to_string()))?;
+                            for cl in &comp_lens {
+                                hw.write_all(&cl.to_le_bytes())
+                                    .map_err(|e| BundleError::Io(e.to_string()))?;
+                            }
+                            let copied = stream_file_copy(&body_tmp_path, &mut hw, &mut buf)?;
+                            debug_assert_eq!(copied, body_len);
+                            let HashingWriter {
+                                hasher, written, ..
+                            } = hw;
+                            debug_assert_eq!(written, comp_total_len);
+                            stats.entries_compressed += 1;
+                            (ckind, written, hasher.finalize())
+                        } else {
+                            let (rlen, rsha) = stream_file_hashed(&path, &mut writer, &mut buf)?;
+                            stats.entries_raw += 1;
+                            (kind, rlen, rsha)
+                        };
+                    drop(body_guard);
+                    result
+                } else if raw_len > cfg.max_entry_buffer_bytes as u64 {
+                    stats.entries_streamed += 1;
+                    let cseq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let comp_tmp_path = parent.join(format!(
+                        "{file_name}.tmp-zstd-{}-{cseq}",
+                        std::process::id()
+                    ));
+                    let comp_tmp_file = fs::File::create(&comp_tmp_path)
+                        .map_err(|e| BundleError::Io(e.to_string()))?;
+                    let comp_guard = TempFileGuard {
+                        path: &comp_tmp_path,
+                        active: true,
+                    };
+                    let mut hw =
+                        HashingWriter::new(BufWriter::with_capacity(64 * 1024, comp_tmp_file));
+                    hw.write_all(&raw_len.to_le_bytes())
+                        .map_err(|e| BundleError::Io(e.to_string()))?;
+                    let mut src_file =
+                        fs::File::open(&path).map_err(|e| BundleError::Io(e.to_string()))?;
+                    let read_len = rulite_columns::codec::zstd_compress_reader_to_writer_with_size(
+                        &mut src_file,
+                        &mut hw,
+                        cfg,
+                        Some(raw_len),
+                    )
+                    .map_err(|e| BundleError::Io(e.to_string()))?;
+                    if read_len != raw_len {
+                        return Err(BundleError::Io(format!(
+                            "entry {name:?} changed size during streaming pack ({read_len} != {raw_len})"
+                        )));
+                    }
+                    hw.flush().map_err(|e| BundleError::Io(e.to_string()))?;
+                    let HashingWriter {
+                        inner,
+                        hasher,
+                        written: comp_len,
+                    } = hw;
+                    drop(inner);
+                    let comp_sha = hasher.finalize();
+
+                    let result = if comp_len.saturating_add(cfg.min_savings_bytes as u64) < raw_len
+                    {
+                        let copied = stream_file_copy(&comp_tmp_path, &mut writer, &mut buf)?;
+                        debug_assert_eq!(copied, comp_len);
+                        stats.entries_compressed += 1;
+                        (zkind, comp_len, comp_sha)
+                    } else {
+                        let (rlen, rsha) = stream_file_hashed(&path, &mut writer, &mut buf)?;
+                        stats.entries_raw += 1;
+                        (kind, rlen, rsha)
+                    };
+                    drop(comp_guard);
+                    result
+                } else {
+                    let data = fs::read(&path).map_err(|e| BundleError::Io(e.to_string()))?;
+                    let (out_kind, out_data, was_comp) =
+                        maybe_compress_entry_with_config(kind, data, cfg)?;
+                    let sha256 = sha256_bytes(&out_data);
+                    writer
+                        .write_all(&out_data)
+                        .map_err(|e| BundleError::Io(e.to_string()))?;
+                    if was_comp {
+                        stats.entries_compressed += 1;
+                    } else {
+                        stats.entries_raw += 1;
+                    }
+                    (out_kind, out_data.len() as u64, sha256)
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = zkind;
+                let (len, sha256) = stream_file_hashed(&path, &mut writer, &mut buf)?;
+                stats.entries_raw += 1;
+                (kind, len, sha256)
+            }
+        } else {
+            let (len, sha256) = stream_file_hashed(&path, &mut writer, &mut buf)?;
+            stats.entries_raw += 1;
+            (kind, len, sha256)
+        };
+
+        let next_offset = offset
+            .checked_add(len)
+            .ok_or_else(|| BundleError::CorruptIndex("bundle payload size overflow".into()))?;
+        index_entries.push(BundleEntry {
+            name,
+            kind: out_kind,
+            offset,
+            len,
+            sha256,
+        });
+        offset = next_offset;
+    }
+
+    let index_bytes = encode_index(&index_entries)?;
+    let index_sha256 = sha256_bytes(&index_bytes);
+    writer
+        .write_all(&index_bytes)
+        .map_err(|e| BundleError::Io(e.to_string()))?;
+    writer
+        .write_all(&index_sha256)
+        .map_err(|e| BundleError::Io(e.to_string()))?;
+    writer
+        .write_all(&(index_bytes.len() as u64).to_le_bytes())
+        .map_err(|e| BundleError::Io(e.to_string()))?;
+    writer
+        .write_all(BUNDLE_MAGIC)
+        .map_err(|e| BundleError::Io(e.to_string()))?;
+    writer.flush().map_err(|e| BundleError::Io(e.to_string()))?;
+    let file = writer
+        .into_inner()
+        .map_err(|e| BundleError::Io(e.to_string()))?;
+    file.sync_all()
+        .map_err(|e| BundleError::Io(e.to_string()))?;
+    drop(file);
+    fs::rename(&tmp_path, out_path).map_err(|e| BundleError::Io(e.to_string()))?;
+    guard.active = false;
+    crate::fsync_dir(parent).map_err(|e| BundleError::Io(e.to_string()))?;
+    stats.wire_payload_bytes = offset;
+    stats.bundle_total_bytes = offset
+        .checked_add(index_bytes.len() as u64)
+        .and_then(|n| n.checked_add(BUNDLE_TRAILER_LEN as u64))
+        .ok_or_else(|| BundleError::CorruptIndex("bundle total size overflow".into()))?;
+    Ok((index_entries, stats))
 }
 
 fn encode_index(entries: &[BundleEntry]) -> Result<Vec<u8>, BundleError> {
@@ -771,6 +1193,23 @@ impl<'a> BundleView<'a> {
     }
 
     /// Reads, SHA-256 verifies **before** decompressing, and decodes the requested entry
+    /// using `cfg.max_decompressed_entry_bytes` as the zip-bomb cap and `cfg` for
+    /// multi-threaded `RULZ` decode.
+    pub fn read_verified_decoded_entry_with_config(
+        &self,
+        name: &str,
+        cfg: &CompressionConfig,
+    ) -> Result<Vec<u8>, BundleError> {
+        validate_bundle_config(cfg)?;
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| BundleError::EntryNotFound(name.to_string()))?;
+        let verified_raw = self.read_verified_entry(name)?;
+        decode_entry_payload_with_config(entry, verified_raw, cfg.max_decompressed_entry_bytes, cfg)
+    }
+
+    /// Reads, SHA-256 verifies **before** decompressing, and decodes the requested entry
     /// with an explicit uncompressed byte limit.
     pub fn read_verified_decoded_entry_with_limit(
         &self,
@@ -782,7 +1221,12 @@ impl<'a> BundleView<'a> {
             .get(name)
             .ok_or_else(|| BundleError::EntryNotFound(name.to_string()))?;
         let verified_raw = self.read_verified_entry(name)?;
-        decode_entry_payload(entry, verified_raw, max_bytes)
+        decode_entry_payload_with_config(
+            entry,
+            verified_raw,
+            max_bytes,
+            &CompressionConfig::balanced(),
+        )
     }
 
     /// Verifies every entry in the bundle against its footer SHA-256 digest.
@@ -792,6 +1236,200 @@ impl<'a> BundleView<'a> {
         }
         Ok(())
     }
+
+    /// Verifies every entry's SHA-256 digest concurrently across `cfg.effective_decode_threads()`.
+    pub fn verify_all_parallel(&self, cfg: &CompressionConfig) -> Result<(), BundleError> {
+        validate_bundle_config(cfg)?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.verify_all()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let names: Vec<&str> = self.entries.keys().map(String::as_str).collect();
+            let threads = cfg.effective_decode_threads().min(names.len().max(1));
+            if threads <= 1 || names.len() <= 1 {
+                return self.verify_all();
+            }
+            let per_worker = names.len().div_ceil(threads);
+            let results: Vec<Result<(), BundleError>> = std::thread::scope(|s| {
+                let handles: Vec<_> = names
+                    .chunks(per_worker)
+                    .map(|group| {
+                        s.spawn(move || -> Result<(), BundleError> {
+                            for name in group {
+                                let _ = self.read_verified_entry(name)?;
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for r in results {
+                r?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Reads, SHA-256 verifies before decoding, and decodes `names` concurrently in
+    /// deterministic input order. Automatically clamps inner `RULZ` chunk threads to
+    /// prevent oversubscribing `cfg.effective_decode_threads()` or `max_decode_memory_bytes`.
+    pub fn read_verified_decoded_entries_parallel(
+        &self,
+        names: &[&str],
+        cfg: &CompressionConfig,
+    ) -> Result<Vec<(String, Vec<u8>)>, BundleError> {
+        validate_bundle_config(cfg)?;
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut out = Vec::with_capacity(names.len());
+            for &name in names {
+                let data = self.read_verified_decoded_entry_with_config(name, cfg)?;
+                out.push((name.to_string(), data));
+            }
+            Ok(out)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let total_threads = cfg.effective_decode_threads();
+            let outer_threads = total_threads.min(names.len());
+            if outer_threads <= 1 || names.len() <= 1 {
+                let mut out = Vec::with_capacity(names.len());
+                for &name in names {
+                    let data = self.read_verified_decoded_entry_with_config(name, cfg)?;
+                    out.push((name.to_string(), data));
+                }
+                return Ok(out);
+            }
+            let inner_cfg = cfg.with_decode_threads((total_threads / outer_threads).max(1));
+            let per_worker = names.len().div_ceil(outer_threads);
+            type DecodedBatch = Vec<(String, Vec<u8>)>;
+            let groups: Vec<Result<DecodedBatch, BundleError>> = std::thread::scope(|s| {
+                let handles: Vec<_> = names
+                    .chunks(per_worker)
+                    .map(|group| {
+                        s.spawn(move || -> Result<DecodedBatch, BundleError> {
+                            let mut local = Vec::with_capacity(group.len());
+                            for &name in group {
+                                let data =
+                                    self.read_verified_decoded_entry_with_config(name, &inner_cfg)?;
+                                local.push((name.to_string(), data));
+                            }
+                            Ok(local)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut out = Vec::with_capacity(names.len());
+            for g in groups {
+                out.extend(g?);
+            }
+            Ok(out)
+        }
+    }
+
+    /// Atomically verifies, decodes, and unpacks every bundle entry into `out_dir`
+    /// concurrently across `cfg.effective_decode_threads()`. Fails closed on any
+    /// unsafe entry name (empty, `.`, `..`, `/`, `\`, `\0`) before creating files.
+    pub fn unpack_to_dir_parallel(
+        &self,
+        out_dir: &Path,
+        cfg: &CompressionConfig,
+    ) -> Result<usize, BundleError> {
+        validate_bundle_config(cfg)?;
+        for name in self.entries.keys() {
+            validate_unpack_entry_name(name)?;
+        }
+        fs::create_dir_all(out_dir).map_err(|e| BundleError::Io(e.to_string()))?;
+        let names: Vec<&str> = self.entries.keys().map(String::as_str).collect();
+        if names.is_empty() {
+            return Ok(0);
+        }
+        let write_one = |name: &str, inner_cfg: &CompressionConfig| -> Result<(), BundleError> {
+            static UNPACK_SEQ: AtomicU64 = AtomicU64::new(0);
+            let data = self.read_verified_decoded_entry_with_config(name, inner_cfg)?;
+            let seq = UNPACK_SEQ.fetch_add(1, Ordering::Relaxed);
+            let target = out_dir.join(name);
+            let tmp = out_dir.join(format!("{name}.tmp-{}-{seq}", std::process::id()));
+            let mut guard = TempFileGuard {
+                path: &tmp,
+                active: true,
+            };
+            let mut tmp_file =
+                fs::File::create(&tmp).map_err(|e| BundleError::Io(e.to_string()))?;
+            tmp_file
+                .write_all(&data)
+                .map_err(|e| BundleError::Io(e.to_string()))?;
+            tmp_file
+                .sync_all()
+                .map_err(|e| BundleError::Io(e.to_string()))?;
+            drop(tmp_file);
+            fs::rename(&tmp, &target).map_err(|e| BundleError::Io(e.to_string()))?;
+            guard.active = false;
+            Ok(())
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            for &name in &names {
+                write_one(name, cfg)?;
+            }
+            Ok(names.len())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let total_threads = cfg.effective_decode_threads();
+            let outer_threads = total_threads.min(names.len());
+            if outer_threads <= 1 || names.len() <= 1 {
+                for &name in &names {
+                    write_one(name, cfg)?;
+                }
+                crate::fsync_dir(out_dir).map_err(|e| BundleError::Io(e.to_string()))?;
+                return Ok(names.len());
+            }
+            let inner_cfg = cfg.with_decode_threads((total_threads / outer_threads).max(1));
+            let per_worker = names.len().div_ceil(outer_threads);
+            let results: Vec<Result<(), BundleError>> = std::thread::scope(|s| {
+                let handles: Vec<_> = names
+                    .chunks(per_worker)
+                    .map(|group| {
+                        s.spawn(move || -> Result<(), BundleError> {
+                            for &name in group {
+                                write_one(name, &inner_cfg)?;
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for r in results {
+                r?;
+            }
+            crate::fsync_dir(out_dir).map_err(|e| BundleError::Io(e.to_string()))?;
+            Ok(names.len())
+        }
+    }
+}
+
+fn validate_unpack_entry_name(name: &str) -> Result<(), BundleError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(BundleError::CorruptIndex(format!(
+            "unsafe bundle entry name for unpack: {name:?}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -799,7 +1437,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha256_matches_nist_test_vectors() {
+    fn reexported_digest_primitives_match_standard_vectors() {
         assert_eq!(
             digest_to_hex(&sha256_bytes(b"")),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -808,77 +1446,87 @@ mod tests {
             digest_to_hex(&sha256_bytes(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        let long_msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        assert_eq!(crc32c_bytes(b""), 0x0000_0000);
+        assert_eq!(crc32c_bytes(b"123456789"), 0xe306_9283);
+        assert_eq!(crc32c_bytes(&[0x00u8; 32]), 0x8a91_36aa);
         assert_eq!(
-            digest_to_hex(&sha256_bytes(long_msg)),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+            crc32c_update(crc32c_update(0, b"1234"), b"56789"),
+            0xe306_9283
         );
     }
 
-    fn crc32c_bitwise_ref(data: &[u8]) -> u32 {
-        let mut crc = !0u32;
-        for &b in data {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                crc = if (crc & 1) != 0 {
-                    (crc >> 1) ^ CRC32C_POLY
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        !crc
-    }
-
     #[test]
-    fn crc32c_matches_rfc3720_vectors_incremental_and_unaligned() {
-        assert_eq!(crc32c_bytes(b""), 0x0000_0000);
-        assert_eq!(crc32c_bytes(b"123456789"), 0xe306_9283);
+    fn streaming_pack_store_dir_matches_in_memory_bundle_byte_for_byte() {
+        let dir = std::env::temp_dir().join(format!("rulite_stream_pack_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
 
-        // RFC 3720 Appendix B.4 test vectors.
-        assert_eq!(crc32c_bytes(&[0x00u8; 32]), 0x8a91_36aa);
-        assert_eq!(crc32c_bytes(&[0xffu8; 32]), 0x62a8_ab43);
-        let asc: Vec<u8> = (0u8..32).collect();
-        assert_eq!(crc32c_bytes(&asc), 0x46dd_794e);
-        let desc: Vec<u8> = (0u8..32).rev().collect();
-        assert_eq!(crc32c_bytes(&desc), 0x113f_db5c);
-        let iscsi: [u8; 48] = [
-            0x01, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x14,
-            0x00, 0x00, 0x00, 0x18, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        let manifest = b"RULITE-MANIFEST 4\nepoch 3\nend\n".to_vec();
+        let dict = b"0xdeadbeef0123456789abcdef\n".repeat(300);
+        let col: Vec<u8> = (0..1024usize).map(|i| (i.wrapping_mul(29)) as u8).collect();
+        let ignored = b"ignore me".to_vec();
+        let tmp_ignored = b"ignore tmp".to_vec();
+
+        fs::write(dir.join("MANIFEST"), &manifest).unwrap();
+        fs::write(dir.join("t1_c1_e1.dict"), &dict).unwrap();
+        fs::write(dir.join("t1_c0_e1.ccol"), &col).unwrap();
+        fs::write(dir.join("README.txt"), &ignored).unwrap();
+        fs::write(dir.join("t1_c0_e2.ccol.tmp-123"), &tmp_ignored).unwrap();
+
+        let entries = vec![
+            (
+                "MANIFEST".into(),
+                BundleEntryKind::Manifest,
+                manifest.clone(),
+            ),
+            (
+                "t1_c1_e1.dict".into(),
+                BundleEntryKind::Dictionary,
+                dict.clone(),
+            ),
+            (
+                "t1_c0_e1.ccol".into(),
+                BundleEntryKind::ColumnData,
+                col.clone(),
+            ),
         ];
-        assert_eq!(crc32c_bytes(&iscsi), 0xd996_3a56);
 
-        // Aligned & unaligned offsets across lengths 0..130 match bit-by-bit reference.
-        let data: Vec<u8> = (0u8..160)
-            .map(|i| i.wrapping_mul(37).wrapping_add(13))
-            .collect();
-        for offset in 0..8 {
-            for len in 0..130 {
-                let slice = &data[offset..offset + len];
-                assert_eq!(
-                    crc32c_bytes(slice),
-                    crc32c_bitwise_ref(slice),
-                    "mismatch at offset={offset} len={len}"
-                );
-            }
-        }
+        let raw_out = dir.join("raw.rulb");
+        let raw_entries = pack_store_dir_to_bundle(&dir, &raw_out).unwrap();
+        let raw_file = fs::read(&raw_out).unwrap();
+        let raw_mem = build_bundle_bytes(entries.clone()).unwrap();
+        assert_eq!(raw_file, raw_mem);
+        let raw_view = BundleView::open(&raw_file).unwrap();
+        assert_eq!(raw_entries, raw_view.entries().cloned().collect::<Vec<_>>());
 
-        // Incremental crc32c_update matches one-shot across every split point.
-        let full = crc32c_bytes(&data[..129]);
-        for split in 0..=129 {
-            let inc = crc32c_update(crc32c_update(0, &data[..split]), &data[split..129]);
-            assert_eq!(inc, full, "incremental mismatch at split={split}");
-        }
-        // Multi-chunk streaming (1, 3, 7, 8, 9, 17-byte chunks).
-        for step in [1usize, 3, 7, 8, 9, 17] {
-            let mut crc = 0u32;
-            for chunk in data[..129].chunks(step) {
-                crc = crc32c_update(crc, chunk);
-            }
-            assert_eq!(crc, full, "chunked mismatch at step={step}");
-        }
+        let zstd_out = dir.join("zstd.rulb");
+        let zstd_entries = pack_store_dir_to_bundle_zstd(&dir, &zstd_out).unwrap();
+        let zstd_file = fs::read(&zstd_out).unwrap();
+        let zstd_mem = build_bundle_bytes_zstd(entries).unwrap();
+        assert_eq!(zstd_file, zstd_mem);
+        let zstd_view = BundleView::open(&zstd_file).unwrap();
+        assert_eq!(
+            zstd_entries,
+            zstd_view.entries().cloned().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            zstd_view
+                .read_verified_decoded_entry("t1_c1_e1.dict")
+                .unwrap(),
+            dict
+        );
+
+        // No leftover temp files produced by packing.
+        let leftover_tmp = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.starts_with("raw.rulb.tmp-") || n.starts_with("zstd.rulb.tmp-")
+            })
+            .count();
+        assert_eq!(leftover_tmp, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

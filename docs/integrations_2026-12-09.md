@@ -136,20 +136,35 @@ call/latency side); the token figure is a bytes/4 proxy; and the
 prototype materialiser is a full rebuild — incremental append is
 designed (L4 epoch model) but not yet built.
 
-## Part 3 — Workers hosting path (reused measurements, not re-run)
+## Part 3 — Workers hosting path (refreshed 2026-12-27, issue #80; local workerd only)
 
 The Phase-2 host for path 1 is the same WASM module inside a
-Cloudflare Worker. From the production-WASM round
-(`docs/parallel_and_wasm_2026-12-09.md`, `wasm/README.md`) — **reused,
-not re-measured here**: the Workers example (aggregate / point /
-group-by routes) ran correctly on **local workerd** via
-`wrangler dev`; warm frame timings in Node at 1M rows were Q1
-0.814 ms and Q5 group-by 3.338 ms, with a 16.5 ms cold first call
-(per-call build+verify; F8 plan cache is the fix). Bundle:
-408.92 KiB / 130.19 KiB gzip by wrangler dry-run. A live Cloudflare
-deploy remains unverified (no account access authorised) — the
-hosting risk for path 1 Phase 2 is therefore *deployment*, not
-performance.
+Cloudflare Worker (`wasm/examples/workers/`). Re-verified **2026-12-27**
+on Apple M1 Max (macOS arm64, Node `v24.19.0`) against `main` @ `d1a1b47`
+with **`rul-sqlite-wasm 0.5.0`**, **`wasm-bindgen 0.2.130`**
+(`+simd128`, `rul v1.3.3` @ `e63c76b5`), and **`wrangler 4.170.0`**:
+
+- Core web binary (`pkg-web/rul_sqlite_wasm_bg.wasm`): **381,390 B raw /
+  127,698 B gzip-9** (passes `wasm/check_size.py`: 419,000 / 133,000 max).
+- `wrangler deploy --dry-run`: **393.24 KiB raw / 131.27 KiB gzip** total
+  upload (vs 408.92 KiB raw / 130.19 KiB gzip on 2026-12-09 with
+  wrangler 4.172.1: raw `-15.68 KiB`, gzip `+1.08 KiB`).
+- `wrangler dev --local` (local `workerd`) served all routes on the 100k
+  deterministic LCG demo table with **exact equality** vs a Node JS
+  reference: `GET /` (`rows: 100000`, `sumAmount: 500595222`,
+  `filterGt9900: { count: 1069, sum: 10637528 }`, `buildMs: 4`),
+  `GET /point?id=42000` (`amount: 2806`, `buildMs: 5`),
+  `GET /point?id=999999` (`amount: null`, `buildMs: 4`), and
+  `GET /groupby` (16 keys, `sum(counts): 100000`, `sum(sums): 500595222`).
+
+**Historical 2026-12-09 Node 1M-row note (not re-run here — see #65):**
+warm frame timings in Node at 1M rows were Q1 0.814 ms and Q5 group-by
+3.338 ms, with a 16.5 ms cold first call before the F8 plan cache.
+
+**Scope:** verification is **local-workerd only**. No live Cloudflare
+deploy was attempted (no Cloudflare account access authorised) — the
+hosting risk for path 1 Phase 2 remains *deployment*, not local
+bundling or correctness.
 
 ## Part 4 — Sheets snapshot example (path 4, issue #85, 2026-12-18)
 

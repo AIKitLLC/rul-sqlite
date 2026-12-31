@@ -14,6 +14,7 @@ rust-version.workspace = true
 [dependencies]
 zerocopy = "0.8"
 rulite-columns = { workspace = true }
+rulite-digest = { version = "0.6.0", path = "../digest" }
 rulite-frames = { workspace = true }
 rulite-kernels = { workspace = true }
 

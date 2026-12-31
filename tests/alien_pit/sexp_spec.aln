@@ -1,0 +1,241 @@
+;;; tests/alien_pit/sexp_spec.aln
+;;; Pure-Alien (--caps none --strict-types, 0 imports) leaf spec mirroring
+;;; rulite-sexp's core invariants (crates/sexp/src/lib.rs):
+;;;   - Hard nesting limit MAX_SEXP_DEPTH = 256 (clamps via balanced skip)
+;;;   - Comment skipping (;...\n) without disturbing paren depth or line count
+;;;   - String literal skipping ("..." with backslash escapes and multiline \n)
+;;;   - Escaped symbol skipping (|...| with backslash escapes and multiline \n)
+;;;   - Reader quote handling (', `, ,, ,@), dangling quote discard before )
+;;;   - Vector literal #(...) balanced skip and 1-based line tracking
+;;;   - Graceful handling of unmatched ) and unclosed ( at EOF
+
+(module sexp_spec
+  (export
+    ScanCursor make-scancursor scancursor-pos scancursor-line
+    ScanResult make-scanresult
+    scanresult-forms scanresult-vectors scanresult-quotes
+    scanresult-clamped scanresult-end-line scanresult-balanced
+    sx-max-depth sx-ws? sx-delim?
+    sx-skip-comment sx-skip-string sx-skip-escaped sx-skip-atom sx-skip-balanced
+    sx-scan-with-limit sx-scan)
+
+  (struct ScanCursor
+    (pos i64)
+    (line i64))
+
+  (struct ScanResult
+    (forms i64)
+    (vectors i64)
+    (quotes i64)
+    (clamped i64)
+    (end-line i64)
+    (balanced bool))
+
+  (def- sx-max-depth () -> i64
+    256)
+
+  ;; ASCII whitespace: \t (9), \n (10), \x0c (12), \r (13), space (32).
+  (def- sx-ws? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 12)))
+
+  ;; Atom delimiter set matching is_atom_delim in crates/sexp/src/lib.rs.
+  (def- sx-delim? ((b i64)) -> bool
+    (or (sx-ws? b)
+        (fx= b 40) (fx= b 41) (fx= b 59) (fx= b 34)
+        (fx= b 39) (fx= b 96) (fx= b 44)))
+
+  ;; Advance past ';' line comment, stopping at '\n' or EOF.
+  (def- sx-skip-comment ((s str) (pos i64) (n i64)) -> i64
+    (if (or (fx>= pos n) (fx= (byte s pos) 10))
+      pos
+      (sx-skip-comment s (fx+ pos 1) n)))
+
+  ;; Advance inside "..." (pos points just past opening '"'), handling '\' escapes and '\n'.
+  (def- sx-skip-string-body ((s str) (pos i64) (n i64) (line i64)) -> ScanCursor
+    (if (fx>= pos n)
+      (make-scancursor pos line)
+      (let ((ch (byte s pos))
+            (next (fx+ pos 1)))
+        (cond
+          ((fx= ch 34) (make-scancursor next line))
+          ((fx= ch 92)
+           (if (fx>= next n)
+             (make-scancursor next line)
+             (let ((esc (byte s next)))
+               (sx-skip-string-body
+                 s
+                 (fx+ next 1)
+                 n
+                 (if (fx= esc 10) (fx+ line 1) line)))))
+          ((fx= ch 10) (sx-skip-string-body s next n (fx+ line 1)))
+          (t (sx-skip-string-body s next n line))))))
+
+  (def- sx-skip-string ((s str) (pos i64) (n i64) (line i64)) -> ScanCursor
+    (sx-skip-string-body s (fx+ pos 1) n line))
+
+  ;; Advance inside |...| escaped symbol (pos points just past opening '|').
+  (def- sx-skip-escaped-body ((s str) (pos i64) (n i64) (line i64)) -> ScanCursor
+    (if (fx>= pos n)
+      (make-scancursor pos line)
+      (let ((ch (byte s pos))
+            (next (fx+ pos 1)))
+        (cond
+          ((fx= ch 124) (make-scancursor next line))
+          ((fx= ch 92)
+           (if (fx>= next n)
+             (make-scancursor next line)
+             (let ((esc (byte s next)))
+               (sx-skip-escaped-body
+                 s
+                 (fx+ next 1)
+                 n
+                 (if (fx= esc 10) (fx+ line 1) line)))))
+          ((fx= ch 10) (sx-skip-escaped-body s next n (fx+ line 1)))
+          (t (sx-skip-escaped-body s next n line))))))
+
+  (def- sx-skip-escaped ((s str) (pos i64) (n i64) (line i64)) -> ScanCursor
+    (sx-skip-escaped-body s (fx+ pos 1) n line))
+
+  ;; Advance past a bare atom until delimiter or EOF.
+  (def- sx-skip-atom ((s str) (pos i64) (n i64)) -> i64
+    (if (or (fx>= pos n) (sx-delim? (byte s pos)))
+      pos
+      (sx-skip-atom s (fx+ pos 1) n)))
+
+  ;; Skip a balanced parenthesized region starting just after opening '('.
+  (def- sx-skip-balanced-loop ((s str) (pos i64) (n i64) (line i64) (depth i64)) -> ScanCursor
+    (if (or (fx>= pos n) (fx= depth 0))
+      (make-scancursor pos line)
+      (let ((ch (byte s pos)))
+        (cond
+          ((fx= ch 59)
+           (sx-skip-balanced-loop s (sx-skip-comment s pos n) n line depth))
+          ((fx= ch 34)
+           (let ((c (sx-skip-string s pos n line)))
+             (sx-skip-balanced-loop s (scancursor-pos c) n (scancursor-line c) depth)))
+          ((fx= ch 124)
+           (let ((c (sx-skip-escaped s pos n line)))
+             (sx-skip-balanced-loop s (scancursor-pos c) n (scancursor-line c) depth)))
+          ((fx= ch 40)
+           (sx-skip-balanced-loop s (fx+ pos 1) n line (fx+ depth 1)))
+          ((fx= ch 41)
+           (sx-skip-balanced-loop s (fx+ pos 1) n line (fx- depth 1)))
+          ((fx= ch 10)
+           (sx-skip-balanced-loop s (fx+ pos 1) n (fx+ line 1) depth))
+          (t
+           (sx-skip-balanced-loop s (fx+ pos 1) n line depth))))))
+
+  (def- sx-skip-balanced ((s str) (pos i64) (n i64) (line i64)) -> ScanCursor
+    (sx-skip-balanced-loop s pos n line 1))
+
+  ;; Main iterative scanner state loop.
+  (def- sx-scan-loop ((s str) (pos i64) (n i64) (line i64) (limit i64)
+                      (depth i64) (pending-q i64)
+                      (forms i64) (vectors i64) (quotes i64)
+                      (clamped i64) (balanced bool)) -> ScanResult
+    (if (fx>= pos n)
+      (make-scanresult
+        (if (fx> depth 0) (fx+ forms 1) forms)
+        vectors
+        quotes
+        clamped
+        line
+        (and balanced (fx= depth 0)))
+      (let ((ch (byte s pos))
+            (next (fx+ pos 1)))
+        (cond
+          ;; Space, tab, CR, FF
+          ((or (fx= ch 32) (fx= ch 9) (fx= ch 13) (fx= ch 12))
+           (sx-scan-loop s next n line limit depth pending-q forms vectors quotes clamped balanced))
+          ;; Newline
+          ((fx= ch 10)
+           (sx-scan-loop s next n (fx+ line 1) limit depth pending-q forms vectors quotes clamped balanced))
+          ;; Line comment
+          ((fx= ch 59)
+           (sx-scan-loop s (sx-skip-comment s pos n) n line limit depth pending-q forms vectors quotes clamped balanced))
+          ;; Vector literal #( ... )
+          ((and (fx= ch 35) (fx< next n) (fx= (byte s next) 40))
+           (let ((c (sx-skip-balanced s (fx+ pos 2) n line)))
+             (sx-scan-loop
+               s (scancursor-pos c) n (scancursor-line c) limit
+               depth 0
+               (if (fx= depth 0) (fx+ forms 1) forms)
+               (fx+ vectors 1) quotes clamped balanced)))
+          ;; Open paren '('
+          ((fx= ch 40)
+           (if (fx>= (fx+ depth pending-q) limit)
+             (let ((c (sx-skip-balanced s next n line)))
+               (sx-scan-loop
+                 s (scancursor-pos c) n (scancursor-line c) limit
+                 depth 0
+                 (if (fx= depth 0) (fx+ forms 1) forms)
+                 vectors quotes (fx+ clamped 1) balanced))
+             (sx-scan-loop
+               s next n line limit
+               (fx+ depth 1) 0
+               forms vectors quotes clamped balanced)))
+          ;; Close paren ')' — discard dangling quotes, pop list frame if open.
+          ((fx= ch 41)
+           (if (fx> depth 0)
+             (let ((new-depth (fx- depth 1)))
+               (sx-scan-loop
+                 s next n line limit
+                 new-depth 0
+                 (if (fx= new-depth 0) (fx+ forms 1) forms)
+                 vectors quotes clamped balanced))
+             (sx-scan-loop
+               s next n line limit
+               0 0 forms vectors quotes clamped nil)))
+          ;; Reader quote '\'' (39) or quasiquote '`' (96)
+          ((or (fx= ch 39) (fx= ch 96))
+           (if (fx< (fx+ depth pending-q) limit)
+             (sx-scan-loop
+               s next n line limit
+               depth (fx+ pending-q 1)
+               forms vectors (fx+ quotes 1) clamped balanced)
+             (sx-scan-loop
+               s next n line limit
+               depth pending-q
+               forms vectors quotes clamped balanced)))
+          ;; Reader unquote ',' (44) or unquote-splicing ',@' (44, 64)
+          ((fx= ch 44)
+           (let ((after (if (and (fx< next n) (fx= (byte s next) 64)) (fx+ pos 2) next)))
+             (if (fx< (fx+ depth pending-q) limit)
+               (sx-scan-loop
+                 s after n line limit
+                 depth (fx+ pending-q 1)
+                 forms vectors (fx+ quotes 1) clamped balanced)
+               (sx-scan-loop
+                 s after n line limit
+                 depth pending-q
+                 forms vectors quotes clamped balanced))))
+          ;; String literal "..."
+          ((fx= ch 34)
+           (let ((c (sx-skip-string s pos n line)))
+             (sx-scan-loop
+               s (scancursor-pos c) n (scancursor-line c) limit
+               depth 0
+               (if (fx= depth 0) (fx+ forms 1) forms)
+               vectors quotes clamped balanced)))
+          ;; Escaped symbol |...|
+          ((fx= ch 124)
+           (let ((c (sx-skip-escaped s pos n line)))
+             (sx-scan-loop
+               s (scancursor-pos c) n (scancursor-line c) limit
+               depth 0
+               (if (fx= depth 0) (fx+ forms 1) forms)
+               vectors quotes clamped balanced)))
+          ;; Bare atom
+          (t
+           (let ((after (sx-skip-atom s pos n)))
+             (sx-scan-loop
+               s after n line limit
+               depth 0
+               (if (fx= depth 0) (fx+ forms 1) forms)
+               vectors quotes clamped balanced)))))))
+
+  (def- sx-scan-with-limit ((s str) (limit i64)) -> ScanResult
+    (sx-scan-loop s 0 (len s) 1 limit 0 0 0 0 0 0 t))
+
+  (def- sx-scan ((s str)) -> ScanResult
+    (sx-scan-with-limit s (sx-max-depth))))

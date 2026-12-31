@@ -17,6 +17,7 @@ rulite-engine = { workspace = true }
 rulite-frames = { workspace = true }
 rulite-store = { workspace = true }
 rulite-columns = { workspace = true }
+rulite-digest = { version = "0.6.0", path = "../digest" }
 rulite-sql = { workspace = true }
 rulite-codegraph = { workspace = true }
 rulite-index = { workspace = true }
