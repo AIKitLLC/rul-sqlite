@@ -31,7 +31,7 @@ def cases():
     yield "reject", "run_rul", run(source.replace("cap 0x0", "cap 0x1")), "RUL-H001"
     yield "token", "run_rul", run(source.replace("read(0,1)", "read(0,2)")), "RUL-E022"
     yield "column", "run_rul", run(source, 'cột "x"'), "RUL-H009"
-    yield "missing", "run_rul", {}, "RUL-H010"
+    yield "missing", "run_rul", {}, "RUL-H014"
 
 
 def check(row, name, code):
@@ -42,7 +42,14 @@ def check(row, name, code):
     valid = (response["id"] == 1 and response["jsonrpc"] == "2.0"
              and result["isError"] is (code is not None))
     if code:
-        valid = valid and payload["code"] == code and payload["message"] == text
+        # The text is the message, then one "name: value" line per recovery field.
+        advice = "".join(
+            f"\n{key}: " + (value if isinstance(value, str) else json.dumps(
+                value, ensure_ascii=False, separators=(",", ":")))
+            for key, value in payload.get("recovery", {}).items())
+        valid = valid and payload["code"] == code and payload["message"] + advice == text
+        if name == "missing":
+            valid = valid and "source" in payload["recovery"]["expected"]
         if name == "reject":
             valid = valid and "CAP_NONE" in text
     else:

@@ -70,6 +70,30 @@ fn detect_languages(root: &Path) -> std::io::Result<LangFlags> {
     Ok(flags)
 }
 
+/// The languages [`ingest_auto_dir`] would read under `root`, by `lang` name.
+/// Empty when there is none, or when `root` cannot be read.
+pub fn detected_languages(root: &Path) -> Vec<&'static str> {
+    let flags = detect_languages(root).unwrap_or_default();
+    #[cfg(feature = "ts-ast")]
+    let ts = flags.ts;
+    #[cfg(not(feature = "ts-ast"))]
+    let ts = false;
+    [
+        (flags.rust, "rust"),
+        (ts, "ts"),
+        (flags.jvm, "jvm"),
+        (flags.py, "python"),
+        (flags.go, "go"),
+        (flags.cpp, "cpp"),
+        (flags.php, "php"),
+        (flags.wasm, "wasm"),
+        (flags.alien, "alien"),
+    ]
+    .into_iter()
+    .filter_map(|(found, name)| found.then_some(name))
+    .collect()
+}
+
 /// Deterministically merge multiple [`CodeGraph`]s into a single canonical graph.
 pub fn merge_graphs(graphs: Vec<CodeGraph>) -> CodeGraph {
     if graphs.len() == 1 {

@@ -87,6 +87,17 @@ fn clamp_chars(s: &str, max_chars: usize) -> String {
 const MAX_META_IDENT_CHARS: usize = 256;
 
 impl McpServer {
+    /// Loaded doc handles with how many documents each holds, oldest first.
+    pub(crate) fn doc_handles(&self) -> Vec<(String, String)> {
+        let reg = self.docs.borrow();
+        let mut entries: Vec<_> = reg.entries.iter().collect();
+        entries.sort_by_key(|(_, entry)| entry.epoch);
+        entries
+            .into_iter()
+            .map(|(handle, entry)| (handle.clone(), format!("{} documents", entry.docs.len())))
+            .collect()
+    }
+
     /// Ingest an immutable snapshot of documents (issues, fork PRs,
     /// lessons, comments) into F9 `FtsIndex`, Rul-verified `Bm25Index`,
     /// and F2 `VectorColumn`, returning a fresh `d<n>` handle.

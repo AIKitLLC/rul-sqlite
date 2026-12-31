@@ -81,3 +81,6 @@ RUL-R015|UnsupportedOpcode|Opcode is verified by the static verifier but not yet
 RUL-R016|FfiBridgeFailed|Out-of-process `Tier 0` FFI bridge worker failed to spawn, link, or complete a foreign call.|unavailable foreign bridge|host with matching bridge
 RUL-R017|TileDecodeFailed|Caller-supplied `TileDecodeProvider::decode_tile` returned an error while decoding a surviving tile.|corrupt compressed tile|valid compressed tile matching arena length
 RUL-R018|TileDecodeRequiresL1Plan|A `TileDecodeProvider` was supplied for a program without a Tier 2 `L1TilePlan`.|provider on Tier 1 program|provider on Tier 2 program with L1 tile plan
+RUL-H013|UnknownOperation|The operation name is missing or not in the catalog|graph_explor|graph_explore
+RUL-H014|InvalidArguments|Arguments do not match the operation schema|graph_explore with q|graph_explore with query
+RUL-H015|UnknownHandle|The graph or document handle is not loaded in this server|g9 before any ingest|the handle graph_ingest returned

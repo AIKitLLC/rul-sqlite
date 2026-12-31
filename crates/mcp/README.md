@@ -189,7 +189,19 @@ A null repair means manual review. Never grant new capabilities to fix a query.
 [The append-only catalog](../rul-adapter/errors.psv) stores code, name, cause,
 invalid state and valid state. Keep the Rul assembler and verifier identifiers.
 Allocate fresh RUL-R identifiers for runtime variants and RUL-H for host checks.
-Never recycle retired identifiers. RUL-H010 covers generic tool validation.
+Never recycle retired identifiers.
+
+A rejected tool call also says how to continue. `structuredContent.recovery`
+holds what applies among `did_you_mean`, `expected`, `loaded_handles`,
+`example` and `next`; the text block repeats it after the message.
+
+| Code | The call was rejected because |
+| --- | --- |
+| RUL-H013 | the operation name is missing or not in the catalog |
+| RUL-H014 | the arguments do not match the operation schema |
+| RUL-H015 | the graph or document handle is not loaded in this server |
+| RUL-H010 | of any other host check; the message says all there is |
+
 JSON-RPC protocol errors retain their standard numeric codes.
 
 ## CLI and MCP parity

@@ -87,14 +87,16 @@ impl McpServer {
                 cached_scc: None,
             },
         );
-        Ok(json::obj(vec![
+        let mut fields = vec![
             ("handle", Value::Str(handle)),
             ("root", Value::Str(path.to_string())),
             ("graph_epoch", json::num(epoch as f64)),
             ("nodes", json::num(nodes as f64)),
             ("edges", json::num(edges as f64)),
             ("nodes_by_kind", Value::Arr(by_kind)),
-        ]))
+        ];
+        fields.extend(empty_graph_warning(nodes, path, lang));
+        Ok(json::obj(fields))
     }
 
     /// Disk-cached incremental `graph_ingest` (#234 P1-1): reuses a Compact
@@ -175,7 +177,19 @@ impl McpServer {
         if let Some(head) = res.git_head {
             fields.push(("git_head", Value::Str(head)));
         }
+        fields.extend(empty_graph_warning(nodes, path, lang));
         Ok(json::obj(fields))
+    }
+
+    /// Loaded graph handles with the directory each came from, oldest first.
+    pub(crate) fn graph_handles(&self) -> Vec<(String, String)> {
+        let reg = self.graphs.borrow();
+        let mut entries: Vec<_> = reg.entries.iter().collect();
+        entries.sort_by_key(|(_, entry)| entry.epoch);
+        entries
+            .into_iter()
+            .map(|(handle, entry)| (handle.clone(), entry.root.clone()))
+            .collect()
     }
 
     pub(crate) fn with_graph<R>(
@@ -866,6 +880,24 @@ impl McpServer {
             Ok((res.json, structured))
         })
     }
+}
+
+/// An empty graph answers every later question with "nothing found", which
+/// reads as a fact about the code. Say at ingest that nothing was read.
+fn empty_graph_warning(nodes: usize, path: &str, lang: &str) -> Option<(&'static str, Value)> {
+    if nodes > 0 {
+        return None;
+    }
+    let found = rulite_codegraph::ingest_auto::detected_languages(Path::new(path));
+    let advice = match found.as_slice() {
+        [] => "no supported source file is under this path; check the path".to_string(),
+        langs => format!(
+            "this path has {} source; ingest again with lang \"auto\"",
+            langs.join(", ")
+        ),
+    };
+    let text = format!("the graph is empty: lang {lang:?} read no code here, and {advice}");
+    Some(("warning", Value::Str(text)))
 }
 
 /// One explore neighbor edge as a structured JSON value — mirrors the
