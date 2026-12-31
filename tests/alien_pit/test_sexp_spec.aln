@@ -1,0 +1,169 @@
+;;; tests/alien_pit/test_sexp_spec.aln
+;;; Unit test driver for sexp_spec.aln (exercised by alien-pit v2.0.0).
+
+(import sexp_spec :as sx)
+
+(def- chk ((name str) (ok bool) (fails i64)) -> i64 !io
+  (if ok
+    fails
+    (progn
+      (print (cat "FAIL: " name))
+      (fx+ fails 1))))
+
+(def- main () -> i64 !io
+  (let* ((f0 0)
+         ;; Whitespace & delimiter predicates
+         (f1 (chk "max-depth 256" (fx= (sx/sx-max-depth) 256) f0))
+         (f2 (chk "ws space" (sx/sx-ws? 32) f1))
+         (f3 (chk "ws tab" (sx/sx-ws? 9) f2))
+         (f4 (chk "ws lf" (sx/sx-ws? 10) f3))
+         (f5 (chk "ws cr" (sx/sx-ws? 13) f4))
+         (f6 (chk "ws ff" (sx/sx-ws? 12) f5))
+         (f7 (chk "not ws 'a'" (not (sx/sx-ws? 97)) f6))
+         (f8 (chk "delim (" (sx/sx-delim? 40) f7))
+         (f9 (chk "delim )" (sx/sx-delim? 41) f8))
+         (f10 (chk "delim ;" (sx/sx-delim? 59) f9))
+         (f11 (chk "delim \"" (sx/sx-delim? 34) f10))
+         (f12 (chk "delim '" (sx/sx-delim? 39) f11))
+         (f13 (chk "delim `" (sx/sx-delim? 96) f12))
+         (f14 (chk "delim ," (sx/sx-delim? 44) f13))
+         (f15 (chk "not delim 'a'" (not (sx/sx-delim? 97)) f14))
+         (f16 (chk "delim space" (sx/sx-delim? 32) f15))
+
+         ;; Direct helper checks (comment, string, escaped sym, atom, balanced skip)
+         (c1 (sx/sx-skip-comment ";hi\nx" 0 5))
+         (f17 (chk "skip-comment stops at lf" (fx= c1 3) f16))
+         (c2 (sx/sx-skip-comment ";eof" 0 4))
+         (f18 (chk "skip-comment eof" (fx= c2 4) f17))
+
+         (s1 (sx/sx-skip-string "\"a\\\"b\nc\"x" 0 9 1))
+         (f19 (chk "skip-string pos" (fx= (sx/scancursor-pos s1) 8) f18))
+         (f20 (chk "skip-string line" (fx= (sx/scancursor-line s1) 2) f19))
+         (s2 (sx/sx-skip-string "\"a\\\nb\"x" 0 7 1))
+         (f21 (chk "skip-string esc-lf pos" (fx= (sx/scancursor-pos s2) 6) f20))
+         (f22 (chk "skip-string esc-lf line" (fx= (sx/scancursor-line s2) 2) f21))
+         (s3 (sx/sx-skip-string "\"\\" 0 2 1))
+         (f23 (chk "skip-string dangling bs" (fx= (sx/scancursor-pos s3) 2) f22))
+         (s4 (sx/sx-skip-string "\"abc" 0 4 1))
+         (f24 (chk "skip-string eof" (fx= (sx/scancursor-pos s4) 4) f23))
+
+         (e1 (sx/sx-skip-escaped "|a\\|b\nc|x" 0 9 1))
+         (f25 (chk "skip-escaped pos" (fx= (sx/scancursor-pos e1) 8) f24))
+         (f26 (chk "skip-escaped line" (fx= (sx/scancursor-line e1) 2) f25))
+         (e2 (sx/sx-skip-escaped "|a\\\nb|" 0 6 1))
+         (f27 (chk "skip-escaped esc-lf line" (fx= (sx/scancursor-line e2) 2) f26))
+         (e3 (sx/sx-skip-escaped "|\\" 0 2 1))
+         (f28 (chk "skip-escaped dangling bs" (fx= (sx/scancursor-pos e3) 2) f27))
+         (e4 (sx/sx-skip-escaped "|unclosed" 0 9 1))
+         (f29 (chk "skip-escaped eof" (fx= (sx/scancursor-pos e4) 9) f28))
+
+         (a1 (sx/sx-skip-atom "foo)bar" 0 7))
+         (f30 (chk "skip-atom delim" (fx= a1 3) f29))
+         (a2 (sx/sx-skip-atom "foobar" 0 6))
+         (f31 (chk "skip-atom eof" (fx= a2 6) f30))
+
+         ;; Balanced skip ignores parens in comments, strings, and escaped symbols
+         (b1 (sx/sx-skip-balanced ";)\n\"(\"\n|)|\n(x))after" 0 20 1))
+         (f32 (chk "skip-balanced pos" (fx= (sx/scancursor-pos b1) 15) f31))
+         (f33 (chk "skip-balanced line" (fx= (sx/scancursor-line b1) 4) f32))
+         (b2 (sx/sx-skip-balanced "abc" 0 3 1))
+         (f34 (chk "skip-balanced eof" (fx= (sx/scancursor-pos b2) 3) f33))
+
+         ;; Full scanner: comments, quotes, quasiquotes, unquote, unquote-splicing, vector, string, escaped sym
+         (r1 (sx/sx-scan "; head\n(a 'b `(,c ,@d) #(1 (2) \")\"))\n\"s\\n1\"\n|id|\nfoo"))
+         (f35 (chk "r1 forms" (fx= (sx/scanresult-forms r1) 4) f34))
+         (f36 (chk "r1 vectors" (fx= (sx/scanresult-vectors r1) 1) f35))
+         (f37 (chk "r1 quotes" (fx= (sx/scanresult-quotes r1) 4) f36))
+         (f38 (chk "r1 clamped" (fx= (sx/scanresult-clamped r1) 0) f37))
+         (f39 (chk "r1 end-line" (fx= (sx/scanresult-end-line r1) 5) f38))
+         (f40 (chk "r1 balanced" (sx/scanresult-balanced r1) f39))
+
+         ;; Whitespace variants & nested list form counting + vector inside list
+         (r2 (sx/sx-scan " \t\r(a #(x) \"y\" |z| atom)"))
+         (f41 (chk "r2 forms" (fx= (sx/scanresult-forms r2) 1) f40))
+         (f42 (chk "r2 vectors" (fx= (sx/scanresult-vectors r2) 1) f41))
+         (f43 (chk "r2 balanced" (sx/scanresult-balanced r2) f42))
+
+         ;; Standalone '#' is a bare atom, not a vector
+         (r3 (sx/sx-scan "# #x"))
+         (f44 (chk "r3 forms" (fx= (sx/scanresult-forms r3) 2) f43))
+         (f45 (chk "r3 vectors 0" (fx= (sx/scanresult-vectors r3) 0) f44))
+
+         ;; Trailing comma without '@'
+         (r4 (sx/sx-scan ","))
+         (f46 (chk "r4 quotes 1" (fx= (sx/scanresult-quotes r4) 1) f45))
+         (f47 (chk "r4 forms 0" (fx= (sx/scanresult-forms r4) 0) f46))
+
+         ;; Unmatched ')' marks unbalanced and discards dangling quotes
+         (r5 (sx/sx-scan "')"))
+         (f48 (chk "r5 unbalanced" (not (sx/scanresult-balanced r5)) f47))
+         (f49 (chk "r5 quotes 1" (fx= (sx/scanresult-quotes r5) 1) f48))
+
+         ;; Unclosed '(' at EOF closes gracefully as 1 form, unbalanced
+         (r6 (sx/sx-scan "(a (b c"))
+         (f50 (chk "r6 forms 1" (fx= (sx/scanresult-forms r6) 1) f49))
+         (f51 (chk "r6 unbalanced" (not (sx/scanresult-balanced r6)) f50))
+
+         ;; Depth-limit clamping at limit = 2: top-level clamped and nested clamped
+         (r7 (sx/sx-scan-with-limit "(a (b (c)))" 2))
+         (f52 (chk "r7 forms 1" (fx= (sx/scanresult-forms r7) 1) f51))
+         (f53 (chk "r7 clamped 1" (fx= (sx/scanresult-clamped r7) 1) f52))
+         (f54 (chk "r7 balanced" (sx/scanresult-balanced r7) f53))
+
+         ;; Depth-limit clamping at limit = 0 clamps top-level form immediately
+         (r8 (sx/sx-scan-with-limit "(a)" 0))
+         (f55 (chk "r8 forms 1" (fx= (sx/scanresult-forms r8) 1) f54))
+         (f56 (chk "r8 clamped 1" (fx= (sx/scanresult-clamped r8) 1) f55))
+         (f57 (chk "r8 balanced" (sx/scanresult-balanced r8) f56))
+
+         ;; Quote depth capping at limit = 1
+         (r9 (sx/sx-scan-with-limit "''a" 1))
+         (f58 (chk "r9 quotes capped 1" (fx= (sx/scanresult-quotes r9) 1) f57))
+         (f59 (chk "r9 forms 1" (fx= (sx/scanresult-forms r9) 1) f58))
+         (r10 (sx/sx-scan-with-limit ",,@a" 1))
+         (f60 (chk "r10 comma-quotes capped 1" (fx= (sx/scanresult-quotes r10) 1) f59))
+         (f61 (chk "r10 forms 1" (fx= (sx/scanresult-forms r10) 1) f60))
+
+         ;; Quote + paren count together against limit
+         (r11 (sx/sx-scan-with-limit "'(a)" 1))
+         (f62 (chk "r11 clamped 1" (fx= (sx/scanresult-clamped r11) 1) f61))
+         (f63 (chk "r11 forms 1" (fx= (sx/scanresult-forms r11) 1) f62))
+         (f64 (chk "r11 quotes 1" (fx= (sx/scanresult-quotes r11) 1) f63))
+
+         ;; Standalone trailing ',' at EOF with '@' check boundary (next == n)
+         (r12 (sx/sx-scan ",@x"))
+         (f65 (chk "r12 quotes 1" (fx= (sx/scanresult-quotes r12) 1) f64))
+         (f66 (chk "r12 forms 1" (fx= (sx/scanresult-forms r12) 1) f65))
+         ;; Also ensure ',@' counts as ONE quote, not two (atom is 'x', not '@' and 'x')
+         (r13 (sx/sx-scan ",@x ,y"))
+         (f67 (chk "r13 forms 2" (fx= (sx/scanresult-forms r13) 2) f66))
+         (f68 (chk "r13 quotes 2" (fx= (sx/scanresult-quotes r13) 2) f67))
+
+         ;; Empty input
+         (r14 (sx/sx-scan ""))
+         (f69 (chk "r14 forms 0" (fx= (sx/scanresult-forms r14) 0) f68))
+         (f70 (chk "r14 balanced" (sx/scanresult-balanced r14) f69))
+         (f71 (chk "r14 line 1" (fx= (sx/scanresult-end-line r14) 1) f70))
+
+         ;; Top-level vector literal counts as a form (kills #75, #76)
+         (r15 (sx/sx-scan "#(1 2) x"))
+         (f72 (chk "r15 top-level vec forms 2" (fx= (sx/scanresult-forms r15) 2) f71))
+         (f73 (chk "r15 top-level vec vectors 1" (fx= (sx/scanresult-vectors r15) 1) f72))
+
+         ;; Unmatched ')' followed by '(' must stay unbalanced (kills #88, #90)
+         (r16 (sx/sx-scan ")("))
+         (f74 (chk "r16 )( unbalanced" (not (sx/scanresult-balanced r16)) f73))
+         (f75 (chk "r16 )( forms 1" (fx= (sx/scanresult-forms r16) 1) f74))
+
+         ;; ',@' before '(' must consume '@' as quote syntax, not atom '@' (kills #105)
+         (r17 (sx/sx-scan ",@(a)"))
+         (f76 (chk "r17 ,@(a) forms 1" (fx= (sx/scanresult-forms r17) 1) f75))
+         (f77 (chk "r17 ,@(a) quotes 1" (fx= (sx/scanresult-quotes r17) 1) f76))
+
+         ;; Trailing '#' at EOF (probes #71)
+         (r18 (sx/sx-scan "#"))
+         (f78 (chk "r18 trailing # forms 1" (fx= (sx/scanresult-forms r18) 1) f77))
+         (f79 (chk "r18 trailing # vectors 0" (fx= (sx/scanresult-vectors r18) 0) f78)))
+    (if (fx= f79 0)
+      0
+      1)))

@@ -22,11 +22,28 @@
 //!   - projection: column refs, `*`, and aggregates COUNT(*),
 //!     COUNT(col), COUNT(DISTINCT col), SUM/MIN/MAX/AVG(col),
 //!     with optional aliases;
+//!   - statistical aggregates backed by `rulite-stats` (Sterbenz-shift
+//!     exact streaming central moments, numeric-only):
+//!     `STDDEV` / `STDDEV_SAMP` (`ddof = 1`), `STDDEV_POP` (`ddof = 0`),
+//!     `VARIANCE` / `VAR_SAMP` (`ddof = 1`), `VAR_POP` (`ddof = 0`),
+//!     `SKEWNESS` (population skewness, `n >= 3`), and
+//!     `KURTOSIS` (population excess kurtosis, `n >= 4`).
+//!     SQL NULL convention for undefined moments: empty selections,
+//!     `ddof >= n` (singleton sample stddev/variance),
+//!     `InsufficientSamples` (`n < 3` skewness, `n < 4` kurtosis), and
+//!     `ZeroVariance` (constant column skewness/kurtosis) return `NULL`;
+//!     `NaN`, `±inf`, and overflow fail closed with `SqlError::Type`;
 //!   - F4: `APPROX_COUNT_DISTINCT(col)` — an explicitly-named
 //!     APPROXIMATE aggregate (HyperLogLog estimate, measured <2%
 //!     relative error at 1M rows). It is not part of the exact
 //!     parity suite and never substitutes for COUNT(DISTINCT ...):
-//!     the two names route to different kernels by construction.
+//!     the two names route to different kernels by construction;
+//!   - `APPROX_QUANTILE(col, q)` — explicitly-named APPROXIMATE
+//!     quantile aggregate backed by `rulite-zonemap::TDigest`
+//!     (default compression `100`, numeric-only). Fails closed on
+//!     non-finite `q`, `q < 0.0 || q > 1.0`, invalid/non-numeric
+//!     literal `q`, `NaN` column data, or empty input selection
+//!     (0 matching rows; `GROUP BY` with 0 matching groups returns 0 rows);
 //!   - WHERE: AND-composition of comparisons between a column
 //!     and a literal (=, !=, <>, <, <=, >, >=), `col IN
 //!     (literals)`, and `col BETWEEN a AND b` — on numeric and
@@ -36,6 +53,13 @@
 //!   - ORDER BY (column refs / output aliases, ASC/DESC) and
 //!     LIMIT/OFFSET over the grouped/aggregated/row output;
 //!   - SELECT DISTINCT over row output.
+//! - `EXPLAIN [QUERY PLAN] <SELECT ...>` — returns deterministic
+//!   two-column `(step, detail)` plan rows reflecting the exact
+//!   execution path (SCAN, JOIN, FILTER, GROUP_BY, AGGREGATE,
+//!   PROJECTION, DISTINCT, ORDER_BY, LIMIT) without scanning row data;
+//!   unsupported `EXPLAIN` modifiers (`ANALYZE`, `VERBOSE`, `ESTIMATE`,
+//!   `FORMAT`, options, `DESC`/`DESCRIBE`, non-`SELECT` statements) and
+//!   unsupported inner SQL constructs fail closed with typed errors.
 //! - `UPDATE t SET col = literal [, ...] [WHERE ...]` and
 //!   `DELETE FROM t [WHERE ...]` with the same WHERE subset,
 //!   executed as snapshot rebuilds — the Phase-4 store's U/D model.
@@ -44,9 +68,10 @@
 //! Subqueries, CTEs, OR, NOT, LIKE, IS NULL, HAVING, set operations,
 //! window functions, outer/cross/multi-way/non-equality joins,
 //! expressions beyond column refs and literals, scalar functions
-//! other than the five aggregates, NULL literals (columns store no
+//! other than the supported aggregates, NULL literals (columns store no
 //! NULLs; NULL appears only as the result of an aggregate over an
-//! empty selection, exactly as in SQLite), DDL beyond CREATE TABLE.
+//! empty selection or undefined statistical moment, as documented above),
+//! DDL beyond CREATE TABLE.
 //! An unsupported construct NEVER produces a silent wrong result.
 //!
 //! # Float exactness
@@ -67,6 +92,8 @@ use rulite_kernels::{
     agg_over_indices, approx_count_distinct, count_distinct, filter_agg_in, filter_agg_multi,
     gather_f64, hash_join_pairs, AggSet, PredSpec,
 };
+use rulite_stats::{Moments, StatsError};
+use rulite_zonemap::{TDigest, TDigestError};
 use sqlparser::ast::*;
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
@@ -630,6 +657,9 @@ impl Conj {
 // SELECT — projection, aggregates, grouping
 // ---------------------------------------------------------------------------
 
+/// Default compression parameter for `APPROX_QUANTILE(col, q)` (`rulite-zonemap::TDigest`).
+const DEFAULT_TDIGEST_COMPRESSION: usize = 100;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AggFn {
     Count,
@@ -642,6 +672,87 @@ enum AggFn {
     /// exact `COUNT(DISTINCT col)` path (`count_distinct`) never
     /// routes here and this variant never routes there.
     ApproxCountDistinct,
+    /// Statistical aggregates backed by `rulite-stats::Moments` (Sterbenz-shift exactness).
+    StddevSamp,
+    StddevPop,
+    VarSamp,
+    VarPop,
+    Skewness,
+    Kurtosis,
+    /// Approximate quantile backed by `rulite-zonemap::TDigest`.
+    /// Carries canonical IEEE-754 bits of a validated finite `q` in `[0.0, 1.0]`.
+    ApproxQuantile(u64),
+}
+
+impl AggFn {
+    fn is_classic(self) -> bool {
+        matches!(
+            self,
+            AggFn::Count | AggFn::Sum | AggFn::Min | AggFn::Max | AggFn::Avg
+        )
+    }
+
+    fn is_stats(self) -> bool {
+        matches!(
+            self,
+            AggFn::StddevSamp
+                | AggFn::StddevPop
+                | AggFn::VarSamp
+                | AggFn::VarPop
+                | AggFn::Skewness
+                | AggFn::Kurtosis
+        )
+    }
+
+    fn sql_name(self) -> &'static str {
+        match self {
+            AggFn::Count => "COUNT",
+            AggFn::Sum => "SUM",
+            AggFn::Min => "MIN",
+            AggFn::Max => "MAX",
+            AggFn::Avg => "AVG",
+            AggFn::ApproxCountDistinct => "APPROX_COUNT_DISTINCT",
+            AggFn::StddevSamp => "STDDEV_SAMP",
+            AggFn::StddevPop => "STDDEV_POP",
+            AggFn::VarSamp => "VAR_SAMP",
+            AggFn::VarPop => "VAR_POP",
+            AggFn::Skewness => "SKEWNESS",
+            AggFn::Kurtosis => "KURTOSIS",
+            AggFn::ApproxQuantile(_) => "APPROX_QUANTILE",
+        }
+    }
+
+    fn eval_moments(self, res: std::result::Result<Moments, StatsError>) -> Result<Value> {
+        let m = match res {
+            Ok(m) => m,
+            // Standard SQL convention: aggregate over 0 rows returns NULL.
+            Err(StatsError::Empty) => return Ok(Value::Null),
+            // NaN, ±inf, overflow, and invalid accumulators fail closed.
+            Err(e) => return Err(SqlError::Type(e.to_string())),
+        };
+        let stat = match self {
+            AggFn::StddevSamp => m.sample_stddev(),
+            AggFn::StddevPop => m.stddev(),
+            AggFn::VarSamp => m.sample_variance(),
+            AggFn::VarPop => m.variance(),
+            AggFn::Skewness => m.skewness(),
+            AggFn::Kurtosis => m.excess_kurtosis(),
+            _ => unreachable!("eval_moments called on non-stats aggregate"),
+        };
+        match stat {
+            Ok(v) => Ok(Value::Num(v)),
+            // Standard SQL convention (Postgres/DuckDB/DataFusion): undefined
+            // moments (singleton sample stddev/var, n < 3 skewness, n < 4 kurtosis,
+            // zero-variance constant column skewness/kurtosis) yield NULL.
+            Err(
+                StatsError::Empty
+                | StatsError::InvalidDdof { .. }
+                | StatsError::InsufficientSamples { .. }
+                | StatsError::ZeroVariance,
+            ) => Ok(Value::Null),
+            Err(e) => Err(SqlError::Type(e.to_string())),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -717,7 +828,14 @@ fn parse_proj_expr(e: &Expr, scope: &Scope) -> Result<Proj> {
                 // name itself carries the approximation — there is
                 // no spelling of this that looks exact.
                 "APPROX_COUNT_DISTINCT" => AggFn::ApproxCountDistinct,
-                _ => return unsupported(format!("function {fname}() (only COUNT/SUM/MIN/MAX/AVG and APPROX_COUNT_DISTINCT are in the subset)")),
+                "STDDEV" | "STDDEV_SAMP" => AggFn::StddevSamp,
+                "STDDEV_POP" => AggFn::StddevPop,
+                "VARIANCE" | "VAR_SAMP" => AggFn::VarSamp,
+                "VAR_POP" => AggFn::VarPop,
+                "SKEWNESS" => AggFn::Skewness,
+                "KURTOSIS" => AggFn::Kurtosis,
+                "APPROX_QUANTILE" => AggFn::ApproxQuantile(0),
+                _ => return unsupported(format!("function {fname}() (supported: COUNT/SUM/MIN/MAX/AVG, STDDEV[_SAMP|_POP], VARIANCE/VAR_SAMP/VAR_POP, SKEWNESS, KURTOSIS, APPROX_COUNT_DISTINCT, APPROX_QUANTILE)")),
             };
             if f.over.is_some() {
                 return unsupported(format!(
@@ -784,6 +902,42 @@ fn parse_proj_expr(e: &Expr, scope: &Scope) -> Result<Proj> {
                 }
                 return unsupported(format!("{fname}(*)"));
             }
+            if matches!(func, AggFn::ApproxQuantile(_)) {
+                if args.len() != 2 {
+                    return Err(SqlError::Schema(
+                        "APPROX_QUANTILE() takes exactly two arguments (col, q)".into(),
+                    ));
+                }
+                let arg = expr_colref(args[0], scope)?;
+                if scope.ty(arg) == ColTy::Text {
+                    return Err(SqlError::Type(
+                        "APPROX_QUANTILE over a TEXT column (numeric-only)".into(),
+                    ));
+                }
+                let q = match literal(args[1])? {
+                    Lit::Num(n) => {
+                        if !n.is_finite() || !(0.0..=1.0).contains(&n) {
+                            return Err(SqlError::Type(format!(
+                                "APPROX_QUANTILE quantile {n} must be finite and in [0.0, 1.0]"
+                            )));
+                        }
+                        if n == 0.0 {
+                            0.0
+                        } else {
+                            n
+                        }
+                    }
+                    Lit::Text(_) => return Err(SqlError::Type(
+                        "APPROX_QUANTILE quantile argument must be a numeric literal in [0.0, 1.0]"
+                            .into(),
+                    )),
+                };
+                return Ok(Proj::Agg {
+                    func: AggFn::ApproxQuantile(canonical_f64_bits(q)),
+                    arg: Some(arg),
+                    distinct: false,
+                });
+            }
             if args.len() != 1 {
                 return Err(SqlError::Schema(format!(
                     "{fname}() takes exactly one argument in the subset"
@@ -799,7 +953,7 @@ fn parse_proj_expr(e: &Expr, scope: &Scope) -> Result<Proj> {
             // APPROX_COUNT_DISTINCT over TEXT counts distinct
             // dictionary codes = distinct strings (the same trick
             // exact COUNT DISTINCT uses), so it is allowed on TEXT;
-            // SUM/AVG remain numeric-only.
+            // SUM/AVG and statistical aggregates remain numeric-only.
             if func != AggFn::Count
                 && func != AggFn::Min
                 && func != AggFn::Max
@@ -807,7 +961,7 @@ fn parse_proj_expr(e: &Expr, scope: &Scope) -> Result<Proj> {
                 && scope.ty(arg) == ColTy::Text
             {
                 return Err(SqlError::Type(format!(
-                    "{fname} over a TEXT column (SUM/AVG are numeric-only)"
+                    "{fname} over a TEXT column (numeric-only)"
                 )));
             }
             Ok(Proj::Agg {
@@ -818,7 +972,7 @@ fn parse_proj_expr(e: &Expr, scope: &Scope) -> Result<Proj> {
         }
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => Ok(Proj::Col(expr_colref(e, scope)?)),
         other => unsupported(format!(
-            "expression `{other}` in SELECT (only column refs and the five aggregates)"
+            "expression `{other}` in SELECT (only column refs and supported aggregates)"
         )),
     }
 }
@@ -860,15 +1014,19 @@ fn aggset_value(func: AggFn, set: &AggSet) -> Value {
         AggFn::Min => set.min.map(Value::Num).unwrap_or(Value::Null),
         AggFn::Max => set.max.map(Value::Num).unwrap_or(Value::Null),
         AggFn::Avg => set.avg().map(Value::Num).unwrap_or(Value::Null),
-        // An AggSet carries no sketch state; the approximate path is
-        // handled in agg_for_rows before any AggSet is consulted.
-        // Reaching this arm would mean an approximate result was
-        // about to be fabricated from exact aggregates — refuse
-        // loudly instead (exactness firewall).
-        AggFn::ApproxCountDistinct => {
-            unreachable!(
-                "APPROX_COUNT_DISTINCT is computed by the HyperLogLog path in agg_for_rows"
-            )
+        // An AggSet carries no sketch or central-moment state; those
+        // paths are dispatched before any AggSet is consulted.
+        // Reaching this arm would fabricate a result from classic
+        // aggregates — refuse loudly instead (exactness firewall).
+        AggFn::ApproxCountDistinct
+        | AggFn::StddevSamp
+        | AggFn::StddevPop
+        | AggFn::VarSamp
+        | AggFn::VarPop
+        | AggFn::Skewness
+        | AggFn::Kurtosis
+        | AggFn::ApproxQuantile(_) => {
+            unreachable!("{} bypasses AggSet in agg_for_rows", func.sql_name())
         }
     }
 }
@@ -905,6 +1063,25 @@ impl SqlDb {
         }
         match &stmt {
             Statement::Query(q) => Ok(ExecResult::Rows(self.exec_query(q)?)),
+            Statement::Explain {
+                describe_alias,
+                analyze,
+                verbose,
+                query_plan,
+                estimate,
+                statement,
+                format,
+                options,
+            } => Ok(ExecResult::Rows(self.exec_explain(
+                describe_alias,
+                *analyze,
+                *verbose,
+                *query_plan,
+                *estimate,
+                statement,
+                format.as_ref(),
+                options.as_deref(),
+            )?)),
             Statement::CreateTable(ct) => self.exec_create(ct),
             Statement::Insert(ins) => self.exec_insert(ins),
             Statement::Update(u) => {
@@ -912,7 +1089,7 @@ impl SqlDb {
             }
             Statement::Delete(d) => self.exec_delete(d),
             other => unsupported(format!(
-                "statement {} (only SELECT/CREATE TABLE/INSERT/UPDATE/DELETE are in the subset)",
+                "statement {} (only SELECT/CREATE TABLE/INSERT/UPDATE/DELETE are in the subset; EXPLAIN supports SELECT only)",
                 stmt_kind(other)
             )),
         }
@@ -956,13 +1133,32 @@ impl SqlDb {
         for s in &stmts {
             out.push(match s {
                 Statement::Query(q) => ExecResult::Rows(self.exec_query(q)?),
+                Statement::Explain {
+                    describe_alias,
+                    analyze,
+                    verbose,
+                    query_plan,
+                    estimate,
+                    statement,
+                    format,
+                    options,
+                } => ExecResult::Rows(self.exec_explain(
+                    describe_alias,
+                    *analyze,
+                    *verbose,
+                    *query_plan,
+                    *estimate,
+                    statement,
+                    format.as_ref(),
+                    options.as_deref(),
+                )?),
                 Statement::CreateTable(ct) => self.exec_create(ct)?,
                 Statement::Insert(ins) => self.exec_insert(ins)?,
                 Statement::Update(u) => {
                     self.exec_update(&u.table, &u.assignments, u.selection.as_ref())?
                 }
                 Statement::Delete(d) => self.exec_delete(d)?,
-                other => return unsupported(format!("statement {} (only SELECT/CREATE TABLE/INSERT/UPDATE/DELETE are in the subset)", stmt_kind(other))),
+                other => return unsupported(format!("statement {} (only SELECT/CREATE TABLE/INSERT/UPDATE/DELETE are in the subset; EXPLAIN supports SELECT only)", stmt_kind(other))),
             });
         }
         Ok(out)
@@ -1314,8 +1510,177 @@ struct OrderTerm {
     desc: bool,
 }
 
+struct BoundQuery<'a> {
+    scope: Scope<'a>,
+    join_on: Option<(ColRef, ColRef)>,
+    conjs: Vec<Conj>,
+    group_cols: Vec<ColRef>,
+    proj: Vec<ProjItem>,
+    has_agg: bool,
+    distinct: bool,
+    order_terms: Vec<OrderTerm>,
+    limit: Option<usize>,
+    offset: usize,
+}
+
+impl<'a> BoundQuery<'a> {
+    fn uses_fast_filter_agg_multi(&self) -> bool {
+        self.scope.tables.len() == 1
+            && self.group_cols.is_empty()
+            && self.has_agg
+            && !self.conjs.is_empty()
+            && self.conjs.iter().all(|c| {
+                matches!(
+                    c,
+                    Conj::Cmp {
+                        lit: Lit::Num(_),
+                        ..
+                    } | Conj::Between {
+                        lo: Lit::Num(_),
+                        hi: Lit::Num(_),
+                        ..
+                    }
+                )
+            })
+            && self.proj.iter().any(|p| {
+                matches!(
+                    p.proj,
+                    Proj::Agg {
+                        func,
+                        arg: Some(a),
+                        distinct: false,
+                    } if func.is_classic() && self.scope.ty(a) == ColTy::Num
+                )
+            })
+    }
+
+    fn uses_fast_filter_agg_in(&self) -> bool {
+        self.scope.tables.len() == 1
+            && self.group_cols.is_empty()
+            && self.has_agg
+            && self.conjs.len() == 1
+            && matches!(
+                &self.conjs[0],
+                Conj::In { col, lits }
+                    if self.scope.ty(*col) == ColTy::Text
+                        && lits.iter().all(|l| matches!(l, Lit::Text(_)))
+            )
+            && self.proj.iter().any(|p| {
+                matches!(
+                    p.proj,
+                    Proj::Agg {
+                        func,
+                        arg: Some(a),
+                        distinct: false,
+                    } if func.is_classic() && self.scope.ty(a) == ColTy::Num
+                )
+            })
+    }
+
+    fn has_non_aggset_agg(&self) -> bool {
+        self.proj.iter().any(|p| match p.proj {
+            Proj::Agg {
+                func,
+                arg,
+                distinct,
+            } => {
+                if arg.is_none() {
+                    return true;
+                }
+                distinct
+                    || !func.is_classic()
+                    || arg.is_some_and(|a| self.scope.ty(a) == ColTy::Text)
+            }
+            _ => false,
+        })
+    }
+}
+
+fn col_label(scope: &Scope, c: ColRef) -> String {
+    format!(
+        "{}.{}",
+        scope.tables[c.table].0, scope.tables[c.table].1.cols[c.col].0
+    )
+}
+
+fn cmp_op_str(op: CmpOp) -> &'static str {
+    match op {
+        CmpOp::Eq => "=",
+        CmpOp::Ne => "!=",
+        CmpOp::Lt => "<",
+        CmpOp::Le => "<=",
+        CmpOp::Gt => ">",
+        CmpOp::Ge => ">=",
+    }
+}
+
+fn fmt_lit(lit: &Lit) -> String {
+    match lit {
+        Lit::Num(n) => {
+            if *n == 0.0 {
+                "0".to_string()
+            } else {
+                format!("{n}")
+            }
+        }
+        Lit::Text(s) => format!("'{}'", s.replace('\'', "''")),
+    }
+}
+
+fn fmt_conj(scope: &Scope, c: &Conj) -> String {
+    match c {
+        Conj::Cmp { col, op, lit } => {
+            format!(
+                "{} {} {}",
+                col_label(scope, *col),
+                cmp_op_str(*op),
+                fmt_lit(lit)
+            )
+        }
+        Conj::In { col, lits } => {
+            format!("{} IN ({} literal(s))", col_label(scope, *col), lits.len())
+        }
+        Conj::Between { col, lo, hi } => format!(
+            "{} BETWEEN {} AND {}",
+            col_label(scope, *col),
+            fmt_lit(lo),
+            fmt_lit(hi)
+        ),
+    }
+}
+
+fn fmt_proj_item(scope: &Scope, p: &ProjItem) -> String {
+    let base = match &p.proj {
+        Proj::Star => "*".to_string(),
+        Proj::Col(c) => col_label(scope, *c),
+        Proj::Agg {
+            func,
+            arg,
+            distinct,
+        } => match (func, arg) {
+            (AggFn::Count, None) => "COUNT(*)".to_string(),
+            (AggFn::ApproxQuantile(bits), Some(a)) => {
+                format!(
+                    "APPROX_QUANTILE({}, {})",
+                    col_label(scope, *a),
+                    f64::from_bits(*bits)
+                )
+            }
+            (f, Some(a)) if *distinct => {
+                format!("{}(DISTINCT {})", f.sql_name(), col_label(scope, *a))
+            }
+            (f, Some(a)) => format!("{}({})", f.sql_name(), col_label(scope, *a)),
+            (f, None) => format!("{}(*)", f.sql_name()),
+        },
+    };
+    match &p.alias {
+        Some(a) => format!("{base} AS {a}"),
+        None => base,
+    }
+}
+
 impl SqlDb {
-    fn exec_query(&mut self, q: &Query) -> Result<Vec<Vec<Value>>> {
+    fn bind_query<'a>(&'a self, q: &Query) -> Result<BoundQuery<'a>> {
         if q.with.is_some() {
             return unsupported("WITH / CTE (subqueries are outside the L3 subset)");
         }
@@ -1370,7 +1735,7 @@ impl SqlDb {
         let base = self
             .table(&base_name)
             .ok_or_else(|| SqlError::Schema(format!("no such table: {base_name}")))?;
-        let mut scope_tables: Vec<(String, &Table)> =
+        let mut scope_tables: Vec<(String, &'a Table)> =
             vec![(base_alias.unwrap_or_else(|| base.name.clone()), base)];
         let mut join_on: Option<(ColRef, ColRef)> = None;
         if twj.joins.len() > 1 {
@@ -1417,27 +1782,22 @@ impl SqlDb {
             let scope = Scope {
                 tables: scope_tables.clone(),
             };
-            join_on = Some(parse_join_on(on_expr, &scope)?);
+            let (lc, rc) = parse_join_on(on_expr, &scope)?;
+            // Normalise: lc on table 0, rc on table 1.
+            let (lc, rc) = if lc.table == 0 { (lc, rc) } else { (rc, lc) };
+            // Validate compatible join key types at bind time for both EXPLAIN and execution.
+            match (scope.ty(lc), scope.ty(rc)) {
+                (ColTy::Num, ColTy::Num) | (ColTy::Text, ColTy::Text) => {}
+                _ => {
+                    return Err(SqlError::Type(
+                        "JOIN ON between a numeric and a TEXT column".into(),
+                    ))
+                }
+            }
+            join_on = Some((lc, rc));
         }
         let scope = Scope {
             tables: scope_tables,
-        };
-
-        // ---- Joined row list: (left row, right row) ----
-        let left_rows = scope.tables[0].1.rows();
-        let joined: Vec<(usize, usize)> = match join_on {
-            None => (0..left_rows).map(|i| (i, i)).collect(),
-            Some((lc, rc)) => {
-                // Normalise: lc on table 0, rc on table 1.
-                let (lc, rc) = if lc.table == 0 { (lc, rc) } else { (rc, lc) };
-                let pairs = join_pairs(&scope, lc, rc)?;
-                pairs
-                    .left
-                    .iter()
-                    .zip(pairs.right.iter())
-                    .map(|(&l, &r)| (l as usize, r as usize))
-                    .collect()
-            }
         };
 
         // ---- WHERE ----
@@ -1445,10 +1805,6 @@ impl SqlDb {
             Some(e) => parse_where(e, &scope)?,
             None => Vec::new(),
         };
-        let selected: Vec<(usize, usize)> = joined
-            .into_iter()
-            .filter(|&lr| conjs.iter().all(|c| c.matches(&scope, lr)))
-            .collect();
 
         // ---- GROUP BY keys ----
         let group_cols: Vec<ColRef> = match &sel.group_by {
@@ -1474,23 +1830,388 @@ impl SqlDb {
                 "SELECT * with aggregates, GROUP BY or JOIN (expand the columns explicitly)",
             );
         }
+        if !group_cols.is_empty() {
+            for p in &proj {
+                if let Proj::Col(c) = p.proj {
+                    if !group_cols.contains(&c) {
+                        return unsupported(
+                            "column in SELECT that is neither a GROUP BY key nor an aggregate",
+                        );
+                    }
+                }
+            }
+        } else if has_agg {
+            for p in &proj {
+                if matches!(p.proj, Proj::Col(_)) {
+                    return unsupported("bare column with aggregates and no GROUP BY (SQLite would pick an arbitrary row; the subset refuses)");
+                }
+            }
+        }
 
         // ORDER BY terms (resolved against aliases / colrefs).
         let order_terms = parse_order_by(q, &scope, &proj)?;
+        if !group_cols.is_empty() || has_agg {
+            // Validate non-grouped/non-projected ORDER BY column terms at bind time.
+            for t in &order_terms {
+                if t.ordinal.is_some() || t.alias.is_some() {
+                    continue;
+                }
+                if let Some(c) = t.col {
+                    let pos = proj
+                        .iter()
+                        .position(|p| matches!(p.proj, Proj::Col(pc) if pc == c));
+                    if pos.is_none() {
+                        if group_cols.contains(&c) {
+                            return unsupported("ORDER BY a GROUP BY key that is not projected (project it or alias the aggregate)");
+                        }
+                        return unsupported(
+                            "ORDER BY a non-grouped column in an aggregate/GROUP BY query",
+                        );
+                    }
+                }
+            }
+        }
 
         // LIMIT / OFFSET
         let (limit, offset) = parse_limit(q)?;
 
-        // ---- Execute in one of three modes ----
-        let mut rows: Vec<Vec<Value>> = if !group_cols.is_empty() {
-            self.exec_grouped(&scope, &selected, &group_cols, &proj, &order_terms)?
-        } else if has_agg {
-            vec![self.exec_aggregate_row(&scope, &selected, &conjs, &proj)?]
-        } else {
-            self.exec_row_output(&scope, &selected, &proj, &order_terms)?
+        Ok(BoundQuery {
+            scope,
+            join_on,
+            conjs,
+            group_cols,
+            proj,
+            has_agg,
+            distinct,
+            order_terms,
+            limit,
+            offset,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_explain(
+        &self,
+        describe_alias: &DescribeAlias,
+        analyze: bool,
+        verbose: bool,
+        _query_plan: bool,
+        estimate: bool,
+        statement: &Statement,
+        format: Option<&AnalyzeFormatKind>,
+        options: Option<&[UtilityOption]>,
+    ) -> Result<Vec<Vec<Value>>> {
+        if *describe_alias != DescribeAlias::Explain {
+            return unsupported("DESC / DESCRIBE (use EXPLAIN <SELECT ...>)");
+        }
+        if analyze {
+            return unsupported("EXPLAIN ANALYZE (use EXPLAIN <SELECT ...>)");
+        }
+        if verbose {
+            return unsupported("EXPLAIN VERBOSE (use EXPLAIN <SELECT ...>)");
+        }
+        if estimate {
+            return unsupported("EXPLAIN ESTIMATE (use EXPLAIN <SELECT ...>)");
+        }
+        if format.is_some() {
+            return unsupported(
+                "EXPLAIN FORMAT (only default deterministic plan rows are supported)",
+            );
+        }
+        if options.is_some() {
+            return unsupported("EXPLAIN options (use EXPLAIN <SELECT ...>)");
+        }
+        let q = match statement {
+            Statement::Query(q) => q,
+            _ => return unsupported("EXPLAIN only supports SELECT queries in the L3 subset"),
+        };
+        let plan = self.bind_query(q)?;
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        let mut push_step = |step: &str, detail: String| {
+            rows.push(vec![Value::Text(step.to_string()), Value::Text(detail)]);
         };
 
-        if distinct {
+        // 1. SCAN
+        if plan.scope.tables.len() == 1 {
+            let (qual, t) = &plan.scope.tables[0];
+            push_step(
+                "SCAN",
+                format!(
+                    "table={} alias={} rows={} cols={}",
+                    t.name,
+                    qual,
+                    t.rows(),
+                    t.cols.len()
+                ),
+            );
+        } else {
+            let (lq, lt) = &plan.scope.tables[0];
+            let (rq, rt) = &plan.scope.tables[1];
+            push_step(
+                "SCAN",
+                format!(
+                    "left={} alias={} rows={}, right={} alias={} rows={}",
+                    lt.name,
+                    lq,
+                    lt.rows(),
+                    rt.name,
+                    rq,
+                    rt.rows()
+                ),
+            );
+        }
+
+        // 2. JOIN
+        if let Some((lc, rc)) = plan.join_on {
+            let key_ty = match plan.scope.ty(lc) {
+                ColTy::Num => "NUM",
+                ColTy::Text => "TEXT-dict-remap",
+            };
+            push_step(
+                "JOIN",
+                format!(
+                    "inner hash_join_pairs on {} = {} (key_type={key_ty})",
+                    col_label(&plan.scope, lc),
+                    col_label(&plan.scope, rc)
+                ),
+            );
+        }
+
+        // 3. FILTER
+        let fast_multi = plan.uses_fast_filter_agg_multi();
+        let fast_in = !fast_multi && plan.uses_fast_filter_agg_in();
+        if !plan.conjs.is_empty() {
+            let pushdown = if fast_multi {
+                if plan.has_non_aggset_agg() {
+                    "filter_agg_multi+row_filter"
+                } else {
+                    "filter_agg_multi"
+                }
+            } else if fast_in {
+                if plan.has_non_aggset_agg() {
+                    "filter_agg_in+row_filter"
+                } else {
+                    "filter_agg_in"
+                }
+            } else {
+                "none (row_filter)"
+            };
+            let preds = plan
+                .conjs
+                .iter()
+                .map(|c| fmt_conj(&plan.scope, c))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            push_step(
+                "FILTER",
+                format!(
+                    "conjuncts={} pushdown={pushdown} predicates=[{preds}]",
+                    plan.conjs.len()
+                ),
+            );
+        }
+
+        // 4. GROUP_BY
+        if !plan.group_cols.is_empty() {
+            let keys = plan
+                .group_cols
+                .iter()
+                .map(|&c| col_label(&plan.scope, c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            push_step("GROUP_BY", format!("hash keys=[{keys}]"));
+        }
+
+        // 5. AGGREGATE
+        if plan.has_agg {
+            let mode = if plan.group_cols.is_empty() {
+                "global"
+            } else {
+                "grouped"
+            };
+            let direct_slice =
+                plan.scope.tables.len() == 1 && plan.conjs.is_empty() && plan.group_cols.is_empty();
+            let kernels = plan
+                .proj
+                .iter()
+                .filter_map(|p| match p.proj {
+                    Proj::Agg {
+                        func,
+                        arg,
+                        distinct,
+                    } => {
+                        let desc = match (func, arg) {
+                            (AggFn::Count, None) => "COUNT(*)->row_count".to_string(),
+                            (AggFn::ApproxCountDistinct, Some(a)) => {
+                                format!("APPROX_COUNT_DISTINCT({})->hll", col_label(&plan.scope, a))
+                            }
+                            (AggFn::ApproxQuantile(bits), Some(a)) => {
+                                let src = if direct_slice {
+                                    "direct_slice"
+                                } else {
+                                    "gathered"
+                                };
+                                format!(
+                                    "APPROX_QUANTILE({}, {})->rulite_zonemap::TDigest(c={DEFAULT_TDIGEST_COMPRESSION},{src})",
+                                    col_label(&plan.scope, a),
+                                    f64::from_bits(bits)
+                                )
+                            }
+                            (f, Some(a)) if f.is_stats() => {
+                                let src = if direct_slice {
+                                    "direct_slice"
+                                } else {
+                                    "gathered"
+                                };
+                                format!(
+                                    "{}({})->rulite_stats::Moments(sterbenz,{src})",
+                                    f.sql_name(),
+                                    col_label(&plan.scope, a)
+                                )
+                            }
+                            (AggFn::Count, Some(a)) if distinct => {
+                                format!("COUNT(DISTINCT {})->count_distinct(exact)", col_label(&plan.scope, a))
+                            }
+                            (f, Some(a)) => {
+                                let k = if plan.scope.ty(a) == ColTy::Text {
+                                    match f {
+                                        AggFn::Count => "row_count",
+                                        _ => "text_scan",
+                                    }
+                                } else if fast_multi {
+                                    "filter_agg_multi"
+                                } else if fast_in {
+                                    "filter_agg_in"
+                                } else {
+                                    "agg_over_indices"
+                                };
+                                format!("{}({})->{k}", f.sql_name(), col_label(&plan.scope, a))
+                            }
+                            (f, None) => format!("{}(*)->row_count", f.sql_name()),
+                        };
+                        Some(desc)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            push_step("AGGREGATE", format!("mode={mode} kernels=[{kernels}]"));
+        }
+
+        // 6. PROJECTION
+        let items = plan
+            .proj
+            .iter()
+            .map(|p| fmt_proj_item(&plan.scope, p))
+            .collect::<Vec<_>>()
+            .join(", ");
+        push_step("PROJECTION", format!("items={} [{items}]", plan.proj.len()));
+
+        // 7. DISTINCT
+        if plan.distinct {
+            push_step("DISTINCT", "hash_dedup canonical_key".to_string());
+        }
+
+        // 8. ORDER_BY
+        if !plan.order_terms.is_empty() {
+            let terms = plan
+                .order_terms
+                .iter()
+                .map(|t| {
+                    let dir = if t.desc { "DESC" } else { "ASC" };
+                    if let Some(o) = t.ordinal {
+                        format!("#{} {dir}", o + 1)
+                    } else if let Some(a) = &t.alias {
+                        format!("{a} {dir}")
+                    } else if let Some(c) = t.col {
+                        format!("{} {dir}", col_label(&plan.scope, c))
+                    } else {
+                        dir.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            push_step("ORDER_BY", format!("sort [{terms}]"));
+        }
+
+        // 9. LIMIT
+        if plan.limit.is_some() || plan.offset > 0 {
+            let lim = plan
+                .limit
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "ALL".to_string());
+            push_step("LIMIT", format!("limit={lim} offset={}", plan.offset));
+        }
+
+        Ok(rows)
+    }
+
+    fn exec_query(&self, q: &Query) -> Result<Vec<Vec<Value>>> {
+        let bound = self.bind_query(q)?;
+        let scope = &bound.scope;
+        let conjs = &bound.conjs;
+        let group_cols = &bound.group_cols;
+        let proj = &bound.proj;
+        let order_terms = &bound.order_terms;
+
+        // ---- Execute in one of three modes ----
+        // Avoid materializing a full `(0..n)` row-index Vec when a single-table
+        // unfiltered global aggregate only uses direct-slice/row-count kernels.
+        let direct_global = bound.join_on.is_none()
+            && conjs.is_empty()
+            && group_cols.is_empty()
+            && bound.has_agg
+            && proj.iter().all(|p| match p.proj {
+                Proj::Agg {
+                    func,
+                    arg,
+                    distinct: false,
+                } => {
+                    arg.is_none()
+                        || func.is_stats()
+                        || matches!(func, AggFn::ApproxQuantile(_) | AggFn::ApproxCountDistinct)
+                }
+                _ => false,
+            });
+        let mut rows: Vec<Vec<Value>> = if direct_global {
+            let row_count = scope.tables[0].1.rows();
+            vec![self.exec_aggregate_row(scope, row_count, &[], conjs, proj)?]
+        } else {
+            let left_rows = scope.tables[0].1.rows();
+            let joined: Vec<(usize, usize)> = match bound.join_on {
+                None => (0..left_rows).map(|i| (i, i)).collect(),
+                Some((lc, rc)) => {
+                    let pairs = join_pairs(scope, lc, rc)?;
+                    pairs
+                        .left
+                        .iter()
+                        .zip(pairs.right.iter())
+                        .map(|(&l, &r)| (l as usize, r as usize))
+                        .collect()
+                }
+            };
+
+            // ---- WHERE ----
+            let selected: Vec<(usize, usize)> = if conjs.is_empty() {
+                joined
+            } else {
+                joined
+                    .into_iter()
+                    .filter(|&lr| conjs.iter().all(|c| c.matches(scope, lr)))
+                    .collect()
+            };
+
+            if !group_cols.is_empty() {
+                self.exec_grouped(scope, &selected, group_cols, proj, order_terms)?
+            } else if bound.has_agg {
+                let row_count = selected.len();
+                vec![self.exec_aggregate_row(scope, row_count, &selected, conjs, proj)?]
+            } else {
+                self.exec_row_output(scope, &selected, proj, order_terms)?
+            }
+        };
+
+        if bound.distinct {
             let mut seen: HashSet<Vec<Key>> = HashSet::new();
             rows.retain(|r| seen.insert(r.iter().map(key_of).collect()));
         }
@@ -1499,15 +2220,15 @@ impl SqlDb {
         // row-output mode already sorted its source rows above (and
         // re-sorts here only when every term is an output alias /
         // ordinal, handled inside exec_row_output).
-        if !group_cols.is_empty() || has_agg {
-            sort_output_rows(&mut rows, &order_terms, &proj, &group_cols, &scope)?;
+        if !group_cols.is_empty() || bound.has_agg {
+            sort_output_rows(&mut rows, order_terms, proj, group_cols, scope)?;
         }
 
         // LIMIT/OFFSET over the final output.
         let rows: Vec<Vec<Value>> = rows
             .into_iter()
-            .skip(offset)
-            .take(limit.unwrap_or(usize::MAX))
+            .skip(bound.offset)
+            .take(bound.limit.unwrap_or(usize::MAX))
             .collect();
         Ok(rows)
     }
@@ -1516,13 +2237,14 @@ impl SqlDb {
     fn exec_aggregate_row(
         &self,
         scope: &Scope,
+        row_count: usize,
         selected: &[(usize, usize)],
         conjs: &[Conj],
         proj: &[ProjItem],
     ) -> Result<Vec<Value>> {
         // Fast path (single table, all-numeric conjuncts): the
         // Phase-1 filter_agg_multi kernel computes the whole AggSet
-        // per aggregate argument column in one pass.
+        // per classic numeric aggregate argument column in one pass.
         let fast = scope.tables.len() == 1
             && conjs.iter().all(|c| {
                 matches!(
@@ -1542,12 +2264,12 @@ impl SqlDb {
             let t = scope.tables[0].1;
             for p in proj {
                 if let Proj::Agg {
+                    func,
                     arg: Some(a),
                     distinct: false,
-                    ..
                 } = p.proj
                 {
-                    if scope.ty(a) == ColTy::Num {
+                    if func.is_classic() && scope.ty(a) == ColTy::Num {
                         aggsets.entry(a.col).or_insert_with(|| {
                             let mut specs: Vec<PredSpec> = Vec::new();
                             for c in conjs {
@@ -1609,12 +2331,12 @@ impl SqlDb {
                             .collect();
                         for p in proj {
                             if let Proj::Agg {
+                                func,
                                 arg: Some(a),
                                 distinct: false,
-                                ..
                             } = p.proj
                             {
-                                if scope.ty(a) == ColTy::Num {
+                                if func.is_classic() && scope.ty(a) == ColTy::Num {
                                     in_set_result.insert(
                                         a.col,
                                         filter_agg_in(
@@ -1631,6 +2353,13 @@ impl SqlDb {
             }
         }
 
+        let direct_slice = scope.tables.len() == 1 && conjs.is_empty();
+        let mut gathered_cache: HashMap<ColRef, Vec<f64>> = HashMap::new();
+        let mut moments_cache: HashMap<ColRef, std::result::Result<Moments, StatsError>> =
+            HashMap::new();
+        let mut tdigest_cache: HashMap<ColRef, std::result::Result<TDigest, TDigestError>> =
+            HashMap::new();
+
         let mut out = Vec::new();
         for p in proj {
             match &p.proj {
@@ -1641,12 +2370,17 @@ impl SqlDb {
                 } => {
                     out.push(self.agg_for_rows(
                         scope,
+                        row_count,
                         selected,
                         *func,
                         *arg,
                         *distinct,
+                        direct_slice,
                         &aggsets,
                         &in_set_result,
+                        &mut gathered_cache,
+                        &mut moments_cache,
+                        &mut tdigest_cache,
                     )?);
                 }
                 Proj::Col(_) => {
@@ -1663,15 +2397,20 @@ impl SqlDb {
     fn agg_for_rows(
         &self,
         scope: &Scope,
+        row_count: usize,
         rows: &[(usize, usize)],
         func: AggFn,
         arg: Option<ColRef>,
         distinct: bool,
+        direct_slice: bool,
         aggsets: &HashMap<usize, AggSet>,
         in_set_result: &HashMap<usize, AggSet>,
+        gathered_cache: &mut HashMap<ColRef, Vec<f64>>,
+        moments_cache: &mut HashMap<ColRef, std::result::Result<Moments, StatsError>>,
+        tdigest_cache: &mut HashMap<ColRef, std::result::Result<TDigest, TDigestError>>,
     ) -> Result<Value> {
         let a = match arg {
-            None => return Ok(Value::Num(rows.len() as f64)), // COUNT(*)
+            None => return Ok(Value::Num(row_count as f64)), // COUNT(*)
             Some(a) => a,
         };
         if func == AggFn::ApproxCountDistinct {
@@ -1680,8 +2419,50 @@ impl SqlDb {
             // codes for TEXT columns), by the HyperLogLog kernel —
             // before and instead of every exact path below. It can
             // never fall through to count_distinct or an AggSet.
-            let values: Vec<f64> = rows.iter().map(|&lr| scope.f64_at(a, lr)).collect();
-            return Ok(Value::Num(approx_count_distinct(&values)));
+            let values: &[f64] = if direct_slice && a.table == 0 {
+                scope.data(a).as_f64()
+            } else {
+                gather_cached(scope, rows, a, gathered_cache)
+            };
+            return Ok(Value::Num(approx_count_distinct(values)));
+        }
+        if func.is_stats() {
+            // Route statistical aggregates exclusively to rulite-stats
+            // (Sterbenz-shift exactness), caching one scan per column.
+            let res = *moments_cache.entry(a).or_insert_with(|| {
+                let slice: &[f64] = if direct_slice && a.table == 0 {
+                    scope.data(a).as_f64()
+                } else {
+                    gather_cached(scope, rows, a, gathered_cache)
+                };
+                Moments::from_f64(slice)
+            });
+            return func.eval_moments(res);
+        }
+        if let AggFn::ApproxQuantile(q_bits) = func {
+            // Route approximate quantiles exclusively to rulite-zonemap::TDigest,
+            // failing closed on empty input, NaN, or invalid quantile parameters.
+            if row_count == 0 {
+                return Err(SqlError::Type(
+                    "APPROX_QUANTILE requires at least 1 row (empty input)".into(),
+                ));
+            }
+            let q = f64::from_bits(q_bits);
+            let td_res = tdigest_cache.entry(a).or_insert_with(|| {
+                let slice: &[f64] = if direct_slice && a.table == 0 {
+                    scope.data(a).as_f64()
+                } else {
+                    gather_cached(scope, rows, a, gathered_cache)
+                };
+                TDigest::from_f64(slice, DEFAULT_TDIGEST_COMPRESSION)
+            });
+            let td = td_res.as_ref().map_err(|e| SqlError::Type(e.to_string()))?;
+            return match td.quantile(q).map_err(|e| SqlError::Type(e.to_string()))? {
+                Some(v) => Ok(Value::Num(v)),
+                None => Err(SqlError::Type(
+                    "APPROX_QUANTILE requires at least 1 row (empty input)".into(),
+                )),
+            };
         }
         if !distinct {
             if let Some(set) = aggsets.get(&a.col).filter(|_| a.table == 0) {
@@ -1759,8 +2540,16 @@ impl SqlDb {
             }
         }
         let empty_map: HashMap<usize, AggSet> = HashMap::new();
+        let mut gathered_cache: HashMap<ColRef, Vec<f64>> = HashMap::new();
+        let mut moments_cache: HashMap<ColRef, std::result::Result<Moments, StatsError>> =
+            HashMap::new();
+        let mut tdigest_cache: HashMap<ColRef, std::result::Result<TDigest, TDigestError>> =
+            HashMap::new();
         let mut out = Vec::new();
         for (key_vals, rows) in &groups {
+            gathered_cache.clear();
+            moments_cache.clear();
+            tdigest_cache.clear();
             let mut row = Vec::new();
             for p in proj {
                 match &p.proj {
@@ -1774,7 +2563,18 @@ impl SqlDb {
                         distinct,
                     } => {
                         row.push(self.agg_for_rows(
-                            scope, rows, *func, *arg, *distinct, &empty_map, &empty_map,
+                            scope,
+                            rows.len(),
+                            rows,
+                            *func,
+                            *arg,
+                            *distinct,
+                            false,
+                            &empty_map,
+                            &empty_map,
+                            &mut gathered_cache,
+                            &mut moments_cache,
+                            &mut tdigest_cache,
                         )?);
                     }
                     Proj::Star => unreachable!("rejected above"),
@@ -1861,6 +2661,25 @@ impl SqlDb {
         });
         Ok(rows.into_iter().map(|(_, r)| r).collect())
     }
+}
+
+/// Gather a numeric column once per `(group, column)` or `(query, column)`.
+fn gather_cached<'c>(
+    scope: &Scope,
+    rows: &[(usize, usize)],
+    a: ColRef,
+    cache: &'c mut HashMap<ColRef, Vec<f64>>,
+) -> &'c [f64] {
+    cache.entry(a).or_insert_with(|| {
+        if rows.is_empty() {
+            Vec::new()
+        } else if a.table == 0 && scope.tables.len() == 1 {
+            let idx: Vec<u32> = rows.iter().map(|&(l, _)| l as u32).collect();
+            gather_f64(&idx, scope.data(a).as_f64())
+        } else {
+            rows.iter().map(|&lr| scope.f64_at(a, lr)).collect()
+        }
+    })
 }
 
 /// Inner equi-join via the L2 kernel. TEXT keys are translated into

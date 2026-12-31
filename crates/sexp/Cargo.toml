@@ -1,0 +1,12 @@
+[package]
+name = "rulite-sexp"
+version.workspace = true
+edition.workspace = true
+description = "Pure-Rust, zero-dependency, WASM-safe iterative depth-bounded S-expression lexer and parser."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rulite-sexp"
+keywords = ["rulite", "sexp", "s-expression", "parser", "lexer"]
+categories = ["parsing", "data-structures", "development-tools"]
+rust-version.workspace = true

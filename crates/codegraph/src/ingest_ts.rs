@@ -148,12 +148,24 @@ fn callee_name(expr: &Expression<'_>) -> Option<String> {
 
 fn resolved_call_from_object(obj: &Expression<'_>, method: String) -> ResolvedCall {
     match unwrap_expr(obj) {
-        Expression::ThisExpression(_) | Expression::Super(_) => ResolvedCall {
+        Expression::ThisExpression(_) => ResolvedCall {
             name: method,
             qualifier: None,
             same_file_only: false,
             same_scope_only: true,
             is_other_receiver: false,
+            is_super_call: false,
+            no_implicit_receiver: false,
+        },
+        // `super.m()` must never fall back to the caller's own method (#453).
+        Expression::Super(_) => ResolvedCall {
+            name: method,
+            qualifier: None,
+            same_file_only: false,
+            same_scope_only: true,
+            is_other_receiver: false,
+            is_super_call: true,
+            no_implicit_receiver: false,
         },
         Expression::Identifier(id) if id.name.chars().next().is_some_and(char::is_uppercase) => {
             ResolvedCall {
@@ -162,6 +174,8 @@ fn resolved_call_from_object(obj: &Expression<'_>, method: String) -> ResolvedCa
                 same_file_only: false,
                 same_scope_only: false,
                 is_other_receiver: true,
+                is_super_call: false,
+                no_implicit_receiver: false,
             }
         }
         _ => ResolvedCall {
@@ -170,6 +184,8 @@ fn resolved_call_from_object(obj: &Expression<'_>, method: String) -> ResolvedCa
             same_file_only: false,
             same_scope_only: false,
             is_other_receiver: true,
+            is_super_call: false,
+            no_implicit_receiver: false,
         },
     }
 }
@@ -182,6 +198,8 @@ fn callee_resolved_call(expr: &Expression<'_>) -> Option<ResolvedCall> {
             same_file_only: false,
             same_scope_only: false,
             is_other_receiver: false,
+            is_super_call: false,
+            no_implicit_receiver: true,
         }),
         Expression::StaticMemberExpression(m) => Some(resolved_call_from_object(
             &m.object,
@@ -1045,6 +1063,8 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                     same_file_only: false,
                     same_scope_only: false,
                     is_other_receiver: false,
+                    is_super_call: false,
+                    no_implicit_receiver: false,
                 }),
                 JSXElementName::MemberExpression(m) => {
                     let obj_name = match &m.object {
@@ -1062,6 +1082,8 @@ impl<'a, 's, 'g> Visit<'a> for TsFileVisitor<'s, 'g> {
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: true,
+                        is_super_call: false,
+                        no_implicit_receiver: false,
                     })
                 }
                 _ => None,

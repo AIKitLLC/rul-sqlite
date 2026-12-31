@@ -16,6 +16,8 @@
 //! may only skip work that provably cannot contribute; bloom false
 //! positives only cost a tile scan that then finds nothing.
 
+use rulite_zonemap::ZoneMap;
+
 pub const TILE: usize = 1024;
 /// Bloom bits per tile: 65536 bits = 8 KiB. With <=1024 keys/tile and
 /// k=7, per-tile FP ~= (1-e^{-7*1024/65536})^7 ~= 1.3e-7, so a missing
@@ -47,22 +49,56 @@ impl PrunePred {
         }
     }
     /// True iff NO value in [min,max] can match — the only skip rule.
+    /// Returns `false` conservatively for NaN bounds, inverted
+    /// `(+inf, -inf)` sentinels (all-NaN / empty), or NaN predicate args.
+    #[cfg(test)]
     fn disjoint(&self, min: f64, max: f64) -> bool {
+        if min.is_nan() || max.is_nan() || min > max {
+            return false;
+        }
         match *self {
-            PrunePred::Eq(x) => x < min || x > max,
-            PrunePred::Lt(x) => min >= x,
-            PrunePred::Le(x) => min > x,
-            PrunePred::Gt(x) => max <= x,
-            PrunePred::Ge(x) => max < x,
-            PrunePred::Range(lo, hi) => max < lo || min >= hi,
+            PrunePred::Eq(x) => !x.is_nan() && (x < min || x > max),
+            PrunePred::Lt(x) => !x.is_nan() && min >= x,
+            PrunePred::Le(x) => !x.is_nan() && min > x,
+            PrunePred::Gt(x) => !x.is_nan() && max <= x,
+            PrunePred::Ge(x) => !x.is_nan() && max < x,
+            PrunePred::Range(lo, hi) => {
+                !lo.is_nan() && !hi.is_nan() && (lo >= hi || max < lo || min >= hi)
+            }
+        }
+    }
+    /// NaN-conservative disjointness check backed by `rulite_zonemap::ZoneMap`.
+    #[inline]
+    fn disjoint_zone(&self, z: &ZoneMap) -> bool {
+        if z.has_nan() {
+            return false;
+        }
+        match *self {
+            PrunePred::Eq(x) => z.skips_eq(x),
+            PrunePred::Lt(x) => z.skips_lt(x),
+            PrunePred::Le(x) => z.skips_le(x),
+            PrunePred::Gt(x) => z.skips_gt(x),
+            PrunePred::Ge(x) => z.skips_ge(x),
+            PrunePred::Range(lo, hi) => {
+                if lo.is_nan() || hi.is_nan() {
+                    return false;
+                }
+                if lo >= hi {
+                    return true;
+                }
+                z.skips_ge(lo) || z.skips_lt(hi)
+            }
         }
     }
     /// True iff EVERY value in [min,max] matches — the full-tile dual
     /// of `disjoint`. Together they decide a tile from metadata alone;
     /// a tile that is neither disjoint nor covered is `Partial` and
-    /// must be scanned (NaN bounds land there too: every comparison
-    /// is false, so nothing is ever decided on a NaN tile).
+    /// must be scanned (NaN bounds and inverted `(+inf, -inf)` sentinels
+    /// land there too so nothing is ever decided on a NaN or sentinel tile).
     fn covers(&self, min: f64, max: f64) -> bool {
+        if min.is_nan() || max.is_nan() || min > max {
+            return false;
+        }
         match *self {
             PrunePred::Eq(x) => min == x && max == x,
             PrunePred::Lt(x) => max < x,
@@ -71,6 +107,24 @@ impl PrunePred {
             PrunePred::Ge(x) => min >= x,
             PrunePred::Range(lo, hi) => min >= lo && max < hi,
         }
+    }
+    /// NaN-conservative full-tile coverage check backed by `rulite_zonemap::ZoneMap`.
+    #[inline]
+    fn covers_zone(&self, z: &ZoneMap) -> bool {
+        if z.non_null_count() == 0 || z.has_nan() {
+            return false;
+        }
+        let mn = if z.has_neg_inf() {
+            f64::NEG_INFINITY
+        } else {
+            z.min
+        };
+        let mx = if z.has_pos_inf() {
+            f64::INFINITY
+        } else {
+            z.max
+        };
+        self.covers(mn, mx)
     }
 }
 
@@ -100,40 +154,41 @@ pub struct ColumnZoneMap {
     pub mins: Vec<f64>,
     pub maxs: Vec<f64>,
     pub n: usize,
+    zones: Vec<ZoneMap>,
 }
 
 impl ColumnZoneMap {
     pub fn build(col: &[f64]) -> Self {
-        let mut mins = Vec::new();
-        let mut maxs = Vec::new();
+        let tiles = col.len().div_ceil(TILE);
+        let mut mins = Vec::with_capacity(tiles);
+        let mut maxs = Vec::with_capacity(tiles);
+        let mut zones = Vec::with_capacity(tiles);
         for tile in col.chunks(TILE) {
-            let mut mn = f64::INFINITY;
-            let mut mx = f64::NEG_INFINITY;
-            let mut has_nan = false;
-            for &v in tile {
-                if v.is_nan() {
-                    has_nan = true;
-                    break;
-                }
-                if v < mn {
-                    mn = v;
-                }
-                if v > mx {
-                    mx = v;
-                }
-            }
-            if has_nan {
+            let z = ZoneMap::from_f64(tile);
+            if z.has_nan() {
                 mins.push(f64::NAN);
                 maxs.push(f64::NAN);
             } else {
+                let mn = if z.has_neg_inf() {
+                    f64::NEG_INFINITY
+                } else {
+                    z.min
+                };
+                let mx = if z.has_pos_inf() {
+                    f64::INFINITY
+                } else {
+                    z.max
+                };
                 mins.push(mn);
                 maxs.push(mx);
             }
+            zones.push(z);
         }
         ColumnZoneMap {
             mins,
             maxs,
             n: col.len(),
+            zones,
         }
     }
     pub fn tiles(&self) -> usize {
@@ -143,14 +198,15 @@ impl ColumnZoneMap {
         (t * TILE, ((t + 1) * TILE).min(self.n))
     }
     pub fn can_skip(&self, t: usize, pred: PrunePred) -> bool {
-        pred.disjoint(self.mins[t], self.maxs[t])
+        pred.disjoint_zone(&self.zones[t])
     }
     /// The #48 three-way decision for tile `t`: `All`/`None` are
     /// proven from (min, max) alone, `Partial` means "scan the tile".
     pub fn tile_decision(&self, t: usize, pred: PrunePred) -> TileDecision {
-        if pred.disjoint(self.mins[t], self.maxs[t]) {
+        let z = &self.zones[t];
+        if pred.disjoint_zone(z) {
             TileDecision::None
-        } else if pred.covers(self.mins[t], self.maxs[t]) {
+        } else if pred.covers_zone(z) {
             TileDecision::All
         } else {
             TileDecision::Partial
@@ -305,7 +361,7 @@ impl SparsePkIndex {
     }
     /// Candidate tile for a point key, or None if outside all tiles.
     pub fn point_tile(&self, key: f64) -> Option<usize> {
-        if self.zm.tiles() == 0 {
+        if self.zm.tiles() == 0 || key.is_nan() {
             return None;
         }
         let t = self.zm.maxs.partition_point(|&mx| mx < key);
@@ -623,7 +679,7 @@ mod tests {
         assert_eq!(c, brute(&col, pred).0);
 
         // a zone map built over a different column must never answer
-        let other = ColumnZoneMap::build(&vec![1.0; 10]);
+        let other = ColumnZoneMap::build(&[1.0; 10]);
         assert!(count_via_zone_map(&col, pred, &other).is_none());
 
         // random data: tiles are ~always Partial for in-domain preds
@@ -754,5 +810,29 @@ mod tests {
             rate >= 0.99,
             "bloom-only negative rate {rate} ({zero_byte}/{trials})"
         );
+    }
+
+    #[test]
+    fn prune_pred_disjoint_and_covers_reject_inverted_sentinel() {
+        for pred in [
+            PrunePred::Eq(5.0),
+            PrunePred::Eq(f64::INFINITY),
+            PrunePred::Lt(5.0),
+            PrunePred::Le(5.0),
+            PrunePred::Gt(5.0),
+            PrunePred::Ge(5.0),
+            PrunePred::Range(0.0, 10.0),
+        ] {
+            assert!(
+                !pred.disjoint(f64::INFINITY, f64::NEG_INFINITY),
+                "sentinel disjoint must be false for {pred:?}"
+            );
+            assert!(
+                !pred.covers(f64::INFINITY, f64::NEG_INFINITY),
+                "sentinel covers must be false for {pred:?}"
+            );
+        }
+        assert!(PrunePred::Range(3.0, 2.0).disjoint(0.0, 5.0));
+        assert!(!PrunePred::Range(3.0, 2.0).covers(0.0, 5.0));
     }
 }

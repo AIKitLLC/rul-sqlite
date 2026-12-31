@@ -1,0 +1,12 @@
+[package]
+name = "rulite-zonemap"
+version.workspace = true
+edition.workspace = true
+description = "Zero-dependency IEEE-754 branch-light F64/F32 zone maps and in-place T-Digest quantile sketches."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rulite-zonemap"
+keywords = ["rulite", "zonemap", "tdigest", "quantile", "ieee754"]
+categories = ["algorithms", "data-structures", "database-implementations"]
+rust-version.workspace = true

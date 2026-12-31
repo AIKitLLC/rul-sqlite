@@ -20,29 +20,15 @@ use crate::bundle::{
     MAX_DECOMPRESSED_ENTRY_BYTES,
 };
 
+use rulite_digest::{fnv1a_64, splitmix64, validate_sbbf_block_count};
+pub use rulite_digest::{
+    MAX_SBBF_BLOCKS, PRUNE_INDEX_V2_MAGIC, PRUNE_INDEX_V3_MAGIC, SBBF_BLOCK_BYTES, SBBF_SALT,
+};
+
 /// Canonical entry name for SHA-256-verified sub-row-group pruning metadata inside `RULB1`.
 pub const PRUNE_INDEX_ENTRY: &str = "__prune_meta.bin";
 /// 8-byte magic header for the legacy v1 binary pruning metadata payload (`BundleBloom`).
 pub const PRUNE_INDEX_MAGIC: &[u8; 8] = b"RULP1\0\0\0";
-/// 8-byte magic header for the additive v2 binary pruning metadata payload (`SplitBlockBloom`).
-pub const PRUNE_INDEX_V2_MAGIC: &[u8; 8] = b"RULP2\0\0\0";
-/// Bytes per Parquet-compatible Split-Block Bloom Filter block (256 bits = 8 × `u32`).
-pub const SBBF_BLOCK_BYTES: usize = 32;
-/// Standard Apache Parquet Split-Block Bloom Filter `SALT` constants.
-pub const SBBF_SALT: [u32; 8] = [
-    0x47b6_137b,
-    0x4497_4d91,
-    0x8824_ad5b,
-    0xa2b7_289d,
-    0x7054_95c7,
-    0x2df1_424b,
-    0x9efc_4947,
-    0x5c6b_fb31,
-];
-
-/// Hard upper bound on blocks in a single `SplitBlockBloom` (1M blocks = 32 MiB)
-/// to reject malformed `block_count` declarations fail-closed on 32-bit/64-bit targets.
-const MAX_SBBF_BLOCKS: usize = 1 << 20;
 
 /// Default Bloom probe count (`k = 7`).
 const DEFAULT_BLOOM_K: u8 = 7;
@@ -114,22 +100,6 @@ impl BundleBloom {
     }
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
 fn bloom_hashes(key: &[u8]) -> (u64, u64) {
     let h1 = splitmix64(fnv1a_64(key));
     let h2 = splitmix64(h1 ^ (key.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95)) | 1;
@@ -137,128 +107,126 @@ fn bloom_hashes(key: &[u8]) -> (u64, u64) {
 }
 
 // ---------------------------------------------------------------------------
-// Parquet-compatible 256-bit Split-Block Bloom Filter (0 deps, 0 unsafe, WASM-safe)
+// Parquet-compatible 256-bit Split-Block Bloom Filter (via rulite-digest)
 // ---------------------------------------------------------------------------
 
 /// Parquet-compatible 256-bit (8 × `u32` LE) Split-Block Bloom Filter.
 ///
-/// Each key touches exactly one 32-byte block (fitting inside a single 64-byte
-/// CPU cache line) and sets/checks 1 bit per 32-bit lane using [`SBBF_SALT`],
-/// matching the Apache Parquet Split-Block Bloom Filter specification.
-/// Callers with precomputed XXH64 hashes may use [`Self::insert_hash`] and
-/// [`Self::may_contain_hash`] directly for wire compatibility with Parquet.
+/// Thin `#[repr(transparent)]` wrapper around [`rulite_digest::SplitBlockBloom`]
+/// preserving `rulite-store`'s exact public API and [`BundleError`] return type.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SplitBlockBloom {
-    bytes: Vec<u8>,
+#[repr(transparent)]
+pub struct SplitBlockBloom(rulite_digest::SplitBlockBloom);
+
+impl From<rulite_digest::SplitBlockBloom> for SplitBlockBloom {
+    #[inline]
+    fn from(inner: rulite_digest::SplitBlockBloom) -> Self {
+        Self(inner)
+    }
+}
+
+impl From<SplitBlockBloom> for rulite_digest::SplitBlockBloom {
+    #[inline]
+    fn from(wrapper: SplitBlockBloom) -> Self {
+        wrapper.0
+    }
+}
+
+impl AsRef<rulite_digest::SplitBlockBloom> for SplitBlockBloom {
+    #[inline]
+    fn as_ref(&self) -> &rulite_digest::SplitBlockBloom {
+        &self.0
+    }
 }
 
 impl SplitBlockBloom {
     /// Deterministic sizing targeting ~10 bits/item with a power-of-2 block count `>= 1`.
+    #[inline]
     pub fn for_items(expected_items: usize) -> Self {
-        let target_bits = expected_items.saturating_mul(10);
-        let min_blocks = target_bits.div_ceil(256).max(1);
-        let blocks = min_blocks
-            .checked_next_power_of_two()
-            .unwrap_or(MAX_SBBF_BLOCKS)
-            .min(MAX_SBBF_BLOCKS);
-        Self {
-            bytes: vec![0u8; blocks * SBBF_BLOCK_BYTES],
-        }
+        Self(rulite_digest::SplitBlockBloom::for_items(expected_items))
     }
 
     /// Wraps raw little-endian 256-bit block bytes, enforcing non-empty,
     /// 32-byte-multiple, power-of-2 block count `<= MAX_SBBF_BLOCKS`.
+    #[inline]
     pub fn from_raw(bytes: Vec<u8>) -> Result<Self, BundleError> {
-        if bytes.is_empty() || !bytes.len().is_multiple_of(SBBF_BLOCK_BYTES) {
-            return Err(BundleError::CorruptIndex(
-                "invalid SBBF byte length (must be non-empty multiple of 32)".into(),
-            ));
-        }
-        let blocks = bytes.len() / SBBF_BLOCK_BYTES;
-        if !blocks.is_power_of_two() || blocks > MAX_SBBF_BLOCKS {
-            return Err(BundleError::CorruptIndex(format!(
-                "invalid SBBF block count {blocks} (must be power of 2 in 1..={MAX_SBBF_BLOCKS})"
-            )));
-        }
-        Ok(Self { bytes })
+        rulite_digest::SplitBlockBloom::from_raw(bytes)
+            .map(Self)
+            .map_err(|e| BundleError::CorruptIndex(e.0))
+    }
+
+    /// Borrows the underlying [`rulite_digest::SplitBlockBloom`].
+    #[inline]
+    pub fn as_inner(&self) -> &rulite_digest::SplitBlockBloom {
+        &self.0
     }
 
     /// Number of 256-bit (32-byte) blocks in this filter.
     #[inline]
     pub fn block_count(&self) -> usize {
-        self.bytes.len() / SBBF_BLOCK_BYTES
+        self.0.block_count()
     }
 
     /// Total serialized byte length (`block_count() * 32`).
     #[inline]
     pub fn byte_len(&self) -> usize {
-        self.bytes.len()
+        self.0.byte_len()
     }
 
     /// Raw little-endian 256-bit block bytes (Parquet wire layout).
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    #[inline]
-    fn block_offset(&self, hash: u64) -> usize {
-        // Parquet SBBF block selection: ((uint64_t)(uint32_t)(hash >> 32) * num_blocks) >> 32
-        let num_blocks = self.block_count() as u64;
-        let idx = ((hash >> 32).wrapping_mul(num_blocks) >> 32) as usize;
-        idx * SBBF_BLOCK_BYTES
+        self.0.as_bytes()
     }
 
     /// Inserts a precomputed 64-bit hash into the single selected 256-bit block.
     #[inline]
     pub fn insert_hash(&mut self, hash: u64) {
-        let base = self.block_offset(hash);
-        let key = hash as u32;
-        if let Some(block) = self.bytes.get_mut(base..base + SBBF_BLOCK_BYTES) {
-            let (words, _) = block.as_chunks_mut::<4>();
-            for (word_bytes, &salt) in words.iter_mut().zip(SBBF_SALT.iter()) {
-                let bit = key.wrapping_mul(salt) >> 27;
-                let word = u32::from_le_bytes(*word_bytes) | (1u32 << bit);
-                *word_bytes = word.to_le_bytes();
-            }
-        }
+        self.0.insert_hash(hash);
     }
 
     /// Returns `false` iff `hash` is provably absent from this filter (zero false negatives).
     #[inline]
     pub fn may_contain_hash(&self, hash: u64) -> bool {
-        let base = self.block_offset(hash);
-        let key = hash as u32;
-        let Some(block) = self.bytes.get(base..base + SBBF_BLOCK_BYTES) else {
-            return false;
-        };
-        let (words, _) = block.as_chunks::<4>();
-        for (word_bytes, &salt) in words.iter().zip(SBBF_SALT.iter()) {
-            let bit = key.wrapping_mul(salt) >> 27;
-            if (u32::from_le_bytes(*word_bytes) & (1u32 << bit)) == 0 {
-                return false;
-            }
-        }
-        true
+        self.0.may_contain_hash(hash)
     }
 
-    /// Computes the deterministic pure-Rust 64-bit hash used by [`Self::insert_bytes`]
+    /// Computes the legacy `RULP2` (`v0.5.0`) 64-bit hash used by [`Self::insert_bytes`]
     /// and [`Self::may_contain_bytes`] (FNV-1a 64 mixed with SplitMix64 for full avalanche).
     #[inline]
     pub fn hash_bytes(key: &[u8]) -> u64 {
-        splitmix64(fnv1a_64(key))
+        rulite_digest::SplitBlockBloom::hash_bytes(key)
     }
 
-    /// Inserts `key` in `O(1)` time (single 256-bit block update).
+    /// Computes the fast `RULP3` pure-Rust 64-bit hash used by [`Self::insert_bytes_v3`]
+    /// and [`Self::may_contain_bytes_v3`] (word-at-a-time 128-bit multiply-XOR mixing).
+    #[inline]
+    pub fn hash_bytes_v3(key: &[u8]) -> u64 {
+        rulite_digest::SplitBlockBloom::hash_bytes_v3(key)
+    }
+
+    /// Inserts `key` in `O(1)` time using the legacy `RULP2` (`v0.5.0`) hash.
     #[inline]
     pub fn insert_bytes(&mut self, key: &[u8]) {
-        self.insert_hash(Self::hash_bytes(key));
+        self.0.insert_bytes(key);
     }
 
-    /// Returns `false` iff `key` is provably absent from this filter (zero false negatives).
+    /// Returns `false` iff `key` is provably absent using the legacy `RULP2` (`v0.5.0`) hash.
     #[inline]
     pub fn may_contain_bytes(&self, key: &[u8]) -> bool {
-        self.may_contain_hash(Self::hash_bytes(key))
+        self.0.may_contain_bytes(key)
+    }
+
+    /// Inserts `key` in `O(1)` time using the fast `RULP3` word-mixing hash.
+    #[inline]
+    pub fn insert_bytes_v3(&mut self, key: &[u8]) {
+        self.0.insert_bytes_v3(key);
+    }
+
+    /// Returns `false` iff `key` is provably absent using the fast `RULP3` word-mixing hash.
+    #[inline]
+    pub fn may_contain_bytes_v3(&self, key: &[u8]) -> bool {
+        self.0.may_contain_bytes_v3(key)
     }
 }
 
@@ -550,51 +518,146 @@ impl SubGroupPruneEntryV2 {
     }
 }
 
-/// Decoded pruning index supporting both legacy `RULP1\0\0\0` and additive `RULP2\0\0\0`.
+/// V3 sub-row-group / per-entry pruning record backed by [`SplitBlockBloom`]
+/// with the fast word-mixing `RULP3` hash ([`SplitBlockBloom::hash_bytes_v3`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubGroupPruneEntryV3 {
+    pub entry_name: String,
+    pub column_name: String,
+    pub row_start: u64,
+    pub row_count: u64,
+    pub prefix_bounds: PrefixBounds,
+    pub bloom: SplitBlockBloom,
+}
+
+impl SubGroupPruneEntryV3 {
+    /// Builds a V3 (`RULP3`) pruning record in a single `O(N)` pass over `keys`.
+    pub fn build<'a>(
+        entry_name: impl Into<String>,
+        column_name: impl Into<String>,
+        row_start: u64,
+        keys: impl IntoIterator<Item = &'a [u8]>,
+        expected_items: usize,
+    ) -> Self {
+        let mut prefix_bounds = PrefixBounds::new();
+        let mut bloom = SplitBlockBloom::for_items(expected_items);
+        let mut count = 0u64;
+        for key in keys {
+            prefix_bounds.observe(key);
+            bloom.insert_bytes_v3(key);
+            count += 1;
+        }
+        Self {
+            entry_name: entry_name.into(),
+            column_name: column_name.into(),
+            row_start,
+            row_count: count,
+            prefix_bounds,
+            bloom,
+        }
+    }
+
+    pub fn may_contain_key(&self, key: &[u8]) -> bool {
+        self.prefix_bounds.may_contain_key(key) && self.bloom.may_contain_bytes_v3(key)
+    }
+
+    pub fn may_contain_prefix(&self, prefix: &[u8]) -> bool {
+        self.prefix_bounds.may_contain_prefix(prefix)
+    }
+}
+
+/// Decoded pruning index supporting legacy `RULP1\0\0\0`, legacy `RULP2\0\0\0`,
+/// and additive fast-hash `RULP3\0\0\0`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PruneIndex {
     V1(Vec<SubGroupPruneEntry>),
     V2(Vec<SubGroupPruneEntryV2>),
+    V3(Vec<SubGroupPruneEntryV3>),
 }
 
-/// Encodes V2 pruning records into canonical binary bytes (`RULP2\0\0\0` magic).
-pub fn encode_prune_index_v2(entries: &[SubGroupPruneEntryV2]) -> Vec<u8> {
+fn encode_prune_index_sbbf(
+    magic: &[u8; 8],
+    entries: &[(&str, &str, u64, u64, PrefixBounds, &SplitBlockBloom)],
+) -> Vec<u8> {
     let cap = entries.iter().fold(12usize, |acc, e| {
         acc.saturating_add(4 + 4 + 8 + 8 + 1 + 8 + 8 + 4)
-            .saturating_add(e.entry_name.len())
-            .saturating_add(e.column_name.len())
-            .saturating_add(e.bloom.byte_len())
+            .saturating_add(e.0.len())
+            .saturating_add(e.1.len())
+            .saturating_add(e.5.byte_len())
     });
     let mut out = Vec::with_capacity(cap);
-    out.extend_from_slice(PRUNE_INDEX_V2_MAGIC);
+    out.extend_from_slice(magic);
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for e in entries {
-        let en = e.entry_name.as_bytes();
-        let cn = e.column_name.as_bytes();
+    for (entry_name, column_name, row_start, row_count, prefix_bounds, bloom) in entries {
+        let en = entry_name.as_bytes();
+        let cn = column_name.as_bytes();
         out.extend_from_slice(&(en.len() as u32).to_le_bytes());
         out.extend_from_slice(en);
         out.extend_from_slice(&(cn.len() as u32).to_le_bytes());
         out.extend_from_slice(cn);
-        out.extend_from_slice(&e.row_start.to_le_bytes());
-        out.extend_from_slice(&e.row_count.to_le_bytes());
-        out.push(u8::from(e.prefix_bounds.empty));
-        out.extend_from_slice(&e.prefix_bounds.min_prefix);
-        out.extend_from_slice(&e.prefix_bounds.max_prefix);
-        out.extend_from_slice(&(e.bloom.block_count() as u32).to_le_bytes());
-        out.extend_from_slice(e.bloom.as_bytes());
+        out.extend_from_slice(&row_start.to_le_bytes());
+        out.extend_from_slice(&row_count.to_le_bytes());
+        out.push(u8::from(prefix_bounds.empty));
+        out.extend_from_slice(&prefix_bounds.min_prefix);
+        out.extend_from_slice(&prefix_bounds.max_prefix);
+        out.extend_from_slice(&(bloom.block_count() as u32).to_le_bytes());
+        out.extend_from_slice(bloom.as_bytes());
     }
     out
 }
 
-/// Decodes V2 pruning records from canonical binary bytes (`RULP2\0\0\0`), fail-closed.
-pub fn decode_prune_index_v2(bytes: &[u8]) -> Result<Vec<SubGroupPruneEntryV2>, BundleError> {
-    if bytes.len() < 12 || &bytes[..8] != PRUNE_INDEX_V2_MAGIC {
-        return Err(BundleError::CorruptIndex("bad prune index v2 magic".into()));
+/// Encodes V2 pruning records into canonical binary bytes (`RULP2\0\0\0` magic).
+pub fn encode_prune_index_v2(entries: &[SubGroupPruneEntryV2]) -> Vec<u8> {
+    let refs: Vec<_> = entries
+        .iter()
+        .map(|e| {
+            (
+                e.entry_name.as_str(),
+                e.column_name.as_str(),
+                e.row_start,
+                e.row_count,
+                e.prefix_bounds,
+                &e.bloom,
+            )
+        })
+        .collect();
+    encode_prune_index_sbbf(PRUNE_INDEX_V2_MAGIC, &refs)
+}
+
+/// Encodes V3 pruning records into canonical binary bytes (`RULP3\0\0\0` magic).
+pub fn encode_prune_index_v3(entries: &[SubGroupPruneEntryV3]) -> Vec<u8> {
+    let refs: Vec<_> = entries
+        .iter()
+        .map(|e| {
+            (
+                e.entry_name.as_str(),
+                e.column_name.as_str(),
+                e.row_start,
+                e.row_count,
+                e.prefix_bounds,
+                &e.bloom,
+            )
+        })
+        .collect();
+    encode_prune_index_sbbf(PRUNE_INDEX_V3_MAGIC, &refs)
+}
+
+type RawSbbfRecord = (String, String, u64, u64, PrefixBounds, SplitBlockBloom);
+
+fn decode_prune_index_sbbf(
+    bytes: &[u8],
+    expected_magic: &[u8; 8],
+    label: &str,
+) -> Result<Vec<RawSbbfRecord>, BundleError> {
+    if bytes.len() < 12 || &bytes[..8] != expected_magic {
+        return Err(BundleError::CorruptIndex(format!(
+            "bad prune index {label} magic"
+        )));
     }
     let count = u32::from_le_bytes(
         bytes[8..12]
             .try_into()
-            .map_err(|_| BundleError::CorruptIndex("bad prune v2 count".into()))?,
+            .map_err(|_| BundleError::CorruptIndex(format!("bad prune {label} count")))?,
     ) as usize;
     let mut pos = 12usize;
     let mut out = Vec::with_capacity(count.min(4096));
@@ -602,9 +665,9 @@ pub fn decode_prune_index_v2(bytes: &[u8]) -> Result<Vec<SubGroupPruneEntryV2>, 
         let entry_name = read_len_prefixed_str(bytes, &mut pos, "entry_name")?;
         let column_name = read_len_prefixed_str(bytes, &mut pos, "column_name")?;
         if bytes.len().saturating_sub(pos) < 8 + 8 + 1 + 8 + 8 + 4 {
-            return Err(BundleError::CorruptIndex(
-                "truncated prune v2 record".into(),
-            ));
+            return Err(BundleError::CorruptIndex(format!(
+                "truncated prune {label} record"
+            )));
         }
         let row_start = u64::from_le_bytes(
             bytes[pos..pos + 8]
@@ -640,11 +703,7 @@ pub fn decode_prune_index_v2(bytes: &[u8]) -> Result<Vec<SubGroupPruneEntryV2>, 
                 .map_err(|_| BundleError::CorruptIndex("bad sbbf block_count".into()))?,
         ) as usize;
         pos += 4;
-        if block_count == 0 || !block_count.is_power_of_two() || block_count > MAX_SBBF_BLOCKS {
-            return Err(BundleError::CorruptIndex(format!(
-                "invalid SBBF block count {block_count}"
-            )));
-        }
+        validate_sbbf_block_count(block_count).map_err(|e| BundleError::CorruptIndex(e.0))?;
         let bloom_len = block_count
             .checked_mul(SBBF_BLOCK_BYTES)
             .ok_or_else(|| BundleError::CorruptIndex("sbbf length overflow".into()))?;
@@ -656,28 +715,68 @@ pub fn decode_prune_index_v2(bytes: &[u8]) -> Result<Vec<SubGroupPruneEntryV2>, 
         }
         let bloom = SplitBlockBloom::from_raw(bytes[pos..bloom_end].to_vec())?;
         pos = bloom_end;
-        out.push(SubGroupPruneEntryV2 {
+        out.push((
             entry_name,
             column_name,
             row_start,
             row_count,
-            prefix_bounds: PrefixBounds {
+            PrefixBounds {
                 min_prefix,
                 max_prefix,
                 empty,
             },
             bloom,
-        });
+        ));
     }
     if pos != bytes.len() {
-        return Err(BundleError::CorruptIndex(
-            "trailing unparsed prune index v2 bytes".into(),
-        ));
+        return Err(BundleError::CorruptIndex(format!(
+            "trailing unparsed prune index {label} bytes"
+        )));
     }
     Ok(out)
 }
 
-/// Decodes either a `RULP1\0\0\0` or `RULP2\0\0\0` pruning index, rejecting unknown magics.
+/// Decodes legacy V2 pruning records from canonical binary bytes (`RULP2\0\0\0`), fail-closed.
+pub fn decode_prune_index_v2(bytes: &[u8]) -> Result<Vec<SubGroupPruneEntryV2>, BundleError> {
+    decode_prune_index_sbbf(bytes, PRUNE_INDEX_V2_MAGIC, "v2").map(|rows| {
+        rows.into_iter()
+            .map(
+                |(entry_name, column_name, row_start, row_count, prefix_bounds, bloom)| {
+                    SubGroupPruneEntryV2 {
+                        entry_name,
+                        column_name,
+                        row_start,
+                        row_count,
+                        prefix_bounds,
+                        bloom,
+                    }
+                },
+            )
+            .collect()
+    })
+}
+
+/// Decodes V3 pruning records from canonical binary bytes (`RULP3\0\0\0`), fail-closed.
+pub fn decode_prune_index_v3(bytes: &[u8]) -> Result<Vec<SubGroupPruneEntryV3>, BundleError> {
+    decode_prune_index_sbbf(bytes, PRUNE_INDEX_V3_MAGIC, "v3").map(|rows| {
+        rows.into_iter()
+            .map(
+                |(entry_name, column_name, row_start, row_count, prefix_bounds, bloom)| {
+                    SubGroupPruneEntryV3 {
+                        entry_name,
+                        column_name,
+                        row_start,
+                        row_count,
+                        prefix_bounds,
+                        bloom,
+                    }
+                },
+            )
+            .collect()
+    })
+}
+
+/// Decodes a `RULP1\0\0\0`, `RULP2\0\0\0`, or `RULP3\0\0\0` pruning index, rejecting unknown magics.
 pub fn decode_prune_index_any(bytes: &[u8]) -> Result<PruneIndex, BundleError> {
     if bytes.len() < 8 {
         return Err(BundleError::CorruptIndex("truncated prune index".into()));
@@ -685,6 +784,7 @@ pub fn decode_prune_index_any(bytes: &[u8]) -> Result<PruneIndex, BundleError> {
     match &bytes[..8] {
         m if m == PRUNE_INDEX_MAGIC => decode_prune_index(bytes).map(PruneIndex::V1),
         m if m == PRUNE_INDEX_V2_MAGIC => decode_prune_index_v2(bytes).map(PruneIndex::V2),
+        m if m == PRUNE_INDEX_V3_MAGIC => decode_prune_index_v3(bytes).map(PruneIndex::V3),
         _ => Err(BundleError::CorruptIndex("bad prune index magic".into())),
     }
 }
@@ -722,6 +822,23 @@ fn read_len_prefixed_str(
 
 /// Builds a `RULB1` single-file bundle containing `entries` (with size-gated zstd
 /// compression on data/dictionary/vector entries) plus the uncompressed,
+/// SHA-256-verified sub-row-group pruning index ([`PRUNE_INDEX_ENTRY`]) using an
+/// explicit [`rulite_columns::codec::CompressionConfig`].
+pub fn build_bundle_with_prune_meta_with_config(
+    mut entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
+    prune_entries: &[SubGroupPruneEntry],
+    cfg: &rulite_columns::codec::CompressionConfig,
+) -> Result<Vec<u8>, BundleError> {
+    if !prune_entries.is_empty() {
+        entries.push((
+            PRUNE_INDEX_ENTRY.to_string(),
+            BundleEntryKind::Other,
+            encode_prune_index(prune_entries),
+        ));
+    }
+    crate::bundle::build_bundle_bytes_with_config(entries, cfg)
+}
+
 /// SHA-256-verified sub-row-group pruning index ([`PRUNE_INDEX_ENTRY`]).
 pub fn build_bundle_with_prune_meta_zstd(
     mut entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
@@ -753,6 +870,23 @@ pub fn build_bundle_with_prune_meta(
     build_bundle_bytes(entries)
 }
 
+/// Builds a `RULB1` single-file bundle containing `entries` (compressed with `cfg`)
+/// plus the uncompressed, SHA-256-verified `RULP2` ([`SplitBlockBloom`]) pruning index.
+pub fn build_bundle_with_prune_meta_v2_with_config(
+    mut entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
+    prune_entries: &[SubGroupPruneEntryV2],
+    cfg: &rulite_columns::codec::CompressionConfig,
+) -> Result<Vec<u8>, BundleError> {
+    if !prune_entries.is_empty() {
+        entries.push((
+            PRUNE_INDEX_ENTRY.to_string(),
+            BundleEntryKind::Other,
+            encode_prune_index_v2(prune_entries),
+        ));
+    }
+    crate::bundle::build_bundle_bytes_with_config(entries, cfg)
+}
+
 /// Builds a `RULB1` single-file bundle containing `entries` (with size-gated zstd
 /// compression on data/dictionary/vector entries) plus the uncompressed,
 /// SHA-256-verified `RULP2` ([`SplitBlockBloom`]) pruning index.
@@ -781,6 +915,56 @@ pub fn build_bundle_with_prune_meta_v2(
             PRUNE_INDEX_ENTRY.to_string(),
             BundleEntryKind::Other,
             encode_prune_index_v2(prune_entries),
+        ));
+    }
+    build_bundle_bytes(entries)
+}
+
+/// Builds a `RULB1` single-file bundle containing `entries` (compressed with `cfg`)
+/// plus the uncompressed, SHA-256-verified `RULP3` ([`SplitBlockBloom`]) pruning index.
+pub fn build_bundle_with_prune_meta_v3_with_config(
+    mut entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
+    prune_entries: &[SubGroupPruneEntryV3],
+    cfg: &rulite_columns::codec::CompressionConfig,
+) -> Result<Vec<u8>, BundleError> {
+    if !prune_entries.is_empty() {
+        entries.push((
+            PRUNE_INDEX_ENTRY.to_string(),
+            BundleEntryKind::Other,
+            encode_prune_index_v3(prune_entries),
+        ));
+    }
+    crate::bundle::build_bundle_bytes_with_config(entries, cfg)
+}
+
+/// Builds a `RULB1` single-file bundle containing `entries` (with size-gated zstd
+/// compression on data/dictionary/vector entries) plus the uncompressed,
+/// SHA-256-verified `RULP3` ([`SplitBlockBloom`], fast word-mixing hash) pruning index.
+pub fn build_bundle_with_prune_meta_v3_zstd(
+    mut entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
+    prune_entries: &[SubGroupPruneEntryV3],
+) -> Result<Vec<u8>, BundleError> {
+    if !prune_entries.is_empty() {
+        entries.push((
+            PRUNE_INDEX_ENTRY.to_string(),
+            BundleEntryKind::Other,
+            encode_prune_index_v3(prune_entries),
+        ));
+    }
+    build_bundle_bytes_zstd(entries)
+}
+
+/// Builds a `RULB1` single-file bundle containing `entries` plus the SHA-256-verified
+/// `RULP3` ([`SplitBlockBloom`], fast word-mixing hash) pruning index.
+pub fn build_bundle_with_prune_meta_v3(
+    mut entries: Vec<(String, BundleEntryKind, Vec<u8>)>,
+    prune_entries: &[SubGroupPruneEntryV3],
+) -> Result<Vec<u8>, BundleError> {
+    if !prune_entries.is_empty() {
+        entries.push((
+            PRUNE_INDEX_ENTRY.to_string(),
+            BundleEntryKind::Other,
+            encode_prune_index_v3(prune_entries),
         ));
     }
     build_bundle_bytes(entries)
@@ -945,6 +1129,29 @@ impl<S: BundleRangeSource> RangeBundleClient<S> {
     }
 
     /// Fetches, SHA-256-verifies **before** decompressing, and decodes ONLY the
+    /// requested entry's byte range using `cfg.max_decompressed_entry_bytes` and
+    /// `cfg` for multi-threaded `RULZ` decode.
+    pub fn read_verified_decoded_entry_with_config(
+        &self,
+        name: &str,
+        cfg: &rulite_columns::codec::CompressionConfig,
+    ) -> Result<Vec<u8>, BundleError> {
+        cfg.validate()
+            .map_err(|m| BundleError::InvalidConfig(m.to_string()))?;
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| BundleError::EntryNotFound(name.to_string()))?;
+        let raw = self.read_verified_entry(name)?;
+        crate::bundle::decode_entry_payload_with_config(
+            entry,
+            &raw,
+            cfg.max_decompressed_entry_bytes,
+            cfg,
+        )
+    }
+
+    /// Fetches, SHA-256-verifies **before** decompressing, and decodes ONLY the
     /// requested entry's byte range with an explicit uncompressed byte limit.
     pub fn read_verified_decoded_entry_with_limit(
         &self,
@@ -979,23 +1186,43 @@ impl<S: BundleRangeSource> RangeBundleClient<S> {
             PruneIndex::V2(_) => Err(BundleError::CorruptIndex(
                 "bad prune index magic: expected RULP1, found RULP2".into(),
             )),
+            PruneIndex::V3(_) => Err(BundleError::CorruptIndex(
+                "bad prune index magic: expected RULP1, found RULP3".into(),
+            )),
         }
     }
 
-    /// Fetches and SHA-256-verifies a `RULP2` (`SplitBlockBloom`) [`PRUNE_INDEX_ENTRY`]
-    /// (1 Range request) and caches it.
+    /// Fetches and SHA-256-verifies a legacy `RULP2` (`SplitBlockBloom`, FNV-1a+SplitMix64)
+    /// [`PRUNE_INDEX_ENTRY`] (1 Range request) and caches it.
     pub fn load_prune_index_v2(&mut self) -> Result<&[SubGroupPruneEntryV2], BundleError> {
         match self.load_prune_index_any()? {
             PruneIndex::V2(entries) => Ok(entries.as_slice()),
             PruneIndex::V1(_) => Err(BundleError::CorruptIndex(
                 "bad prune index v2 magic: expected RULP2, found RULP1".into(),
             )),
+            PruneIndex::V3(_) => Err(BundleError::CorruptIndex(
+                "bad prune index v2 magic: expected RULP2, found RULP3".into(),
+            )),
+        }
+    }
+
+    /// Fetches and SHA-256-verifies a `RULP3` (`SplitBlockBloom`, fast word-mixing hash)
+    /// [`PRUNE_INDEX_ENTRY`] (1 Range request) and caches it.
+    pub fn load_prune_index_v3(&mut self) -> Result<&[SubGroupPruneEntryV3], BundleError> {
+        match self.load_prune_index_any()? {
+            PruneIndex::V3(entries) => Ok(entries.as_slice()),
+            PruneIndex::V1(_) => Err(BundleError::CorruptIndex(
+                "bad prune index v3 magic: expected RULP3, found RULP1".into(),
+            )),
+            PruneIndex::V2(_) => Err(BundleError::CorruptIndex(
+                "bad prune index v3 magic: expected RULP3, found RULP2".into(),
+            )),
         }
     }
 
     /// Returns surviving sub-row-group entries matching `column_name` and exact `key`
     /// using prefix bounds + Bloom filter (zero payload Range reads).
-    /// Supports both `RULP1` and `RULP2` pruning indexes.
+    /// Supports `RULP1`, legacy `RULP2`, and fast-hash `RULP3` pruning indexes.
     pub fn prune_entries_for_key(
         &mut self,
         column_name: &str,
@@ -1018,13 +1245,20 @@ impl<S: BundleRangeSource> RangeBundleClient<S> {
                     }
                 }
             }
+            PruneIndex::V3(records) => {
+                for rec in records {
+                    if rec.column_name == column_name && rec.may_contain_key(key) {
+                        out.push(rec.entry_name.clone());
+                    }
+                }
+            }
         }
         Ok(out)
     }
 
     /// Returns surviving sub-row-group entries matching `column_name` and `prefix`
     /// using 8-byte prefix bounds (zero payload Range reads).
-    /// Supports both `RULP1` and `RULP2` pruning indexes.
+    /// Supports `RULP1`, legacy `RULP2`, and fast-hash `RULP3` pruning indexes.
     pub fn prune_entries_for_prefix(
         &mut self,
         column_name: &str,
@@ -1041,6 +1275,13 @@ impl<S: BundleRangeSource> RangeBundleClient<S> {
                 }
             }
             PruneIndex::V2(records) => {
+                for rec in records {
+                    if rec.column_name == column_name && rec.may_contain_prefix(prefix) {
+                        out.push(rec.entry_name.clone());
+                    }
+                }
+            }
+            PruneIndex::V3(records) => {
                 for rec in records {
                     if rec.column_name == column_name && rec.may_contain_prefix(prefix) {
                         out.push(rec.entry_name.clone());
@@ -1750,8 +1991,9 @@ mod tests {
 
         // Bad magic, invalid empty flag, block_count = 0, non-power-of-2, overflow.
         let mut bad_magic = v2_bytes.clone();
-        bad_magic[4] = b'3';
+        bad_magic[4] = b'9';
         assert!(decode_prune_index_v2(&bad_magic).is_err());
+        assert!(decode_prune_index_v3(&bad_magic).is_err());
         assert!(decode_prune_index_any(&bad_magic).is_err());
 
         let mut bad_record = Vec::new();
@@ -1843,5 +2085,117 @@ mod tests {
         let mut c1 = RangeBundleClient::open(SliceBundleRangeSource::new(&bundle_v1)).unwrap();
         assert_eq!(c1.load_prune_index().unwrap(), &v1_entries[..1]);
         assert!(c1.load_prune_index_v2().is_err());
+        assert!(c1.load_prune_index_v3().is_err());
+    }
+
+    #[test]
+    fn rulp2_legacy_hash_preserved_and_rulp3_fast_hash_roundtrips_without_cross_confusion() {
+        let keys_a = [b"2026-10-aa".as_slice(), b"2026-10-bb".as_slice()];
+        let keys_b = [b"2026-11-cc".as_slice(), b"2026-11-dd".as_slice()];
+
+        // RULP2 keeps exact v0.5.0 splitmix64(fnv1a_64) hash bytes.
+        for k in keys_a.iter().chain(keys_b.iter()) {
+            assert_eq!(
+                SplitBlockBloom::hash_bytes(k),
+                splitmix64(fnv1a_64(k)),
+                "RULP2 hash_bytes drifted from v0.5.0"
+            );
+        }
+
+        let v2_entries = vec![SubGroupPruneEntryV2::build(
+            "2026-10/tx.fsb32",
+            "tx_hash",
+            0,
+            keys_a,
+            64,
+        )];
+        let v3_entries = vec![
+            SubGroupPruneEntryV3::build("2026-10/tx.fsb32", "tx_hash", 0, keys_a, 64),
+            SubGroupPruneEntryV3::build("2026-11/tx.fsb32", "tx_hash", 2, keys_b, 64),
+        ];
+
+        // Distinct magics and strict cross-version decoder rejection.
+        let v2_bytes = encode_prune_index_v2(&v2_entries);
+        let v3_bytes = encode_prune_index_v3(&v3_entries);
+        assert_eq!(&v2_bytes[..8], b"RULP2\0\0\0");
+        assert_eq!(&v3_bytes[..8], b"RULP3\0\0\0");
+        assert_eq!(decode_prune_index_v3(&v3_bytes).unwrap(), v3_entries);
+        assert_eq!(
+            decode_prune_index_any(&v3_bytes).unwrap(),
+            PruneIndex::V3(v3_entries.clone())
+        );
+        assert!(decode_prune_index(&v3_bytes).is_err());
+        assert!(decode_prune_index_v2(&v3_bytes).is_err());
+        assert!(decode_prune_index_v3(&v2_bytes).is_err());
+
+        // RangeBundleClient enforces strict loader matching and zero false negatives on both.
+        let bundle_v3 = build_bundle_with_prune_meta_v3(
+            vec![
+                (
+                    "2026-10/tx.fsb32".into(),
+                    BundleEntryKind::ColumnData,
+                    vec![0x11u8; 512],
+                ),
+                (
+                    "2026-11/tx.fsb32".into(),
+                    BundleEntryKind::ColumnData,
+                    vec![0x22u8; 512],
+                ),
+            ],
+            &v3_entries,
+        )
+        .unwrap();
+        let mut c3 = RangeBundleClient::open(SliceBundleRangeSource::new(&bundle_v3)).unwrap();
+        assert_eq!(c3.load_prune_index_v3().unwrap(), v3_entries.as_slice());
+        assert!(c3.load_prune_index().is_err());
+        assert!(c3.load_prune_index_v2().is_err());
+        for k in keys_a {
+            assert_eq!(
+                c3.prune_entries_for_key("tx_hash", k).unwrap(),
+                vec!["2026-10/tx.fsb32".to_string()]
+            );
+        }
+        for k in keys_b {
+            assert_eq!(
+                c3.prune_entries_for_key("tx_hash", k).unwrap(),
+                vec!["2026-11/tx.fsb32".to_string()]
+            );
+        }
+
+        // Legacy RULP2 bundle built directly with splitmix64(fnv1a_64) stays readable with zero FN.
+        let mut legacy_bloom = SplitBlockBloom::for_items(64);
+        for k in keys_a {
+            legacy_bloom.insert_hash(splitmix64(fnv1a_64(k)));
+        }
+        assert_eq!(legacy_bloom, v2_entries[0].bloom);
+        let bundle_v2 = build_bundle_with_prune_meta_v2(
+            vec![(
+                "2026-10/tx.fsb32".into(),
+                BundleEntryKind::ColumnData,
+                vec![0x33u8; 512],
+            )],
+            &v2_entries,
+        )
+        .unwrap();
+        let mut c2 = RangeBundleClient::open(SliceBundleRangeSource::new(&bundle_v2)).unwrap();
+        assert!(c2.load_prune_index_v3().is_err());
+        for k in keys_a {
+            assert_eq!(
+                c2.prune_entries_for_key("tx_hash", k).unwrap(),
+                vec!["2026-10/tx.fsb32".to_string()]
+            );
+        }
+
+        // 1-bit tamper in RULP3 __prune_meta.bin fails SHA-256 before decode.
+        let off = c3.entry(PRUNE_INDEX_ENTRY).unwrap().offset as usize;
+        let mut bad = bundle_v3;
+        bad[off + 9] ^= 0x01;
+        let mut c3_bad = RangeBundleClient::open(SliceBundleRangeSource::new(&bad)).unwrap();
+        assert_eq!(
+            c3_bad.load_prune_index_v3(),
+            Err(BundleError::EntryDigestMismatch {
+                name: PRUNE_INDEX_ENTRY.into()
+            })
+        );
     }
 }

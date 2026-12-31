@@ -32,7 +32,7 @@ node vec.test.mjs # exact-equality + recall test for Sq8/Bq1 vector search
 `build.sh` step 1 reproduces the rul dependency from a pristine
 checkout: it copies `../upstream-rul` (or clones
 `https://github.com/rul-lang/rul` at the pinned rev
-`e63c76b5af0c539a3f598c9ca81a812d28ad1fe4`) into `vendor/rul-patched/`
+`679fc624e4b487a5e24461e8b01bf0b4336a0923`) into `vendor/rul-patched/`
 (gitignored; directory name kept from the patched era). No patch is
 applied: upstream rul-lang/rul #74 absorbed the old spike patch
 (`../wasm-spike/rul-wasm.patch`, kept as a historical artifact) —
@@ -95,7 +95,7 @@ bit-exact `f64` rerank distances and `(distance, row)` ascending tie-break.
 
 `wasm/package.json` defines conditional `exports` (`workerd`, `browser`, `node`,
 `default`) and TypeScript declarations (`types/index.d.ts`, `types/vec.d.ts`) for
-**`@aikitllc/rul-sqlite-wasm@0.4.0`** (published on npm):
+**`@aikitllc/rul-sqlite-wasm@0.5.0`** (published on npm):
 
 ```sh
 npm install @aikitllc/rul-sqlite-wasm
@@ -178,10 +178,13 @@ recovers.
   ("__wbindgen_start is not a function") because the wasm's shim
   imports cannot be resolved in the bundled layout. `pkg-bundler/` is
   still produced for toolchains that handle it.
-- Verified 2026-12-09: `wrangler deploy --dry-run` bundles cleanly,
-  and `wrangler dev` (local workerd) served all example routes with
-  correct results. **Not verified: a real deploy** — no Cloudflare
-  account access is authorised for this repo's automation.
+- Verified 2026-12-27 (Apple M1 Max, `rul-sqlite-wasm 0.5.0`,
+  `wasm-bindgen 0.2.130`, `wrangler 4.170.0`, `main` @ `d1a1b47`):
+  `wrangler deploy --dry-run` bundles cleanly (393.24 KiB raw /
+  131.27 KiB gzip), and `wrangler dev --local` (local workerd) served
+  all example routes with exact equality vs a JS reference; see
+  `examples/workers/README.md`. **Not verified: a real deploy** — no
+  Cloudflare account access is authorised for this repo's automation.
 
 **Browser (web target)**
 - Runs on the main thread or in a Web Worker; no threads/SAB are used,

@@ -721,10 +721,12 @@ fn multi_worker_and_concurrent_verified_handle_replay_are_bit_exact() {
         zm_ver_bits, zm_raw_bits,
         "verified zm vs raw zm must be bit-exact"
     );
-    // Documented upstream `rul v1.3.3` (`e63c76b5`) finding:
+    // Documented upstream `rul v1.3.3` + `#132` (`679fc624`) finding:
     // `run_fast_predicated_range` folds 8 lanes per 1,024-row tile when `zonemap=Some`
     // vs once per 262,144-row block when `zonemap=None`. With cancelling 1e15/-1e15
-    // terms across stride 7, the two trees differ by 6 ULPs (~7.5e19 scale, ~1e-15 rel).
+    // terms across stride 7, the two trees differ by 6 ULPs (~7.5e19 scale, ~1.31e-15 rel)
+    // on `tree` (3 ULPs / ~6.56e-16 rel direct). On `e63c76b5` this affected `Gt` only;
+    // since `#132` (`679fc624`) it uniformly affects `Gt`, `Ge`, `Lt`, and `Le`.
     let zm_val = f64::from_bits(zm_ver_bits);
     let ref_val = f64::from_bits(ref_bits);
     assert!(
@@ -904,5 +906,233 @@ fn deterministic_prng_fuzz_parity_across_tier0_tier2_roundtrip_and_cas() {
                 assert_eq!(gb.maxs[i].to_bits(), mx.to_bits());
             }
         }
+    }
+}
+
+#[test]
+fn rul_132_fused_ge_le_lt_ieee754_and_mismatched_threshold_parity() {
+    use rul::bytecode::{Opcode, ScheduleHint, TypeLane};
+
+    let preds = [Pred::Gt, Pred::Ge, Pred::Lt, Pred::Le];
+    let holds = |x: f64, pred: Pred, thr: f64| match pred {
+        Pred::Gt => x > thr,
+        Pred::Ge => x >= thr,
+        Pred::Lt => x < thr,
+        Pred::Le => x <= thr,
+        Pred::Eq => x == thr,
+    };
+
+    // 1. All-NaN (+inf, -inf sentinel), mixed-NaN (inhibits all_pass_tile), ±inf, -0.0/+0.0.
+    let n = L1_TILE_LEN * 4;
+    let mut col = vec![10.0f64; n];
+    for v in &mut col[0..L1_TILE_LEN] {
+        *v = f64::NAN;
+    }
+    col[L1_TILE_LEN] = f64::NAN;
+    col[L1_TILE_LEN + 1] = -0.0;
+    col[L1_TILE_LEN + 2] = 0.0;
+    col[L1_TILE_LEN + 3] = f64::INFINITY;
+    col[L1_TILE_LEN + 4] = f64::NEG_INFINITY;
+    col[L1_TILE_LEN + 5] = f64::from_bits(0xfff8_0000_0000_0001); // -qNaN
+    col[L1_TILE_LEN + 6] = 1e10;
+    col[L1_TILE_LEN + 7] = -1e10;
+    for v in &mut col[2 * L1_TILE_LEN..3 * L1_TILE_LEN] {
+        *v = 100.0;
+    }
+    for v in &mut col[3 * L1_TILE_LEN..4 * L1_TILE_LEN] {
+        *v = -50.0;
+    }
+    let zm = build_zone_map(&col);
+    assert_eq!(zm.tile_bounds[0], (f64::INFINITY, f64::NEG_INFINITY));
+    assert!(zm.tile_has_nan(0));
+    assert!(zm.tile_has_nan(1));
+    assert!(!zm.tile_has_nan(2));
+    assert!(!zm.tile_has_nan(3));
+
+    let thresholds = [
+        0.0,
+        -0.0,
+        100.0,
+        -50.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::from_bits(0xfff8_0000_0000_0001),
+    ];
+    for pred in preds {
+        for thr in thresholds {
+            let q = Query::FilterAgg {
+                filter_col: COL_AMOUNT,
+                pred,
+                thr,
+                count: false,
+            };
+            let prog = build_program(n, &q, false).0.expect("filter program");
+            let handle = VerifiedHandle::prepare(prog.clone()).expect("prepare");
+            let mut want = 0.0f64;
+            for &x in &col {
+                if holds(x, pred, thr) {
+                    want += x;
+                }
+            }
+            let got_zm = handle.execute_scalar_zm(&[&col], &zm).expect("zm");
+            let got_nozm = handle.execute_scalar(&[&col]).expect("nozm");
+            let got_raw_zm = run_scalar_zm(&prog, &[&col], &zm);
+            assert!(
+                same_f64_bits_or_nan(got_zm, want),
+                "zm {pred:?} thr={thr:?} ({:016x}): got={got_zm:?} want={want:?}",
+                thr.to_bits()
+            );
+            assert!(
+                same_f64_bits_or_nan(got_nozm, want),
+                "nozm {pred:?} thr={thr:?}: got={got_nozm:?} want={want:?}"
+            );
+            assert!(
+                same_f64_bits_or_nan(got_zm, got_raw_zm),
+                "vh zm vs raw zm {pred:?} thr={thr:?}"
+            );
+            // NaN threshold must prune all 4 tiles (including the all-NaN sentinel tile).
+            if thr.is_nan() {
+                assert_eq!(handle.count_prunable_tiles(&[Some(&zm)]), 4);
+            }
+        }
+    }
+    // Exact boundary pruning counts:
+    // Ge(100.0) skips tile 0 (all-NaN) and tile 3 (-50.0) => 2/4.
+    // Le(-50.0) skips tile 0 (all-NaN) and tile 2 (100.0) => 2/4.
+    // Lt(-50.0) skips tiles 0, 2, 3 => 3/4.
+    // Le(100.0) skips tile 0 only => 1/4.
+    for (pred, thr, expect_prunable) in [
+        (Pred::Ge, 100.0, 2),
+        (Pred::Le, -50.0, 2),
+        (Pred::Lt, -50.0, 3),
+        (Pred::Le, 100.0, 1),
+        (Pred::Gt, f64::INFINITY, 4),
+        (Pred::Lt, f64::NEG_INFINITY, 4),
+    ] {
+        let q = Query::FilterAgg {
+            filter_col: COL_AMOUNT,
+            pred,
+            thr,
+            count: false,
+        };
+        let handle = VerifiedHandle::prepare(build_program(n, &q, false).0.unwrap()).unwrap();
+        assert_eq!(
+            handle.count_prunable_tiles(&[Some(&zm)]),
+            expect_prunable,
+            "prunable mismatch for {pred:?} {thr:?}"
+        );
+    }
+
+    // 2. Signed-zero (-0.0 vs +0.0) mask parity across all 4 predicates.
+    let small = [
+        -1.0,
+        -0.0,
+        0.0,
+        1.0,
+        f64::NAN,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+    ];
+    for pred in preds {
+        for thr in [-0.0, 0.0] {
+            let mp = build_filter_mask_program(small.len(), &[0], &[(0, pred, thr)]);
+            let got = run_assembled_mask(&mp, &[&small]).expect("mask run");
+            let want: Vec<bool> = small.iter().map(|&x| holds(x, pred, thr)).collect();
+            assert_eq!(got, want, "mask {pred:?} thr={thr:?}");
+        }
+    }
+
+    // 3. Mismatched MaskOr(CmpGt|CmpLt, CmpEq) thresholds / arenas must NOT fuse.
+    let build_mismatched = |len: usize,
+                            cmp_op: Opcode,
+                            arena_cmp: u32,
+                            thr_cmp: f64,
+                            arena_eq: u32,
+                            thr_eq: f64|
+     -> RulProgram {
+        let n_arenas = (arena_cmp.max(arena_eq) + 1) as usize;
+        let mut b = rul::transpiler::SymbolicGraphBuilder::new(CAP_NONE);
+        for _ in 0..n_arenas {
+            b.add_arena(len as u32, TypeLane::F64X8, false);
+        }
+        let s = ScheduleHint::fused_simd(1);
+        b.emit_arena_input("$c0", 0, 1, s).unwrap();
+        if n_arenas > 1 {
+            b.emit_arena_input("$c1", 1, 1, s).unwrap();
+        }
+        let sc = if arena_cmp == 0 { "$c0" } else { "$c1" };
+        let se = if arena_eq == 0 { "$c0" } else { "$c1" };
+        b.emit_const_f64("$tc", thr_cmp, s).unwrap();
+        b.emit_const_f64("$te", thr_eq, s).unwrap();
+        b.emit_binary_op("$ms", cmp_op, TypeLane::MASKX8, sc, "$tc", s)
+            .unwrap();
+        b.emit_binary_op("$me", Opcode::CmpEq, TypeLane::MASKX8, se, "$te", s)
+            .unwrap();
+        b.emit_binary_op("$m", Opcode::MaskOr, TypeLane::MASKX8, "$ms", "$me", s)
+            .unwrap();
+        b.emit_binary_op("$sel", Opcode::SelectZero, TypeLane::F64X8, "$m", "$c0", s)
+            .unwrap();
+        b.emit_unary_op("$out", Opcode::ReduceSum, TypeLane::F64_SCALAR, "$sel", s)
+            .unwrap();
+        b.finish("$out").unwrap()
+    };
+    let mn = L1_TILE_LEN * 2;
+    let c0: Vec<f64> = (0..mn).map(|i| (i % 100) as f64).collect();
+    let c1: Vec<f64> = (0..mn).map(|i| ((i * 7) % 100) as f64).collect();
+    let zm0 = build_zone_map(&c0);
+    let zm1 = build_zone_map(&c1);
+
+    // Mismatched thresholds on same arena.
+    let h_mt =
+        VerifiedHandle::prepare(build_mismatched(mn, Opcode::CmpGt, 0, 80.0, 0, 10.0)).unwrap();
+    assert_eq!(h_mt.count_prunable_tiles(&[Some(&zm0)]), 0);
+    let want_mt: f64 = c0.iter().copied().filter(|&x| x > 80.0 || x == 10.0).sum();
+    assert_eq!(
+        h_mt.execute_scalar_zm(&[&c0], &zm0).unwrap().to_bits(),
+        want_mt.to_bits()
+    );
+    // Mismatched arenas with equal thresholds.
+    let h_mc =
+        VerifiedHandle::prepare(build_mismatched(mn, Opcode::CmpLt, 0, 10.0, 1, 10.0)).unwrap();
+    assert_eq!(h_mc.count_prunable_tiles(&[Some(&zm0), Some(&zm1)]), 0);
+    let want_mc: f64 = c0
+        .iter()
+        .zip(&c1)
+        .filter(|(&a, &b)| a < 10.0 || b == 10.0)
+        .map(|(&a, _)| a)
+        .sum();
+    let (got_mc, rep_mc) = h_mc
+        .execute_scalar_with_zonemaps(&[&c0, &c1], &[Some(&zm0), Some(&zm1)])
+        .unwrap();
+    assert_eq!(rep_mc.telemetry.verify_ns, 0);
+    assert_eq!(got_mc.to_bits(), want_mc.to_bits());
+
+    // 4. Cancelling 1e15/-1e15 fixture across BLOCK*2+17 for Ge, Lt, Le (mirrors Gt test above).
+    let adv_n = BLOCK * 2 + 17;
+    let mut adv = Vec::with_capacity(adv_n);
+    for i in 0..adv_n {
+        adv.push([1e15, 0.25, -1e15, -0.125, 3.5, 0.0, -0.0][i % 7]);
+    }
+    adv[123] = f64::NAN;
+    adv[BLOCK + 5] = f64::NAN;
+    let adv_zm = build_zone_map(&adv);
+    for (pred, thr) in [(Pred::Ge, -10.0), (Pred::Lt, 10.0), (Pred::Le, 10.0)] {
+        let q = Query::FilterAgg {
+            filter_col: COL_AMOUNT,
+            pred,
+            thr,
+            count: false,
+        };
+        let prog = build_program(adv_n, &q, true).0.unwrap();
+        let h = VerifiedHandle::prepare(prog.clone()).unwrap();
+        let zm_raw = run_scalar_zm(&prog, &[&adv], &adv_zm);
+        let zm_ver = run_verified_scalar_zm(&h, &[&adv], &adv_zm);
+        let nozm = run_verified_scalar(&h, &[&adv]);
+        assert_eq!(zm_ver.to_bits(), zm_raw.to_bits(), "{pred:?} raw vs ver zm");
+        assert!(
+            (zm_ver - nozm).abs() <= nozm.abs() * 1e-14,
+            "{pred:?} zm={zm_ver} vs nozm={nozm}"
+        );
     }
 }

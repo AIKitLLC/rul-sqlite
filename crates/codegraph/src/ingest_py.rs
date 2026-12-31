@@ -220,6 +220,8 @@ fn py_calls(line: &str) -> Vec<ResolvedCall> {
                             same_file_only: false,
                             same_scope_only: true,
                             is_other_receiver: false,
+                            is_super_call,
+                            no_implicit_receiver: false,
                         }
                     } else if !chained && recv.chars().next().is_some_and(char::is_uppercase) {
                         ResolvedCall {
@@ -228,6 +230,8 @@ fn py_calls(line: &str) -> Vec<ResolvedCall> {
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
+                            is_super_call: false,
+                            no_implicit_receiver: false,
                         }
                     } else {
                         ResolvedCall {
@@ -236,6 +240,8 @@ fn py_calls(line: &str) -> Vec<ResolvedCall> {
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
+                            is_super_call: false,
+                            no_implicit_receiver: false,
                         }
                     }
                 } else {
@@ -245,6 +251,8 @@ fn py_calls(line: &str) -> Vec<ResolvedCall> {
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: false,
+                        is_super_call: false,
+                        no_implicit_receiver: true,
                     }
                 };
                 out.push(call);

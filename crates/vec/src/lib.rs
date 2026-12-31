@@ -1153,6 +1153,101 @@ impl Collection {
         Ok(())
     }
 
+    /// Stage a contiguous batch of new rows atomically. Validates dimensions,
+    /// finiteness (vectors and metadata), metadata arity, and id uniqueness
+    /// (including intra-batch duplicates) before mutating staging state.
+    /// Re-inserting previously deleted ids is allowed. Rows become searchable
+    /// only after [`Collection::flush`]. O(B · (D + M)).
+    pub fn insert_batch(
+        &self,
+        ids: &[u64],
+        flat_vectors: &[f32],
+        meta_cols: &[&[f64]],
+    ) -> Result<()> {
+        if self.has_dict_schema() {
+            return Err(VecError::Schema(
+                "collection has dictionary/tag metadata; use insert_with_dict".into(),
+            ));
+        }
+        let batch_len = ids.len();
+        let expected_flat =
+            batch_len
+                .checked_mul(self.dim)
+                .ok_or(VecError::Vector(VectorError::DimMismatch {
+                    expected: usize::MAX,
+                    got: flat_vectors.len(),
+                }))?;
+        if flat_vectors.len() != expected_flat {
+            return Err(VecError::Vector(VectorError::DimMismatch {
+                expected: expected_flat,
+                got: flat_vectors.len(),
+            }));
+        }
+        if meta_cols.len() != self.meta_names.len() {
+            return Err(VecError::Schema(format!(
+                "metadata arity {} does not match schema ({} columns)",
+                meta_cols.len(),
+                self.meta_names.len()
+            )));
+        }
+        for &mc in meta_cols {
+            if mc.len() != batch_len {
+                return Err(VecError::Schema(format!(
+                    "metadata column length {} does not match batch length {batch_len}",
+                    mc.len()
+                )));
+            }
+        }
+        for (i, &v) in flat_vectors.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(VecError::Vector(VectorError::NonFinite { index: i }));
+            }
+        }
+        for &mc in meta_cols {
+            for &v in mc {
+                if !v.is_finite() {
+                    return Err(VecError::Schema("metadata values must be finite".into()));
+                }
+            }
+        }
+        if batch_len == 0 {
+            return Ok(());
+        }
+
+        let mut inner = self.inner.lock().unwrap();
+        let base_slot = inner.staged_ids.len();
+        inner.staged_pos.reserve(batch_len);
+        for (off, &id) in ids.iter().enumerate() {
+            if inner.is_committed_live(id) && !inner.staged_deletes.contains(&id) {
+                for &prev_id in &ids[..off] {
+                    inner.staged_pos.remove(&prev_id);
+                }
+                return Err(VecError::DuplicateId(id));
+            }
+            if let Some(existing_slot) = inner.staged_pos.insert(id, base_slot + off) {
+                if existing_slot < base_slot {
+                    inner.staged_pos.insert(id, existing_slot);
+                }
+                for &prev_id in &ids[..off] {
+                    inner.staged_pos.remove(&prev_id);
+                }
+                return Err(VecError::DuplicateId(id));
+            }
+        }
+        if !inner.staged_deletes.is_empty() {
+            for &id in ids {
+                inner.staged_deletes.remove(&id);
+            }
+        }
+        inner.staged_ids.extend_from_slice(ids);
+        inner.staged_alive.resize(base_slot + batch_len, true);
+        inner.staged_flat.extend_from_slice(flat_vectors);
+        for (dst, &src) in inner.staged_meta.iter_mut().zip(meta_cols.iter()) {
+            dst.extend_from_slice(src);
+        }
+        Ok(())
+    }
+
     /// Stage one new row. Validates dimension, finiteness (vector and
     /// metadata), metadata arity, and id uniqueness against currently
     /// live (staged + committed) rows. Re-inserting a previously deleted
@@ -1314,6 +1409,7 @@ impl Collection {
             };
             return match self.store.commit_tables(tables) {
                 Ok(epoch) => {
+                    inner.committed_base_ids.reserve(batch_ids.len());
                     inner.committed_base_ids.extend(batch_ids);
                     if let Some(m) = new_tags {
                         inner.committed_tags = m;

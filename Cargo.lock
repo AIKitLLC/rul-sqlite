@@ -1045,11 +1045,11 @@ dependencies = [
 [[package]]
 name = "rul"
 version = "1.3.3"
-source = "git+https://github.com/rul-lang/rul?rev=e63c76b5af0c539a3f598c9ca81a812d28ad1fe4#e63c76b5af0c539a3f598c9ca81a812d28ad1fe4"
+source = "git+https://github.com/rul-lang/rul?rev=679fc624e4b487a5e24461e8b01bf0b4336a0923#679fc624e4b487a5e24461e8b01bf0b4336a0923"
 
 [[package]]
 name = "rulite-bench"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "rulite-columns",
  "rulite-engine",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "rulite-codegraph"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -1073,12 +1073,13 @@ dependencies = [
  "rulite-columns",
  "rulite-index",
  "rulite-rul",
+ "rulite-sexp",
  "rulite-store",
 ]
 
 [[package]]
 name = "rulite-columns"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "lz4_flex",
  "zerocopy",
@@ -1086,8 +1087,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rulite-digest"
+version = "0.6.0"
+
+[[package]]
 name = "rulite-engine"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "rulite-columns",
  "rulite-frames",
@@ -1099,18 +1104,19 @@ dependencies = [
 
 [[package]]
 name = "rulite-frames"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "rulite-index"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "rulite-columns",
+ "rulite-zonemap",
 ]
 
 [[package]]
 name = "rulite-interchange"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -1125,14 +1131,15 @@ dependencies = [
 
 [[package]]
 name = "rulite-kernels"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "rulite-mcp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "rulite-codegraph",
  "rulite-columns",
+ "rulite-digest",
  "rulite-engine",
  "rulite-frames",
  "rulite-index",
@@ -1141,8 +1148,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rulite-ndjson"
+version = "0.6.0"
+
+[[package]]
 name = "rulite-rul"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "rul",
  "rulite-frames",
@@ -1150,22 +1161,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "rulite-sexp"
+version = "0.6.0"
+
+[[package]]
 name = "rulite-sql"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "rulite-columns",
  "rulite-frames",
  "rulite-kernels",
+ "rulite-stats",
+ "rulite-zonemap",
  "rusqlite",
  "sqlparser",
 ]
 
 [[package]]
+name = "rulite-stats"
+version = "0.6.0"
+
+[[package]]
 name = "rulite-store"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "memmap2",
  "rulite-columns",
+ "rulite-digest",
  "rulite-frames",
  "rulite-index",
  "rulite-kernels",
@@ -1174,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "rulite-test-xray"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "rulite-columns",
  "rusqlite",
@@ -1182,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "rulite-vec"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "rulite-columns",
  "rulite-frames",
@@ -1191,6 +1213,10 @@ dependencies = [
  "rulite-rul",
  "rulite-store",
 ]
+
+[[package]]
+name = "rulite-zonemap"
+version = "0.6.0"
 
 [[package]]
 name = "rusqlite"

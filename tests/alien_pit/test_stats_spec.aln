@@ -1,0 +1,102 @@
+;;; tests/alien_pit/test_stats_spec.aln
+;;; Unit test driver for stats_spec.aln (exercised by alien-pit v2.0.0).
+
+(import stats_spec :as st)
+
+(def- chk ((name str) (ok bool) (fails i64)) -> i64 !io
+  (if ok
+    fails
+    (progn
+      (print (cat "FAIL: " name))
+      (fx+ fails 1))))
+
+(def- main () -> i64 !io
+  (let* ((f0 0)
+         (nan (st/st-nan))
+         (pinf (st/st-pos-inf))
+         (ninf (st/st-neg-inf))
+         (x0 10000000000000000.0) ;; 1e16
+         (lo-pos (f64* 256.0 0.99609375)) ;; 255.0 exact
+         (hi-pos (f64* 256.0 1.00390625)) ;; 257.0 exact
+         (lo-neg (f64* -256.0 0.99609375)) ;; -255.0 exact
+         (hi-neg (f64* -256.0 1.00390625)) ;; -257.0 exact
+         ;; Special float classification
+         (f1 (chk "nan?" (st/st-nan? nan) f0))
+         (f2 (chk "not nan? 1.0" (not (st/st-nan? 1.0)) f1))
+         (f3 (chk "finite 1e16" (st/st-finite? x0) f2))
+         (f4 (chk "not finite nan" (not (st/st-finite? nan)) f3))
+         (f5 (chk "not finite pinf" (not (st/st-finite? pinf)) f4))
+         (f6 (chk "not finite ninf" (not (st/st-finite? ninf)) f5))
+         (f7 (chk "neg-zero true" (st/st-neg-zero? -0.0) f6))
+         (f8 (chk "pos-zero not neg-zero" (not (st/st-neg-zero? 0.0)) f7))
+         (f9 (chk "neg-1 not neg-zero" (not (st/st-neg-zero? -1.0)) f8))
+         ;; Sterbenz band boundaries: (1 +/- 2^-8)*x0 for x0 > 0 and x0 < 0
+         (f10 (chk "band pos eq lo" (st/st-in-sterbenz-band? 256.0 lo-pos) f9))
+         (f11 (chk "band pos eq hi" (st/st-in-sterbenz-band? 256.0 hi-pos) f10))
+         (f12 (chk "band pos below lo false" (not (st/st-in-sterbenz-band? 256.0 254.0)) f11))
+         (f13 (chk "band pos above hi false" (not (st/st-in-sterbenz-band? 256.0 258.0)) f12))
+         (f14 (chk "band neg eq lo" (st/st-in-sterbenz-band? -256.0 lo-neg) f13))
+         (f15 (chk "band neg eq hi" (st/st-in-sterbenz-band? -256.0 hi-neg) f14))
+         (f16 (chk "band neg above -255 false" (not (st/st-in-sterbenz-band? -256.0 -254.0)) f15))
+         (f17 (chk "band neg below -257 false" (not (st/st-in-sterbenz-band? -256.0 -258.0)) f16))
+         (f18 (chk "band zero x0 false" (not (st/st-in-sterbenz-band? 0.0 0.0)) f17))
+         (f19 (chk "band neg-zero x0 false" (not (st/st-in-sterbenz-band? -0.0 -0.0)) f18))
+         (f20 (chk "band nan x0 false" (not (st/st-in-sterbenz-band? nan 1.0)) f19))
+         (f21 (chk "band nan x false" (not (st/st-in-sterbenz-band? 1.0 nan)) f20))
+         (f22 (chk "band pinf x0 false" (not (st/st-in-sterbenz-band? pinf pinf)) f21))
+         ;; shift_origin: NaN rejection, -0.0 unshifted preservation, 1e16 exactness
+         (f23 (chk "shift nan x0" (st/st-nan? (st/st-shift-origin nan 1.0)) f22))
+         (f24 (chk "shift nan x" (st/st-nan? (st/st-shift-origin 1.0 nan)) f23))
+         (f25 (chk "shift -0.0 origin preserves -0.0" (st/st-neg-zero? (st/st-shift-origin -0.0 -0.0)) f24))
+         (f26 (chk "shift +0.0 origin preserves -0.0" (st/st-neg-zero? (st/st-shift-origin 0.0 -0.0)) f25))
+         (f27 (chk "shift nonzero origin preserves -0.0" (st/st-neg-zero? (st/st-shift-origin 256.0 -0.0)) f26))
+         (f28 (chk "shift 1e16 + 2.0 exact" (f64= (st/st-shift-origin x0 (f64+ x0 2.0)) 2.0) f27))
+         (f29 (chk "shift 1e16 - 4.0 exact" (f64= (st/st-shift-origin x0 (f64- x0 4.0)) -4.0) f28))
+         (f30 (chk "shift out of band unshifted" (f64= (st/st-shift-origin 256.0 512.0) 512.0) f29))
+         ;; Welford empty & single -0.0 unshifted preservation
+         (e0 (st/st-welford-empty))
+         (f31 (chk "empty ok" (st/welford-ok e0) f30))
+         (f32 (chk "empty mean nan" (st/st-nan? (st/st-welford-mean e0)) f31))
+         (f33 (chk "empty var-pop nan" (st/st-nan? (st/st-welford-var-pop e0)) f32))
+         (f34 (chk "empty var-sample nan" (st/st-nan? (st/st-welford-var-sample e0)) f33))
+         (z1 (st/st-welford-push e0 -0.0))
+         (f35 (chk "single -0.0 unshifted" (not (st/welford-shifted z1)) f34))
+         (f36 (chk "single -0.0 mean preserved" (st/st-neg-zero? (st/st-welford-mean z1)) f35))
+         (f37 (chk "single var-pop 0.0" (f64= (st/st-welford-var-pop z1) 0.0) f36))
+         (f38 (chk "single var-sample nan" (st/st-nan? (st/st-welford-var-sample z1)) f37))
+         ;; Welford exact 1e16 offset series: [1e16, 1e16+2, 1e16+4] -> mean=1e16+2, m2=8, var_pop=8/3, var_s=4
+         (s1 (st/st-welford-push e0 x0))
+         (s2 (st/st-welford-push s1 (f64+ x0 2.0)))
+         (s3 (st/st-welford-push s2 (f64+ x0 4.0)))
+         (f39 (chk "1e16 shifted true" (st/welford-shifted s3) f38))
+         (f40 (chk "1e16 m2 exact 8.0" (f64= (st/welford-m2 s3) 8.0) f39))
+         (f41 (chk "1e16 mean exact" (f64= (st/st-welford-mean s3) (f64+ x0 2.0)) f40))
+         (f42 (chk "1e16 var-sample exact 4.0" (f64= (st/st-welford-var-sample s3) 4.0) f41))
+         (f43 (chk "1e16 var-pop exact 8/3" (f64= (st/st-welford-var-pop s3) (f64/ 8.0 3.0)) f42))
+         ;; Exit Sterbenz band -> rebase to unshifted (exact integers: mean=133.0, m2=6534.0)
+         (s4 (st/st-welford-push (st/st-welford-push (st/st-welford-push e0 100.0) 100.0) 199.0))
+         (f44 (chk "exit band unshifted" (not (st/welford-shifted s4)) f43))
+         (f45 (chk "exit band m2" (f64= (st/welford-m2 s4) 6534.0) f44))
+         (f46 (chk "exit band mean" (f64= (st/st-welford-mean s4) 133.0) f45))
+         ;; Stay unshifted when 2nd observation is out of band
+         (u1 (st/st-welford-push (st/st-welford-push e0 1.0) 5.0))
+         (f47 (chk "unshifted flag false" (not (st/welford-shifted u1)) f46))
+         (f48 (chk "unshifted mean 3.0" (f64= (st/st-welford-mean u1) 3.0) f47))
+         (f49 (chk "unshifted m2 8.0" (f64= (st/welford-m2 u1) 8.0) f48))
+         ;; NaN and Inf rejection (fail-closed)
+         (bad1 (st/st-welford-push s3 nan))
+         (bad2 (st/st-welford-push bad1 1.0))
+         (bad3 (st/st-welford-push s3 pinf))
+         (f50 (chk "push nan fails closed" (not (st/welford-ok bad1)) f49))
+         (f51 (chk "push after nan stays invalid" (not (st/welford-ok bad2)) f50))
+         (f52 (chk "push pinf fails closed" (not (st/welford-ok bad3)) f51))
+         (f53 (chk "bad mean nan" (st/st-nan? (st/st-welford-mean bad1)) f52))
+         (f54 (chk "bad var-pop nan" (st/st-nan? (st/st-welford-var-pop bad1)) f53))
+         (f55 (chk "bad var-sample nan" (st/st-nan? (st/st-welford-var-sample bad1)) f54))
+         ;; Unshifted singleton mean & count==2 sample variance (kills #69 and #81)
+         (p1 (st/st-welford-push e0 10.0))
+         (f56 (chk "single 10.0 mean 10.0" (f64= (st/st-welford-mean p1) 10.0) f55))
+         (f57 (chk "count==2 var-sample 8.0" (f64= (st/st-welford-var-sample u1) 8.0) f56)))
+    (if (fx= f57 0)
+      0
+      1)))

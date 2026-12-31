@@ -984,6 +984,36 @@ pub fn export_parquet<W: Write + Send>(t: &TableData, w: W) -> Result<()> {
     Ok(())
 }
 
+/// Export a store table to Parquet using an explicit, validated
+/// [`rulite_store::CompressionConfig`] (dictionary-encoded text + Zstd level
+/// when enabled, uncompressed when `CompressionProfile::None`).
+#[cfg(feature = "arrow-parquet")]
+pub fn export_parquet_with_config<W: Write + Send>(
+    t: &TableData,
+    w: W,
+    cfg: &rulite_store::CompressionConfig,
+) -> Result<()> {
+    cfg.validate()
+        .map_err(|m| fmt_err(format!("invalid compression config: {m}")))?;
+    let batch = table_to_batch(t, cfg.is_enabled())?;
+    let compression = if cfg.is_enabled() {
+        let level = parquet::basic::ZstdLevel::try_new(cfg.zstd_level)
+            .map_err(|e| fmt_err(format!("invalid parquet zstd level: {e}")))?;
+        parquet::basic::Compression::ZSTD(level)
+    } else {
+        parquet::basic::Compression::UNCOMPRESSED
+    };
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_compression(compression)
+        .set_dictionary_enabled(cfg.is_enabled())
+        .build();
+    let mut writer =
+        parquet::arrow::arrow_writer::ArrowWriter::try_new(w, batch.schema(), Some(props))?;
+    writer.write(&batch)?;
+    writer.close()?;
+    Ok(())
+}
+
 /// Import a Parquet file into a new store table. Takes any `Read`:
 /// the payload is buffered in memory because parquet 57's
 /// `ChunkReader` is implemented only for `File` and `Bytes`.
@@ -1022,4 +1052,80 @@ fn decode_parquet<T: parquet::file::reader::ChunkReader + 'static>(
         batches.push(b?);
     }
     decode_batches(&batches)
+}
+
+#[cfg(all(test, feature = "arrow-parquet"))]
+mod tests {
+    use super::*;
+    use rulite_store::{ColKind, ColumnBatch, ColumnDef, CompressionConfig};
+
+    #[test]
+    fn export_parquet_with_config_max_transfer_roundtrips_and_shrinks() {
+        let dir =
+            std::env::temp_dir().join(format!("rulite_interchange_zstd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        store
+            .create_table(
+                1,
+                "events",
+                vec![
+                    ColumnDef {
+                        name: "id".into(),
+                        kind: ColKind::F64,
+                    },
+                    ColumnDef {
+                        name: "msg".into(),
+                        kind: ColKind::Text,
+                    },
+                ],
+                vec![],
+            )
+            .unwrap();
+        let rows = 8_192usize;
+        let ids: Vec<f64> = (0..rows).map(|i| i as f64).collect();
+        let msgs: Vec<String> = (0..rows)
+            .map(|i| {
+                format!(
+                    "org=acme;proj=edge-{:02};status={};payload=segment_{:03}",
+                    i % 8,
+                    if i % 5 == 0 { "warn" } else { "ok" },
+                    i % 64
+                )
+            })
+            .collect();
+        store
+            .append(
+                1,
+                vec![
+                    ColumnBatch::F64(ids.clone()),
+                    ColumnBatch::Text(msgs.clone()),
+                ],
+            )
+            .unwrap();
+        let td = store.reader().table(1).unwrap();
+
+        let mut raw_pq = Vec::new();
+        export_parquet_with_config(&td, &mut raw_pq, &CompressionConfig::none()).unwrap();
+        let mut max_pq = Vec::new();
+        export_parquet_with_config(&td, &mut max_pq, &CompressionConfig::max_transfer()).unwrap();
+        assert!(
+            max_pq.len() < raw_pq.len(),
+            "expected max_transfer parquet ({}) < none ({})",
+            max_pq.len(),
+            raw_pq.len()
+        );
+
+        let rt_dir = dir.join("rt");
+        let rt_store = Store::open(&rt_dir).unwrap();
+        import_parquet(&rt_store, 1, "events", max_pq.as_slice()).unwrap();
+        let rt_td = rt_store.reader().table(1).unwrap();
+        assert_eq!(rt_td.columns[0].as_f64(), ids.as_slice());
+        assert_eq!(rt_td.rows(), rows);
+
+        let bad = CompressionConfig::fast().with_level(99);
+        assert!(export_parquet_with_config(&td, Vec::new(), &bad).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
