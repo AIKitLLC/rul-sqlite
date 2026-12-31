@@ -375,6 +375,8 @@ impl<'a> Parser<'a> {
             .bytes
             .get(self.pos..)
             .and_then(|s| s.get(..4))
+            // `from_str_radix` alone would also accept a leading '+'.
+            .filter(|s| s.iter().all(u8::is_ascii_hexdigit))
             .ok_or_else(|| "bad \\u escape".to_string())?;
         let s = std::str::from_utf8(slice).map_err(|_| "bad \\u escape")?;
         let v = u32::from_str_radix(s, 16).map_err(|_| "bad \\u escape")?;
