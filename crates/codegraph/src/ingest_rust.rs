@@ -24,10 +24,11 @@ use std::path::Path;
 
 use crate::arcade::module_of_path;
 use crate::complexity::{CStyleFnTracker, LangFlavor};
+use crate::lexical::{is_ident, leading_ident, param_list, split_top_level, Binding, BraceScopes};
 use crate::{
     assemble_graph_from_parts, assemble_graph_with_resolution, embed_tokens_into, tokenize,
-    CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode, ResolutionContext, ResolvedCall,
-    UnitNode, EMBED_DIM,
+    CallTarget, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind, RawNode, ResolutionContext,
+    ResolvedCall, UnitNode, EMBED_DIM,
 };
 
 /// Result of lexically sanitizing one Rust source file.
@@ -1155,8 +1156,7 @@ fn extract_rust_calls(line: &str) -> Vec<(Option<String>, ResolvedCall)> {
                         same_file_only: is_self && RUST_STDLIB_METHODS.contains(&word),
                         same_scope_only: is_self,
                         is_other_receiver: !is_self,
-                        is_super_call: false,
-                        no_implicit_receiver: false,
+                        target: CallTarget::Any,
                     },
                 ));
             } else if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
@@ -1214,12 +1214,15 @@ fn extract_rust_calls(line: &str) -> Vec<(Option<String>, ResolvedCall)> {
                         same_file_only,
                         same_scope_only: same_file_only,
                         is_other_receiver: false,
-                        is_super_call: false,
-                        no_implicit_receiver: false,
+                        target: if matches!(last_seg, "crate" | "super" | "self") {
+                            CallTarget::FreeFunction
+                        } else {
+                            CallTarget::Any
+                        },
                     },
                 ));
             } else {
-                // Bare function call `foo(...)` — no implicit receiver in Rust (#452):
+                // Bare function call `foo(...)`.
                 if word.chars().next().is_some_and(|c| c.is_uppercase()) {
                     // Tuple struct / enum variant constructor like `Foo(x)` — not a function call.
                     continue;
@@ -1232,8 +1235,7 @@ fn extract_rust_calls(line: &str) -> Vec<(Option<String>, ResolvedCall)> {
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: false,
-                        is_super_call: false,
-                        no_implicit_receiver: true,
+                        target: CallTarget::Bare,
                     },
                 ));
             }
@@ -1301,6 +1303,10 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
         let mut use_lines = 0usize;
         let mut impl_buf = String::new();
         let mut impl_lines = 0usize;
+        let mut scopes = BraceScopes::default();
+        // Body depths of the `impl` blocks inside functions: what they declare is a method.
+        let mut local_impls: Vec<i64> = Vec::new();
+        let first_call = pending_calls.len();
 
         for (line_idx, line) in sanitized.code.lines().enumerate() {
             let line_no = (line_idx + 1) as u32;
@@ -1478,7 +1484,17 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                                     .map(|(k, _, _)| k.2.clone())
                             })
                             .unwrap_or_default();
-                        declared = Some((rel.clone(), NodeKind::Function, name, scope));
+                        let key = (rel.clone(), NodeKind::Function, name, scope);
+                        let fn_depth = stack
+                            .iter()
+                            .rev()
+                            .find(|(k, _, _)| matches!(k.1, NodeKind::Function | NodeKind::Trait))
+                            .filter(|(k, _, _)| k.1 == NodeKind::Function)
+                            .map(|(_, end, _)| *end);
+                        if fn_depth.is_some_and(|d| local_impls.last().is_none_or(|i| *i <= d)) {
+                            scopes.lexical.bind_nested_fn(&key);
+                        }
+                        declared = Some(key);
                     }
                 }
             }
@@ -1570,9 +1586,11 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                                             .extend(mparams);
                                     }
                                     let mbody = &after_impl_brace[mbody_off + 1..];
+                                    scopes.enter_fn(pending_calls.len(), depth, &rust_params(msig));
                                     for (recv, call) in extract_rust_calls(mbody) {
                                         pending_calls.push((mkey.clone(), recv, call));
                                     }
+                                    scopes.leave_fn(pending_calls.len());
                                     if let Some(node) = raw.get_mut(&mkey) {
                                         node.tokens.extend(tokenize(mbody));
                                     }
@@ -1584,6 +1602,7 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
             }
 
             let mut tracker_pushed_this_line = false;
+            let mut opened_fn: Option<(i64, Vec<String>)> = None;
             if let Some(key) = declared.clone() {
                 ensure(&mut raw, key.clone());
                 if let Some(node) = raw.get_mut(&key) {
@@ -1604,6 +1623,7 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                                 .or_default()
                                 .extend(params);
                         }
+                        opened_fn = Some((close_depth, rust_params(sig)));
                         let mut tracker = CStyleFnTracker::new(line_no, depth);
                         tracker.scan_line(trimmed, line_no, LangFlavor::Rust, true);
                         tracker_pushed_this_line = true;
@@ -1631,9 +1651,12 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                                 .extend(params);
                         }
                         let body = &trimmed[body_start + 1..];
+                        let params = rust_params(&trimmed[..body_start]);
+                        scopes.enter_fn(pending_calls.len(), depth, &params);
                         for (recv, call) in extract_rust_calls(body) {
                             pending_calls.push((key.clone(), recv, call));
                         }
+                        scopes.leave_fn(pending_calls.len());
                         if let Some(node) = raw.get_mut(&key) {
                             node.tokens.extend(tokenize(body));
                         }
@@ -1662,6 +1685,7 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                                 .extend(params);
                         }
                         let close_depth = depth + opens - closes;
+                        opened_fn = Some((close_depth, rust_params(&sig_buf)));
                         let mut tracker = CStyleFnTracker::new(decl_line, depth);
                         tracker.scan_line(trimmed, line_no, LangFlavor::Rust, true);
                         tracker_pushed_this_line = true;
@@ -1686,9 +1710,11 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                                     .extend(params);
                             }
                             let body = &trimmed[body_start + 1..];
+                            scopes.enter_fn(pending_calls.len(), depth, &rust_params(&sig_buf));
                             for (recv, call) in extract_rust_calls(body) {
                                 pending_calls.push((key.clone(), recv, call));
                             }
+                            scopes.leave_fn(pending_calls.len());
                             if let Some(node) = raw.get_mut(&key) {
                                 node.tokens.extend(tokenize(body));
                             }
@@ -1723,7 +1749,9 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                 .rev()
                 .find(|(k, _, _)| k.1 == NodeKind::Function)
                 .map(|(k, _, _)| k.clone());
+            let mut bindings = (Vec::new(), false);
             if let Some(caller) = current_fn {
+                bindings = rust_bindings(trimmed, &caller.3);
                 // Do not treat the function's own declaration line as a self-call.
                 if declared.as_ref() != Some(&caller) {
                     for (recv, call) in extract_rust_calls(trimmed) {
@@ -1739,7 +1767,28 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                 }
             }
 
+            let (bound, for_block) = bindings;
+            let end = depth + opens - closes;
+            let calls = pending_calls.len();
+            let (statement, block) = if for_block {
+                (Vec::new(), bound)
+            } else {
+                (bound, Vec::new())
+            };
+            scopes.end_line(calls, trimmed, depth, statement, trimmed.ends_with(';'));
+            if let Some((body, params)) = opened_fn {
+                scopes.enter_fn(calls, body, &params);
+            } else if opens > closes {
+                scopes.open_block(calls, end, block);
+                if inside_fn && (trimmed.starts_with("impl ") || trimmed.starts_with("impl<")) {
+                    local_impls.push(end);
+                }
+            }
+
             depth += opens - closes;
+            while local_impls.last().is_some_and(|d| depth < *d) {
+                local_impls.pop();
+            }
             while let Some((_, close_depth)) = impl_scopes.last() {
                 if depth < *close_depth {
                     impl_scopes.pop();
@@ -1771,6 +1820,11 @@ fn parse_rust_slice(ordered: &[(String, &str)]) -> RustChunkParsed {
                 }
             }
         }
+        scopes
+            .lexical
+            .resolve(&mut pending_calls, first_call, &raw, |(caller, _, call)| {
+                (caller, call)
+            });
     }
 
     RustChunkParsed {
@@ -2273,6 +2327,73 @@ fn is_trait_declaration_line(trimmed: &str) -> bool {
 
 fn is_mod_declaration_line(trimmed: &str) -> bool {
     strip_vis_prefix(trimmed).starts_with("mod ")
+}
+
+/// The lowercase names a pattern binds.
+fn rust_pattern_names(pattern: &str) -> Vec<String> {
+    // `Cfg { parse: p }` binds `p` only.
+    let binds = |part: &&str| !part.ends_with(':');
+    pattern
+        .split_inclusive(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(binds)
+        .map(leading_ident)
+        .filter(|w| w.starts_with(|c: char| c.is_ascii_lowercase() || c == '_'))
+        .filter(|w| !matches!(*w, "_" | "mut" | "ref" | "box" | "self"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn rust_params(sig: &str) -> Vec<String> {
+    // Skip the generics, whose bounds have parentheses too: `<F: Fn(u8) -> u8>(step: F)`.
+    let sig = sig.replace("->", "  ");
+    let after_name = sig.find(['<', '(']).map_or("", |at| &sig[at..]);
+    split_top_level(param_list(strip_leading_angle_group(after_name)))
+        .into_iter()
+        .filter_map(|p| p.split_once(':'))
+        .flat_map(|(pattern, _)| rust_pattern_names(pattern))
+        .collect()
+}
+
+/// The names a line binds, and whether for the block it opens (`for`, `if let`,
+/// `while let`) or for the statements after it (`let`).
+fn rust_bindings(line: &str, scope: &str) -> (Vec<(String, Binding)>, bool) {
+    let opaque = |names: Vec<String>| names.into_iter().map(|n| (n, Binding::Opaque)).collect();
+    if let Some(rest) = line.strip_prefix("let ") {
+        let Some((left, value)) = rest.split_once('=') else {
+            return (opaque(rust_pattern_names(leading_ident(rest))), false);
+        };
+        // Cut a type annotation; `::` and a struct pattern's `:` do not start one.
+        let pattern = left.split(": ").next().unwrap_or(left);
+        let names = rust_pattern_names(if left.contains('{') { left } else { pattern });
+        let value = value.trim().trim_end_matches(';').trim_end();
+        if let ([name], Some((path, last))) = (names.as_slice(), value.rsplit_once("::")) {
+            if is_ident(last) && path == "Self" {
+                let own = |name: &str| Binding::OwnMethod {
+                    scope: scope.to_string(),
+                    name: name.to_string(),
+                };
+                return (vec![(name.clone(), own(last))], false);
+            }
+            // `let total = kernels::total;` is still that function.
+            if last == name && path.split("::").all(is_ident) {
+                return (Vec::new(), false);
+            }
+        }
+        return (opaque(names), false);
+    }
+    let head = line.strip_prefix("} else ").unwrap_or(line);
+    let names = if let Some(rest) = head.strip_prefix("for ") {
+        rust_pattern_names(rest.split(" in ").next().unwrap_or(""))
+    } else if head.starts_with("if ") || head.starts_with("while ") {
+        head.split("let ")
+            .skip(1)
+            .filter_map(|p| p.split_once('='))
+            .flat_map(|(pattern, _)| rust_pattern_names(pattern))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (opaque(names), true)
 }
 
 fn extract_fn_param_types(sig: &str) -> BTreeMap<String, String> {

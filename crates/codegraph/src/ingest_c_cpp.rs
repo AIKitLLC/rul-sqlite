@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
 use crate::{
-    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
-    RawNode, ResolvedCall,
+    assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
+    NodeKey, NodeKind, RawNode, ResolvedCall,
 };
 
 const C_EXTS: &[&str] = &["c", "h"];
@@ -522,8 +522,7 @@ fn extract_calls(line: &str) -> Vec<ResolvedCall> {
                             same_file_only: false,
                             same_scope_only: true,
                             is_other_receiver: false,
-                            is_super_call: false,
-                            no_implicit_receiver: false,
+                            target: CallTarget::Any,
                         }
                     } else {
                         ResolvedCall {
@@ -532,8 +531,7 @@ fn extract_calls(line: &str) -> Vec<ResolvedCall> {
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
-                            is_super_call: false,
-                            no_implicit_receiver: false,
+                            target: CallTarget::Any,
                         }
                     }
                 } else if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
@@ -553,8 +551,7 @@ fn extract_calls(line: &str) -> Vec<ResolvedCall> {
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
-                            is_super_call: false,
-                            no_implicit_receiver: false,
+                            target: CallTarget::Any,
                         }
                     } else {
                         ResolvedCall {
@@ -563,8 +560,7 @@ fn extract_calls(line: &str) -> Vec<ResolvedCall> {
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: false,
-                            is_super_call: false,
-                            no_implicit_receiver: false,
+                            target: CallTarget::Any,
                         }
                     }
                 } else {
@@ -574,8 +570,7 @@ fn extract_calls(line: &str) -> Vec<ResolvedCall> {
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: false,
-                        is_super_call: false,
-                        no_implicit_receiver: false,
+                        target: CallTarget::Any,
                     }
                 };
                 out.push(call);

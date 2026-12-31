@@ -83,6 +83,7 @@ pub mod ingest_scip;
 #[cfg(feature = "ts-ast")]
 pub mod ingest_ts;
 pub mod ingest_wasm;
+mod lexical;
 pub mod metrics;
 pub mod perf_rules;
 pub mod recover;
@@ -643,6 +644,30 @@ pub(crate) fn collect_rs_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     )
 }
 
+/// Which declarations a call site can reach by the rules of its language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallTarget {
+    /// No restriction beyond the receiver flags of [`ResolvedCall`].
+    Any,
+    /// Bare `name()` in a language without an implicit receiver (Rust, Python, Go,
+    /// TS/JS, PHP): only an unscoped function, never a method (#452).
+    FreeFunction,
+    /// `super.name()` / `super().name()` / `parent::name()`: only a method of an
+    /// ancestor, never of the caller's own type (#453).
+    Ancestor,
+    /// Exactly the function of that name in the caller's file whose scope is `qualifier`.
+    Local,
+    /// A member of some object, taken out of it: a method, or a free function the object
+    /// carries; never a method of the caller's own type. `qualifier` names the object,
+    /// or the file it is.
+    Member,
+    /// The same for a file of this repo, whose exports are free functions first.
+    Exported,
+    /// Bare `name()` as a frontend records it. [`lexical::Lexical::resolve`] turns it into
+    /// one of the above, so the resolver and the unit cache never see it.
+    Bare,
+}
+
 /// One call site extracted by an ingest frontend.
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedCall {
@@ -654,13 +679,7 @@ pub(crate) struct ResolvedCall {
     /// True for non-`self` receiver calls (`other.method()`, `self.field.method()`): forbid
     /// bare-name cross-type same-file fallback and spurious self-recursion edges (#314 Phase 3).
     pub(crate) is_other_receiver: bool,
-    /// True for `super.m()` / `super().m()` / `parent::m()` calls: resolve only via the
-    /// inherited-ancestor path; with no ancestor in the graph, emit no edge (#453).
-    pub(crate) is_super_call: bool,
-    /// True for bare calls in languages with no implicit receiver (Rust, Python, Go,
-    /// TypeScript/JavaScript, PHP): a bare `name(..)` inside a method can never be a
-    /// method of the caller's own type, so same-scope/self fallbacks are forbidden (#452).
-    pub(crate) no_implicit_receiver: bool,
+    pub(crate) target: CallTarget,
 }
 
 #[inline]
@@ -988,8 +1007,7 @@ pub(crate) fn assemble_graph(
                     same_file_only: false,
                     same_scope_only: false,
                     is_other_receiver: false,
-                    is_super_call: false,
-                    no_implicit_receiver: false,
+                    target: CallTarget::Any,
                 },
             )
         })
@@ -1131,11 +1149,13 @@ pub(crate) fn assemble_graph_from_parts(
     // Pre-index candidates ONCE (zero per-call heap allocations):
     // - `by_name`: all node ids with that symbol name
     // - `fns_by_name`: function node ids with that symbol name
+    // - `free_fns_by_name`: the subset without a scope, i.e. not methods
     // - `type_or_mod_files`: paths that declare a Type or Module with a given name
     // - `node_modules`: cached `module_of_path` per node id
     // - `node_is_leaf`: cached `is_rust_leaf_target` per node id
     let mut by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len());
     let mut fns_by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len() / 2);
+    let mut free_fns_by_name: HashMap<&str, Vec<u32>> = HashMap::with_capacity(keys.len() / 2);
     let mut type_or_trait_files: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut mod_files: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut node_modules: Vec<String> = Vec::with_capacity(keys.len());
@@ -1147,6 +1167,9 @@ pub(crate) fn assemble_graph_from_parts(
         match key.1 {
             NodeKind::Function => {
                 fns_by_name.entry(key.2.as_str()).or_default().push(id);
+                if key.3.is_empty() {
+                    free_fns_by_name.entry(key.2.as_str()).or_default().push(id);
+                }
             }
             NodeKind::Type | NodeKind::Trait => {
                 type_or_trait_files
@@ -1171,18 +1194,27 @@ pub(crate) fn assemble_graph_from_parts(
     // so `self.base_method()` / `this.baseMethod()` resolves strictly along explicit
     // `EdgeKind::Inherits` edges without crossing into unrelated sibling types (#314 Phase 4).
     let mut inherits_parents: HashMap<(&str, &str), Vec<(&str, &str)>> = HashMap::new();
+    // The parents above that are a trait or an interface.
+    let mut trait_parents: HashSet<(&str, &str)> = HashSet::new();
     for (src_key, kind, dst_key) in &extra_edges {
         if *kind == EdgeKind::Inherits
             && matches!(src_key.1, NodeKind::Type | NodeKind::Trait)
             && matches!(dst_key.1, NodeKind::Type | NodeKind::Trait)
         {
+            let parent = (dst_key.0.as_str(), dst_key.2.as_str());
             inherits_parents
                 .entry((src_key.0.as_str(), src_key.2.as_str()))
                 .or_default()
-                .push((dst_key.0.as_str(), dst_key.2.as_str()));
+                .push(parent);
+            if dst_key.1 == NodeKind::Trait {
+                trait_parents.insert(parent);
+            }
         }
     }
-    let find_inherited_same_scope = |fns: &[u32], src: u32, caller: &NodeKey| -> Option<u32> {
+    let find_inherited_same_scope = |fns: &[u32], src: u32, caller: &NodeKey, to: CallTarget| {
+        // Java `super` skips the type's own interfaces and PHP `parent` its own traits;
+        // Kotlin `super` does reach a default method of a direct interface.
+        let class_only = to == CallTarget::Ancestor && !caller.0.ends_with(".kt");
         let start_base = base_scope(&caller.3);
         if start_base.is_empty() || inherits_parents.is_empty() {
             return None;
@@ -1192,6 +1224,9 @@ pub(crate) fn assemble_graph_from_parts(
         visited.insert((caller.0.as_str(), start_base));
         if let Some(parents) = inherits_parents.get(&(caller.0.as_str(), start_base)) {
             for &p in parents {
+                if class_only && trait_parents.contains(&p) {
+                    continue;
+                }
                 if visited.insert(p) {
                     queue.push_back(p);
                 }
@@ -1324,7 +1359,21 @@ pub(crate) fn assemble_graph_from_parts(
         let Some(&src) = id_of.get(caller) else {
             continue;
         };
-        let Some(fns) = fns_by_name.get(call.name.as_str()) else {
+        // An alias of an own method names the type around the alias, which the function
+        // that calls it need not have (an arrow const in a method).
+        let around;
+        let (caller, qualifier) = match &call.qualifier {
+            Some(scope) if call.same_scope_only => {
+                around = (caller.0.clone(), caller.1, caller.2.clone(), scope.clone());
+                (&around, None)
+            }
+            qualifier => (caller, qualifier.as_deref()),
+        };
+        let candidates = match call.target {
+            CallTarget::FreeFunction | CallTarget::Bare => &free_fns_by_name,
+            _ => &fns_by_name,
+        };
+        let Some(fns) = candidates.get(call.name.as_str()) else {
             continue;
         };
         let src_mod = node_modules[src as usize].as_str();
@@ -1338,7 +1387,57 @@ pub(crate) fn assemble_graph_from_parts(
                 && is_module_allowed(src_mod, &node_modules[c as usize])
         };
 
-        let dst_opt: Option<u32> = if call.same_file_only {
+        let dst_opt: Option<u32> = if call.target == CallTarget::Local {
+            let scope = call.qualifier.clone().unwrap_or_default();
+            let key = (caller.0.clone(), caller.1, call.name.clone(), scope);
+            id_of.get(&key).copied()
+        } else if matches!(call.target, CallTarget::Member | CallTarget::Exported) {
+            // The nearest candidate; two equally near ones are ambiguous.
+            let caller_base = base_scope(&caller.3);
+            let is_file = |path: &str, stem: &str| {
+                let file = path.rsplit('/').next().unwrap_or(path);
+                file.strip_prefix(stem)
+                    .is_some_and(|ext| ext.starts_with('.'))
+            };
+            let distance = |c: u32| {
+                let k = &keys[c as usize];
+                let is_here = k.0 == caller.0;
+                let is_near = is_here || imp_files.is_some_and(|f| f.contains(k.0.as_str()));
+                let is_free = k.3.is_empty();
+                match (is_free, is_here, is_near) {
+                    _ if qualifier.is_some_and(|q| q == k.3 || is_free && is_file(&k.0, q)) => 0,
+                    (true, true, _) => 1,
+                    (true, _, true) => 2,
+                    (_, _, true) => 3,
+                    _ => {
+                        let is_export = is_free && call.target == CallTarget::Exported;
+                        let is_foreign = node_modules[c as usize] != src_mod;
+                        4 + 2 * u8::from(!is_export) + u8::from(is_foreign)
+                    }
+                }
+            };
+            // An export of another file is not declared in this one.
+            let is_own = |c: u32| {
+                let k = &keys[c as usize];
+                let is_own_type = !caller_base.is_empty() && base_scope(&k.3) == caller_base;
+                k.0 == caller.0 && (is_own_type || call.target == CallTarget::Exported)
+            };
+            let mut others: Vec<(u8, u32)> = fns
+                .iter()
+                .filter(|&&c| is_legal(c) && !is_own(c))
+                .map(|&c| (distance(c), c))
+                .collect();
+            others.sort_unstable();
+            let is_generic = GENERIC_CROSS_MODULE_CALLS.contains(&call.name.as_str());
+            match others.as_slice() {
+                [(near, _), (next, _), ..] if near == next => None,
+                [(5 | 7, _), ..] if is_generic => None,
+                [(_, c), ..] => Some(*c),
+                [] => None,
+            }
+        } else if call.target == CallTarget::Ancestor {
+            find_inherited_same_scope(fns, src, caller, call.target)
+        } else if call.same_file_only {
             fns.iter()
                 .copied()
                 .find(|&c| {
@@ -1346,9 +1445,9 @@ pub(crate) fn assemble_graph_from_parts(
                         && keys[c as usize].0 == src_path
                         && base_scope(&keys[c as usize].3) == base_scope(&caller.3)
                 })
-                .or_else(|| find_inherited_same_scope(fns, src, caller))
+                .or_else(|| find_inherited_same_scope(fns, src, caller, call.target))
                 .or_else(|| (call.name == caller.2).then_some(src))
-        } else if let Some(qual) = call.qualifier.as_deref() {
+        } else if let Some(qual) = qualifier {
             // Qualified call (`Prefix::func()` / `Type.method()`): prefer exact type scope
             // match before module/file-stem fallback so `TypeB::m()` never resolves to
             // `TypeA::m()` declared in the same file (#314 Phase 4).
@@ -1455,12 +1554,9 @@ pub(crate) fn assemble_graph_from_parts(
             //    - Non-`self` receiver calls (`self.field.m()`, `other.m()`) MUST NOT
             //      jump across distinct same-file types or self-loop onto the caller.
             //    - Bare calls prefer exact scope, then same base scope, then inherited
-            //      ancestor scope, then unscoped free fns.
-            let same_file_hit = if call.same_scope_only && call.is_super_call {
-                // #453: `super.m()` resolves only to an inherited ancestor method;
-                // never to the caller's own type (that would be a fake self-loop).
-                find_inherited_same_scope(fns, src, caller)
-            } else if call.same_scope_only {
+            //      ancestor scope, then unscoped free fns. Without an implicit receiver
+            //      (`CallTarget::FreeFunction`) `fns` holds only the last group.
+            let same_file_hit = if call.same_scope_only {
                 fns.iter()
                     .copied()
                     .find(|&c| {
@@ -1468,15 +1564,9 @@ pub(crate) fn assemble_graph_from_parts(
                             && keys[c as usize].0 == src_path
                             && base_scope(&keys[c as usize].3) == base_scope(&caller.3)
                     })
-                    .or_else(|| find_inherited_same_scope(fns, src, caller))
+                    .or_else(|| find_inherited_same_scope(fns, src, caller, call.target))
             } else if call.is_other_receiver {
                 None
-            } else if call.no_implicit_receiver {
-                // #452: a bare call in Rust/Python/Go/TS/PHP can only be a free
-                // function — never a method of the caller's own type.
-                fns.iter().copied().find(|&c| {
-                    c != src && keys[c as usize].0 == src_path && keys[c as usize].3.is_empty()
-                })
             } else {
                 fns.iter()
                     .copied()
@@ -1493,7 +1583,7 @@ pub(crate) fn assemble_graph_from_parts(
                             })
                         })?
                     })
-                    .or_else(|| find_inherited_same_scope(fns, src, caller))
+                    .or_else(|| find_inherited_same_scope(fns, src, caller, call.target))
                     .or_else(|| {
                         fns.iter().copied().find(|&c| {
                             c != src
@@ -1502,17 +1592,9 @@ pub(crate) fn assemble_graph_from_parts(
                         })
                     })
             };
-            if call.is_super_call {
-                // #453: no ancestor found -> no edge at all; do not fall through
-                // to self/imported/global fallbacks.
-                same_file_hit
-            } else if let Some(c) = same_file_hit {
+            if let Some(c) = same_file_hit {
                 Some(c)
-            } else if !call.is_other_receiver
-                && call.name == caller.2
-                && fns.contains(&src)
-                && (!call.no_implicit_receiver || caller.3.is_empty())
-            {
+            } else if !call.is_other_receiver && call.name == caller.2 && fns.contains(&src) {
                 Some(src)
             } else if call.is_other_receiver && !caller.3.is_empty() && imp_files.is_none() {
                 None
@@ -1523,7 +1605,6 @@ pub(crate) fn assemble_graph_from_parts(
                 let scoped = imp_scopes.and_then(|scopes| {
                     let mut it = fns.iter().copied().filter(|&c| {
                         is_legal(c)
-                            && (!call.no_implicit_receiver || keys[c as usize].3.is_empty())
                             && files_set.contains(keys[c as usize].0.as_str())
                             && scopes.contains(keys[c as usize].3.as_str())
                     });
@@ -1532,9 +1613,7 @@ pub(crate) fn assemble_graph_from_parts(
                 });
                 scoped.or_else(|| {
                     let mut imp_iter = fns.iter().copied().filter(|&c| {
-                        is_legal(c)
-                            && (!call.no_implicit_receiver || keys[c as usize].3.is_empty())
-                            && files_set.contains(keys[c as usize].0.as_str())
+                        is_legal(c) && files_set.contains(keys[c as usize].0.as_str())
                     });
                     let first = imp_iter.next()?;
                     imp_iter.next().is_none().then_some(first)
@@ -1566,9 +1645,6 @@ pub(crate) fn assemble_graph_from_parts(
                 };
                 let is_legal_fallback = |c: u32| -> bool {
                     if !is_legal(c) {
-                        return false;
-                    }
-                    if call.no_implicit_receiver && !keys[c as usize].3.is_empty() {
                         return false;
                     }
                     if call.is_other_receiver {

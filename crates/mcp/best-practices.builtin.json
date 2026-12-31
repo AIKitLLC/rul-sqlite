@@ -48,7 +48,7 @@
       "id": "BP-V04-SIDECAR-HANDLE",
       "title": "Ingest once with cache and reuse resident MCP handle",
       "rule": "Ingest each workspace once with cache: true and reuse the resident handle (1-26 ms); default to single-call graph_explore instead of chaining lookup and expand calls, and pair with rg for exact literal line numbers.",
-      "rationale": "Eliminates repeated cold indexing, cuts exploration wire tokens by ~97%, and pairs structural precision with exact line edits.",
+      "rationale": "Eliminates repeated cold indexing, cuts exploration wire tokens by ~93%, and pairs structural precision with exact line edits.",
       "level": "L1",
       "axis": "Arch",
       "vital_ids": ["V04"],

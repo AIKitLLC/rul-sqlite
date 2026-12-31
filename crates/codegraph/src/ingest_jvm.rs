@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
 use crate::{
-    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
-    RawNode, ResolvedCall,
+    assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
+    NodeKey, NodeKind, RawNode, ResolvedCall,
 };
 
 /// Collect `.kt` and `.java` files under `root`. `target`, `build`, and
@@ -227,6 +227,17 @@ fn extract_jvm_field_type(trimmed: &str, is_kotlin: bool) -> Option<(String, Str
     }
 }
 
+/// True when `head` ends with Kotlin's `super<Base>`.
+fn ends_with_qualified_super(head: &str) -> bool {
+    // `Base` is one name: do not scan a long line back.
+    let tail = &head.as_bytes()[head.len().saturating_sub(256)..];
+    tail.strip_suffix(b">").is_some_and(|base| {
+        base.iter()
+            .rposition(|b| matches!(b, b'<' | b'>'))
+            .is_some_and(|open| base[..=open].ends_with(b"super<"))
+    })
+}
+
 /// Identifiers used as calls on a line: `name(` or `recv.name(`,
 /// excluding Kotlin/Java keywords and unqualified stdlib helpers.
 fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<ResolvedCall> {
@@ -269,15 +280,21 @@ fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<Resolved
                         before_recv -= 1;
                     }
                     let chained = before_recv > 0 && bytes[before_recv - 1] == b'.';
-                    if !chained && matches!(recv, "this" | "super") {
+                    // `super.m()`, or Kotlin's `super<Base>.m()`.
+                    let is_super = (!chained && recv == "super")
+                        || (recv.is_empty() && ends_with_qualified_super(&line[..r_end]));
+                    if is_super || (!chained && recv == "this") {
                         ResolvedCall {
                             name: word.to_string(),
                             qualifier: None,
                             same_file_only: false,
                             same_scope_only: true,
                             is_other_receiver: false,
-                            is_super_call: recv == "super",
-                            no_implicit_receiver: false,
+                            target: if is_super {
+                                CallTarget::Ancestor
+                            } else {
+                                CallTarget::Any
+                            },
                         }
                     } else if !chained {
                         let qualifier = field_types.get(recv).cloned().or_else(|| {
@@ -292,8 +309,7 @@ fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<Resolved
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
-                            is_super_call: false,
-                            no_implicit_receiver: false,
+                            target: CallTarget::Any,
                         }
                     } else {
                         ResolvedCall {
@@ -302,8 +318,7 @@ fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<Resolved
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
-                            is_super_call: false,
-                            no_implicit_receiver: false,
+                            target: CallTarget::Any,
                         }
                     }
                 } else {
@@ -313,8 +328,7 @@ fn jvm_calls(line: &str, field_types: &BTreeMap<String, String>) -> Vec<Resolved
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: false,
-                        is_super_call: false,
-                        no_implicit_receiver: false,
+                        target: CallTarget::Any,
                     }
                 };
                 out.push(call);

@@ -19,13 +19,13 @@
 //! (`ingest_php_dir`) entry points are deterministic and feed
 //! [`crate::assemble_graph`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::complexity::{CStyleFnTracker, LangFlavor};
 use crate::{
-    assemble_graph_with_resolution, tokenize, CodeGraph, EdgeKind, FnComplexity, NodeKey, NodeKind,
-    RawNode, ResolvedCall,
+    assemble_graph_with_resolution, tokenize, CallTarget, CodeGraph, EdgeKind, FnComplexity,
+    NodeKey, NodeKind, RawNode, ResolvedCall,
 };
 
 const NOT_CALLS: &[&str] = &[
@@ -377,7 +377,9 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
                 }
                 continue;
             }
-            if j < bytes.len() && bytes[j] == b'(' && !NOT_CALLS.contains(&ident) {
+            // `$f()` calls whatever the variable holds, not a function named `f`.
+            let is_variable = start > 0 && bytes[start - 1] == b'$';
+            if j < bytes.len() && bytes[j] == b'(' && !is_variable && !NOT_CALLS.contains(&ident) {
                 let mut p = start;
                 while p > 0 && bytes[p - 1].is_ascii_whitespace() {
                     p -= 1;
@@ -411,8 +413,7 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
                             same_file_only: false,
                             same_scope_only: true,
                             is_other_receiver: false,
-                            is_super_call: false,
-                            no_implicit_receiver: false,
+                            target: CallTarget::Any,
                         }
                     } else {
                         ResolvedCall {
@@ -421,8 +422,7 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
-                            is_super_call: false,
-                            no_implicit_receiver: false,
+                            target: CallTarget::Any,
                         }
                     }
                 } else if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
@@ -442,8 +442,11 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
                             same_file_only: false,
                             same_scope_only: true,
                             is_other_receiver: false,
-                            is_super_call: qual == "parent",
-                            no_implicit_receiver: false,
+                            target: if qual == "parent" {
+                                CallTarget::Ancestor
+                            } else {
+                                CallTarget::Any
+                            },
                         }
                     } else if is_valid_ident(qual) {
                         ResolvedCall {
@@ -452,8 +455,7 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: true,
-                            is_super_call: false,
-                            no_implicit_receiver: false,
+                            target: CallTarget::Any,
                         }
                     } else {
                         ResolvedCall {
@@ -462,8 +464,7 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
                             same_file_only: false,
                             same_scope_only: false,
                             is_other_receiver: false,
-                            is_super_call: false,
-                            no_implicit_receiver: false,
+                            target: CallTarget::Any,
                         }
                     }
                 } else {
@@ -473,8 +474,7 @@ fn extract_php_calls_and_news(line: &str) -> (Vec<ResolvedCall>, Vec<String>) {
                         same_file_only: false,
                         same_scope_only: false,
                         is_other_receiver: false,
-                        is_super_call: false,
-                        no_implicit_receiver: true,
+                        target: CallTarget::FreeFunction,
                     }
                 };
                 calls.push(call);
@@ -501,6 +501,8 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
     let mut pending_requires: Vec<(NodeKey, String, String)> = Vec::new();
     let mut pending_inherits: Vec<(NodeKey, String)> = Vec::new();
     let mut pending_uses: Vec<(NodeKey, String)> = Vec::new();
+    // Functions declared in a method body: PHP makes them global once the method has run.
+    let mut nested_fns: BTreeMap<String, BTreeSet<NodeKey>> = BTreeMap::new();
     let mut file_set: HashMap<String, NodeKey> = HashMap::new();
     let mut suffix_index: HashMap<String, Option<NodeKey>> = HashMap::new();
 
@@ -625,7 +627,16 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
                     .find(|(k, _)| k.1 == NodeKind::Type || k.1 == NodeKind::Trait)
                     .map(|(k, _)| k.2.clone())
                     .unwrap_or_default();
-                declared = Some((rel.clone(), NodeKind::Function, name, scope));
+                let key = (rel.clone(), NodeKind::Function, name, scope);
+                if trimmed.starts_with("function ")
+                    && stack.last().is_some_and(|(k, _)| k.1 == NodeKind::Function)
+                {
+                    nested_fns
+                        .entry(key.2.clone())
+                        .or_default()
+                        .insert(key.clone());
+                }
+                declared = Some(key);
             }
 
             let mut tracker_pushed_this_line = false;
@@ -810,6 +821,36 @@ pub fn ingest_php_files(files: &[(String, String)]) -> CodeGraph {
     }
 
     let mut extra_edges: Vec<(NodeKey, EdgeKind, NodeKey)> = Vec::new();
+    let free_fns: BTreeSet<&str> = raw
+        .keys()
+        .filter(|k| k.1 == NodeKind::Function && k.3.is_empty())
+        .map(|k| k.2.as_str())
+        .collect();
+    for (caller, call) in &mut pending_calls {
+        let Some(nested) = nested_fns.get(&call.name) else {
+            continue;
+        };
+        if call.target != CallTarget::FreeFunction {
+            continue;
+        }
+        let from_file = (
+            caller.0.clone(),
+            NodeKind::File,
+            String::new(),
+            String::new(),
+        );
+        let same_file = nested.range(from_file..).next().filter(|k| k.0 == caller.0);
+        if let Some(local) = same_file {
+            call.qualifier = Some(local.3.clone());
+            call.target = CallTarget::Local;
+        } else if nested.len() == 1 && !free_fns.contains(call.name.as_str()) {
+            extra_edges.extend(
+                nested
+                    .iter()
+                    .map(|k| (caller.clone(), EdgeKind::Calls, k.clone())),
+            );
+        }
+    }
     for (file_key, rel, rp) in &pending_requires {
         let folder = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         let joined = if folder.is_empty() {
