@@ -6,6 +6,7 @@ on:
       - 'crates/rul-adapter/rul/**'
       - 'crates/kernels/src/**'
       - 'scripts/bench_compare/frames/**'
+      - 'Cargo.lock' # a rul bump changes the frame path without touching our crates
       - '.github/workflows/frame-delta.yml'
   # Always measure paired frame delta on every merge to main (no paths filter).
   push:
