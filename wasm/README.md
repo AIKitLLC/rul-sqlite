@@ -32,7 +32,7 @@ node vec.test.mjs # exact-equality + recall test for Sq8/Bq1 vector search
 `build.sh` step 1 reproduces the rul dependency from a pristine
 checkout: it copies `../upstream-rul` (or clones
 `https://github.com/rul-lang/rul` at the pinned rev
-`679fc624e4b487a5e24461e8b01bf0b4336a0923`) into `vendor/rul-patched/`
+`8cbb4f446a695b0d4310beebbb5e6b20b84698a2`) into `vendor/rul-patched/`
 (gitignored; directory name kept from the patched era). No patch is
 applied: upstream rul-lang/rul #74 absorbed the old spike patch
 (`../wasm-spike/rul-wasm.patch`, kept as a historical artifact) —
