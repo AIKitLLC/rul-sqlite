@@ -393,7 +393,7 @@ def check_vitals_lock(root: Path = ROOT) -> list[str]:
     return errors
 
 
-# Live references to the rul revision. `docs/` and `CHANGELOG.md` are dated history and stay out.
+# Live references to the rul revision. `CHANGELOG.md` and the rest of `docs/` are dated history and stay out.
 # Every pattern must match at least once, so a reworded line cannot drop out of the check.
 RUL_REV_REFS: dict[str, list[str]] = {
     "Cargo.lock": [r"rul-lang/rul\?rev=([0-9a-f]+)#", r"rul-lang/rul\?rev=[0-9a-f]+#([0-9a-f]+)"],
@@ -402,8 +402,10 @@ RUL_REV_REFS: dict[str, list[str]] = {
         r"rul-lang/rul\?rev=[0-9a-f]+#([0-9a-f]+)",
     ],
     "wasm/build.sh": [r'(?m)^RUL_REV="([0-9a-f]+)"', r"rul-lang/rul @ ([0-9a-f]+)"],
+    "wasm/Cargo.toml": [r"(?m)^# ([0-9a-f]{8,40}) \("],
     "wasm/README.md": [r"`([0-9a-f]{40})`\) into `vendor/rul-patched/`"],
     "crates/mcp/SKILL.md": [r"(?m)^Schema \d+ \| Rul [\d.]+ \| ([0-9a-f]+)$"],
+    "docs/concepts.md": [r"rul-lang/rul @ ([0-9a-f]+)`"],
     "README.md": [r"pinned at v[\d.]+ commit `([0-9a-f]+)`", r"Rul v[\d.]+ \(`([0-9a-f]+)`\)"],
 }
 
@@ -561,8 +563,10 @@ def run_self_test() -> int:
         "Cargo.lock": lock,
         "bindings/python/Cargo.lock": lock,
         "wasm/build.sh": f'# rul-lang/rul @ {good[:8]} (v1)\nRUL_REV="{good}"\n',
+        "wasm/Cargo.toml": f"# {good[:8]} (1.3.4: notes)\n",
         "wasm/README.md": f"`{good}`) into `vendor/rul-patched/`\n",
         "crates/mcp/SKILL.md": f"Schema 1 | Rul 1.3.4 | {good}\n",
+        "docs/concepts.md": f"`rul-lang/rul @ {good[:8]}` (v1.3.4)\n",
         "README.md": f"pinned at v1.3.4 commit `{good}`\nRul v1.3.4 (`{good[:8]}`)\n",
     }
     assert set(live) == {"Cargo.toml", *RUL_REV_REFS}
