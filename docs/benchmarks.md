@@ -17,6 +17,9 @@ numbers from a shared 1.5-vCPU VM.
 
 ## ANN prototypes vs the #9 bar (#108 P3, 2026-12-10)
 
+> **Historical.** These two prototypes missed the bar. Opt-in SQ8 and SQ4 indexes met it on 2026-12-21:
+> [`bench_compare_2026-12-21_ann.md`](bench_compare_2026-12-21_ann.md). Exact search stays the default.
+
 Bar (#9/#34/#35): recall@10 ≥ 0.95 at ≥ 49.3 q/s, 1M × 128,
 dataset `gen_embeddings` (uniform in [-1,1)^128 — NO cluster
 structure; the known worst case for ANN). Bench modes:
@@ -109,6 +112,6 @@ Findings:
 | MCP overhead | ≤ 1.2× | 1.00× / 1.20× / 1.06× (P1) | MET (vector at ceiling) |
 | Rul metrics post-group-by | ≤ 5 ms | 1.63 ms @925 nodes; 20.8 ms @10k; unavailable @100k (cap) | MET at dogfood scale; ceiling recorded |
 | hybrid ≤ 1 ms @10k/50k | ≤ 1 ms | direct 1.85 ms; Rul path 18.0 s | MISSED (direct close; Rul BFS = gap G2) |
-| ANN | recall ≥0.95 @ ≥49.3 q/s | IVF 0.431 / HNSW 0.897 max | MISSED (P3) |
+| ANN | recall ≥0.95 @ ≥49.3 q/s | IVF 0.431 / HNSW 0.897 max | MISSED (P3); met later by SQ8/SQ4, see [2026-12-21](bench_compare_2026-12-21_ann.md) |
 | frame path regression | ≤ 3% | frame code untouched; Q gates bit-exact throughout | MET |
 | workspace quality | green | 175 passed / 0 failed (full workspace, incl. stdio dogfood) | MET |

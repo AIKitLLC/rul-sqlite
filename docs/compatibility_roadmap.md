@@ -422,6 +422,8 @@ recall@10 ≥0.95 at ≥5× the brute-force throughput.
 **12 December 2026.** An IVF prototype exists. The
 [recall and throughput measurements](checks/ivf/README.md) cover both
 scales with and without a filter. The prototype misses the #9 bar.
+**21 December 2026.** Opt-in SQ8 and SQ4 indexes meet the bar at 1M × 128 and SQ8 meets it at
+1M × 768: [report](bench_compare_2026-12-21_ann.md). Exact search stays the default.
 The Phase 6 account below is historical.
 
 **Phase 6 status (2026-12-09): EXACT STAGE SHIPPED; ANN STAGE NOT
