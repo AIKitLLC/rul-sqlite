@@ -393,6 +393,43 @@ def check_vitals_lock(root: Path = ROOT) -> list[str]:
     return errors
 
 
+# Live references to the rul revision. `CHANGELOG.md` and the rest of `docs/` are dated history and stay out.
+# Every pattern must match at least once, so a reworded line cannot drop out of the check.
+RUL_REV_REFS: dict[str, list[str]] = {
+    "Cargo.lock": [r"rul-lang/rul\?rev=([0-9a-f]+)#", r"rul-lang/rul\?rev=[0-9a-f]+#([0-9a-f]+)"],
+    "bindings/python/Cargo.lock": [
+        r"rul-lang/rul\?rev=([0-9a-f]+)#",
+        r"rul-lang/rul\?rev=[0-9a-f]+#([0-9a-f]+)",
+    ],
+    "wasm/build.sh": [r'(?m)^RUL_REV="([0-9a-f]+)"', r"rul-lang/rul @ ([0-9a-f]+)"],
+    "wasm/Cargo.toml": [r"(?m)^# ([0-9a-f]{8,40}) \("],
+    "wasm/README.md": [r"`([0-9a-f]{40})`\) into `vendor/rul-patched/`"],
+    "crates/mcp/SKILL.md": [r"(?m)^Schema \d+ \| Rul [\d.]+ \| ([0-9a-f]+)$"],
+    "docs/concepts.md": [r"rul-lang/rul @ ([0-9a-f]+)`"],
+    "README.md": [r"pinned at v[\d.]+ commit `([0-9a-f]+)`", r"Rul v[\d.]+ \(`([0-9a-f]+)`\)"],
+}
+
+
+def check_rul_revision(root: Path = ROOT) -> list[str]:
+    """Fail when a live reference to the rul revision differs from the workspace `Cargo.toml`."""
+    manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+    rev = manifest.get("workspace", {}).get("dependencies", {}).get("rul", {}).get("rev", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", rev):
+        return [f"rul-rev: `Cargo.toml` must pin rul to a full 40-character `rev`, found {rev!r}"]
+    errors: list[str] = []
+    for rel, patterns in RUL_REV_REFS.items():
+        path = root / rel
+        text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        for pattern in patterns:
+            found = re.findall(pattern, text)
+            if not found:
+                errors.append(f"rul-rev: `{rel}` has no rul revision matching {pattern!r}")
+            for ref in sorted(set(found)):
+                if len(ref) < 8 or not rev.startswith(ref):
+                    errors.append(f"rul-rev: `{rel}` names `{ref}`, `Cargo.toml` pins `{rev}`")
+    return errors
+
+
 def check_pr_body(body_text: str) -> list[str]:
     """Enforce CONTRIBUTING.md BEFORE/AFTER requirement on pull requests."""
     if not re.search(r"(?im)^#{1,4}\s*before\s*/\s*after\b|\bbefore\s*/\s*after\b", body_text):
@@ -518,6 +555,40 @@ def run_self_test() -> int:
         (troot / "docs" / "rep.md").write_text("Host: M1 Max\n", encoding="utf-8")
         assert len(check_vitals_lock(troot)) == 1
 
+    # rul revision drift: a stale or missing reference in any checked file MUST fail
+    good, stale = "a" * 40, "b" * 40
+    lock = f'source = "git+https://github.com/rul-lang/rul?rev={good}#{good}"\n'
+    live = {
+        "Cargo.toml": f'[workspace.dependencies]\nrul = {{ git = "https://x", rev = "{good}" }}\n',
+        "Cargo.lock": lock,
+        "bindings/python/Cargo.lock": lock,
+        "wasm/build.sh": f'# rul-lang/rul @ {good[:8]} (v1)\nRUL_REV="{good}"\n',
+        "wasm/Cargo.toml": f"# {good[:8]} (1.3.4: notes)\n",
+        "wasm/README.md": f"`{good}`) into `vendor/rul-patched/`\n",
+        "crates/mcp/SKILL.md": f"Schema 1 | Rul 1.3.4 | {good}\n",
+        "docs/concepts.md": f"`rul-lang/rul @ {good[:8]}` (v1.3.4)\n",
+        "README.md": f"pinned at v1.3.4 commit `{good}`\nRul v1.3.4 (`{good[:8]}`)\n",
+    }
+    assert set(live) == {"Cargo.toml", *RUL_REV_REFS}
+    with tempfile.TemporaryDirectory() as td:
+        rroot = Path(td)
+        for rel, text in live.items():
+            (rroot / rel).parent.mkdir(parents=True, exist_ok=True)
+            (rroot / rel).write_text(text, encoding="utf-8")
+        assert check_rul_revision(rroot) == []
+        for rel in RUL_REV_REFS:
+            lines = live[rel].splitlines(keepends=True)
+            for i, line in enumerate(lines):
+                planted = line.replace(good, stale).replace(good[:8], stale[:8])
+                (rroot / rel).write_text("".join(lines[:i] + [planted] + lines[i + 1 :]), encoding="utf-8")
+                errs = check_rul_revision(rroot)
+                assert errs and all(f"`{rel}`" in e for e in errs), f"missed stale rul rev: {rel}:{i + 1}"
+            (rroot / rel).write_text("", encoding="utf-8")
+            assert check_rul_revision(rroot), f"missed absent rul rev: {rel}"
+            (rroot / rel).write_text(live[rel], encoding="utf-8")
+        (rroot / "Cargo.toml").write_text(live["Cargo.toml"].replace(good, good[:8]), encoding="utf-8")
+        assert check_rul_revision(rroot), "missed abbreviated rul rev in Cargo.toml"
+
     print("scripts/check --self-test: PASS")
     return 0
 
@@ -538,6 +609,7 @@ def main() -> int:
     errors.extend(check_repo_hygiene(ROOT))
     errors.extend(check_claim_links(ROOT))
     errors.extend(check_vitals_lock(ROOT))
+    errors.extend(check_rul_revision(ROOT))
     if args.pr_body_file:
         errors.extend(check_pr_body(args.pr_body_file.read_text(encoding="utf-8", errors="replace")))
 
@@ -547,7 +619,7 @@ def main() -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
     print(
-        "guards: PASS (boundaries, hygiene, claim-links, vitals-lock"
+        "guards: PASS (boundaries, hygiene, claim-links, vitals-lock, rul-rev"
         + (", pr-body" if args.pr_body_file else "")
         + ")"
     )
