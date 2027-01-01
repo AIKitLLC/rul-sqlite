@@ -75,6 +75,23 @@ Setup, loading and index construction are excluded. The interfaces and physical 
 <a href="https://github.com/AIKitLLC/rul-sqlite/tree/main/docs">Historical reports</a></div>
 
 
+</details>
+<details id="ann"><summary>Vector search · approximate indexes against exact search</summary>
+<p>Top 10 neighbours by squared L2 distance. Recall is measured against exact search in the same session. Exact search is the default and the indexes are opt-in.</p>
+<div class="scroll" role="region" aria-label="Approximate vector search" tabindex="0"><table>
+<thead><tr><th>Dataset</th><th>Index</th><th>Recall@10</th><th>Queries/s</th><th>Vs exact</th></tr></thead>
+<tbody>
+<tr><td>1M × 128, uniform, in memory</td><td>Exact</td><td>1.000</td><td>38.29</td><td>1×</td></tr>
+<tr><td>1M × 128, uniform, in memory</td><td>SQ8, rerank 32</td><td>1.000</td><td>319.0</td><td>8.33×</td></tr>
+<tr><td>1M × 128, uniform, in memory</td><td>SQ4, rerank 128</td><td>1.000</td><td>276.0</td><td>7.21×</td></tr>
+<tr><td>1M × 128, 64 clusters, in memory</td><td>Exact</td><td>1.000</td><td>80.10</td><td>1×</td></tr>
+<tr><td>1M × 128, 64 clusters, in memory</td><td>SQ8, rerank 32</td><td>1.000</td><td>414.2</td><td>5.17×</td></tr>
+<tr><td>1M × 128, 64 clusters, in memory</td><td>SQ4, rerank 128</td><td>0.975</td><td>354.6</td><td>4.43×</td></tr>
+<tr><td>1M × 768, memory-mapped</td><td>Exact</td><td>1.000</td><td>6.58</td><td>1×</td></tr>
+<tr><td>1M × 768, memory-mapped</td><td>SQ8, rerank 32</td><td>1.000</td><td>107.88</td><td>16.38×</td></tr>
+<tr><td>1M × 768, memory-mapped</td><td>SQ4, rerank 64</td><td>1.000</td><td>22.82</td><td>3.47×</td></tr>
+</tbody></table></div>
+<p class="caption">Measured 21 December 2026 on an Apple M1 Max with 32 GiB, rustc 1.100.1 and target-cpu=native. 32 queries at 128 dimensions and 16 at 768. The target is recall of at least 0.95 at 5× exact. SQ4 misses it on clustered and memory-mapped data. <a href="https://github.com/AIKitLLC/rul-sqlite/blob/main/docs/bench_compare_2026-12-21_ann.md">Method, cosine and filtered results</a></p>
 </details></section>
 <section id="resources">
 <div class="row"><div><h2>Resource usage</h2><p>Whole processes including setup, warmups and queries. Select a column to sort.</p></div>
