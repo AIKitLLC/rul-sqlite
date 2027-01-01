@@ -498,3 +498,8 @@ data/                           generated at runtime (gitignored)
 ## License
 
 MIT OR Apache-2.0. rul itself is MIT OR Apache-2.0; SQLite is public domain.
+
+## More from AI Kit
+
+- [Game & Product Design Skills — AI Kit Edition](https://github.com/AIKitLLC/game-product-design-skills) — Standalone skill for AI coding agents covering game and product design: tactics, psychology, economy, polish, one-page design maps, and realistic 3D prompting.
+- [All AI Kit open-source projects](https://github.com/AIKitLLC?tab=repositories)
