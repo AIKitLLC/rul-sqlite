@@ -15,7 +15,7 @@ homepage = "https://aikitllc.github.io/rul-sqlite/"
 rust-version = "1.98.0"
 
 [workspace.dependencies]
-rul = { git = "https://github.com/rul-lang/rul", rev = "8cbb4f446a695b0d4310beebbb5e6b20b84698a2" }
+rul = { version = "=1.3.4", git = "https://github.com/rul-lang/rul", rev = "8cbb4f446a695b0d4310beebbb5e6b20b84698a2" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rulite-columns = { version = "0.6.0", path = "crates/columns" }
 rulite-frames = { version = "0.6.0", path = "crates/frames" }

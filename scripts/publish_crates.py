@@ -24,19 +24,10 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 # intentionally remain path-only so Cargo strips them on publish and Wave 1
 # (`rulite-index`, `rulite-store`) stays decoupled.
 READY_WAVES: list[tuple[str, list[str]]] = [
-    ("Wave 0 (leaf, no internal deps)", ["rulite-columns", "rulite-digest", "rulite-frames", "rulite-kernels", "rulite-sexp", "rulite-stats", "rulite-zonemap"]),
-    ("Wave 1 (depends on Wave 0)", ["rulite-index", "rulite-sql", "rulite-store", "rulite-test-xray"]),
-    ("Wave 2 (depends on Wave 0+1)", ["rulite-interchange"]),
-]
-
-# Directly or transitively depend on `rul` (git dep); blocked until `rul` is on crates.io.
-BLOCKED_BY_RUL: list[str] = [
-    "rulite-rul",
-    "rulite-codegraph",
-    "rulite-engine",
-    "rulite-vec",
-    "rulite-bench",
-    "rulite-mcp",
+    ("Wave 0 (leaf, no internal deps)", ["rulite-columns", "rulite-digest", "rulite-frames", "rulite-kernels", "rulite-ndjson", "rulite-sexp", "rulite-stats", "rulite-zonemap"]),
+    ("Wave 1 (depends on Wave 0)", ["rulite-index", "rulite-rul", "rulite-sql", "rulite-store", "rulite-test-xray"]),
+    ("Wave 2 (depends on Wave 0+1)", ["rulite-codegraph", "rulite-engine", "rulite-interchange", "rulite-vec"]),
+    ("Wave 3 (depends on Wave 0+1+2)", ["rulite-bench", "rulite-mcp"]),
 ]
 
 
@@ -59,16 +50,13 @@ def validate_wave_order() -> None:
     meta = json.loads(raw)
     pkgs = {p["name"]: p for p in meta["packages"]}
     wave_idx = {name: i for i, (_, names) in enumerate(READY_WAVES) for name in names}
-    expected = set(wave_idx) | set(BLOCKED_BY_RUL)
-    if set(pkgs) != expected:
-        sys.exit(f"ERROR: crate list drift vs Cargo metadata: {set(pkgs) ^ expected}")
+    if set(pkgs) != set(wave_idx):
+        sys.exit(f"ERROR: crate list drift vs Cargo metadata: {set(pkgs) ^ set(wave_idx)}")
     for name, w in wave_idx.items():
         for dep in pkgs[name]["dependencies"]:
             if dep.get("kind") not in (None, "normal", "build"):
                 continue
             dname = dep["name"]
-            if dname in BLOCKED_BY_RUL:
-                sys.exit(f"ERROR: ready crate {name} depends on blocked crate {dname}")
             if dname in wave_idx and wave_idx[dname] >= w:
                 sys.exit(
                     f"ERROR: wave order violation: {name} (wave {w}) depends on {dname} (wave {wave_idx[dname]})"
@@ -130,13 +118,13 @@ def main() -> int:
     parser.add_argument(
         "--execute",
         action="store_true",
-        help="Actually run `cargo publish` for Waves 0-2 (requires clean tree & crates.io login).",
+        help="Actually run `cargo publish` for every wave (requires clean tree & crates.io login).",
     )
     parser.add_argument(
         "--from-wave",
         type=int,
         default=0,
-        choices=[0, 1, 2],
+        choices=range(len(READY_WAVES)),
         help="Start publishing/checking from this wave index (default: 0).",
     )
     parser.add_argument(
@@ -182,18 +170,14 @@ def main() -> int:
             elif args.verify_wave0 and w_idx == 0:
                 run(["cargo", "package", "--locked", "-p", crate, *extra])
             else:
-                # Waves 1-2 reference Wave 0/1 crates by version, which only exist
-                # in crates.io after Wave 0 is published; use `--list` in dry-run.
+                # Later waves reference earlier crates by version, which only exist
+                # in crates.io after the earlier waves are published; use `--list` in dry-run.
                 run(["cargo", "package", "--locked", "--list", "-p", crate, *extra])
         if args.execute and published_this_wave and w_idx < len(READY_WAVES) - 1:
             wait_for_wave(published_this_wave, version)
 
-    print("\n=== Blocked until `rul` is published to crates.io ===")
-    for crate in BLOCKED_BY_RUL:
-        print(f"  - {crate}")
-
     if not args.execute:
-        print(f"\nDry-run complete for v{version}. Re-run with `--execute` to publish Waves 0-2.")
+        print(f"\nDry-run complete for v{version}. Re-run with `--execute` to publish.")
     return 0
 
 

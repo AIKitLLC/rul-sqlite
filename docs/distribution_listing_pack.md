@@ -7,7 +7,7 @@ Refreshed **2026-12-24** from `main` @ `147635d` (originally prepared for issue 
 | Channel | Status | Details |
 |---|---|---|
 | GitHub Release `v0.4.0` | **LIVE** | 4 OS/arch `rulite-mcp` zips + `rulite-codegraph-plugin-v0.4.0.tar.gz` + `SHA256SUMS.txt` |
-| crates.io | **8/14 LIVE (`0.4.0`)** · 6 BLOCKED | Live: `rulite-columns`, `rulite-frames`, `rulite-kernels`, `rulite-index`, `rulite-sql`, `rulite-store`, `rulite-test-xray`, `rulite-interchange`. Blocked (`rulite-rul`, `rulite-codegraph`, `rulite-engine`, `rulite-vec`, `rulite-bench`, `rulite-mcp`): upstream `rul` on crates.io is still `0.1.0` (`2026-10-28`). OIDC workflow `.github/workflows/publish-crates.yml` merged (`#409`); Trusted Publisher linking + `CRATES_TRUSTED_PUBLISHING_ENABLED=true` pending owner action |
+| crates.io | **8/19 LIVE (`0.6.0`)** · 11 publishable | Checked 2027-01-01 against the crates.io index. Live: `rulite-columns`, `rulite-frames`, `rulite-kernels`, `rulite-index`, `rulite-sql`, `rulite-store`, `rulite-test-xray`, `rulite-interchange`. Not published yet: `rulite-digest`, `rulite-ndjson`, `rulite-sexp`, `rulite-stats`, `rulite-zonemap`, `rulite-rul`, `rulite-codegraph`, `rulite-engine`, `rulite-vec`, `rulite-bench`, `rulite-mcp`. No crate is blocked by upstream any more: `rul 1.3.4` is on crates.io (#516). A crate's first publish needs the owner's login; OIDC works only after that |
 | npm | **LIVE (`0.4.0`)** | `@aikitllc/rul-sqlite-wasm@0.4.0` live (`HTTP 200`, dual-licensed MIT/Apache-2.0) and `@aikitllc/dsh-plugin-rul-sqlite@0.1.0` live. OIDC workflow `.github/workflows/publish-npm.yml` merged (`#409`); Trusted Publisher linking pending owner action |
 | PyPI (`rulite-vec`) | **BLOCKED (`HTTP 404`)** | 3 `v0.4.0` wheels (`macos_11_0_arm64`, `manylinux2014_x86_64`, `win_amd64`) built and pass `twine check`. Requires owner login + Pending Publisher (`python-wheels.yml` / `pypi`) then `gh workflow run python-wheels.yml --ref main -f publish_pypi=true` |
 | MCP Registry | **BLOCKED (depends on crates.io)** | `server.json` valid and `mcp-name: io.github.aikitllc/rulite-mcp` present in `crates/mcp/README.md`; waits for `rulite-mcp` on crates.io |
@@ -52,19 +52,18 @@ packed inside every `.crate` tarball (enforced by `.github/workflows/release.yml
 `rulite-mcp` additionally sets `readme = "README.md"` with a concise
 description and the `mcp-name: io.github.aikitllc/rulite-mcp` line.
 
-### Hard blocker detail — upstream `rul`
+### Upstream `rul`: resolved 2027-01-01
 
-`rulite-rul` is the only native crate that depends on `rul`
-(`rul = { git = "https://github.com/rul-lang/rul", rev = "e63c76b5af0c539a3f598c9ca81a812d28ad1fe4" }` — `v1.3.3` — in the
-workspace `Cargo.toml`; crates.io still serves only `rul 0.1.0` from `2026-10-28`). crates.io will not accept a
-dependency without a version requirement, and the version must resolve to a
-crate published on crates.io. Publishing the rulite stack therefore needs one of:
+`rulite-rul` is the only native crate that depends on `rul`. Until `rul 1.3.4` reached crates.io it could not be
+published. The workspace now declares both sources:
+`rul = { version = "=1.3.4", git = "https://github.com/rul-lang/rul", rev = "8cbb4f446a695b0d4310beebbb5e6b20b84698a2" }`.
+Cargo builds this repository from the git revision and writes only the version into published crates. The published
+`rul-1.3.4.crate` (SHA-256 `32644d738f3344bc8d2c6f43aeea8898da92db3cfa409cc70b8b7d07d7551b6e`) names that revision in
+`.cargo_vcs_info.json`, and its `src/` is identical to it.
 
-1. upstream `rul` published on crates.io (upstream owner's decision), then
-   `rul = { version = "…", git = "…", rev = "…" }` here; or
-2. a Tony decision to vendor/publish a `rul` crate under AI Kit.
+`cargo publish --dry-run --workspace --locked` verifies all 19 crates (run 2027-01-01).
 
-This is recorded, not solved, by this pack — it is an upstream/owner call.
+The audit table above is the 2026-12 record. `scripts/publish_crates.py` holds the current publish order.
 
 ## MCP Registry `server.json`
 
@@ -114,5 +113,4 @@ No other performance numbers are used in these drafts.
 ## Claim scope
 
 Prep only, as stated above. Publishing/submitting/tagging/releasing each
-require a separate Tony GO; the crates.io hard blocker additionally
-requires an upstream `rul` decision.
+require a separate Tony GO.

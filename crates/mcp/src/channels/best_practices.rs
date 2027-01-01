@@ -28,8 +28,7 @@ pub const VALID_LEVELS: [&str; 4] = ["L1", "L2", "L3", "L4"];
 pub const VALID_AXES: [&str; 7] = ["Arch", "Goals", "SKY", "Gates", "Rules", "Sec", "WHY"];
 
 const BUILTIN_JSON: &str = include_str!("../../best-practices.builtin.json");
-const STARTER_TEMPLATE_JSON: &str =
-    include_str!("../../../../integrations/rulite-codegraph-plugin/best-practices.template.json");
+const STARTER_TEMPLATE_JSON: &str = include_str!("../../best-practices.template.json");
 
 const UNSAFE_RULE_PATTERNS: [&str; 13] = [
     "skip test",
