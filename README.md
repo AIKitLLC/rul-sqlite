@@ -12,7 +12,7 @@
 
 A minimal, columnar, SQLite-*inspired* query engine built **on top of the real
 [rul](https://github.com/rul-lang/rul) binary language** (official upstream
-`rul-lang/rul`, pinned at v1.3.3 commit `e63c76b5af0c539a3f598c9ca81a812d28ad1fe4`),
+`rul-lang/rul`, pinned at v1.3.4 commit `8cbb4f446a695b0d4310beebbb5e6b20b84698a2`),
 honestly benchmarked against **real SQLite** on the same dataset, same machine,
 same process.
 
@@ -86,7 +86,7 @@ The F8 target of a 1 µs median is met for the verified SumAll handle
 (#8, closed 2026-12-12): the post-merge Linux run on a77beb2 measured a
 972 ns median on the paired dense-bounds shape (1M resident events,
 every timed answer exact vs the direct sum). Dense zero-based keys use
-arithmetic range bounds. On Rul v1.3.3 (`e63c76b5`), general cached programs also
+arithmetic range bounds. On Rul v1.3.4 (`8cbb4f44`), general cached programs also
 verify once into `VerifiedHandle` (`rul::engine::VerifiedProgram`) and
 execute with `telemetry.verify_ns == 0` across `PlanCache`, `Engine`,
 `AmountGt`, `RulHost`, `Bm25Index`/`FrozenBm25`, `rulite-vec`, and WASM.

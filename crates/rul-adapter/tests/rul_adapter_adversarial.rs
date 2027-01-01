@@ -721,17 +721,15 @@ fn multi_worker_and_concurrent_verified_handle_replay_are_bit_exact() {
         zm_ver_bits, zm_raw_bits,
         "verified zm vs raw zm must be bit-exact"
     );
-    // Documented upstream `rul v1.3.3` + `#132` (`679fc624`) finding:
-    // `run_fast_predicated_range` folds 8 lanes per 1,024-row tile when `zonemap=Some`
-    // vs once per 262,144-row block when `zonemap=None`. With cancelling 1e15/-1e15
-    // terms across stride 7, the two trees differ by 6 ULPs (~7.5e19 scale, ~1.31e-15 rel)
-    // on `tree` (3 ULPs / ~6.56e-16 rel direct). On `e63c76b5` this affected `Gt` only;
-    // since `#132` (`679fc624`) it uniformly affects `Gt`, `Ge`, `Lt`, and `Le`.
-    let zm_val = f64::from_bits(zm_ver_bits);
-    let ref_val = f64::from_bits(ref_bits);
-    assert!(
-        (zm_val - ref_val).abs() <= ref_val.abs() * 1e-14,
-        "zm={zm_val} vs no_zm={ref_val}"
+    // rul-lang/rul#134, fixed by #154 (v1.3.4): the unzoned kernel folds tile by tile like the
+    // zoned one, so attaching a zone map no longer changes a cancelling sum. Before the fix the
+    // two differed by 6 ULPs on this data.
+    assert_eq!(
+        zm_ver_bits,
+        ref_bits,
+        "zoned {} vs unzoned {} must be bit-exact",
+        f64::from_bits(zm_ver_bits),
+        f64::from_bits(ref_bits)
     );
 
     // 8 threads concurrently replaying one shared Arc<VerifiedHandle>.
